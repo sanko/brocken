@@ -82,6 +82,24 @@ subtest 'independent growable arrays do not alias' => sub {
     answers( 'my [i64] @a; my [i64] @b; push @a, 1, 2; push @b, 3, 4, 5; shift @a; unshift @b, 0; exit @a[0] * 100 + @b[0];',
         200, 'two arrays grow separately', %native );
 };
+subtest 'growth is amortized and preserves the contents across regrowths' => sub {
+    answers( 'my [i64] @a; my i64 $i = 0; while ($i < 100) { push @a, $i; $i = $i + 1; } my i64 $s = 0; $i = 0;' .
+            ' while ($i < 100) { $s = $s + @a[$i]; $i = $i + 1; } exit $s % 256;',
+        86, 'sum of 100 pushed elements (0..99)', %native );
+    answers( 'my [i64] @a; my i64 $i = 0; while ($i < 300) { push @a, $i; $i = $i + 1; } exit push @a;',
+        44, 'the count survives many regrowths', %native );
+    answers( 'my [i64] @a; my i64 $i = 0; while ($i < 250) { push @a, $i; $i = $i + 1; } exit @a[249];',
+        249, 'the last element survives many regrowths', %native );
+    answers( 'my [i64] @a; my i64 $i = 0; while ($i < 100) { unshift @a, $i; $i = $i + 1; } exit @a[0];',
+        99, 'unshift grows the same way', %native );
+    answers( 'my [i64] @a; my i64 $i = 0; while ($i < 50) { splice @a, 0, 0, $i; $i = $i + 1; } exit @a[0];',
+        49, 'splice grows the same way', %native );
+    answers( 'my [i64] @a; my i64 $i = 0; while ($i < 64) { push @a, $i; $i = $i + 1; } $i = 0;' .
+            ' while ($i < 64) { pop @a; $i = $i + 1; } $i = 0; while ($i < 64) { push @a, $i + 1; $i = $i + 1; } exit @a[63];',
+        64, 'a drained array grows again', %native );
+    answers( 'my [i64] @a; my [i64] @b; my i64 $i = 0; while ($i < 40) { push @a, $i; push @b, $i * 2; $i = $i + 1; } exit @a[39] + @b[39];',
+        117, 'two growing arrays do not alias', %native );
+};
 subtest 'unsupported forms are compile errors, not silent no-ops' => sub {
     ok( !eval { Brocken->new->compile('my [i64; 3] @a; push @a, 1; exit 0;'); 1 }, 'a compile-time-sized array rejects push' );
     like( $@, qr/needs a growable array/, '...with a growable-array message' );

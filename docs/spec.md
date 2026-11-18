@@ -273,9 +273,10 @@ my [i64] @growable;     # Heap-promoted growable array (Tag 9)
 Offset  Size  Field
 0       8     Header (RC: u16, Flags: u8, Tag: 9)
 8       8     Element Count N (i64)
-16      8     Payload bytes (N * elem_size)
+16      8     Capacity bytes (capacity * elem_size, >= N * elem_size)
 24      ...   Element array data
 ```
+The capacity field is the block's true allocation size and the size key the runtime's free list matches on; `push`, `unshift` and `splice` grow it geometrically (doubling), so a run of appends is amortized O(1) rather than reallocating the block every time.
 
 ### 6.2 Hashes (O(1) Linear Probing)
 

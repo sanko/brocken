@@ -2737,14 +2737,23 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         return $new;
     }
 
-    # Heap Array allocation (tag 9, header [tag|rc] at +0, count at +8, bytes at +16, elements at +24).
+    # Heap Array allocation (tag 9, header [tag|rc] at +0, count at +8, capacity bytes at +16, elements at +24).
     # Freed arrays are recycled through the segregated free_big_head list (sized >= request), so loops that re-allocate
     # an array each iteration reuse the same slab instead of growing the arena unboundedly.
+    #
+    # `alloc_array` sizes the block to hold exactly `count` elements; `alloc_array_cap` decouples the logical length from
+    # the block's capacity, which is what lets push/unshift/splice grow geometrically. The capacity in bytes lives in the
+    # field at +16, the same size key the free list matches on and the same field hashes use for their bucket area, so a
+    # recycled slab always carries its true (possibly larger) capacity.
     sub alloc_array( ptr $hb, i64 $count, i64 $elem_size ) : returns(ptr) {
-        my i64 $body = $count * $elem_size;
-        my i64 $size = $body + 24;            # header(8) + count(8) + bytes(8)
+        return alloc_array_cap( $hb, $count, $count, $elem_size );
+    }
 
-        # Recycle a freed array whose payload bytes are at least what this request needs. The bytes field survives the
+    sub alloc_array_cap( ptr $hb, i64 $count, i64 $capacity, i64 $elem_size ) : returns(ptr) {
+        my i64 $body = $capacity * $elem_size;
+        my i64 $size = $body + 24;            # header(8) + count(8) + capacity(8)
+
+        # Recycle a freed array whose payload bytes are at least what this request needs. The capacity field survives the
         # free (only [obj+8] carries the free-list next pointer), so a scan compares [obj+16] against the request.
         my ptr $prev = 0;
         my ptr $slab = get_free_big_head($hb);
@@ -2778,6 +2787,28 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         Brocken::store_i64( Brocken::ptr_add( $obj, 8 ),  $count );
         Brocken::store_i64( Brocken::ptr_add( $obj, 16 ), $body );
         return $obj;
+    }
+
+    # Return an array with room for at least `need` elements, reallocating and copying `count` elements when the current
+    # block is too small. The logical length is preserved. The result may be a different pointer than `$arr` (the old
+    # block is released on the way), so the caller must store it back into the array's slot.
+    sub array_reserve( ptr $hb, ptr $arr, i64 $count, i64 $need ) : returns(ptr) {
+        my i64 $bytes = Brocken::load_i64( Brocken::ptr_add( $arr, 16 ) );
+        if ( $need * 8 <= $bytes ) {
+            return $arr;
+        }
+
+        # Geometric growth: double, but never below what this call needs. A zero-length array grows to one element.
+        my i64 $cap = $count * 2;
+        if ( $cap < $need ) { $cap = $need; }
+        my ptr $fresh = alloc_array_cap( $hb, $count, $cap, 8 );
+        my i64 $i     = 0;
+        while ( $i < $count ) {
+            array_set_i64( $fresh, $i, array_get_i64( $arr, $i ) );
+            $i = $i + 1;
+        }
+        decref( $arr, $hb );
+        return $fresh;
     }
 
     # Zero the element body of a freshly allocated array. A managed (`Any`) element holds a box pointer and the owning
@@ -2829,7 +2860,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         return;
     }
 
-    # Array element accessors for i64 elements (elements start at +24, after header/count/bytes)
+    # Array element accessors for i64 elements (elements start at +24, after header/count/capacity)
     sub array_get_i64( ptr $arr, i64 $idx ) : returns(i64) {
         my ptr $base = Brocken::ptr_add( $arr,  24 );
         my ptr $elem = Brocken::ptr_add( $base, $idx * 8 );
@@ -2843,42 +2874,40 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         return;
     }
 
-    # Container mutations for i64 arrays (pass 1 minimal). Every grow/shrink re-allocates the tag-9 block and copies, so a
-    # call has O(n) cost; the element count is the logical length and the block is sized to fit it exactly.
+    # Container mutations for i64 arrays. The tag-9 block carries a capacity (in bytes) at +16 that is at least the
+    # logical length, so a grow that still fits the block is a plain in-place write; only when the capacity is exhausted
+    # does the block move, and it then doubles, which makes a run of pushes/unshifts/splices O(1) amortized instead of
+    # O(n) each. The element count at +8 is the logical length and the block may hold slack beyond it.
     #
-    # Grow (`push`/`unshift`) returns the fresh array -- its refcount is the one alloc_array hands back -- after releasing
-    # the old block, so the caller must store the result back into the array's slot. Shrink (`pop`/`shift`) mutates the
-    # count in place and returns the removed element (0 when the array is empty, since an i64 element has no undef).
+    # Grow (`push`/`unshift`) and `splice` may move the block: they return the (possibly fresh) array -- its refcount is
+    # the one alloc_array hands back -- after releasing the old one, so the caller must store the result back into the
+    # array's slot. Shrink (`pop`/`shift`) only mutates the count in place and returns the removed element (0 when the
+    # array is empty, since an i64 element has no undef).
     sub array_len( ptr $arr ) : returns(i64) {
         return Brocken::load_i64( Brocken::ptr_add( $arr, 8 ) );
     }
 
     sub array_push_i64( ptr $hb, ptr $arr, i64 $val ) : returns(ptr) {
         my i64 $count = Brocken::load_i64( Brocken::ptr_add( $arr, 8 ) );
-        my ptr $new   = alloc_array( $hb, $count + 1, 8 );
-        my i64 $i     = 0;
-        while ( Brocken::ptr_cmp_gt( $count, $i ) ) {
-            my i64 $v = array_get_i64( $arr, $i );
-            array_set_i64( $new, $i, $v );
-            $i = $i + 1;
-        }
-        array_set_i64( $new, $count, $val );
-        decref( $arr, $hb );
-        return $new;
+        my ptr $a     = array_reserve( $hb, $arr, $count, $count + 1 );
+        array_set_i64( $a, $count, $val );
+        Brocken::store_i64( Brocken::ptr_add( $a, 8 ), $count + 1 );
+        return $a;
     }
 
     sub array_unshift_i64( ptr $hb, ptr $arr, i64 $val ) : returns(ptr) {
         my i64 $count = Brocken::load_i64( Brocken::ptr_add( $arr, 8 ) );
-        my ptr $new   = alloc_array( $hb, $count + 1, 8 );
-        array_set_i64( $new, 0, $val );
-        my i64 $i = 0;
-        while ( Brocken::ptr_cmp_gt( $count, $i ) ) {
-            my i64 $v = array_get_i64( $arr, $i );
-            array_set_i64( $new, $i + 1, $v );
-            $i = $i + 1;
+        my ptr $a     = array_reserve( $hb, $arr, $count, $count + 1 );
+
+        # Shift the existing elements up one slot (from the end back, so nothing is overwritten) and drop the new value in.
+        my i64 $i = $count;
+        while ( $i > 0 ) {
+            array_set_i64( $a, $i, array_get_i64( $a, $i - 1 ) );
+            $i = $i - 1;
         }
-        decref( $arr, $hb );
-        return $new;
+        array_set_i64( $a, 0, $val );
+        Brocken::store_i64( Brocken::ptr_add( $a, 8 ), $count + 1 );
+        return $a;
     }
 
     sub array_pop_i64( ptr $arr ) : returns(i64) {
@@ -2904,8 +2933,8 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
     }
 
     # `splice @a, OFFSET, LENGTH, LIST...` for i64 arrays. Removes up to LENGTH elements starting at OFFSET and inserts
-    # LIST in their place, growing or shrinking the tag-9 block as needed. A negative OFFSET counts from the end; a
-    # negative LENGTH leaves -LENGTH elements at the end; OFFSET/LENGTH are clamped to the array's bounds. When
+    # LIST in their place, growing the tag-9 block only when its capacity is exhausted. A negative OFFSET counts from the
+    # end; a negative LENGTH leaves -LENGTH elements at the end; OFFSET/LENGTH are clamped to the array's bounds. When
     # `$has_length` is 0 the length is treated as "to the end" (`splice @a, 2`), which is how the omitted-length spelling
     # is told apart from an explicit length of 0 (`splice @a, 2, 0, 9` inserts without removing). The array is addressed
     # through its *slot* so the helper can re-point the slot when the block moves, exactly as push/unshift do. The value
@@ -2937,34 +2966,37 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
 
         my i64 $new_count = $count - $rem + $nvals;
 
-        # An equal-size splice is a pure replacement (nvals == rem): overwrite the removed span in place.
-        if ( $new_count == $count ) {
-            my i64 $j = 0;
-            while ( $j < $nvals ) {
-                array_set_i64( $arr, $start + $j, Brocken::load_i64( Brocken::ptr_add( $vals, $j * 8 ) ) );
-                $j = $j + 1;
+        # Make sure the block can hold the result, then splice in place. When the change fits the existing capacity (or
+        # the capacity doubles), the tail is moved within the same block; otherwise array_reserve copied the head into a
+        # fresh, larger block first.
+        my ptr $a = array_reserve( $hb, $arr, $count, $new_count );
+
+        if ( $nvals <= $rem ) {
+
+            # The tail moves left (or not at all), so copy it forward from its start.
+            my i64 $i = $start + $rem;
+            while ( $i < $count ) {
+                array_set_i64( $a, $i - $rem + $nvals, array_get_i64( $a, $i ) );
+                $i = $i + 1;
             }
-            return $last;
+        }
+        else {
+
+            # The tail moves right, so copy it backward from its end to avoid overwriting a source slot.
+            my i64 $i = $count;
+            while ( $i > $start + $rem ) {
+                $i = $i - 1;
+                array_set_i64( $a, $i - $rem + $nvals, array_get_i64( $a, $i ) );
+            }
         }
 
-        my ptr $fresh = alloc_array( $hb, $new_count, 8 );
-        my i64 $i     = 0;
-        while ( $i < $start ) {
-            array_set_i64( $fresh, $i, array_get_i64( $arr, $i ) );
-            $i = $i + 1;
+        my i64 $j = 0;
+        while ( $j < $nvals ) {
+            array_set_i64( $a, $start + $j, Brocken::load_i64( Brocken::ptr_add( $vals, $j * 8 ) ) );
+            $j = $j + 1;
         }
-        my i64 $k = 0;
-        while ( $k < $nvals ) {
-            array_set_i64( $fresh, $start + $k, Brocken::load_i64( Brocken::ptr_add( $vals, $k * 8 ) ) );
-            $k = $k + 1;
-        }
-        my i64 $tail = $start + $rem;
-        while ( $tail < $count ) {
-            array_set_i64( $fresh, $start + $nvals + ( $tail - $start - $rem ), array_get_i64( $arr, $tail ) );
-            $tail = $tail + 1;
-        }
-        decref( $arr, $hb );
-        Brocken::store_i64( $slot, $fresh );
+        Brocken::store_i64( Brocken::ptr_add( $a, 8 ), $new_count );
+        Brocken::store_i64( $slot, $a );
         return $last;
     }
 
