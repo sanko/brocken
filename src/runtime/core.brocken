@@ -1453,6 +1453,24 @@ package Brocken::Runtime {
         return $buf;
     }
 
+    # NUL-terminated string comparison, the managed replacement for the libc `strcmp` the lowerer used to emit (a Wasm
+    # module imports no libc, so a string comparison could not link). Perl's `cmp`/`eq`/`lt`/... all read this one
+    # ordering: a negative value when $a sorts before $b, zero when equal, positive when after. Bytes compare as
+    # unsigned, matching C. A null pointer counts as the empty string rather than being dereferenced, so an unset
+    # String compares equal to "".
+    sub str_cmp( ptr $a, ptr $b ) : returns(i64) {
+        my i64 $i = 0;
+        while (1) {
+            my i64 $ca = 0;
+            my i64 $cb = 0;
+            if ( Brocken::ptr_cmp_eq( $a, 0 ) == 0 ) { $ca = Brocken::load_u8( Brocken::ptr_add( $a, $i ) ); }
+            if ( Brocken::ptr_cmp_eq( $b, 0 ) == 0 ) { $cb = Brocken::load_u8( Brocken::ptr_add( $b, $i ) ); }
+            if ( $ca != $cb ) { return Brocken::i64_sub( $ca, $cb ); }
+            if ( $ca == 0 ) { return 0; }
+            $i = Brocken::i64_add( $i, 1 );
+        }
+    }
+
     sub _empty_str( ptr $hb ) : returns(ptr) {
         my ptr $buf = bump_alloc( $hb, 1 );
         Brocken::store_u8( $buf, 0 );

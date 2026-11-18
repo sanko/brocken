@@ -4846,22 +4846,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
 
     # The string comparisons. Both operands are stringified through `_stringify_value`, so a dynamic box is rendered
-    # from its tag (a String payload, an integer, a float) instead of being unboxed as a number, then compared with
-    # libc `strcmp`. Called before the numeric unification in `lower_binop` for the same reason `.` is.
+    # from its tag (a String payload, an integer, a float) instead of being unboxed as a number, then compared by the
+    # managed `str_cmp` (core.brocken), which orders NUL-terminated bytes exactly as libc `strcmp` did. Called before
+    # the numeric unification in `lower_binop` for the same reason `.` is.
     method _lower_strcmp( $lhs, $rhs, $op, $line, $col, $node ) {
         $lhs = $self->_stringify_value( $lhs, $node, $line, $col );
         $rhs = $self->_stringify_value( $rhs, $node, $line, $col );
-        my $strcmp_fn = Brocken::Lindsay::IR::Function->new(
-            name        => $self->_crt_name('strcmp'),
-            return_type => Brocken::Lindsay::IR::Type::i32(),
-            params      => [
-                Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::ptr() ),
-                Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::ptr() )
-            ]
-        );
-        my $cmp_result = $builder->build_call( $strcmp_fn, [ $lhs, $rhs ], undef, $line, $col );
-        my $cmp_i64    = $builder->build_sext( $cmp_result, Brocken::Lindsay::IR::Type::i64(), undef, $line, $col );
-        my $zero       = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
+        my $cmp_i64 = $builder->build_call( $self->_reflect_runtime( 'str_cmp', $node, $line, $col ), [ $lhs, $rhs ], undef, $line, $col );
+        my $zero    = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
         if ( $op eq 'cmp' ) {
             my $gt   = $builder->build_icmp( 'sgt', $cmp_i64, $zero, undef, $line, $col );
             my $lt   = $builder->build_icmp( 'slt', $cmp_i64, $zero, undef, $line, $col );

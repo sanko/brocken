@@ -189,6 +189,8 @@ The `say()`, `print()`, and concatenation (`.`) operators automatically stringif
 
 `say` and `print` are variadic: every argument is stringified and the pieces are concatenated, so `say('a', 'b')` prints `ab`. A `String` argument is passed through unchanged.
 
+The string comparison operators `eq`, `ne`, `lt`, `gt`, `le`, `ge`, and `cmp` stringify both operands and compare the bytes with the runtime helper `str_cmp` (unsigned order, so a proper prefix sorts first and a null `String` compares equal to `""`); `cmp` yields `-1`, `0`, or `1`.
+
 ### 4.3 String Interpolation (Strict)
 
 Inside double quotes (`"..."`):

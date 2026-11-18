@@ -38,7 +38,7 @@ BROCKEN
     is( $call->func_name,       'length', 'function name is length' );
     is( scalar $call->args->@*, 1,        'one argument' );
 };
-subtest 'String eq produces strcmp + icmp eq in IR' => sub {
+subtest 'String eq produces a str_cmp call + icmp eq in IR' => sub {
     my $module = Brocken->new->compile(<<'BROCKEN');
 my String $a = "hello";
 my String $b = "hello";
@@ -47,17 +47,17 @@ exit $r;
 BROCKEN
     my $funcs = $module->functions;
     ok( scalar $funcs->@* > 0, 'at least one function' );
-    my $found_strcmp = 0;
+    my $found_str_cmp = 0;
     for my $fn ( $funcs->@* ) {
         for my $block ( $fn->blocks->@* ) {
             for my $inst ( $block->instructions->@* ) {
                 if ( $inst->isa('Brocken::Lindsay::IR::Instruction::Call') && $inst->callee ) {
-                    $found_strcmp = 1 if $inst->callee->name eq 'strcmp' || $inst->callee->name eq '_strcmp';
+                    $found_str_cmp = 1 if $inst->callee->name eq 'Brocken::Runtime::str_cmp';
                 }
             }
         }
     }
-    ok( $found_strcmp, 'strcmp call found in IR' );
+    ok( $found_str_cmp, 'str_cmp call found in IR' );
 };
 subtest 'String eq through codegen and native execution (constant strings)' => sub {
     my $brocken = Brocken->new();
