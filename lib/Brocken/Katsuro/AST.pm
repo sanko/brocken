@@ -232,6 +232,15 @@ class Brocken::Katsuro::AST::Expr::IndirectCall v0.0.1 : isa(Brocken::Katsuro::A
     field $args   : param : reader = [];
 };
 
+# `map { BODY } LIST` / `grep { BODY } LIST` -- the block is a synthesized anonymous sub whose single parameter is
+# `$_`, and LIST is the growable array it walks. The closure pre-pass hoists the block like any other anonymous sub,
+# and the lowerer calls the matching `array_map`/`array_grep` runtime helper with the resulting closure value.
+class Brocken::Katsuro::AST::Expr::ListOp v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $op    : param : reader;                  # 'map' | 'grep'
+    field $block : param : reader;                  # the Expr::AnonSub binding $_
+    field $list  : param : reader;                  # the source array expression
+};
+
 # List expressions and list assignment
 class Brocken::Katsuro::AST::Expr::List v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $elements : param : reader;               # Array of AST::Node

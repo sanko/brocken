@@ -1102,6 +1102,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $self->_scan_value_escapes( $pair->{value} );
             }
         }
+        elsif ( $expr->isa('Brocken::Katsuro::AST::Expr::ListOp') ) {
+            $self->_scan_value_escapes( $expr->list );
+            $self->_scan_value_escapes( $expr->block );
+        }
     }
 
     # The expression is used as an object receiver: a bare variable is borrowed, anything more involved is treated as
@@ -1179,6 +1183,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Hash') )       { for my $p ( $node->pairs->@* ) { push @kids, $p->{key}, $p->{value} } }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Range') )      { push @kids, $node->from, $node->to }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::AnonSub') )    { push @kids, $node->body }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::ListOp') )     { push @kids, $node->block, $node->list }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::IndirectCall') ) { push @kids, $node->callee, $node->args->@* }
         return grep { defined } @kids;
     }
@@ -2173,6 +2178,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 # Caller-Borrows: an Any argument is not incref'd by the caller, so the callee must not decref it on
                 # exit. Track it as borrowed, not owned; a store into the slot (or an escape) takes its own reference.
                 $borrowed_params->{$pname} = 1;
+            }
+        }
+
+        # A runtime helper reaches the heap base through an explicit `ptr $hb` / `ptr $heap_base` parameter rather than
+        # the implicit `%__heap_base` the compiler injects into ordinary functions (`register_function` skips the hidden
+        # parameters for `Brocken::Runtime::*`). Bind that parameter under the hidden name as well, so a construct
+        # inside the helper that needs the heap base -- a closure call, boxing, a string conversion -- uses the
+        # helper's own argument instead of a null.
+        if ( !$has_hidden_heap_base && $name =~ /^Brocken::Runtime::/ && $ast->params->@* ) {
+            my $p0 = $ast->params->[0];
+            if ( $p0->{sigil} eq '$' && ( $p0->{name} eq 'hb' || $p0->{name} eq 'heap_base' ) ) {
+                $symbols->{'__heap_base'} = $symbols->{ $p0->{name} };
             }
         }
         my $body_block = $current_func->append_block( $self->unique_block_name('entry_body') );
@@ -4121,6 +4138,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::AnonSub') ) {
             return $self->lower_anon_sub($expr);
         }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::ListOp') ) {
+            return $self->lower_list_op($expr);
+        }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::IndirectCall') ) {
             return $self->lower_indirect_call($expr);
         }
@@ -4709,6 +4729,42 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $shrink = $self->_reflect_runtime( $op eq 'pop' ? 'array_pop_i64' : 'array_shift_i64', $ast, $line, $col );
         my $base   = $builder->build_load( $ptr, $slot, undef, $line, $col );
         return $builder->build_call( $shrink, [$base], undef, $line, $col );
+    }
+
+    # `map { BODY } @a` / `grep { BODY } @a`. The block was wrapped by the parser in an anonymous sub binding `$_`; the
+    # closure pre-pass has already hoisted it, so lowering it here yields the closure value. The matching runtime
+    # helper walks the array, calls the closure once per element through the uniform boxed `Any` ABI, and answers a
+    # fresh growable array. Like the array mutators, the source must be a growable i64 array: a stack array carries no
+    # element count for the helper to read, and the helper stores raw i64 elements.
+    method lower_list_op($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my $op   = $ast->op;
+        my $list = $ast->list;
+
+        my $ptr  = Brocken::Lindsay::IR::Type::ptr();
+        my $base;
+        if ( $list->isa('Brocken::Katsuro::AST::Expr::Var') && $list->sigil eq '@' ) {
+            my $key  = '@' . $list->name;
+            my $slot = $symbols->{$key};
+            Carp::croak( "Unknown array variable '$key' at " . $self->_loc($ast) ) unless $slot;
+            my $elem_type = $growable_arrays->{$key};
+            Carp::croak( "$op needs a growable array; declare $key without a compile-time element count (e.g. `my [i64] $key;`) at "
+                    . $self->_loc($ast) )
+                unless defined $elem_type;
+            Carp::croak( "$op currently supports only i64 element arrays, but $key holds $elem_type at " . $self->_loc($ast) )
+                unless $elem_type eq 'i64';
+            $base = $builder->build_load( $ptr, $slot, undef, $line, $col );
+        }
+        else {
+
+            # A nested `map`/`grep` (or any expression that yields a tag-9 array) feeds the next stage directly.
+            $base = $self->lower_expression($list);
+        }
+
+        my $hb      = $self->_hash_heap_base( $line, $col );
+        my $closure = $self->lower_expression( $ast->block );
+        my $fn      = $self->_reflect_runtime( $op eq 'map' ? 'array_map' : 'array_grep', $ast, $line, $col );
+        return $builder->build_call( $fn, [ $hb, $base, $closure ], undef, $line, $col );
     }
 
     method lower_array_decl($ast) {

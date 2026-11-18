@@ -21,6 +21,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         undef
         keys values each
         push pop shift unshift splice
+        grep
         use require
     ];
 

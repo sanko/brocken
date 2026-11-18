@@ -1046,6 +1046,24 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return Brocken::Katsuro::AST::Expr::ArrayOp->new( $self->_pos_token($token), op => $op, array => $array, args => \@args );
     }
 
+    # `map { BODY } LIST` / `grep { BODY } LIST`. The block is wrapped in an anonymous sub whose single parameter is
+    # `$_`, so the existing closure machinery hoists it, captures whatever the body closes over, and lowers the block
+    # to a callable value; LIST is the growable array the helper walks. `$_` is only meaningful inside the block, which
+    # is why the parameter is synthesized here rather than left as an ordinary variable.
+    method parse_list_op($token) {
+        my $op   = $token->{value};
+        my $body = $self->parse_block();
+        my $anon = Brocken::Katsuro::AST::Expr::AnonSub->new(
+            $self->_pos_token($token),
+            params      => [ { type => 'Any', sigil => '$', name => '_', default => undef } ],
+            return_type => 'Any',
+            body        => $body,
+            package     => $current_package,
+        );
+        my $list = $self->parse_expression(PREC_UNARY);
+        return Brocken::Katsuro::AST::Expr::ListOp->new( $self->_pos_token($token), op => $op, block => $anon, list => $list );
+    }
+
     # === Expressions (Pratt Parser) ===
     method parse_expression($precedence) {
         my $token = $self->advance();
@@ -1188,8 +1206,15 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 $self->consume( ')', undef, "Expected ')' after length argument" );
                 return Brocken::Katsuro::AST::Expr::Call->new( $self->_pos_token($token), func_name => 'length', args => [$arg] );
             }
-            if ( $token->{value} eq 'push' || $token->{value} eq 'pop' || $token->{value} eq 'shift' || $token->{value} eq 'unshift' || $token->{value} eq 'splice' ) {
+            if ( $token->{value} eq 'push' ||
+                $token->{value} eq 'pop'     ||
+                $token->{value} eq 'shift'   ||
+                $token->{value} eq 'unshift' ||
+                $token->{value} eq 'splice' ) {
                 return $self->parse_array_op($token);
+            }
+            if ( $token->{value} eq 'map' || $token->{value} eq 'grep' ) {
+                return $self->parse_list_op($token);
             }
             Carp::croak( "Unexpected keyword '$token->{value}' in expression at " . $self->_loc($token) );
         }

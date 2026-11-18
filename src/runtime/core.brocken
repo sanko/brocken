@@ -3242,6 +3242,42 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         return $last;
     }
 
+    # `map`/`grep` over an i64 array (spec 6.1). Both take the closure as a tag-10 value (its environment pointer is
+    # the payload at offset 8) and call it once per element. A hidden closure's ABI boxes every user argument and its
+    # result as `Any`, so an element is passed as a boxed i64 and the boxed answer is unboxed again; `map` collects the
+    # answers, `grep` keeps the elements whose answer is true. Both answer a fresh i64 array that follows the same
+    # capacity policy as the mutators. The environment pointer doubles as the callee's `%__heap_base`, so the closure
+    # allocates in the calling isolate.
+    sub array_map( ptr $hb, ptr $arr, ptr $closure ) : returns(ptr) {
+        my ptr $env   = unbox_ptr($closure);
+        my i64 $count = Brocken::load_i64( Brocken::ptr_add( $arr, 8 ) );
+        my ptr $out   = alloc_array( $hb, $count, 8 );
+        my i64 $i     = 0;
+        while ( $i < $count ) {
+            my i64 $v  = array_get_i64( $arr, $i );
+            my $res    = $env($v);
+            array_set_i64( $out, $i, unbox_i64($res) );
+            $i = $i + 1;
+        }
+        return $out;
+    }
+
+    sub array_grep( ptr $hb, ptr $arr, ptr $closure ) : returns(ptr) {
+        my ptr $env   = unbox_ptr($closure);
+        my i64 $count = Brocken::load_i64( Brocken::ptr_add( $arr, 8 ) );
+        my ptr $out   = alloc_array( $hb, 0, 8 );
+        my i64 $i     = 0;
+        while ( $i < $count ) {
+            my i64 $v  = array_get_i64( $arr, $i );
+            my $res    = $env($v);
+            if ( is_truthy($res) != 0 ) {
+                $out = array_push_i64( $hb, $out, $v );
+            }
+            $i = $i + 1;
+        }
+        return $out;
+    }
+
     # == Hash tables (tag 8) ==
     # O(1) open addressing with linear probing and tombstones, per spec 6.2. Layout:
     #   [0]  header (refcount | tag 8 << 24)

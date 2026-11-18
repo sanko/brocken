@@ -17,6 +17,18 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
         return 1;
     }
 
+    # A core runtime helper that invokes a closure carries an indirect call, which the Wasm target cannot encode. Such
+    # a helper (array_map/array_grep today) is only reachable from code that builds a closure, and building one already
+    # fails to lower on Wasm, so the helper is left out of the module rather than aborting the whole compile.
+    sub _ir_uses_closures($func) {
+        for my $block ( $func->blocks->@* ) {
+            for my $inst ( $block->instructions->@* ) {
+                return 1 if $inst->isa('Brocken::Lindsay::IR::Instruction::CallIndirect');
+            }
+        }
+        return 0;
+    }
+
     sub _clone_wasm_blob($fd) {
         return {
             name   => $fd->{name},
@@ -114,6 +126,7 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
         if ( !$cached_core && @core_ir ) {
             my @new_core;
             for my $ir_func (@core_ir) {
+                next if _ir_uses_closures($ir_func);
                 push @new_core, $self->_emit_single_func($ir_func);
             }
             $cached_core = \@new_core;
