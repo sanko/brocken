@@ -179,6 +179,21 @@ package Brocken::Runtime {
         return;
     }
 
+    # Normalize ICB.thrown_value to a boxed `Any` and return the box pointer, for the catch landing pad to bind. A
+    # `throw`/`die` site boxes its value before it reaches `rt_throw`, so those arrive ready to use; the native stack
+    # guard instead parks the raw ERR_STACK integer (its cold block calls no runtime helper). A real box is a heap
+    # address and so is never the small ERR_STACK value, which makes the sentinel unambiguous: box it here. ERR_STACK is
+    # 6 (see Brocken::ICB::ERR_STACK).
+    sub coerce_thrown_box( ptr $hb ) : returns(ptr) {
+        my i64 $val = get_thrown_value($hb);
+        if ( $val == 6 ) {
+            my ptr $box = make_box_i64( $hb, $val );
+            set_thrown_value( $hb, $box );
+            return $box;
+        }
+        return $val;
+    }
+
     # Raise `$val`: park it in ICB.thrown_value and longjmp to the innermost handler. Returns only when no handler is
     # installed, after recording ERR_THROW, so a bare `throw` outside a `try` falls through to its continuation.
     sub rt_throw( ptr $hb, i64 $val ) {

@@ -463,6 +463,8 @@ finally {
 }
 ```
 
+The thrown value is carried as a boxed `Any`, so `catch ($err)` binds a dynamic value: an integer `throw` unboxes back to its number, and the message from `die` (or a `throw` of a string) reads back as that string.
+
 ### 9.3 Process & Diagnostic Builtins
 
 - `exit($code = 0)`: Flushes stdio and terminates via kernel exit.

@@ -58,6 +58,29 @@ try {
 exit $r;
 BROCKEN
 };
+
+# The thrown value travels as a boxed `Any`, so the binding is a dynamic slot: a `die`/`throw "..."` string reads back
+# through tag 4 as its characters, while an integer throw still unboxes to its number. Reading a caught string in an
+# integer context goes through the runtime's checked string-to-integer conversion, exactly as reading any other boxed
+# string does.
+subtest 'the catch variable carries a string payload' => sub {
+    answers( <<'BROCKEN', 42, 'a caught die message compares as a string' );
+my i64 $r = 0;
+try { die "boom"; } catch ($e) { if ($e eq "boom") { $r = 42; } }
+exit $r;
+BROCKEN
+    answers( <<'BROCKEN', 42, 'a caught throw string compares as a string' );
+my i64 $r = 0;
+try { throw "hello"; } catch ($e) { if ($e eq "hello") { $r = 42; } }
+exit $r;
+BROCKEN
+    answers( <<'BROCKEN', 7, 'a caught string read in integer context parses' );
+my i64 $r = 0;
+try { throw "7"; } catch ($e) { $r = $e + 0; }
+exit $r;
+BROCKEN
+};
+
 subtest 'the catch variable is scoped to the catch block' => sub {
     my $ok = eval { Brocken->new->compile('try { throw 1; } catch ($e) { } exit $e;'); 1 };
     ok( !$ok, 'using the catch variable after the block is an error' );

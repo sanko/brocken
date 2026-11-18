@@ -65,6 +65,16 @@ subtest 'die unwinds to an enclosing catch' => sub {
         'the rest of the try body is skipped once die raises' );
     native_case( 'my i64 $x = 0; try { die "a"; } catch ($e) { $x = 1; } finally { $x = $x + 41; } exit $x;', 42, 'finally runs after a caught die' );
 };
+
+# The thrown value is boxed, so `catch ($err)` binds a dynamic value and the `die` message reads back as a string.
+subtest 'a caught die message reads back as a string' => sub {
+    my ( $out, $err, $status ) = host_run('try { die "boom"; } catch ($e) { say $e; } exit 0;');
+    is $out,    "boom\n", 'say of the catch variable prints the message';
+    is $err,    '',       'nothing is written to stderr for a caught die';
+    is $status, 0,        'execution continues after the catch';
+    ( undef, $err ) = host_run('try { die "boom"; } catch ($e) { warn("Recovered: ", $e); } exit 0;');
+    is $err, "Recovered: boom\n", 'the message interpolates into a diagnostic';
+};
 subtest 'die from a callee' => sub {
     native_case( 'sub f() : returns(i64) { die "in f"; return 0; } exit f() + 1;', 255, 'a die in a callee ends the process' );
     native_case( 'sub f() : returns(i64) { die "x"; return 0; } my i64 $r = 0; try { $r = f(); } catch ($e) { $r = 5; } exit $r;',

@@ -154,6 +154,11 @@ package Brocken::Jenny::StackGuard v0.0.1 {
         my ( $arg0, $arg1 ) = $platform->abi->argument_locations( [ 'int', 'int' ] )->@*;
         my $jb = _vreg( '%stk.jb', $ptr );
         $fail->add_instruction( _mi( 'load',  [ $jb, _mem( $has, 8, $ptr ) ], 'stk: jmp_buf = handler[8]' ) );
+
+        # Park the raw ERR_STACK integer, not a box. This cold block is emitted into *any* guarded function, including
+        # hand-built IR that links no Brocken::Runtime::* helper, so it stays runtime-free and calls only the extern
+        # `longjmp`. The catch landing pad normalizes ICB.thrown_value to a boxed `Any` before binding, treating the raw
+        # ERR_STACK sentinel (never a valid box pointer) as the value to box.
         $fail->add_instruction( _mi( 'store', [ _mem( $hb_vreg, Brocken::ICB::THROWN_VALUE, $i64 ), $err ], 'stk: thrown_value = ERR_STACK' ) );
         $fail->add_instruction( _mi( 'mov',   [ _phys($arg0), $jb ],     'stk: longjmp arg0' ) );
         $fail->add_instruction( _mi( 'mov',   [ _phys($arg1), _imm(1) ], 'stk: longjmp arg1' ) );

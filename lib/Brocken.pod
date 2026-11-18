@@ -148,7 +148,10 @@ Errors are C<throw> and a C<try> block that catches them, with an optional C<fin
         }
     }
 
-The C<catch> block receives the thrown value, and a C<try> with no C<catch> is a C<try>-C<finally> that only cleans up.
+The C<catch> block receives the thrown value. The value is carried as a boxed C<Any>, so C<catch ($err)> binds a dynamic
+value: an integer C<throw> unboxes back to its number, and the message from C<die> (or a C<throw> of a string) reads back
+as that string -- C<say $err>, C<"prefix: " . $err>, and string comparison all see the characters. A C<try> with no
+C<catch> is a C<try>-C<finally> that only cleans up.
 The handler chain and the C<longjmp> unwind live in the runtime (C<rt_push_handler>, C<rt_pop_handler>, and C<rt_throw>
 in C<core.brocken>); only the C<setjmp> call stays at the C<try> site, because a C<longjmp> can only return to the frame
 that called C<setjmp>.

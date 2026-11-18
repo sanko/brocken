@@ -115,7 +115,10 @@ Top of the C<setjmp> chain that C<try> and C<catch> are built from.
 
 =item 136 - C<THROWN_VALUE>
 
-The value the in-flight C<throw> carried.
+The value the in-flight C<throw> carried, as a boxed C<Any> pointer. C<catch ($err)> reads it back through the box
+header, so an integer throw unboxes to its number and a C<die> message reads back as its string. The native stack guard
+is the one writer that parks a raw integer (C<ERR_STACK>) instead of a box; the catch landing pad normalizes it through
+C<coerce_thrown_box> before binding.
 
 =item 144 - C<SIZE>
 

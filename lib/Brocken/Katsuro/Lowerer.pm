@@ -3299,28 +3299,34 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # stable across longjmp because rsp returns to its body value).
         $hb = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
 
-        # Load thrown value
-        my $thrown_addr
-            = $builder->build_add( $hb,
-            Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::THROWN_VALUE ),
-            undef, $line, $col );
-        my $thrown_val = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $thrown_addr, undef, $line, $col );
+        # Load thrown value. The ICB slot normally holds a boxed `Any` (the throw site boxes it), but the native stack
+        # guard parks the raw ERR_STACK integer from a runtime-free cold block, so the runtime's `coerce_thrown_box`
+        # boxes that one sentinel first. Either way the result is a box pointer, reinterpreted as a dynamic value.
+        my $thrown_box = $builder->build_call(
+            $self->_reflect_runtime( 'coerce_thrown_box', $ast, $line, $col ), [$hb], undef, $line, $col );
+        my $thrown_val = $self->_reinterpret_dynamic( $thrown_box, $line, $col );
 
         # Store thrown value to catch_var if present. The parser records the binding with its sigil (`$e`), but the
         # symbol table is keyed by the bare name, so strip it. The alloca gets a unique name and the previous binding
         # is saved (not just deleted), so a nested try/catch that reuses the same variable name does not alias the
         # outer catch's slot or leave the outer binding unbound after the inner block.
+        #
+        # The binding is a dynamic (`Any`) slot: reading `$e` in an integer context unboxes through the header, and a
+        # `die`/`throw "..."` string reads back through tag 4 as its characters. The thrown box is owned by the ICB
+        # slot; the binding takes its own reference (balanced by the catch block's scope-exit release) so a loop that
+        # throws and catches recycles the box through the runtime free list instead of growing the heap.
         my ( $catch_name, $saved_catch_sym );
         if ( $catch_block && defined $ast->catch_var ) {
             $catch_name = $ast->catch_var;
             $catch_name =~ s/^[\$@%]//;
             my $alloca = $builder->build_alloca(
-                Brocken::Lindsay::IR::Type::i64(),
+                Brocken::Lindsay::IR::Type::dynamic(),
                 $self->unique_value_name( '%' . $catch_name . '.addr' ),
-                undef, $line, $col, $catch_name, 'i64'
+                undef, $line, $col, $catch_name, 'Any'
             );
             $saved_catch_sym = $symbols->{$catch_name};
             $symbols->{$catch_name} = $alloca;
+            $builder->build_incref( $thrown_val, $line, $col );
             $builder->build_store( $thrown_val, $alloca, $line, $col );
         }
 
@@ -3335,7 +3341,24 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ($catch_block) {
             $builder->position_at_end($catch_block);
             $current_block = $catch_block;
-            $self->lower_block_body( $ast->catch_body );
+
+            # The catch binding is an RC-tracked `Any` local scoped to this block: open a dynamic scope, register the
+            # binding, and lower the statements directly (rather than through `lower_block_body`, which would open its
+            # own scope). That makes the catch variable's owner this block, so a `return`/`last`/`next` out of the body
+            # releases it through the same paths as any other block-local, and the fall-through release below balances
+            # the reference the binding took at the landing pad.
+            push $_dyn_scope_stack->@*, {};
+            $self->_note_rc($catch_name) if defined $catch_name;
+            $self->lower_block_statements( $ast->catch_body );
+            if ( defined $catch_name ) {
+                unless ( $current_block->terminator ) {
+                    my $decref_hb
+                        = $symbols->{'__heap_base'} ? $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'} ) : undef;
+                    $self->_emit_rc_release( $catch_name, $decref_hb );
+                }
+                $self->_forget_rc($catch_name);
+            }
+            pop $_dyn_scope_stack->@*;
 
             # Restore (or clear) the catch variable binding, so a nested same-named catch does not clobber an outer
             # one and an outer binding survives the inner block.
@@ -3377,15 +3400,21 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # handler it writes the message to stderr and exits 255, Perl's status for an uncaught `die`, so it tests the
     # handler stack itself before choosing the unwind or the report. `$val` is a string pointer when it comes from
     # `die`.
+    #
+    # The value travels as a boxed `Any` so `catch ($err)` can bind it as a dynamic value: `catch` reads the box header
+    # and renders an integer throw back to its number or a `die`/`throw "..."` string through tag 4. A native value is
+    # boxed here (a string pointer becomes a tag-4 box); a value that is already a box passes through untouched. The
+    # unhandled-`die` report still writes the raw `$val`, since that path never reaches a `catch`.
     method _emit_throw_dispatch ( $val, $line, $col, $die_unhandled ) {
         my $hb_alloca = $symbols->{'__heap_base'} or Carp::croak("throw requires __heap_base at line $line, col $col");
         my $hb        = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
         my $rt_throw  = $self->_reflect_runtime( 'rt_throw', undef, $line, $col );
+        my $boxed     = $self->maybe_convert_type( $val, Brocken::Lindsay::IR::Type::dynamic(), $line, $col );
 
         # `throw`, or `die` with a handler in scope: one call does the parking and the unwind. With no handler `throw`
         # has nothing left to do -- `rt_throw` has already recorded ERR_THROW and returned.
         unless ($die_unhandled) {
-            $builder->build_call( $rt_throw, [ $hb, $val ], undef, $line, $col );
+            $builder->build_call( $rt_throw, [ $hb, $boxed ], undef, $line, $col );
             return;
         }
 
@@ -3406,7 +3435,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # --- do_throw: unwind through the handler ---
         $builder->position_at_end($do_throw_block);
         $current_block = $do_throw_block;
-        $builder->build_call( $rt_throw, [ $hb, $val ], undef, $line, $col );
+        $builder->build_call( $rt_throw, [ $hb, $boxed ], undef, $line, $col );
 
         # `rt_throw` longjmps away when a handler is present; the branch only keeps the CFG valid.
         $builder->build_br( $cont_block, $line, $col );
