@@ -266,6 +266,7 @@ my [i64] @growable;     # Heap-promoted growable array (Tag 9)
 - `pop @arr` (Removes and returns last element)
 - `shift @arr` (Removes and returns first element)
 - `unshift @arr, $val` (Prepends, returns new length)
+- `splice @arr, $offset, $length, @list` (Removes `$length` elements from `$offset` and replaces them with the list, returning the last removed element; `$length` is optional and defaults to "to the end", a negative `$offset` counts from the end, and a negative `$length` leaves that many elements at the end)
 
 **Tag 9 Array Layout (Heap):**
 ```

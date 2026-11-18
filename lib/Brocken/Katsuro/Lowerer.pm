@@ -4071,6 +4071,36 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             }
             return $builder->build_call( $self->_reflect_runtime( 'array_len', $ast, $line, $col ), [$base], undef, $line, $col );
         }
+        if ( $op eq 'splice' ) {
+            my @args = $ast->args->@*;
+            Carp::croak( "splice expects an offset at " . $self->_loc($ast) ) unless @args >= 1;
+            my $splice = $self->_reflect_runtime( 'array_splice_i64', $ast, $line, $col );
+            my $offset = $self->maybe_convert_type( $self->lower_expression( $args[0] ), $i64, $line, $col, 1 );
+
+            # A second argument is the length; without one, everything from the offset to the end is removed. The flag
+            # keeps an explicit length of 0 (insert-only) distinct from the omitted-length spelling.
+            my $has_length = @args >= 2 ? 1 : 0;
+            my $length     = $has_length ? $self->maybe_convert_type( $self->lower_expression( $args[1] ), $i64, $line, $col, 1 ) : $self->_const_i64(0);
+            my @vals       = map { $self->maybe_convert_type( $self->lower_expression($_), $i64, $line, $col, 1 ) } @args[ 2 .. $#args ];
+
+            # The insert values travel as one contiguous i64 block on the caller's stack; with no values, a null pointer
+            # and a count of zero keep the runtime helper from dereferencing anything.
+            my ( $vals_ptr, $nvals );
+            if (@vals) {
+                my $vals_slot = $builder->build_alloca( $i64, undef, scalar @vals, $line, $col );
+                for my $i ( 0 .. $#vals ) {
+                    my $elem = $builder->build_gep( $i64, $vals_slot, [ $self->_const_i64($i) ], undef, $line, $col );
+                    $builder->build_store( $vals[$i], $elem, $line, $col );
+                }
+                $vals_ptr = $vals_slot;
+                $nvals    = $self->_const_i64( scalar @vals );
+            }
+            else {
+                $vals_ptr = Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 );
+                $nvals    = $self->_const_i64(0);
+            }
+            return $builder->build_call( $splice, [ $hb, $slot, $offset, $length, $self->_const_i64($has_length), $vals_ptr, $nvals ], undef, $line, $col );
+        }
         my $shrink = $self->_reflect_runtime( $op eq 'pop' ? 'array_pop_i64' : 'array_shift_i64', $ast, $line, $col );
         my $base   = $builder->build_load( $ptr, $slot, undef, $line, $col );
         return $builder->build_call( $shrink, [$base], undef, $line, $col );
@@ -5533,6 +5563,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _icmp_eq_i64( $lhs, $n, $line, $col ) {
         return $builder->build_icmp( 'eq', $lhs, Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $n ),
             undef, $line, $col );
+    }
+
+    # A plain i64 literal, for call arguments that are fixed counts/flags rather than lowered expressions.
+    method _const_i64($n) {
+        return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $n );
     }
 
     # The front end has no pointer-to-integer cast. Storing the pointer into a stack slot and reading it back as a

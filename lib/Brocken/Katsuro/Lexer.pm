@@ -20,7 +20,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         delete
         undef
         keys values
-        push pop shift unshift
+        push pop shift unshift splice
         use require
     ];
 

@@ -131,7 +131,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # Keywords that can begin an argument expression. `if`/`unless` are deliberately absent: after a bareword they are
     # the statement's postfix modifier (`render if $cond`), not an argument.
     my %TERM_KEYWORDS = map { $_ => 1 }
-        qw[true false True False __CLASS__ __PACKAGE__ __LINE__ __FILE__ want length exists defined delete undef keys values push pop shift unshift];
+        qw[true false True False __CLASS__ __PACKAGE__ __LINE__ __FILE__ want length exists defined delete undef keys values push pop shift unshift splice];
 
     # Whether this token can begin an argument of a paren-less call. A `(` is the parenthesised call form, handled by
     # `led`, so it is not an argument start.
@@ -1002,16 +1002,18 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $self->_end_statement( $stmt, "Expected ';' after '$tok->{value}'" );
     }
 
-    # `push @a, LIST` / `pop @a` / `shift @a` / `unshift @a, LIST`, in both the bare and the parenthesised Perl
-    # spelling (`push(@a, 1)`). The array operand is parsed as an ordinary expression, so a field array (`$o->xs`)
-    # parses as well; the lowerer decides which operand shapes it can actually mutate. Only push/unshift take values.
+    # `push @a, LIST` / `pop @a` / `shift @a` / `unshift @a, LIST` / `splice @a, OFFSET, LENGTH, LIST`, in both the bare
+    # and the parenthesised Perl spelling (`push(@a, 1)`). The array operand is parsed as an ordinary expression, so a
+    # field array (`$o->xs`) parses as well; the lowerer decides which operand shapes it can actually mutate. push,
+    # unshift and splice take a trailing comma-separated argument list; splice interprets it positionally (offset,
+    # optional length, then the inserted values), so the parser just collects the expressions.
     method parse_array_op($token) {
         my $op    = $token->{value};
         my $paren = $self->check('(');
         $self->advance() if $paren;
         my $array = $self->parse_expression(PREC_UNARY);
         my @args;
-        if ( $op eq 'push' || $op eq 'unshift' ) {
+        if ( $op eq 'push' || $op eq 'unshift' || $op eq 'splice' ) {
             while ( $self->check(',') ) {
                 $self->advance();
                 push @args, $self->parse_expression(0);
@@ -1158,7 +1160,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 $self->consume( ')', undef, "Expected ')' after length argument" );
                 return Brocken::Katsuro::AST::Expr::Call->new( $self->_pos_token($token), func_name => 'length', args => [$arg] );
             }
-            if ( $token->{value} eq 'push' || $token->{value} eq 'pop' || $token->{value} eq 'shift' || $token->{value} eq 'unshift' ) {
+            if ( $token->{value} eq 'push' || $token->{value} eq 'pop' || $token->{value} eq 'shift' || $token->{value} eq 'unshift' || $token->{value} eq 'splice' ) {
                 return $self->parse_array_op($token);
             }
             Carp::croak( "Unexpected keyword '$token->{value}' in expression at " . $self->_loc($token) );

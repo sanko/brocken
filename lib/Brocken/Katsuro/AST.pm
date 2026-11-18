@@ -172,9 +172,9 @@ class Brocken::Katsuro::AST::Expr::UndefOp v0.0.1 : isa(Brocken::Katsuro::AST::N
     field $expr : param : reader;                   # the variable/array/hash to reset to undef
 };
 class Brocken::Katsuro::AST::Expr::ArrayOp v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
-    field $op    : param : reader;                  # 'push' | 'pop' | 'shift' | 'unshift'
+    field $op    : param : reader;                  # 'push' | 'pop' | 'shift' | 'unshift' | 'splice'
     field $array : param : reader;                  # the array operand (an Expr::Var with sigil '@')
-    field $args  : param : reader = [];             # values pushed/unshifted (empty for pop/shift)
+    field $args  : param : reader = [];             # push/unshift values, or splice's offset/length/values
 };
 class Brocken::Katsuro::AST::Expr::MethodCall v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $obj    : param : reader;                 # expression evaluating to an object pointer

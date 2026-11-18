@@ -2903,6 +2903,71 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         return $first;
     }
 
+    # `splice @a, OFFSET, LENGTH, LIST...` for i64 arrays. Removes up to LENGTH elements starting at OFFSET and inserts
+    # LIST in their place, growing or shrinking the tag-9 block as needed. A negative OFFSET counts from the end; a
+    # negative LENGTH leaves -LENGTH elements at the end; OFFSET/LENGTH are clamped to the array's bounds. When
+    # `$has_length` is 0 the length is treated as "to the end" (`splice @a, 2`), which is how the omitted-length spelling
+    # is told apart from an explicit length of 0 (`splice @a, 2, 0, 9` inserts without removing). The array is addressed
+    # through its *slot* so the helper can re-point the slot when the block moves, exactly as push/unshift do. The value
+    # is the last element removed (0 when none was removed), matching pop/shift. `$vals` points at `$nvals` contiguous
+    # i64 insert values on the caller's stack.
+    sub array_splice_i64( ptr $hb, ptr $slot, i64 $offset, i64 $length, i64 $has_length, ptr $vals, i64 $nvals ) : returns(i64) {
+        my ptr $arr   = Brocken::load_i64($slot);
+        my i64 $count = Brocken::load_i64( Brocken::ptr_add( $arr, 8 ) );
+
+        my i64 $start = $offset;
+        if ( $start < 0 )      { $start = $count + $start; }
+        if ( $start < 0 )      { $start = 0; }
+        if ( $start > $count ) { $start = $count; }
+
+        my i64 $rem = 0;
+        if ( $has_length != 0 ) {
+            $rem = $length;
+            if ( $rem < 0 ) { $rem = $count - $start + $rem; }
+            if ( $rem < 0 ) { $rem = 0; }
+        }
+        else {
+            $rem = $count - $start;
+        }
+        if ( $rem > $count - $start ) { $rem = $count - $start; }
+
+        # The answer is the last removed element; an i64 element has no undef, so an empty removal answers 0.
+        my i64 $last = 0;
+        if ( $rem > 0 ) { $last = array_get_i64( $arr, $start + $rem - 1 ); }
+
+        my i64 $new_count = $count - $rem + $nvals;
+
+        # An equal-size splice is a pure replacement (nvals == rem): overwrite the removed span in place.
+        if ( $new_count == $count ) {
+            my i64 $j = 0;
+            while ( $j < $nvals ) {
+                array_set_i64( $arr, $start + $j, Brocken::load_i64( Brocken::ptr_add( $vals, $j * 8 ) ) );
+                $j = $j + 1;
+            }
+            return $last;
+        }
+
+        my ptr $fresh = alloc_array( $hb, $new_count, 8 );
+        my i64 $i     = 0;
+        while ( $i < $start ) {
+            array_set_i64( $fresh, $i, array_get_i64( $arr, $i ) );
+            $i = $i + 1;
+        }
+        my i64 $k = 0;
+        while ( $k < $nvals ) {
+            array_set_i64( $fresh, $start + $k, Brocken::load_i64( Brocken::ptr_add( $vals, $k * 8 ) ) );
+            $k = $k + 1;
+        }
+        my i64 $tail = $start + $rem;
+        while ( $tail < $count ) {
+            array_set_i64( $fresh, $start + $nvals + ( $tail - $start - $rem ), array_get_i64( $arr, $tail ) );
+            $tail = $tail + 1;
+        }
+        decref( $arr, $hb );
+        Brocken::store_i64( $slot, $fresh );
+        return $last;
+    }
+
     # == Hash tables (tag 8) ==
     # O(1) open addressing with linear probing and tombstones, per spec 6.2. Layout:
     #   [0]  header (refcount | tag 8 << 24)
