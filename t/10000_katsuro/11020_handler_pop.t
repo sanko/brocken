@@ -16,8 +16,8 @@ sub answers ( $source, $want, $label ) {
 # F4: a non-local jump out of a `try` body -- `return`, `last`, `next` -- leaves the ICB exception handler stack
 # pointing at that try's handler, whose jmp_buf belongs to a frame the jump abandons. A later `throw` then longjmps
 # into the stale handler. The lowerer now pops the handlers a jump abandons: `return` pops every try body it is
-# inside, and `last`/`next` pop the ones opened inside the loop they target. The pop is the same `head = *head`
-# sequence try/catch emits on its normal and exceptional exits.
+# inside, and `last`/`next` pop the ones opened inside the loop they target. The pop is the runtime's
+# `rt_pop_handler`, the same call try/catch emits on its normal and exceptional exits.
 subtest 'a return from a try body pops the handler before returning' => sub {
     my $mod = Brocken->new->compile(<<'BROCKEN');
 sub f() :returns(i64) {
@@ -34,7 +34,7 @@ BROCKEN
     ok( $f, 'found function f' );
     like(
         $f->as_string,
-        qr/load ptr, ptr %\S+\n\s+%\d+ = add ptr %\d+, i64 \d+\n\s+%\d+ = load i64, ptr %\d+\n\s+%\d+ = load i64, i64 %\d+\n\s+store i64 %\d+, ptr %\d+\n\s+ret i64 7/,
+        qr/load ptr, ptr %\S+\n\s+call void \@Brocken::Runtime::rt_pop_handler\(ptr %\d+\)\n\s+ret i64 7/,
         'the try body drops the handler before it returns 7'
     );
 };

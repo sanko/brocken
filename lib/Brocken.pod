@@ -149,8 +149,9 @@ Errors are C<throw> and a C<try> block that catches them, with an optional C<fin
     }
 
 The C<catch> block receives the thrown value, and a C<try> with no C<catch> is a C<try>-C<finally> that only cleans up.
-The C<setjmp> and C<longjmp> behind this live in the runtime, not in generated code, which is what lets a C<return> out
-of a C<try> still run the C<finally>.
+The handler chain and the C<longjmp> unwind live in the runtime (C<rt_push_handler>, C<rt_pop_handler>, and C<rt_throw>
+in C<core.brocken>); only the C<setjmp> call stays at the C<try> site, because a C<longjmp> can only return to the frame
+that called C<setjmp>.
 
 Classes hold typed fields and methods. A field marked C<:reader> gets a reader, C<:writer> gets a C<set_> writer that
 returns C<$self> (so writer calls chain), and C<:accessor> gets both. A C<:param> field becomes a constructor argument,

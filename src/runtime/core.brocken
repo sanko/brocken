@@ -153,6 +153,45 @@ package Brocken::Runtime {
         return;
     }
 
+    # ==============================================================================
+    # SJLJ exception handler stack
+    # ==============================================================================
+    # A handler node is a 16-byte record: [next, jmp_buf]. `setjmp` itself stays at the call site that owns the frame
+    # -- a `longjmp` can only return to the function that called `setjmp` -- so these helpers own only the node/jmp_buf
+    # layout, the stack linking, and the throw/unwind mechanics. ERR_THROW is 5 (see Brocken::ICB::ERR_THROW).
+
+    # Push a new handler and return the jmp_buf the caller must `setjmp` into. Both the node and the buffer come from
+    # the managed heap; the previous head becomes the node's `next`.
+    sub rt_push_handler( ptr $hb ) : returns(ptr) {
+        my ptr $handler = bump_alloc( $hb, 16 );
+        my ptr $jmp_buf = bump_alloc( $hb, 256 );
+        Brocken::store_i64( $handler, get_exception_handler_stack($hb) );
+        Brocken::store_i64( Brocken::ptr_add( $handler, 8 ), $jmp_buf );
+        set_exception_handler_stack( $hb, $handler );
+        return $jmp_buf;
+    }
+
+    # Pop the innermost handler: the ICB head becomes that node's `next`. Called on the try body's normal exit, on the
+    # landing pad, and by `return`/`last`/`next` leaving a try body (F4).
+    sub rt_pop_handler( ptr $hb ) {
+        my ptr $head = get_exception_handler_stack($hb);
+        set_exception_handler_stack( $hb, Brocken::load_i64($head) );
+        return;
+    }
+
+    # Raise `$val`: park it in ICB.thrown_value and longjmp to the innermost handler. Returns only when no handler is
+    # installed, after recording ERR_THROW, so a bare `throw` outside a `try` falls through to its continuation.
+    sub rt_throw( ptr $hb, i64 $val ) {
+        set_thrown_value( $hb, $val );
+        my ptr $handler = get_exception_handler_stack($hb);
+        if ( Brocken::ptr_cmp_eq( $handler, 0 ) ) {
+            set_err_code( $hb, 5 );
+            return;
+        }
+        Brocken::libc( "longjmp", Brocken::load_i64( Brocken::ptr_add( $handler, 8 ) ), 1 );
+        return;
+    }
+
     # Allocate $size bytes from the Immix-managed heap at $heap_base, or OS for LOS.
     # LOS path: allocate from the top of the arena downwards.
     # Hot path: check segregated free list (free16_head).

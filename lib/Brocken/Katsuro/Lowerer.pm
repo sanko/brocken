@@ -2587,21 +2587,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     # Pop `$count` exception handlers off the ICB stack. `return`/`last`/`next` reach for this so a non-local jump out
     # of a `try` body does not leave the stack pointing at a handler whose jmp_buf belongs to a frame that is about to
-    # go away (F4). Each pop is `head = *head` in ICB.exception_handler_stack -- the same sequence `lower_trycatch`
-    # emits on its normal and exceptional exits. `__heap_base` is in scope whenever a handler is on the stack, because
-    # only `try/catch` increments `$_try_handler_depth` and it requires `__heap_base`.
+    # go away (F4). Each pop is the runtime's `rt_pop_handler`, the same sequence `lower_trycatch` calls on its normal
+    # and exceptional exits. `__heap_base` is in scope whenever a handler is on the stack, because only `try/catch`
+    # increments `$_try_handler_depth` and it requires `__heap_base`.
     method _emit_handler_pops( $count, $line, $col ) {
         return unless $count && $count > 0;
         my $hb_alloca = $symbols->{'__heap_base'} or return;
-        my $i64_type  = Brocken::Lindsay::IR::Type::i64();
+        my $rt_pop    = $self->_reflect_runtime( 'rt_pop_handler' );
         for ( 1 .. $count ) {
             my $hb = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
-            my $eh
-                = $builder->build_add( $hb, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => Brocken::ICB::EXCEPTION_HANDLER_STACK ),
-                undef, $line, $col );
-            my $head = $builder->build_load( $i64_type, $eh,   undef, $line, $col );
-            my $next = $builder->build_load( $i64_type, $head, undef, $line, $col );
-            $builder->build_store( $next, $eh, $line, $col );
+            $builder->build_call( $rt_pop, [$hb], undef, $line, $col );
         }
     }
 
@@ -3219,8 +3214,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return @elements;
     }
 
-    # Exception handling: setjmp/longjmp intrinsics
-    method _ensure_sjlj_intrinsics() {
+    # Exception handling: `setjmp` is the one piece of the SJLJ machinery that cannot move into `core.brocken`. A
+    # `longjmp` can only return to the frame that called `setjmp`, so the call has to stay at the `try` site that owns
+    # the frame. The handler stack push/pop and the throw dispatch live in the runtime (`rt_push_handler`,
+    # `rt_pop_handler`, `rt_throw`); `longjmp` is reached from `rt_throw` through `Brocken::libc`, which registers no
+    # module-level declaration.
+    method _ensure_setjmp() {
         return if $functions->{'setjmp'};
         my $setjmp_fn = Brocken::Lindsay::IR::Function->new(
             name        => 'setjmp',
@@ -3229,16 +3228,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         );
         $module->add_function($setjmp_fn);
         $functions->{'setjmp'} = $setjmp_fn;
-        my $longjmp_fn = Brocken::Lindsay::IR::Function->new(
-            name        => 'longjmp',
-            return_type => Brocken::Lindsay::IR::Type::void(),
-            params      => [
-                Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::ptr() ),
-                Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::i64() )
-            ]
-        );
-        $module->add_function($longjmp_fn);
-        $functions->{'longjmp'} = $longjmp_fn;
     }
 
     # try/catch/finally lowering
@@ -3253,7 +3242,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $hb_alloca = $symbols->{'__heap_base'} or Carp::croak( "try/catch requires __heap_base at " . $self->_loc($ast) );
         my $hb        = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
-        $self->_ensure_sjlj_intrinsics();
+        $self->_ensure_setjmp();
         my $try_body_block   = $func->append_block( $self->unique_block_name('try_body') );
         my $landing_block    = $func->append_block( $self->unique_block_name('landing') );
         my $merge_block      = $func->append_block( $self->unique_block_name('try_merge') );
@@ -3267,35 +3256,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $builder->build_br( $setup_block, $line, $col );
         $builder->position_at_end($setup_block);
         $current_block = $setup_block;
-        my $bump_alloc_fn = $functions->{'Brocken::Runtime::bump_alloc'} or
-            Carp::croak( "Runtime function bump_alloc not found at " . $self->_loc($ast) );
 
-        # Allocate handler node (16 bytes): [next_ptr, jmp_buf_ptr]
-        my $handler_size = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 16 );
-        my $handler      = $builder->build_call( $bump_alloc_fn, [ $hb, $handler_size ], undef, $line, $col );
-
-        # Allocate jmp_buf (256 bytes, generous for all platforms)
-        my $jmp_buf_size = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 256 );
-        my $jmp_buf      = $builder->build_call( $bump_alloc_fn, [ $hb, $jmp_buf_size ], undef, $line, $col );
-
-        # Load current handler stack head
-        my $eh_stack_addr
-            = $builder->build_add( $hb,
-            Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::EXCEPTION_HANDLER_STACK ),
-            undef, $line, $col );
-        my $old_head = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $eh_stack_addr, undef, $line, $col );
-
-        # Store old_head at handler+0 (next pointer)
-        $builder->build_store( $old_head, $handler, $line, $col );
-
-        # Store jmp_buf at handler+8
-        my $jmp_buf_slot
-            = $builder->build_add( $handler, Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 8 ),
-            undef, $line, $col );
-        $builder->build_store( $jmp_buf, $jmp_buf_slot, $line, $col );
-
-        # Push handler onto ICB exception_handler_stack
-        $builder->build_store( $handler, $eh_stack_addr, $line, $col );
+        # Push a fresh handler and get the jmp_buf to `setjmp` into. The node/jmp_buf layout and the stack linking are
+        # the runtime's `rt_push_handler`; `setjmp` stays here because a `longjmp` can only return to the frame that
+        # called it.
+        my $rt_push = $self->_reflect_runtime( 'rt_push_handler', $ast, $line, $col );
+        my $jmp_buf = $builder->build_call( $rt_push, [$hb], undef, $line, $col );
 
         # Call setjmp(jmp_buf) -> returns 0 on first call, nonzero after longjmp
         my $setjmp_fn = $functions->{'setjmp'};
@@ -3318,9 +3284,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         # Normal exit: pop handler from ICB
         unless ( $current_block->terminator ) {
-            my $cur_head         = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $eh_stack_addr, undef, $line, $col );
-            my $cur_handler_next = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $cur_head,      undef, $line, $col );
-            $builder->build_store( $cur_handler_next, $eh_stack_addr, $line, $col );
+            my $rt_pop = $self->_reflect_runtime( 'rt_pop_handler', $ast, $line, $col );
+            $builder->build_call( $rt_pop, [$hb], undef, $line, $col );
             $builder->build_br( $normal_exit, $line, $col );
         }
 
@@ -3333,10 +3298,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # jump is garbage here.  Reload from the alloca slot (frame memory is
         # stable across longjmp because rsp returns to its body value).
         $hb = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
-        $eh_stack_addr
-            = $builder->build_add( $hb,
-            Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::EXCEPTION_HANDLER_STACK ),
-            undef, $line, $col );
 
         # Load thrown value
         my $thrown_addr
@@ -3364,9 +3325,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
 
         # Pop handler from ICB (re-load from memory since longjmp clobbered registers)
-        my $cur_head2         = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $eh_stack_addr, undef, $line, $col );
-        my $cur_handler_next2 = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $cur_head2,     undef, $line, $col );
-        $builder->build_store( $cur_handler_next2, $eh_stack_addr, $line, $col );
+        my $rt_pop = $self->_reflect_runtime( 'rt_pop_handler', $ast, $line, $col );
+        $builder->build_call( $rt_pop, [$hb], undef, $line, $col );
 
         # Branch to catch or finally
         $builder->build_br( $catch_or_finally, $line, $col );
@@ -3403,40 +3363,39 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $current_block = $merge_block;
     }
 
-    # throw lowering
-    # Evaluate expr, store in ICB.thrown_value.
-    # If handler exists: longjmp to it.
-    # If no handler: set err_code = ERR_THROW, continue.
+    # throw lowering: evaluate the expression and hand it to `_emit_throw_dispatch`, which parks it in
+    # ICB.thrown_value and unwinds through the innermost handler (or records ERR_THROW when none is installed).
     method lower_throw($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
-        $self->_ensure_sjlj_intrinsics();
         my $val = $self->lower_expression( $ast->expr );
         $self->_emit_throw_dispatch( $val, $line, $col, 0 );
     }
 
-    # Shared `throw`/`die` codegen. The value is parked in ICB.thrown_value and control leaves through the innermost
-    # handler's `longjmp`. With no handler in scope, `throw` keeps its shipped behaviour -- set ERR_THROW and fall
-    # through (it only ever unwinds a `try`) -- while `die` ($die_unhandled) writes the message to stderr and exits
-    # 255, Perl's status for an uncaught `die`. `$val` is a string pointer when it comes from `die`.
+    # Shared `throw`/`die` codegen. Both route through the runtime's `rt_throw`, which parks the value in
+    # ICB.thrown_value and `longjmp`s to the innermost handler, or -- with no handler installed -- records ERR_THROW
+    # and falls through. A bare `throw` always wants that fall-through. `die` ($die_unhandled) does not: with no
+    # handler it writes the message to stderr and exits 255, Perl's status for an uncaught `die`, so it tests the
+    # handler stack itself before choosing the unwind or the report. `$val` is a string pointer when it comes from
+    # `die`.
     method _emit_throw_dispatch ( $val, $line, $col, $die_unhandled ) {
         my $hb_alloca = $symbols->{'__heap_base'} or Carp::croak("throw requires __heap_base at line $line, col $col");
         my $hb        = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
+        my $rt_throw  = $self->_reflect_runtime( 'rt_throw', undef, $line, $col );
 
-        # Store thrown value in ICB.thrown_value
-        my $thrown_addr
-            = $builder->build_add( $hb,
-            Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::THROWN_VALUE ),
-            undef, $line, $col );
-        $builder->build_store( $val, $thrown_addr, $line, $col );
+        # `throw`, or `die` with a handler in scope: one call does the parking and the unwind. With no handler `throw`
+        # has nothing left to do -- `rt_throw` has already recorded ERR_THROW and returned.
+        unless ($die_unhandled) {
+            $builder->build_call( $rt_throw, [ $hb, $val ], undef, $line, $col );
+            return;
+        }
 
-        # Load handler from ICB.exception_handler_stack
+        # `die` has to separate "unwind" from "report and exit" before calling `rt_throw`, because the no-handler
+        # fall-through would let the process keep running.
         my $eh_stack_addr
             = $builder->build_add( $hb,
             Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::EXCEPTION_HANDLER_STACK ),
             undef, $line, $col );
         my $handler = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $eh_stack_addr, undef, $line, $col );
-
-        # Check if handler exists
         my $zero            = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
         my $has_handler     = $builder->build_icmp( 'ne', $handler, $zero, undef, $line, $col );
         my $do_throw_block  = $current_func->append_block( $self->unique_block_name('do_throw') );
@@ -3444,40 +3403,21 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $cont_block      = $current_func->append_block( $self->unique_block_name('throw_cont') );
         $builder->build_cond_br( $has_handler, $do_throw_block, $unhandled_block, $line, $col );
 
-        # --- do_throw: longjmp ---
+        # --- do_throw: unwind through the handler ---
         $builder->position_at_end($do_throw_block);
         $current_block = $do_throw_block;
-        my $jmp_buf_slot
-            = $builder->build_add( $handler, Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 8 ),
-            undef, $line, $col );
-        my $jmp_buf_ptr = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $jmp_buf_slot, undef, $line, $col );
-        my $longjmp_fn  = $functions->{'longjmp'};
-        my $one         = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 1 );
-        $builder->build_call( $longjmp_fn, [ $jmp_buf_ptr, $one ], undef, $line, $col );
+        $builder->build_call( $rt_throw, [ $hb, $val ], undef, $line, $col );
 
-        # longjmp never returns; add unreachable branch for CFG validity
+        # `rt_throw` longjmps away when a handler is present; the branch only keeps the CFG valid.
         $builder->build_br( $cont_block, $line, $col );
 
-        # --- unhandled ---
+        # --- unhandled: report and exit 255 ---
         $builder->position_at_end($unhandled_block);
         $current_block = $unhandled_block;
-        if ($die_unhandled) {
-
-            # An uncaught `die` reports the message and ends the process with 255, the status Perl gives it.
-            $self->_emit_stderr_write( $val, $line, $col );
-            my $exit_fn = $self->_ensure_extern( 'exit', Brocken::Lindsay::IR::Type::void(), [ Brocken::Lindsay::IR::Type::i64() ] );
-            my $status  = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 255 );
-            $builder->build_call( $exit_fn, [$status], undef, $line, $col );
-        }
-        else {
-            # --- unhandled throw: set err_code = ERR_THROW, continue ---
-            my $err_addr
-                = $builder->build_add( $hb,
-                Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::ERR_CODE ),
-                undef, $line, $col );
-            my $err_throw = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::ERR_THROW );
-            $builder->build_store( $err_throw, $err_addr, $line, $col );
-        }
+        $self->_emit_stderr_write( $val, $line, $col );
+        my $exit_fn = $self->_ensure_extern( 'exit', Brocken::Lindsay::IR::Type::void(), [ Brocken::Lindsay::IR::Type::i64() ] );
+        my $status  = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 255 );
+        $builder->build_call( $exit_fn, [$status], undef, $line, $col );
         $builder->build_br( $cont_block, $line, $col );
 
         # --- continue block ---
@@ -3498,7 +3438,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # with the text "Died".
     method lower_die($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
-        $self->_ensure_sjlj_intrinsics();
         my $msg = $self->_build_message( $ast->args, $ast, $line, $col, 'Died' );
         $self->_emit_throw_dispatch( $msg, $line, $col, 1 );
     }
@@ -3629,9 +3568,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $current_block = $cont_block;
     }
 
-    # Declare (once) an external C function the generated code calls directly -- `exit`, `longjmp`, and the
-    # `warn`/`die` helpers. The linker resolves the symbol like any other import; an existing declaration with the
-    # same name (e.g. `strlen`, shared with `length`) is reused so the module never declares it twice.
+    # Declare (once) an external C function the generated code calls directly -- `exit` and the `warn`/`die` helpers.
+    # The linker resolves the symbol like any other import; an existing declaration with the same name (e.g.
+    # `strlen`, shared with `length`) is reused so the module never declares it twice.
     method _ensure_extern ( $name, $ret, $param_types ) {
         for my $fn ( values %$functions ) {
             next unless ref($fn) eq 'Brocken::Lindsay::IR::Function';
