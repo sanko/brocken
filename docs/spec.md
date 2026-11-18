@@ -311,6 +311,10 @@ Offset  Size  Field
 - `exists %hash{"key"}` - Returns boolean `i1`.
 - `delete %hash{"key"}` - Removes entry and transfers value ownership to caller.
 
+**Hash Assignment:** A whole-hash assignment is a copy, never an alias.
+- `%h = %g` copies every entry of `%g` into a fresh table; afterwards `%h` and `%g` are independent.
+- `%h = (%a, %b, key => value, ...)` merges the named sources (hash variables or literals), in order, into a fresh table that replaces the old contents. A later source overwrites a duplicate key's value while the key keeps the position of its first insertion. A source may be `%h` itself.
+
 ### 6.3 Context Introspection (`want`)
 
 Subroutines query calling context via `want`:

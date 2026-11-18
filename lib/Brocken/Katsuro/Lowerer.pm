@@ -2404,6 +2404,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $target = $ast->target;
         my ( $line, $col ) = ( $ast->line, $ast->col );
         return $self->_lower_hash_store( $target, $ast->expr, $line, $col, $ast->op ) if $target->isa('Brocken::Katsuro::AST::Expr::HashIndex');
+
+        # `%h = %g` / `%h = (%h, %g)` / `%h = (%g, a => 1)`: whole-table assignment. These are copies, not aliases:
+        # the sources are merged, in order, into a fresh table that replaces the slot's old one. Only a plain `=` on a
+        # local hash variable is intercepted; every other target shape keeps the generic store path below.
+        if ( $ast->op eq '=' && $target->isa('Brocken::Katsuro::AST::Expr::Var') && $target->sigil eq '%' && $hash_var->{ $target->name } ) {
+            return if $self->_lower_hash_assign( $target, $ast->expr, $line, $col );
+        }
         if ( $target->isa('Brocken::Katsuro::AST::Expr::Var') &&
             $ast->expr->isa('Brocken::Katsuro::AST::Expr::MethodCall') &&
             $ast->expr->method eq 'new' &&
@@ -4033,6 +4040,68 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return;
     }
 
+    # `%h = %g`, `%h = (%h1, %h2)`, `%h = (%g, a => 1)`: whole-table assignment. The named source tables are copied, in
+    # order, into a fresh table that replaces the slot's old one. Copying rather than aliasing matches Perl's
+    # copy-on-assign, and it is the only thing that works for `%h = (%h, %g)` -- the previous path stored the RHS list
+    # pointer straight into the hash slot, so every later read walked a tag-7 list as if it were a tag-8 table. Later
+    # sources overwrite an earlier duplicate key while the key keeps the position of its first insertion (hash_set's
+    # replace branch). The old table is released only after the fresh one is built, so a source that is %h itself is
+    # still readable. Returns true when the shape was a whole-hash assignment and the caller should not fall through.
+    method _lower_hash_assign( $target, $rhs, $line, $col ) {
+        my $slot = $symbols->{ '%' . $target->name } // $symbols->{ $target->name };
+        return 0 unless $slot;
+        my @sources;
+        my $rhs_u = $rhs->isa('Brocken::Katsuro::AST::Expr::Paren') ? $rhs->expr : $rhs;
+        if ( my $single = $self->_hash_source($rhs_u) ) {
+            push @sources, $single;
+        }
+        elsif ( $rhs_u->isa('Brocken::Katsuro::AST::Expr::List') ) {
+            for my $el ( $rhs_u->elements->@* ) {
+                my $eu  = $el->isa('Brocken::Katsuro::AST::Expr::Paren') ? $el->expr : $el;
+                my $src = $self->_hash_source($eu)
+                    or Carp::croak( "A hash assignment list may hold only hash variables or hash literals at " . $self->_loc($el) );
+                push @sources, $src;
+            }
+        }
+        else {
+            return 0;
+        }
+
+        my $ptr     = Brocken::Lindsay::IR::Type::ptr();
+        my $hb      = $self->_hash_heap_base( $line, $col );
+        my $old     = $builder->build_load( $ptr, $slot, undef, $line, $col );
+        my $new     = $builder->build_call( $self->_reflect_runtime( 'hash_new',     $target, $line, $col ), [$hb],        undef, $line, $col );
+        my $merge   = $self->_reflect_runtime( 'hash_merge',   $target, $line, $col );
+        my $release = $self->_reflect_runtime( 'hash_release', $target, $line, $col );
+        for my $src (@sources) {
+            my ( $table, $staged );
+            if ( $src->{kind} eq 'literal' ) {
+                $table  = $self->lower_hash_expr( $src->{expr} );
+                $staged = 1;
+            }
+            else {
+                $table  = $self->lower_expression( $src->{expr} );
+                $staged = 0;
+            }
+            $new = $builder->build_call( $merge, [ $hb, $new, $table ], undef, $line, $col );
+
+            # A literal table is only a staging area: hash_merge took its own reference to each value, so drop it now.
+            $builder->build_call( $release, [ $hb, $table ], undef, $line, $col ) if $staged;
+        }
+        $builder->build_store( $new, $slot, $line, $col );
+        $builder->build_call( $release, [ $hb, $old ], undef, $line, $col );
+        return 1;
+    }
+
+    # The source a whole-hash assignment names: a hash variable (copied) or a hash literal (built). Anything else is not
+    # a table, and the caller rejects it rather than storing a non-table pointer into the hash slot.
+    method _hash_source($expr) {
+        return undef unless defined $expr && ref $expr;
+        return { kind => 'var',     expr => $expr } if $expr->isa('Brocken::Katsuro::AST::Expr::Var') && $expr->sigil eq '%';
+        return { kind => 'literal', expr => $expr } if $expr->isa('Brocken::Katsuro::AST::Expr::Hash');
+        return undef;
+    }
+
     # `push @a, v...`, `pop @a`, `shift @a`, `unshift @a, v...` (spec 6.1). These mutate a *growable* local array --
     # one declared without a compile-time element count (`my [i64] @a;` or `my [i64; $n] @a;`), which is therefore
     # heap-backed with the tag-9 header the runtime helpers need. Growth re-allocates the block, so push/unshift store
@@ -4079,9 +4148,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
             # A second argument is the length; without one, everything from the offset to the end is removed. The flag
             # keeps an explicit length of 0 (insert-only) distinct from the omitted-length spelling.
-            my $has_length = @args >= 2 ? 1 : 0;
-            my $length     = $has_length ? $self->maybe_convert_type( $self->lower_expression( $args[1] ), $i64, $line, $col, 1 ) : $self->_const_i64(0);
-            my @vals       = map { $self->maybe_convert_type( $self->lower_expression($_), $i64, $line, $col, 1 ) } @args[ 2 .. $#args ];
+            my $has_length = @args >= 2 ? 1                                                                                   : 0;
+            my $length = $has_length ? $self->maybe_convert_type( $self->lower_expression( $args[1] ), $i64, $line, $col, 1 ) : $self->_const_i64(0);
+            my @vals   = map { $self->maybe_convert_type( $self->lower_expression($_), $i64, $line, $col, 1 ) } @args[ 2 .. $#args ];
 
             # The insert values travel as one contiguous i64 block on the caller's stack; with no values, a null pointer
             # and a count of zero keep the runtime helper from dereferencing anything.
@@ -4099,7 +4168,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $vals_ptr = Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 );
                 $nvals    = $self->_const_i64(0);
             }
-            return $builder->build_call( $splice, [ $hb, $slot, $offset, $length, $self->_const_i64($has_length), $vals_ptr, $nvals ], undef, $line, $col );
+            return $builder->build_call( $splice, [ $hb, $slot, $offset, $length, $self->_const_i64($has_length), $vals_ptr, $nvals ],
+                undef, $line, $col );
         }
         my $shrink = $self->_reflect_runtime( $op eq 'pop' ? 'array_pop_i64' : 'array_shift_i64', $ast, $line, $col );
         my $base   = $builder->build_load( $ptr, $slot, undef, $line, $col );

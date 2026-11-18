@@ -3316,6 +3316,24 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         return $list;
     }
 
+    # Copy every live entry of $src into $h, in $src's insertion order, and return $h -- a grow may have moved it. The
+    # destination takes a fresh reference to each value; the keys stay borrowed exactly as they are in the source, so
+    # the caller must keep them alive (rodata literals and the immortal bump-allocated buffers integer keys make do).
+    # $src must not be $h: a grow of $h would move the table this walk is reading. The lowerer only ever merges into a
+    # freshly allocated destination, which keeps the two distinct even for `%h = (%h, %g)`.
+    sub hash_merge( ptr $hb, ptr $h, ptr $src ) : returns(ptr) {
+        my i64 $idx = Brocken::load_i64( Brocken::ptr_add( $src, 32 ) );
+        while ( $idx != -1 ) {
+            my ptr $slot = hash_bucket( $src, $idx );
+            my ptr $key  = Brocken::load_i64($slot);
+            my ptr $val  = Brocken::load_i64( Brocken::ptr_add( $slot, 8 ) );
+            incref($val);
+            $h   = hash_set( $hb, $h, $key, $val );
+            $idx = Brocken::load_i64( Brocken::ptr_add( $slot, 24 ) );
+        }
+        return $h;
+    }
+
     # Fixed anchor inside .text; comparing its runtime PC-relative address against the linked
     # anchor_rva in .brk_line gives the ASLR slide without OS-specific loader APIs.
     sub _bt_anchor() { return; }

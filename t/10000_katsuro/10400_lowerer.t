@@ -472,8 +472,8 @@ sub helper() :returns(i64) {
 }
 exit helper();
 BROCKEN
-    is( $mod->functions->@*, 195,
-        '195 functions (193 Brocken::Runtime helpers incl. GC/RC/alloc + 14 array, 15 hash, 24 string, 10 sprintf, 5 backtrace helpers + helper + _BROCKEN_ENTRY)'
+    is( $mod->functions->@*, 196,
+        '196 functions (193 Brocken::Runtime helpers incl. GC/RC/alloc + 14 array, 16 hash, 24 string, 10 sprintf, 5 backtrace helpers + helper + _BROCKEN_ENTRY)'
     );
     my $text = $mod->as_string();
     like( $text, qr/call\s+i64\s+\@helper/, 'call to helper' );
