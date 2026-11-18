@@ -827,7 +827,7 @@ package Brocken::Runtime {
             $size = Brocken::i64_add( 24, Brocken::load_i64( Brocken::ptr_add( $obj, 16 ) ) );
         }
         elsif ( $tag == 8 ) {
-            $size = Brocken::i64_add( 48, Brocken::shl( hash_capacity($obj), 5 ) );
+            $size = Brocken::i64_add( 56, Brocken::shl( hash_capacity($obj), 5 ) );
         }
         elsif ( $tag == 7 ) {
             $size = Brocken::i64_add( 16, Brocken::shl( Brocken::load_i64( Brocken::ptr_add( $obj, 8 ) ), 3 ) );
@@ -3008,7 +3008,8 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
     #   [24] tombstone count
     #   [32] insertion-order head bucket index (-1 when the table is empty)
     #   [40] insertion-order tail bucket index (-1 when the table is empty)
-    #   [48] buckets: capacity * { key (ptr), value (i64), prev (i64), next (i64) }
+    #   [48] each-cursor bucket index (-1 = start from the head, -2 = exhausted)
+    #   [56] buckets: capacity * { key (ptr), value (i64), prev (i64), next (i64) }
     # A bucket key of 0 is empty and ends a probe; 1 is a tombstone and a probe skips it. The prev/next slots thread the
     # live entries into one insertion-ordered doubly-linked list of bucket indices (-1 terminates it), so `keys`/`values`
     # can walk the table in the order each key was first inserted -- the order spec 6.2 promises -- in O(entries) rather
@@ -3022,7 +3023,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
     }
 
     sub hash_bucket( ptr $h, i64 $idx ) : returns(ptr) {
-        return Brocken::ptr_add( $h, 48 + $idx * 32 );
+        return Brocken::ptr_add( $h, 56 + $idx * 32 );
     }
 
     # djb2 over the NUL-terminated bytes of $s. The caller masks the result into the bucket range.
@@ -3059,6 +3060,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         Brocken::store_i64( Brocken::ptr_add( $obj, 24 ),  0 );
         Brocken::store_i64( Brocken::ptr_add( $obj, 32 ), -1 );
         Brocken::store_i64( Brocken::ptr_add( $obj, 40 ), -1 );
+        Brocken::store_i64( Brocken::ptr_add( $obj, 48 ), -1 );
         my i64 $i = 0;
         while ( Brocken::ptr_cmp_gt( $cap, $i ) ) {
             Brocken::store_i64( hash_bucket( $obj, $i ), 0 );
@@ -3068,10 +3070,10 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
     }
 
     # Allocate a table with $cap buckets (0 for a fresh empty one). Recycles a freed big block like alloc_array, using the
-    # bytes field at [obj+16] (the bucket area is always capacity * 16 wide) as the size key.
+    # bytes field at [obj+16] (the bucket area is always capacity * 32 wide) as the size key.
     sub hash_alloc( ptr $hb, i64 $cap ) : returns(ptr) {
         my i64 $body = $cap * 32;
-        my i64 $size = Brocken::i64_add( $body, 48 );
+        my i64 $size = Brocken::i64_add( $body, 56 );
         my ptr $prev = 0;
         my ptr $slab = get_free_big_head($hb);
         while ( Brocken::ptr_cmp_eq( $slab, 0 ) == 0 ) {
@@ -3280,9 +3282,11 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
 
     # `keys %h`: a fresh tag-7 list of the table's keys as String boxes, in insertion order. The key bytes are borrowed
     # from the table -- a rodata literal or an immortal bump-allocated buffer -- so the box holds that pointer directly.
+    # As in Perl, `keys`/`values` reset the `each` cursor, so a `keys` between two `each` calls restarts the walk.
     sub hash_keys( ptr $hb, ptr $h ) : returns(ptr) {
         my i64 $n    = hash_len($h);
         my ptr $list = list_alloc( $hb, $n );
+        Brocken::store_i64( Brocken::ptr_add( $h, 48 ), -1 );
         my i64 $idx  = Brocken::load_i64( Brocken::ptr_add( $h, 32 ) );
         my i64 $i    = 0;
         while ( $idx != -1 ) {
@@ -3303,6 +3307,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
     sub hash_values( ptr $hb, ptr $h ) : returns(ptr) {
         my i64 $n    = hash_len($h);
         my ptr $list = list_alloc( $hb, $n );
+        Brocken::store_i64( Brocken::ptr_add( $h, 48 ), -1 );
         my i64 $idx  = Brocken::load_i64( Brocken::ptr_add( $h, 32 ) );
         my i64 $i    = 0;
         while ( $idx != -1 ) {
@@ -3314,6 +3319,48 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             $idx = Brocken::load_i64( Brocken::ptr_add( $slot, 24 ) );
         }
         return $list;
+    }
+
+    # `each %h`: the next (key, value) pair in insertion order as a fresh tag-7 list of two boxes, or an empty list once
+    # the walk has passed the last entry. The cursor lives in the table at +48: -1 means "start from the head", -2 means
+    # the walk is exhausted (the next call restarts it and reports the end once more), which is why `keys`/`values` reset
+    # the cursor. The value box takes a fresh reference for the list, as hash_values does; the key box is made fresh and
+    # borrows the table's key bytes. Tombstones are skipped defensively (a mutation during the walk can turn the cursor's
+    # bucket into one); an empty bucket ends the walk.
+    sub hash_each( ptr $hb, ptr $h ) : returns(ptr) {
+        my i64 $cap = hash_capacity($h);
+        my i64 $idx = Brocken::load_i64( Brocken::ptr_add( $h, 48 ) );
+        if ( $idx == -2 ) {
+            Brocken::store_i64( Brocken::ptr_add( $h, 48 ), -1 );
+            return list_alloc( $hb, 0 );
+        }
+        if ( $idx == -1 ) {
+            $idx = Brocken::load_i64( Brocken::ptr_add( $h, 32 ) );
+        }
+        while ( $idx != -1 ) {
+            if ( $idx >= $cap ) { last; }
+            my ptr $slot = hash_bucket( $h, $idx );
+            my ptr $key  = Brocken::load_i64($slot);
+            if ( Brocken::ptr_cmp_eq( $key, 0 ) ) { last; }
+            my i64 $next = Brocken::load_i64( Brocken::ptr_add( $slot, 24 ) );
+            if ( Brocken::ptr_cmp_eq( $key, 1 ) == 0 ) {
+                if ( $next == -1 ) {
+                    Brocken::store_i64( Brocken::ptr_add( $h, 48 ), -2 );
+                }
+                else {
+                    Brocken::store_i64( Brocken::ptr_add( $h, 48 ), $next );
+                }
+                my ptr $list = list_alloc( $hb, 2 );
+                Brocken::store_i64( Brocken::ptr_add( $list, 16 ), make_box_str( $hb, $key ) );
+                my ptr $val = Brocken::load_i64( Brocken::ptr_add( $slot, 8 ) );
+                incref($val);
+                Brocken::store_i64( Brocken::ptr_add( $list, 24 ), $val );
+                return $list;
+            }
+            $idx = $next;
+        }
+        Brocken::store_i64( Brocken::ptr_add( $h, 48 ), -2 );
+        return list_alloc( $hb, 0 );
     }
 
     # Copy every live entry of $src into $h, in $src's insertion order, and return $h -- a grow may have moved it. The

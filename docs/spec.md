@@ -293,7 +293,8 @@ Offset  Size  Field
 24      8     Tombstone Count (i64)
 32      8     Insertion-Order Head Bucket Index (i64, -1 if empty)
 40      8     Insertion-Order Tail Bucket Index (i64, -1 if empty)
-48      ...   Buckets Array (capacity * 32 bytes)
+48      8     `each` Cursor Bucket Index (i64, -1 = start from the head, -2 = exhausted)
+56      ...   Buckets Array (capacity * 32 bytes)
 ```
 
 **Bucket Geometry (32 bytes):**
@@ -311,6 +312,7 @@ Offset  Size  Field
 - `exists %hash{"key"}` - Returns boolean `i1`.
 - `delete %hash{"key"}` - Removes entry and transfers value ownership to caller.
 - `@hash{@keys}` - A hash slice: returns a Tag 7 List of the values for `@keys`, in the keys' order. A key the hash does not hold yields `undef`. The keys are a comma list (`@h{"a", "b"}`) or a single local array (`@h{@keys}`). Assignment `@hash{@keys} = @values` stores each value under its key; a key past the end of the values is set to `undef`, and an extra value is ignored.
+- `each %hash` - Returns the next `(key, value)` pair in insertion order as a Tag 7 List of two boxes, or an empty list once the walk has passed the last entry. A per-table cursor remembers the position; the walk restarts from the head after it is exhausted, and `keys`/`values` reset it. The idiomatic loop is `for my ($k, $v) (each %h) { ... }`.
 
 **Hash Assignment:** A whole-hash assignment is a copy, never an alias.
 - `%h = %g` copies every entry of `%g` into a fresh table; afterwards `%h` and `%g` are independent.

@@ -652,6 +652,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Hash') ) {
             return 'ptr';    # hash returns a pointer to heap-allocated hash data
         }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::Each') ) {
+            return 'ptr';    # each returns a pointer to a heap-allocated (key, value) list
+        }
         return 'Any';
     }
 
@@ -2153,6 +2156,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $stmt->isa('Brocken::Katsuro::AST::Expr::Defined')     ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::Delete')      ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::HashKeys')    ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::Each')        ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::Undef')       ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::UndefOp')     ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::ArrayOp')     ||
@@ -2822,6 +2826,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $ast->expr && $ast->expr->isa('Brocken::Katsuro::AST::Expr::Range') ) {
             return $self->lower_for_range($ast);
         }
+
+        # `for my ($k, $v) (each %h)` is a cursor walk, not a list snapshot: lower it to a loop that calls hash_each each
+        # pass rather than evaluating the iterable once.
+        if ( $ast->expr && $ast->expr->isa('Brocken::Katsuro::AST::Expr::Each') ) {
+            return $self->lower_for_each($ast);
+        }
         my $func = $current_func;
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $i64_type     = Brocken::Lindsay::IR::Type::i64();
@@ -2938,6 +2948,120 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $k_next = $builder->build_add( $k_cur, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => $stride ), undef, $line, $col );
         $builder->build_store( $k_next, $k_slot, $line, $col );
         $builder->build_br( $cond, $line, $col );
+        pop $_loop_header_blocks->@*;
+        pop $_loop_check_blocks->@*;
+        pop $_loop_exit_blocks->@*;
+        pop $_loop_handler_depths->@*;
+        $self->_forget_rc($_) for grep { defined $rc_owner->{$_} && $rc_owner->{$_} == $loop_scope } keys %$needs_rc;
+        $builder->position_at_end($exit);
+        $current_block = $exit;
+    }
+
+    # `for my ($k, $v) (each %h) { ... }` (spec 6.2): a cursor walk over the table. Unlike the list `for`, the iterable
+    # is not a snapshot -- each pass calls `hash_each` for the next pair and the loop ends when it hands back an empty
+    # list. Exactly two loop variables are required (the key and the value). The block shape mirrors `lower_for`
+    # (header -> fuel check -> body -> back edge) so `last`/`next` and the per-iteration RC cleanup behave the same.
+    method lower_for_each($ast) {
+        my $func = $current_func;
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my $i64_type     = Brocken::Lindsay::IR::Type::i64();
+        my $ptr_type     = Brocken::Lindsay::IR::Type::ptr();
+        my $dynamic_type = Brocken::Lindsay::IR::Type::dynamic();
+        my @targets      = $ast->targets->@*;
+        Carp::croak( "for ... (each %h) takes exactly two loop variables (key and value) at " . $self->_loc($ast) )
+            unless @targets == 2;
+        my $each = $ast->expr;
+        my $arg  = $each->expr;
+        Carp::croak( "each expects a hash variable like %h at " . $self->_loc($each) )
+            unless $arg->isa('Brocken::Katsuro::AST::Expr::Var') && $arg->sigil eq '%';
+        my $hash_slot = $symbols->{ '%' . $arg->name } // $symbols->{ $arg->name };
+        Carp::croak( "Unknown hash variable '%" . $arg->name . "' at " . $self->_loc($each) ) unless $hash_slot;
+        my $hb = $self->_hash_heap_base( $line, $col );
+
+        # The loop variables get their slots before the loop, exactly as `lower_for` does, and are bound (not
+        # re-declared) each pass. They are deliberately not RC-tracked: a slot borrows the box the pair list holds.
+        my @slots;
+        for my $t (@targets) {
+            my $ir_type = $self->type_from_name( $t->{type} );
+            my $alloca  = $builder->build_alloca( $ir_type, $self->unique_value_name( '%' . $t->{name} . '.addr' ), undef, $line, $col, $t->{name},
+                $t->{type} );
+            $symbols->{ $t->{name} } = $alloca;
+            push @slots, $alloca;
+        }
+        my $cond  = $func->append_block( $self->unique_block_name('each_cond') );
+        my $check = $func->append_block( $self->unique_block_name('each_check') );
+        my $body  = $func->append_block( $self->unique_block_name('each_body') );
+        my $exit  = $func->append_block( $self->unique_block_name('each_end') );
+
+        # As in `lower_for`, `next` re-runs the header, which here is the `hash_each` call itself.
+        push $_loop_header_blocks->@*,  $cond;
+        push $_loop_check_blocks->@*,   $check;
+        push $_loop_exit_blocks->@*,    $exit;
+        push $_loop_handler_depths->@*, $_try_handler_depth;
+
+        # The pair pointer is stashed so the body can read it after the test. The hash pointer is reloaded from its slot
+        # every pass rather than cached, so a table a grow moved is picked up (the cursor may then be stale, which is the
+        # same undefined behaviour Perl has for mutating a hash mid-`each`).
+        my $pair_slot = $builder->build_alloca( $ptr_type, $self->unique_value_name('%each.pair'), undef, $line, $col );
+        $builder->build_br( $cond, $line, $col );
+
+        # Header: fetch the next pair and stop once it is empty (count 0). A non-empty pair always has two slots.
+        $builder->position_at_end($cond);
+        $current_block = $cond;
+        my $h    = $builder->build_load( $ptr_type, $hash_slot, undef, $line, $col );
+        my $pair = $builder->build_call( $self->_reflect_runtime( 'hash_each', $each, $line, $col ), [ $hb, $h ], undef, $line, $col );
+        $builder->build_store( $pair, $pair_slot, $line, $col );
+        my $count_addr
+            = $builder->build_add( $pair, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 8 ), undef, $line, $col );
+        my $count = $builder->build_load( $i64_type, $count_addr, undef, $line, $col );
+        my $more  = $builder->build_icmp( 'sgt', $count, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 ), undef, $line, $col );
+        $builder->build_cond_br( $more, $check, $exit, $line, $col );
+
+        # Fuel check, exactly as `for`: bail to the exit when the decrement reaches zero.
+        $builder->position_at_end($check);
+        $current_block = $check;
+        if ( $symbols->{'__heap_base'} ) {
+            my $zero      = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 );
+            my $hb_fuel   = $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col );
+            my $fuel_off  = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => Brocken::ICB::FUEL );
+            my $fuel_addr = $builder->build_add( $hb_fuel, $fuel_off, undef, $line, $col );
+            my $fuel      = $builder->build_load( $i64_type, $fuel_addr, undef, $line, $col );
+            my $fuel_after
+                = $builder->build_sub( $fuel, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 1 ), undef, $line, $col );
+            $builder->build_store( $fuel_after, $fuel_addr, $line, $col );
+            my $exhausted = $builder->build_icmp( 'sle', $fuel_after, $zero, undef, $line, $col );
+            $builder->build_cond_br( $exhausted, $exit, $body, $line, $col );
+        }
+        else {
+            $builder->build_br( $body, $line, $col );
+        }
+
+        # Body: bind the key (slot 0) and value (slot 1) from the pair. A `String`/class target wants the box payload,
+        # which lives at box + 8; `maybe_convert_type` leaves a `dynamic -> ptr` conversion alone, so it is unboxed
+        # explicitly, exactly as the list `for` does.
+        $builder->position_at_end($body);
+        $current_block = $body;
+        my $pair_now = $builder->build_load( $ptr_type, $pair_slot, undef, $line, $col );
+        for my $j ( 0 .. 1 ) {
+            my $t        = $targets[$j];
+            my $ir_type  = $self->type_from_name( $t->{type} );
+            my $slot_off = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 16 + $j * 8 );
+            my $elem_addr = $builder->build_gep( Brocken::Lindsay::IR::Type::i8(), $pair_now, [$slot_off], undef, $line, $col );
+            my $elem_dyn  = $builder->build_load( $dynamic_type, $elem_addr, undef, $line, $col );
+            my $elem_val
+                = $t->{type} eq 'Any'   ? $elem_dyn :
+                $ir_type->kind eq 'ptr' ? $builder->build_unbox( $elem_dyn, $ir_type, undef, $line, $col ) :
+                $self->maybe_convert_type( $elem_dyn, $ir_type, $line, $col );
+            $builder->build_store( $elem_val, $slots[$j], $line, $col );
+        }
+        my $loop_scope = { rc_pre => {%$needs_rc} };
+        push $_dyn_scope_stack->@*,  $loop_scope;
+        push $_loop_body_scopes->@*, $loop_scope;
+        $self->lower_block_statements( $ast->body );
+        pop $_loop_body_scopes->@*;
+        pop $_dyn_scope_stack->@*;
+        $self->_emit_loop_back_edge_rc_cleanup($loop_scope) unless $current_block->terminator;
+        $builder->build_br( $cond, $line, $col )            unless $current_block->terminator;
         pop $_loop_header_blocks->@*;
         pop $_loop_check_blocks->@*;
         pop $_loop_exit_blocks->@*;
@@ -3673,6 +3797,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::HashKeys') ) {
             return $self->lower_hash_keys($expr);
         }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::Each') ) {
+            return $self->lower_hash_each($expr);
+        }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Undef') ) {
             return $self->lower_undef($expr);
         }
@@ -3905,6 +4032,19 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $hb = $self->_hash_heap_base( $line, $col );
         my $fn = $self->_reflect_runtime( $op eq 'keys' ? 'hash_keys' : 'hash_values', $ast, $line, $col );
         return $builder->build_call( $fn, [ $hb, $h ], undef, $line, $col );
+    }
+
+    # `each %h` as a plain expression (spec 6.2): one `(key, value)` pair, or an empty list once the walk is done. It
+    # shares `keys`/`values`'s shape -- a tag-7 list pointer -- so it drops straight into a list declaration
+    # (`my ($k, $v) = each %h;`) or a `for` (which the loop lowering special-cases; see `lower_for_each`).
+    method lower_hash_each($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my $arg = $ast->expr;
+        Carp::croak( "each expects a hash variable like %h at " . $self->_loc($ast) )
+            unless $arg->isa('Brocken::Katsuro::AST::Expr::Var') && $arg->sigil eq '%';
+        my $h  = $self->lower_expression($arg);
+        my $hb = $self->_hash_heap_base( $line, $col );
+        return $builder->build_call( $self->_reflect_runtime( 'hash_each', $ast, $line, $col ), [ $hb, $h ], undef, $line, $col );
     }
 
     # `undef` as a value: the null box (Type Tag 0). `defined` sees it as undefined, truthiness as false, and

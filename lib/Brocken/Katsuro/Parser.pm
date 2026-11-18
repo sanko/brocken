@@ -1154,6 +1154,10 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 my $arg = $self->parse_expression(PREC_UNARY);
                 return Brocken::Katsuro::AST::Expr::HashKeys->new( $self->_pos_token($token), op => $token->{value}, expr => $arg );
             }
+            if ( $token->{value} eq 'each' ) {
+                my $arg = $self->parse_expression(PREC_UNARY);
+                return Brocken::Katsuro::AST::Expr::Each->new( $self->_pos_token($token), expr => $arg );
+            }
             if ( $token->{value} eq 'length' ) {
                 $self->consume( '(', undef, "Expected '(' after 'length'" );
                 my $arg = $self->parse_expression(0);

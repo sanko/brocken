@@ -168,6 +168,9 @@ class Brocken::Katsuro::AST::Expr::HashKeys v0.0.1 : isa(Brocken::Katsuro::AST::
     field $op   : param : reader;                   # 'keys' or 'values'
     field $expr : param : reader;                   # the hash variable (an Expr::Var with sigil '%')
 };
+class Brocken::Katsuro::AST::Expr::Each v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $expr : param : reader;                   # the hash variable (an Expr::Var with sigil '%')
+};
 class Brocken::Katsuro::AST::Expr::Undef v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
 
     # the bare `undef` value -- a null box (Type Tag 0)
