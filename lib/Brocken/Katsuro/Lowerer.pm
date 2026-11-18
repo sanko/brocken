@@ -812,6 +812,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return undef;
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Var') ) {
+            return 'String' if $expr->sigil eq '$' && $expr->name eq '@';    # `$@`/`$EVAL_ERROR` is a string
             return undef unless $expr->sigil eq '$';
             return $types->{ $expr->name };
         }
@@ -3624,6 +3625,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         # Normal exit: pop handler from ICB
         unless ( $current_block->terminator ) {
+
+            # A successful try clears `$@` (spec 2.3), exactly as a successful `eval` clears it in Perl: the runtime's
+            # `rt_clear_thrown` releases whatever the ICB slot was holding and parks 0, which `lower_special_var` reads
+            # as the empty string. The catch path deliberately leaves the slot alone, so `$@` keeps the error after it
+            # has been handled.
+            my $rt_clear = $self->_reflect_runtime( 'rt_clear_thrown', $ast, $line, $col );
+            $builder->build_call( $rt_clear, [$hb], undef, $line, $col );
             my $rt_pop = $self->_reflect_runtime( 'rt_pop_handler', $ast, $line, $col );
             $builder->build_call( $rt_pop, [$hb], undef, $line, $col );
             $builder->build_br( $normal_exit, $line, $col );
@@ -3745,6 +3753,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # and renders an integer throw back to its number or a `die`/`throw "..."` string through tag 4. A native value is
     # boxed here (a string pointer becomes a tag-4 box); a value that is already a box passes through untouched. The
     # unhandled-`die` report still writes the raw `$val`, since that path never reaches a `catch`.
+    #
+    # The ICB's `thrown_value` slot owns a reference to the box it holds, and a freshly boxed value arrives with refcount
+    # 0, so the throw site increfs once before `rt_throw` parks it. That reference is what keeps `$@` readable after the
+    # `catch` binding -- which takes and releases its own reference -- has gone out of scope; `rt_throw`/`rt_clear_thrown`
+    # release it again when the slot is overwritten or cleared.
     method _emit_throw_dispatch ( $val, $line, $col, $die_unhandled ) {
         my $hb_alloca = $symbols->{'__heap_base'} or Carp::croak("throw requires __heap_base at line $line, col $col");
         my $hb        = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
@@ -3754,6 +3767,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # `throw`, or `die` with a handler in scope: one call does the parking and the unwind. With no handler `throw`
         # has nothing left to do -- `rt_throw` has already recorded ERR_THROW and returned.
         unless ($die_unhandled) {
+            $builder->build_incref( $boxed, $line, $col );
             $builder->build_call( $rt_throw, [ $hb, $boxed ], undef, $line, $col );
             return;
         }
@@ -3775,6 +3789,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # --- do_throw: unwind through the handler ---
         $builder->position_at_end($do_throw_block);
         $current_block = $do_throw_block;
+        $builder->build_incref( $boxed, $line, $col );
         $builder->build_call( $rt_throw, [ $hb, $boxed ], undef, $line, $col );
 
         # `rt_throw` longjmps away when a handler is present; the branch only keeps the CFG valid.
@@ -4061,6 +4076,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $self->lower_const($expr);
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Var') ) {
+            return $self->lower_special_var($expr) if $expr->sigil eq '$' && $expr->name eq '@';
             return $self->lower_var_ref($expr);
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::BinOp') ) {
@@ -4170,6 +4186,47 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return Brocken::Lindsay::IR::RodataRef->new( label => $label, bytes => $bytes, type => Brocken::Lindsay::IR::Type::ptr() );
         }
         return Brocken::Lindsay::IR::Constant->new( type => $self->native_type_from_name( $ast->type ), value => $ast->value );
+    }
+
+    # `$@` and its long spelling `$EVAL_ERROR` (spec 2.3): the payload of the last failing `try`. Every `throw`/`die`
+    # parks its value in the ICB's `thrown_value` slot -- a box for `throw`/`die`, the raw ERR_STACK sentinel for the
+    # native stack guard, which `coerce_thrown_box` normalizes -- and `lower_trycatch` clears the slot when a try body
+    # leaves normally, so the slot always holds the most recent failure and nothing stale. The value is a string, as in
+    # Perl: the box is rendered through the ordinary stringifier, which reads a string box's payload, prints an integer
+    # box, and yields the empty string for the boxless "no failure yet" case. The result is a `ptr`, the shape
+    # concatenation, comparison, and the print helpers all read as a C string.
+    method lower_special_var($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my $hb_alloca = $symbols->{'__heap_base'}
+            or Carp::croak( "The special variable '\$@' needs the runtime heap at " . $self->_loc($ast) );
+        my $ptr_type = Brocken::Lindsay::IR::Type::ptr();
+        my $hb       = $builder->build_load( $ptr_type, $hb_alloca, undef, $line, $col );
+        my $box      = $builder->build_call( $self->_reflect_runtime( 'coerce_thrown_box', $ast, $line, $col ), [$hb], undef, $line, $col );
+        my $zero     = Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
+        my $no_error = $builder->build_icmp( 'eq', $box, $zero, undef, $line, $col );
+
+        # The stringifier dereferences its box, so "no failure yet" takes its own path and answers the empty string; the
+        # two paths merge on one result slot. Only the error path evaluates the stringifier, so a null box is never read.
+        my $res_slot  = $builder->build_alloca( $ptr_type, $self->unique_value_name('%special.res'), undef, $line, $col );
+        my $empty_blk = $current_func->append_block( $self->unique_block_name('special_none') );
+        my $error_blk = $current_func->append_block( $self->unique_block_name('special_some') );
+        my $merge_blk = $current_func->append_block( $self->unique_block_name('special_merge') );
+        $builder->build_cond_br( $no_error, $empty_blk, $error_blk, $line, $col );
+
+        $builder->position_at_end($empty_blk);
+        $current_block = $empty_blk;
+        $builder->build_store( $self->_reflect_rodata(''), $res_slot, $line, $col );
+        $builder->build_br( $merge_blk, $line, $col );
+
+        $builder->position_at_end($error_blk);
+        $current_block = $error_blk;
+        my $dyn = $self->_reinterpret_dynamic( $box, $line, $col );
+        $builder->build_store( $self->_stringify_value( $dyn, $ast, $line, $col ), $res_slot, $line, $col );
+        $builder->build_br( $merge_blk, $line, $col );
+
+        $builder->position_at_end($merge_blk);
+        $current_block = $merge_blk;
+        return $builder->build_load( $ptr_type, $res_slot, undef, $line, $col );
     }
 
     method lower_var_ref($ast) {
@@ -4763,7 +4820,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         my $hb      = $self->_hash_heap_base( $line, $col );
         my $closure = $self->lower_expression( $ast->block );
-        my $fn      = $self->_reflect_runtime( $op eq 'map' ? 'array_map' : 'array_grep', $ast, $line, $col );
+        my $fn      = $self->_reflect_runtime( $op eq 'map' ? 'array_map' : $op eq 'grep' ? 'array_grep' : 'array_sort', $ast, $line, $col );
         return $builder->build_call( $fn, [ $hb, $base, $closure ], undef, $line, $col );
     }
 
@@ -5180,6 +5237,20 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $lhs = $builder->build_sext( $lhs, $wt, undef, $line, $col );
                 $rhs = $builder->build_sext( $rhs, $wt, undef, $line, $col );
             }
+        }
+        if ( $op eq '<=>' ) {
+            my $is_float = $lhs->type->kind eq 'float';
+            my $lt_pred  = $is_float ? 'lt' : ( $lhs->type->is_signed ? 'slt' : 'ult' );
+            my $gt_pred  = $is_float ? 'gt' : ( $lhs->type->is_signed ? 'sgt' : 'ugt' );
+            my $lt       = $builder->build_icmp( $lt_pred, $lhs, $rhs, undef, $line, $col );
+            my $gt       = $builder->build_icmp( $gt_pred, $lhs, $rhs, undef, $line, $col );
+            my $i64_type = Brocken::Lindsay::IR::Type::i64();
+            my $lt64     = $builder->build_zext( $lt, $i64_type, undef, $line, $col );
+            my $gt64     = $builder->build_zext( $gt, $i64_type, undef, $line, $col );
+
+            # `<=>` answers -1, 0 or 1: the greater-than flag minus the less-than flag. Equal and unordered pairs both
+            # give 0, which is the ordering `sort` needs.
+            return $builder->build_sub( $gt64, $lt64, undef, $line, $col );
         }
         return $builder->build_icmp( 'eq', $lhs, $rhs, undef, $line, $col ) if $op eq '==';
         return $builder->build_icmp( 'ne', $lhs, $rhs, undef, $line, $col ) if $op eq '!=';

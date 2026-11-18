@@ -215,15 +215,39 @@ package Brocken::Runtime {
         my i64 $val = get_thrown_value($hb);
         if ( $val == 6 ) {
             my ptr $box = make_box_i64( $hb, $val );
+            incref( $box );    # the ICB slot takes the reference (a fresh box arrives with refcount 0)
             set_thrown_value( $hb, $box );
             return $box;
         }
         return $val;
     }
 
-    # Raise `$val`: park it in ICB.thrown_value and longjmp to the innermost handler. Returns only when no handler is
-    # installed, after recording ERR_THROW, so a bare `throw` outside a `try` falls through to its continuation.
+    # Release the box currently parked in ICB.thrown_value, if there is one. The slot can hold a real box, the raw
+    # ERR_STACK sentinel (6), a raw integer a direct caller parked, or 0; only a real box -- a heap address, far above
+    # any small value -- can be decrefed. This is the same "a box is a heap address" rule `coerce_thrown_box` relies on.
+    sub _release_thrown( ptr $hb ) {
+        my i64 $old = get_thrown_value($hb);
+        if ( Brocken::ptr_cmp_gt( $old, 4096 ) ) {
+            decref( $old, $hb );
+        }
+        return;
+    }
+
+    # Release the slot's reference and park the "no error" sentinel 0. A `try` that leaves normally calls this, which is
+    # what makes `$@` empty again after a later success (Perl's `eval` semantics). The catch path deliberately does not
+    # call it, so `$@` keeps the error after it has been handled.
+    sub rt_clear_thrown( ptr $hb ) {
+        _release_thrown($hb);
+        set_thrown_value( $hb, 0 );
+        return;
+    }
+
+    # Raise `$val`: release whatever the ICB slot held, park `$val`, and longjmp to the innermost handler. Returns only
+    # when no handler is installed, after recording ERR_THROW, so a bare `throw` outside a `try` falls through to its
+    # continuation. The caller has already taken the slot's own reference to a boxed `$val` (`_emit_throw_dispatch`
+    # increfs before this call), so `$val` is parked as-is and `$@` survives the catch binding's release.
     sub rt_throw( ptr $hb, i64 $val ) {
+        _release_thrown($hb);
         set_thrown_value( $hb, $val );
         my ptr $handler = get_exception_handler_stack($hb);
         if ( Brocken::ptr_cmp_eq( $handler, 0 ) ) {
@@ -3274,6 +3298,39 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
                 $out = array_push_i64( $hb, $out, $v );
             }
             $i = $i + 1;
+        }
+        return $out;
+    }
+
+    # `sort { $a <=> $b } @list` (spec 6.1). The block is a tag-10 closure value exactly like `map`/`grep`'s, and its
+    # environment pointer doubles as the callee's `%__heap_base`. The result is a fresh i64 array holding the same
+    # elements in the block's order: the answer is negative when the pair is already in order, zero when they are equal,
+    # positive when they must swap. A stable insertion sort is used -- it keeps equal elements in their original order,
+    # which a comparison block alone cannot express -- and it is O(n^2), fine for the array sizes this runs on.
+    sub array_sort( ptr $hb, ptr $arr, ptr $closure ) : returns(ptr) {
+        my ptr $env   = unbox_ptr($closure);
+        my i64 $count = Brocken::load_i64( Brocken::ptr_add( $arr, 8 ) );
+        my ptr $out   = alloc_array( $hb, $count, 8 );
+        my i64 $i     = 0;
+        while ( $i < $count ) {
+            array_set_i64( $out, $i, array_get_i64( $arr, $i ) );
+            $i = $i + 1;
+        }
+        my i64 $j = 1;
+        while ( $j < $count ) {
+            my i64 $key = array_get_i64( $out, $j );
+            my i64 $k   = $j - 1;
+            while ( $k >= 0 ) {
+                my i64 $prev = array_get_i64( $out, $k );
+                my $cmp      = $env($prev, $key);
+                if ( unbox_i64($cmp) <= 0 ) {
+                    last;
+                }
+                array_set_i64( $out, $k + 1, $prev );
+                $k = $k - 1;
+            }
+            array_set_i64( $out, $k + 1, $key );
+            $j = $j + 1;
         }
         return $out;
     }

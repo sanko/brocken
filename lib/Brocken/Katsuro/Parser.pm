@@ -4,6 +4,7 @@ no warnings qw[experimental::class experimental::builtin];
 #
 class Brocken::Katsuro::Parser v0.0.1 {
     use Brocken::Katsuro::AST;
+    use Brocken::Katsuro::Special;
     use Carp ();
     field $tokens   : param;
     field $filename : param = '';
@@ -448,27 +449,34 @@ class Brocken::Katsuro::Parser v0.0.1 {
     #
     #   for my $x (LIST) { ... }         one element per pass
     #   for my ($k, $v) (LIST) { ... }   one *stride* of elements per pass, bound left to right
+    #   for (LIST) { ... }               the implicit form: `$_` is the loop variable
     #
     # `LIST` is a parenthesized comma-separated expression list, evaluated once to a tag-7 list. A single element is
     # kept as the list-producing expression itself (so `(@a)` and `(builtin::indexed(@a))` pass through unchanged);
-    # several make an `Expr::List`. The `my` is required: Brocken has no `$_` for the implicit form.
+    # several make an `Expr::List`. Without `my` the loop binds the special `$_` (spec 2.3), so the body reads the
+    # current element as an ordinary variable; the explicit `my` form is otherwise unchanged.
     method parse_for() {
         my $for_token = $self->advance();    # 'for' or 'foreach'
-        $self->consume( 'KEYWORD', 'my', "Expected 'my' after '$for_token->{value}'" );
         my @targets;
-        if ( $self->check('(') ) {
-            $self->consume('(');
-            until ( $self->check(')') || $self->check('EOF') ) {
-                if (@targets) {
-                    last if $self->check(')');
-                    $self->consume(',');
+        if ( $self->check( 'KEYWORD', 'my' ) ) {
+            $self->advance();
+            if ( $self->check('(') ) {
+                $self->consume('(');
+                until ( $self->check(')') || $self->check('EOF') ) {
+                    if (@targets) {
+                        last if $self->check(')');
+                        $self->consume(',');
+                    }
+                    push @targets, $self->parse_for_target();
                 }
+                $self->consume(')');
+            }
+            else {
                 push @targets, $self->parse_for_target();
             }
-            $self->consume(')');
         }
         else {
-            push @targets, $self->parse_for_target();
+            push @targets, { sigil => '$', name => '_', type => 'Any' };
         }
         $self->consume( '(', undef, "Expected '(' before the '$for_token->{value}' list" );
         my @elements;
@@ -1046,16 +1054,24 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return Brocken::Katsuro::AST::Expr::ArrayOp->new( $self->_pos_token($token), op => $op, array => $array, args => \@args );
     }
 
-    # `map { BODY } LIST` / `grep { BODY } LIST`. The block is wrapped in an anonymous sub whose single parameter is
-    # `$_`, so the existing closure machinery hoists it, captures whatever the body closes over, and lowers the block
-    # to a callable value; LIST is the growable array the helper walks. `$_` is only meaningful inside the block, which
-    # is why the parameter is synthesized here rather than left as an ordinary variable.
+    # `map { BODY } LIST`, `grep { BODY } LIST` and `sort { BODY } LIST`. The block is wrapped in an anonymous sub, so
+    # the existing closure machinery hoists it, captures whatever the body closes over, and lowers the block to a
+    # callable value; LIST is the growable array the helper walks. `map`/`grep` bind the block's single parameter to
+    # `$_`, the element; `sort` binds its two parameters to `$a` and `$b`, the pair being compared. Those names are only
+    # meaningful inside the block, which is why the parameters are synthesized here rather than left as ordinary
+    # variables (outside a `sort` block `$a`/`$b` are ordinary names, exactly as in Perl).
     method parse_list_op($token) {
         my $op   = $token->{value};
         my $body = $self->parse_block();
+        my @params = $op eq 'sort'
+            ? (
+                { type => 'Any', sigil => '$', name => 'a', default => undef },
+                { type => 'Any', sigil => '$', name => 'b', default => undef }
+            )
+            : ( { type => 'Any', sigil => '$', name => '_', default => undef } );
         my $anon = Brocken::Katsuro::AST::Expr::AnonSub->new(
             $self->_pos_token($token),
-            params      => [ { type => 'Any', sigil => '$', name => '_', default => undef } ],
+            params      => \@params,
             return_type => 'Any',
             body        => $body,
             package     => $current_package,
@@ -1085,9 +1101,23 @@ class Brocken::Katsuro::Parser v0.0.1 {
         if ( $token->{type} eq 'STRING' ) {
             return Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => $token->{value}, type => 'String' );
         }
-        if ( $token->{type} eq 'VAR' ) {
-            my $sigil = substr( $token->{value}, 0, 1 );
-            my $name  = substr( $token->{value}, 1 );
+        if ( $token->{type} eq 'VAR' || $token->{type} eq 'SPECIAL' ) {
+            my $spelling = $token->{value};
+
+            # Every reserved special variable goes through the registry (Brocken::Katsuro::Special). A supported one
+            # lowers under the ordinary variable name the registry assigns it (`$_` -> `_`, `$@` -> `@`); an
+            # unsupported one is a compile error naming what it stands for, so it can never quietly become `undef`.
+            # A `SPECIAL` token is punctuation, so it has no fall-through: it must be reserved.
+            my $sp = Brocken::Katsuro::Special::special_status($spelling);
+            if ($sp) {
+                Carp::croak( "The special variable '$spelling' is reserved but not implemented"
+                        . ( $sp->{note} ? " ($sp->{note})" : '' ) . " at " . $self->_loc($token) )
+                    if $sp->{status} eq 'unsupported';
+                return Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => $sp->{sigil}, name => $sp->{name} );
+            }
+            Carp::croak( "Unknown special variable '$spelling' at " . $self->_loc($token) ) if $token->{type} eq 'SPECIAL';
+            my $sigil = substr( $spelling, 0, 1 );
+            my $name  = substr( $spelling, 1 );
             return Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => $sigil, name => $name );
         }
         if ( $token->{type} eq 'IDENT' ) {
@@ -1213,7 +1243,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 $token->{value} eq 'splice' ) {
                 return $self->parse_array_op($token);
             }
-            if ( $token->{value} eq 'map' || $token->{value} eq 'grep' ) {
+            if ( $token->{value} eq 'map' || $token->{value} eq 'grep' || $token->{value} eq 'sort' ) {
                 return $self->parse_list_op($token);
             }
             Carp::croak( "Unexpected keyword '$token->{value}' in expression at " . $self->_loc($token) );
@@ -1292,7 +1322,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
                     rhs => $self->parse_expression(PREC_AND)
                 );
             }
-            if ( $op eq '==' || $op eq '!=' || $op eq '<' || $op eq '>' || $op eq '<=' || $op eq '>=' ) {
+            if ( $op eq '==' || $op eq '!=' || $op eq '<' || $op eq '>' || $op eq '<=' || $op eq '>=' || $op eq '<=>' ) {
                 return Brocken::Katsuro::AST::Expr::BinOp->new(
                     $self->_pos_token($token),
                     op  => $op,
@@ -1475,7 +1505,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             return PREC_BITOR   if $op eq '|';
             return PREC_BITXOR  if $op eq '^';
             return PREC_BITAND  if $op eq '&';
-            return PREC_COMPARE if $op eq '==' || $op eq '!=' || $op eq '<' || $op eq '>' || $op eq '<=' || $op eq '>=';
+            return PREC_COMPARE if $op eq '==' || $op eq '!=' || $op eq '<' || $op eq '>' || $op eq '<=' || $op eq '>=' || $op eq '<=>';
             return PREC_SHIFT   if $op eq '<<' || $op eq '>>';
             return PREC_SUM     if $op eq '+'  || $op eq '-' || $op eq '.';
             return PREC_PRODUCT if $op eq '*'  || $op eq '/' || $op eq '%';

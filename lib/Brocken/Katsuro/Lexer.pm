@@ -21,7 +21,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         undef
         keys values each
         push pop shift unshift splice
-        grep
+        grep sort
         use require
     ];
 
@@ -64,6 +64,18 @@ class Brocken::Katsuro::Lexer v0.0.1 {
                 next;
             }
 
+            # Perl's punctuation special variables (`$$`, `$!`, `$@`, `$?`, `$0`, `$.`, `$/`, `$^X`, ...). A `$`
+            # directly followed by punctuation -- or by a caret variable's letter, or by digits -- is one reserved
+            # token, kept whole so the special-variable registry can decide whether Brocken supports it. Without this
+            # the sigil would fall through to the operator rule and surface as a lexical error instead of the clear
+            # "reserved but not implemented" compile error the spec asks for. The identifier rule above runs first, so
+            # `$x`, `$_` and `$Brocken::x` are untouched.
+            if ( $remaining =~ /^(\$\$|\$\^[A-Za-z]|\$[0-9]+|\$[^\w\s])/ ) {
+                push @tokens, $self->_token( 'SPECIAL', $1 );
+                $self->_advance_pos( length($1) );
+                next;
+            }
+
             # 3. Match Numbers (hex, float, then decimal)
             if ( $remaining =~ /^(0x([0-9a-fA-F]+))/ ) {
                 my $h   = $2;
@@ -102,7 +114,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
 
             # 5. Match Operators (multi-character first)
             if ( $remaining
-                =~ /^(<<=|>>=|<<|>>|==|!=|<=|>=|<=>|=>|->|\+\+|\-\-|\&\&|\|\|=|\|\||\/\/=|\/\/|\+=|-=|\*=|\/=|%=|\&=|\|=|\^=|\.=|\.\.\.?)/ ) {
+                =~ /^(<<=|>>=|<<|>>|<=>|==|!=|<=|>=|=>|->|\+\+|\-\-|\&\&|\|\|=|\|\||\/\/=|\/\/|\+=|-=|\*=|\/=|%=|\&=|\|=|\^=|\.=|\.\.\.?)/ ) {
                 my $val = $1;
                 push @tokens, $self->_token( 'OP', $val );
                 $self->_advance_pos( length($val) );
