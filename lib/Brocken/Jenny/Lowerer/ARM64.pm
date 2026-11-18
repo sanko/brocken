@@ -3800,7 +3800,7 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                         $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'label',  operands => [$end_lbl] ) );
                     }
                 }
-                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Call') ) {
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Call') || $inst->isa('Brocken::Lindsay::IR::Instruction::CallIndirect') ) {
                     my $callee  = $inst->callee;
                     my @args    = $inst->operands->@*;
                     my $abi     = $self->_abi;
@@ -3980,23 +3980,46 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                             }
                         }
                     }
-                    my @call_ops = ( Brocken::Jenny::MIR::MachineOperand->new( kind => 'func', value => $callee->name ) );
-                    if ( $platform->is_macos && !$is_darwin_var && $callee->params && scalar( $callee->params->@* ) > 0 ) {
-                        my $num_named   = scalar $callee->params->@*;
-                        my $num_unnamed = scalar @args - $num_named;
-                        $num_unnamed = 0 if $num_unnamed < 0;
-                        if ( $num_unnamed > 0 ) {
-                            push @call_ops, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $num_named );
-                            push @call_ops, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $num_unnamed );
+                    if ( $inst->isa('Brocken::Lindsay::IR::Instruction::Call') ) {
+                        my @call_ops = ( Brocken::Jenny::MIR::MachineOperand->new( kind => 'func', value => $callee->name ) );
+                        if ( $platform->is_macos && !$is_darwin_var && $callee->params && scalar( $callee->params->@* ) > 0 ) {
+                            my $num_named   = scalar $callee->params->@*;
+                            my $num_unnamed = scalar @args - $num_named;
+                            $num_unnamed = 0 if $num_unnamed < 0;
+                            if ( $num_unnamed > 0 ) {
+                                push @call_ops, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $num_named );
+                                push @call_ops, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $num_unnamed );
+                            }
                         }
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'call_func',
+                                operands => \@call_ops,
+                                comment  => "call @" . $callee->name
+                            )
+                        );
                     }
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'call_func',
-                            operands => \@call_ops,
-                            comment  => "call @" . $callee->name
-                        )
-                    );
+                    else {
+                        # An indirect call: `$callee` is the IR value holding the closure's code pointer. The argument
+                        # registers were set above; the pointer lands in a register of its own, which the allocator
+                        # never assigns to a parameter register because those are excluded once an argument-setup move
+                        # writes them. The result operand names a destination so the allocator knows the call defines
+                        # it; the value arrives in the return register and the retval block below moves it into place.
+                        state $closure_ret = 0;
+                        my $fn_op  = $self->_lower_opnd($callee);
+                        my $result = Brocken::Jenny::MIR::MachineOperand->new(
+                            kind  => 'virt_reg',
+                            value => $inst->name // ( '%closure_ret_' . $closure_ret++ ),
+                            type  => $inst->type
+                        );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'call_indirect',
+                                operands => [ $result, $fn_op ],
+                                comment  => 'call closure (indirect)'
+                            )
+                        );
+                    }
                     if ( defined $inst->name ) {
                         my $dst     = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
                         my $is_i128 = $inst->type && $inst->type->kind eq 'int' && $inst->type->bits == 128;

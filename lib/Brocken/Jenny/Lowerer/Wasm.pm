@@ -6,6 +6,7 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
     use Brocken::Jenny::MIR;
     use Brocken::ICB ();
     use List::Util   qw[min max];
+    use Carp         ();
 
     method lower($ir_func) {
         my $mf       = Brocken::Jenny::MIR::MachineFunction->new( name => $ir_func->name );
@@ -2782,6 +2783,9 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                         $mbb->add_instruction( $self->_wasm_select( $result_type, 'select' ) );
                         $mbb->add_instruction( $self->_wasm_set_vreg( $inst->name, 'select store', $result_type ) );
                     }
+                }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::CallIndirect') ) {
+                    Carp::croak('Closures are not supported on the Wasm target (indirect calls are unimplemented)');
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Call') ) {
                     my $callee = $inst->callee;

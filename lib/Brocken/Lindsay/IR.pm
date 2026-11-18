@@ -91,6 +91,15 @@ class Brocken::Lindsay::IR::RodataRef v0.0.1: isa(Brocken::Lindsay::IR::Value) {
     method as_string() {$label}
 };
 
+# A captured variable's storage. Instead of a stack alloca, a variable some nested closure closes over lives in a
+# heap cell whose payload sits at offset 0, so the closure keeps it alive after the declaring scope has returned.
+# `name` is the SSA value that holds the cell pointer, so `_lower_opnd` resolves it to that register exactly like an
+# alloca, and `allocated_type` is the payload type the cell holds, so `build_load`/`build_store` read and write the
+# payload with no extra indirection.
+class Brocken::Lindsay::IR::CellRef v0.0.1 : isa(Brocken::Lindsay::IR::Value) {
+    field $allocated_type : reader : param = undef;
+};
+
 class Brocken::Lindsay::IR::Instruction v0.0.1: isa(Brocken::Lindsay::IR::Value) {
     field $opcode   : reader : param;
     field $operands : reader : param = [];
@@ -170,8 +179,20 @@ class Brocken::Lindsay::IR::Instruction::Call v0.0.1: isa(Brocken::Lindsay::IR::
     }
 };
 
-class Brocken::Lindsay::IR::Instruction::Syscall v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+# An indirect call through a runtime function pointer -- the code pointer a closure value carries. `callee` is the IR
+# value holding the function address; `operands` are the arguments. There is no `Function` object, so the caller owns
+# arity and parameter typing (the closure pre-pass records them).
+class Brocken::Lindsay::IR::Instruction::CallIndirect v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    field $callee : reader : param;    # Brocken::Lindsay::IR::Value holding the function address
 
+    method render() {
+        my $args = join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+        my $res  = $self->type->kind eq 'void' ? '' : ( $self->name // '%<anon>' ) . ' = ';
+        return sprintf '  %scall_indirect %s %s(%s)', $res, $self->type->as_string, $callee->as_string, $args;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::Syscall v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
     method render() {
         my $args = join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
         my $res  = $self->name // '%<anon>';

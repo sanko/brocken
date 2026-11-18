@@ -86,6 +86,9 @@ class Brocken::Katsuro::AST::Stmt::SubDecl v0.0.1 : isa(Brocken::Katsuro::AST::N
     field $return_type : param : reader = undef;    # undef -> infer from body
     field $body        : param : reader;            # AST::Stmt::Block
     field $prototype   : param : reader = 0;        # `sub f();` -- signature only; a definition must follow
+    field $closure_env : param : reader = 0;        # hidden closure: bind captured names from a `%__env` parameter
+    field $captures    : param : reader = undef;    # [{ name, sigil, type }, ...] the hidden closure closes over
+    field $class       : param : reader = undef;    # the class whose method hoisted this closure (for `$self` resolution)
 };
 class Brocken::Katsuro::AST::Stmt::ClassDecl v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $name     : param : reader;
@@ -209,6 +212,24 @@ class Brocken::Katsuro::AST::Expr::Want v0.0.1 : isa(Brocken::Katsuro::AST::Node
 class Brocken::Katsuro::AST::Expr::Call v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $func_name : param : reader;
     field $args : param : reader = [];
+};
+
+# `sub (params) :returns(T) { body }` -- an anonymous subroutine expression. The closure pre-pass fills in
+# `hidden_name` (the synthesized top-level function that carries the body) and `captures` (the free variables it
+# closes over, each `{ name, sigil, type }`), then the node lowers to the closure value itself.
+class Brocken::Katsuro::AST::Expr::AnonSub v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $params      : param : reader = [];
+    field $return_type : param : reader = undef;
+    field $body        : param : reader;
+    field $hidden_name : param : reader = undef;    # set by the closure pre-pass
+    field $captures    : param : reader = undef;    # [{ name, sigil, type }, ...] set by the closure pre-pass
+    method set_closure( $name, $caps ) { $hidden_name = $name; $captures = $caps; }
+};
+
+# `$c(...)` -- a call whose callee is a runtime value (a closure) rather than a statically named sub.
+class Brocken::Katsuro::AST::Expr::IndirectCall v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $callee : param : reader;
+    field $args   : param : reader = [];
 };
 
 # List expressions and list assignment

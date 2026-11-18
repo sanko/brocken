@@ -294,6 +294,23 @@ class Brocken::Lindsay::IR::Builder v0.0.1 {
         return $insert_block->append_inst($inst);
     }
 
+    # An indirect call through a runtime function pointer. There is no `Function` object, so the return type is passed
+    # explicitly rather than read off the callee.
+    method build_call_indirect( $callee, $args, $ret_type, $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::CallIndirect->new(
+            name     => $ret_type->kind eq 'void' ? undef : ( $name // $self->_next_id() ),
+            type     => $ret_type,
+            opcode   => 'call_indirect',
+            callee   => $callee,
+            operands => $args,
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
     method build_alloca( $type, $name = undef, $count = undef, $line = 0, $col = 0, $debug_name = undef, $debug_type_name = undef ) {
         $count = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $count ) if defined $count && !ref $count;
         my $inst = Brocken::Lindsay::IR::Instruction::Alloca->new(

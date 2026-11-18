@@ -112,6 +112,33 @@ package Brocken::Runtime {
         return Brocken::ptr_add( $arena, Brocken::band( $offset, $mask ) );
     }
 
+    # Unlink every free16 slot that lives in $block from the segregated free list. Called when $block is recycled to
+    # free_blocks. The whole block is now free, so a slot left on free16 would otherwise be handed out again while the
+    # block itself is also sitting on the free list: reusing the slot resurrects the block (live_count goes back up), and
+    # when that object is freed again the block is pushed onto free_blocks a second time. The duplicate entry splices a
+    # cycle into the list -- or, once the block is re-carved and clear_block_bitmap overwrites word 0, leaves the list head
+    # reading a bitmap word as its next pointer.
+    sub purge_free16_block( ptr $heap_base, ptr $block ) {
+        my ptr $prev = 0;
+        my ptr $cur  = Brocken::load_i64( Brocken::ptr_add( $heap_base, 48 ) );
+        while ( Brocken::ptr_cmp_eq( $cur, 0 ) == 0 ) {
+            my ptr $next = Brocken::load_i64( Brocken::ptr_add( $cur, 8 ) );
+            if ( Brocken::ptr_cmp_eq( block_of( $heap_base, $cur ), $block ) != 0 ) {
+                if ( Brocken::ptr_cmp_eq( $prev, 0 ) != 0 ) {
+                    Brocken::store_i64( Brocken::ptr_add( $heap_base, 48 ), $next );
+                }
+                else {
+                    Brocken::store_i64( Brocken::ptr_add( $prev, 8 ), $next );
+                }
+            }
+            else {
+                $prev = $cur;
+            }
+            $cur = $next;
+        }
+        return;
+    }
+
     # Initialize ICB and Immix heap metadata.
     sub _init( ptr $heap_base, i64 $heap_size ) {
         set_arena_size( $heap_base, $heap_size );
@@ -240,6 +267,15 @@ package Brocken::Runtime {
         if ( Brocken::ptr_cmp_eq( $head, 0 ) == 0 && Brocken::ptr_cmp_eq( $fits16, 0 ) == 0 ) {
             my ptr $next = Brocken::load_i64( Brocken::ptr_add( $head, 8 ) );
             Brocken::store_i64( Brocken::ptr_add( $heap_base, 48 ), $next );
+
+            # The slot was counted as dead when it was freed, so taking it back into use must count it live again.
+            # Without this the block's live_count drifts down by one per free/reuse cycle and the block is recycled
+            # while it still holds live objects, which hands their memory out a second time.
+            my ptr $block_base0 = block_of( $heap_base, $head );
+            if ( Brocken::ptr_cmp_eq( $block_base0, 0 ) == 0 ) {
+                my i64 $lc0 = Brocken::load_i64( Brocken::ptr_add( $block_base0, block_live_count_offset() ) );
+                Brocken::store_i64( Brocken::ptr_add( $block_base0, block_live_count_offset() ), Brocken::i64_add( $lc0, 1 ) );
+            }
             return $head;
         }
 
@@ -301,10 +337,22 @@ package Brocken::Runtime {
             }
         }
 
-        # No free line found in current block. Try free_blocks.
+        # No free line found in current block. Recycle the current block if it holds no live objects -- once we switch
+        # away its bitmap is never written again, so it is safe to put on the free list. This is what reclaims a block
+        # that emptied while it was the current block (decref deliberately skips recycling the current block).
+        my ptr $cur_block = Brocken::load_i64( Brocken::ptr_add( $heap_base, 80 ) );
+        my i64 $cur_lc    = Brocken::load_i64( Brocken::ptr_add( $cur_block, block_live_count_offset() ) );
+        if ( Brocken::ptr_cmp_eq( $cur_lc, 0 ) ) {
+            purge_free16_block( $heap_base, $cur_block );
+            my ptr $cur_fb_head = Brocken::load_i64( Brocken::ptr_add( $heap_base, 40 ) );
+            Brocken::store_i64( Brocken::ptr_add( $cur_block, block_next_free_offset() ), $cur_fb_head );
+            Brocken::store_i64( Brocken::ptr_add( $heap_base, 40 ), $cur_block );
+        }
+
+        # Try free_blocks.
         my ptr $fb = Brocken::load_i64( Brocken::ptr_add( $heap_base, 40 ) );
         if ( Brocken::ptr_cmp_eq( $fb, 0 ) == 0 ) {
-            my ptr $fb_next = Brocken::load_i64($fb);
+            my ptr $fb_next = Brocken::load_i64( Brocken::ptr_add( $fb, block_next_free_offset() ) );
             Brocken::store_i64( Brocken::ptr_add( $heap_base, 40 ), $fb_next );
             clear_block_bitmap($fb);
             my ptr $fb_line0 = Brocken::ptr_add( $fb, 32 );
@@ -343,7 +391,11 @@ package Brocken::Runtime {
         Brocken::store_i64( $heap_base,                         Brocken::ptr_add( $new_block, block_size() ) );
         Brocken::store_i64( Brocken::ptr_add( $heap_base, 80 ), $new_block );
         my ptr $nb_line0 = Brocken::ptr_add( $new_block, 32 );
-        Brocken::store_i64( Brocken::ptr_add( $heap_base, 24 ),                        $nb_line0 );
+
+        # Advance past the allocation we are about to hand back. Setting the cursor to the line start would let the very
+        # next allocation reuse the same address and clobber this object -- the free_blocks path above does the same
+        # two-step (start, then start + size) for exactly this reason.
+        Brocken::store_i64( Brocken::ptr_add( $heap_base, 24 ),                        Brocken::ptr_add( $nb_line0, $size ) );
         Brocken::store_i64( Brocken::ptr_add( $heap_base, 32 ),                        Brocken::ptr_add( $new_block, 256 ) );
         Brocken::store_i64( Brocken::ptr_add( $new_block, block_live_count_offset() ), 1 );
         my i64 $mu3 = Brocken::load_i64( Brocken::ptr_add( $heap_base, 96 ) );
@@ -406,10 +458,20 @@ package Brocken::Runtime {
                     Brocken::store_i64( $lc_ptr, $lc );
                     if ( Brocken::ptr_cmp_eq( $lc, 0 ) ) {
 
-                        # Block fully empty - recycle to free_blocks
-                        my ptr $fb_head = Brocken::load_i64( Brocken::ptr_add( $heap_base, 40 ) );
-                        Brocken::store_i64( $block_base,                        $fb_head );
-                        Brocken::store_i64( Brocken::ptr_add( $heap_base, 40 ), $block_base );
+                        # Block fully empty - recycle to free_blocks. Drop any of its slots still on free16 first so the
+                        # block cannot be resurrected while it is also on the free list (see purge_free16_block).
+                        #
+                        # Never recycle the *current* block: the allocator is still bumping inside it and rewrites its
+                        # bitmap (mark_span/clear_block_bitmap), which would clobber the free-list link. A block that
+                        # empties while current is simply reused in place and is recycled by bump_alloc when abandoned.
+                        # The link lives in the trailer (block_next_free_offset), not at offset 0, so it can never be
+                        # confused with bitmap word 0.
+                        if ( Brocken::ptr_cmp_eq( $block_base, get_current_block( $heap_base ) ) == 0 ) {
+                            purge_free16_block( $heap_base, $block_base );
+                            my ptr $fb_head = Brocken::load_i64( Brocken::ptr_add( $heap_base, 40 ) );
+                            Brocken::store_i64( Brocken::ptr_add( $block_base, block_next_free_offset() ), $fb_head );
+                            Brocken::store_i64( Brocken::ptr_add( $heap_base, 40 ), $block_base );
+                        }
                     }
                 }
             }
@@ -475,9 +537,12 @@ package Brocken::Runtime {
         Brocken::store_i64( $lc_ptr, $lc );
 
         if ( Brocken::ptr_cmp_eq( $lc, 0 ) ) {
-            my ptr $fb_head = Brocken::load_i64( Brocken::ptr_add( $heap_base, 40 ) );
-            Brocken::store_i64( $block_base,                        $fb_head );
-            Brocken::store_i64( Brocken::ptr_add( $heap_base, 40 ), $block_base );
+            if ( Brocken::ptr_cmp_eq( $block_base, get_current_block( $heap_base ) ) == 0 ) {
+                purge_free16_block( $heap_base, $block_base );
+                my ptr $fb_head = Brocken::load_i64( Brocken::ptr_add( $heap_base, 40 ) );
+                Brocken::store_i64( Brocken::ptr_add( $block_base, block_next_free_offset() ), $fb_head );
+                Brocken::store_i64( Brocken::ptr_add( $heap_base, 40 ), $block_base );
+            }
         }
         return;
     }
@@ -536,7 +601,7 @@ package Brocken::Runtime {
         my i64 $count = 0;
         while ( Brocken::ptr_cmp_eq( $p, 0 ) == 0 ) {
             $count = Brocken::i64_add( $count, 1 );
-            $p     = Brocken::load_i64($p);
+            $p     = Brocken::load_i64( Brocken::ptr_add( $p, block_next_free_offset() ) );
         }
         return $count;
     }
@@ -628,7 +693,7 @@ package Brocken::Runtime {
         clear_block_bitmap($block);
         Brocken::store_i64( Brocken::ptr_add( $block, block_next_free_offset() ), 0 );
         my ptr $fb_head = get_free_blocks($heap_base);
-        Brocken::store_i64( $block, $fb_head );
+        Brocken::store_i64( Brocken::ptr_add( $block, block_next_free_offset() ), $fb_head );
         set_free_blocks( $heap_base, $block );
         return;
     }
@@ -1008,6 +1073,7 @@ package Brocken::Runtime {
                 my i64 $lc     = Brocken::i64_sub( Brocken::load_i64($lc_ptr), 1 );
                 Brocken::store_i64( $lc_ptr, $lc );
                 if ( Brocken::ptr_cmp_eq( $lc, 0 ) ) {
+                    purge_free16_block( $hb, $block_base );
                     my ptr $fb_head = get_free_blocks($hb);
                     Brocken::store_i64( $block_base, $fb_head );
                     set_free_blocks( $hb, $block_base );
@@ -2311,6 +2377,9 @@ package Brocken::Runtime {
         if ( $tag == 7 || $tag == 9 ) {
             return _sprintf_fmt_str( $buf, $pos, "ARRAY", $flags, $width, $prec );
         }
+        if ( $tag == 10 ) {
+            return _sprintf_fmt_str( $buf, $pos, "CODE", $flags, $width, $prec );
+        }
         if ( $tag == 8 ) {
             return _sprintf_fmt_str( $buf, $pos, "HASH", $flags, $width, $prec );
         }
@@ -2585,6 +2654,30 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             $p   = Brocken::ptr_add( $p, 1 );
         }
         Brocken::store_u32( Brocken::ptr_add( $box, 4 ), $len );
+        return $box;
+    }
+
+    # Allocate a heap cell for a captured variable. The payload sits at offset 0, so a closure that closed over the
+    # variable reads and writes it with a plain load/store at the cell address -- exactly as the declaring scope does.
+    # Cells are deliberately never released: they outlive the scope that declared the variable and may be shared by
+    # several closures, and a leaked cell is far safer than a dangling one.
+    sub cell_alloc( ptr $hb ) : returns(ptr) {
+        return bump_alloc( $hb, 16 );
+    }
+
+    # Allocate a closure environment record: a code pointer at offset 0 followed by one cell pointer per captured
+    # variable. Like a cell, the record is never released.
+    sub closure_alloc( ptr $hb, i64 $ncells ) : returns(ptr) {
+        return bump_alloc( $hb, Brocken::i64_add( 8, $ncells * 8 ) );
+    }
+
+    # Box a closure environment into a dynamic value: a tag-10 box whose payload is the environment pointer. This is
+    # what `my $f = sub { ... }` stores, so a closure travels through every `Any` slot, parameter, hash, and array the
+    # same way any other dynamic value does.
+    sub make_closure( ptr $hb, ptr $env ) : returns(ptr) {
+        my ptr $box = bump_alloc( $hb, 16 );
+        Brocken::store_i64( $box,                        Brocken::shl( 10, 24 ) );
+        Brocken::store_i64( Brocken::ptr_add( $box, 8 ), $env );
         return $box;
     }
 

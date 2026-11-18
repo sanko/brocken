@@ -60,6 +60,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $_dyn_scope_stack   = [];    # stack of scope records for each in-progress block/loop (RC ownership)
     field $fuel_exit_block;            # set in lower_function, used by call-site fuel checks
     field $_want_override = undef;     # i64 mask forced on a call while lowering a list-consuming position (a `for` iterable or an argument list)
+    field $closure_cells     = {};     # func_name -> { var_name => 1 } locals/params that a nested closure captures
+    field $captured_cell     = {};     # var_name -> 1 (in the function being lowered: names that live in an immortal heap cell)
+    field $anon_counter      = 0;      # monotonic counter naming synthesized hidden closure functions
+    field $closure_arity     = {};     # var_name -> N (user-parameter count of the closure currently bound to a variable)
 
     #
     method unique_block_name($prefix) { $prefix . '_' . $block_id++ }
@@ -1111,6 +1115,214 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_scan_value_escapes($expr);
     }
 
+    # === Anonymous subs & closures ======================================================
+    # An anonymous sub is hoisted to a synthesized top-level function and the names it closes over are turned
+    # into heap cells, so the captured storage outlives the scope that declared it and is shared by every closure
+    # made there. The analysis is a pre-pass: the hidden function must be registered alongside the others, and a
+    # captured variable has to be allocated as a cell from the moment it is declared, which is long before the
+    # closure expression itself is lowered.
+
+    # Child AST nodes of a node, for the closure walk. Only fields that can hold statements or expressions are
+    # listed; names, types and operators are plain scalars, not nodes.
+    method _closure_children($node) {
+        my @kids;
+        if    ( $node->isa('Brocken::Katsuro::AST::Stmt::VarDecl') )   { push @kids, $node->init if defined $node->init }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::ArrayDecl') ) { push @kids, $node->size_expr if defined $node->size_expr; push @kids, $node->init if defined $node->init }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Assign') )    { push @kids, $node->target, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Block') )     { push @kids, $node->statements->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::If') ) {
+            push @kids, $node->cond, $node->then;
+            for my $pair ( $node->elsif->@* ) { push @kids, $pair->[0], $pair->[1] }
+            push @kids, $node->else if defined $node->else;
+        }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::While') )     { push @kids, $node->cond, $node->body }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::For') )       { push @kids, $node->expr if defined $node->expr; push @kids, $node->body }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Return') )    { push @kids, $node->expr if defined $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Throw') )     { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Exit') )      { push @kids, $node->code if defined $node->code }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Warn') )      { push @kids, $node->args->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Die') )       { push @kids, $node->args->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::TryCatch') ) {
+            push @kids, $node->try_body;
+            push @kids, $node->catch_body   if defined $node->catch_body;
+            push @kids, $node->finally_body if defined $node->finally_body;
+        }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::ListVarDecl') ) { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::PackageDecl') ) { push @kids, $node->body if defined $node->body }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::ClassDecl') ) {
+            push @kids, $node->fields->@*, $node->methods->@*, $node->adjusts->@*, $node->destroys->@*;
+        }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::SubDecl') )    { push @kids, $node->body }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::FieldDecl') )  { push @kids, $node->default if defined $node->default; push @kids, $node->size_expr if defined $node->size_expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::MethodDecl') ) { push @kids, $node->body }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Adjust') )     { push @kids, $node->body }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::BinOp') )      { push @kids, $node->lhs, $node->rhs }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::UnOp') )       { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::IncDec') )     { push @kids, $node->operand }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Paren') )      { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Call') )       { push @kids, $node->args->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') ) { push @kids, $node->args->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::FieldAccess') ){ push @kids, $node->obj }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::ArrayIndex') ) { push @kids, $node->array, $node->index }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::HashIndex') )  { push @kids, $node->hash, $node->key }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::HashSlice') )  { push @kids, $node->hash, $node->keys->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Exists') )     { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Defined') )    { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Delete') )     { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::HashKeys') )   { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Each') )       { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::UndefOp') )    { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::ArrayOp') )    { push @kids, $node->array, $node->args->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::MethodCall') ) { push @kids, $node->obj, $node->args->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Ternary') )    { push @kids, $node->cond, $node->then, $node->else }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::List') )       { push @kids, $node->elements->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Hash') )       { for my $p ( $node->pairs->@* ) { push @kids, $p->{key}, $p->{value} } }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Range') )      { push @kids, $node->from, $node->to }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::AnonSub') )    { push @kids, $node->body }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::IndirectCall') ) { push @kids, $node->callee, $node->args->@* }
+        return grep { defined } @kids;
+    }
+
+    # Scalar names a body declares (`my $x`, a `for my $i` target, a list-decl target, a `catch $e`), mapped to the
+    # Brocken type they were declared with. A nested anonymous sub's own declarations are its own and are not
+    # descended into -- the `$symbols` table is function-scoped, so everything declared anywhere else in *this*
+    # body belongs to this function.
+    method _closure_locals( $node, $set ) {
+        return unless defined $node && ref $node;
+        return if $node->isa('Brocken::Katsuro::AST::Expr::AnonSub');
+        if ( $node->isa('Brocken::Katsuro::AST::Stmt::VarDecl') && $node->sigil eq '$' ) {
+            $set->{ $node->name } = $node->type // 'Any';
+        }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::ListVarDecl') ) {
+            for my $t ( $node->targets->@* ) {
+                $set->{ $t->{name} } = $t->{type} // 'Any' if ( $t->{sigil} // '$' ) eq '$';
+            }
+        }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::For') ) {
+            for my $t ( $node->targets->@* ) {
+                $set->{ $t->{name} } = $t->{type} // 'Any' if ( $t->{sigil} // '$' ) eq '$';
+            }
+        }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::TryCatch') ) {
+            $set->{ $node->catch_var } = 'Any' if defined $node->catch_var;
+        }
+        $self->_closure_locals( $_, $set ) for $self->_closure_children($node);
+        return;
+    }
+
+    # Scalar names a body reads or writes, plus the free variables of every nested anonymous sub (which the enclosing
+    # scope must supply one way or another). This is the raw reference set; the caller subtracts the locals to get
+    # what the body actually needs from outside.
+    method _closure_refs( $node, $set ) {
+        return unless defined $node && ref $node;
+        if ( $node->isa('Brocken::Katsuro::AST::Expr::Var') ) {
+            $set->{ $node->name } = 1 if $node->sigil eq '$';
+            return;
+        }
+        if ( $node->isa('Brocken::Katsuro::AST::Expr::AnonSub') ) {
+            my $free = $self->_closure_free($node);
+            $set->{$_} = 1 for keys %$free;
+            return;
+        }
+        $self->_closure_refs( $_, $set ) for $self->_closure_children($node);
+        return;
+    }
+
+    # The names an anonymous sub needs from an enclosing scope: everything it references (its own body plus the free
+    # variables its nested subs need) minus what it declares itself.
+    method _closure_free($anon) {
+        my %locals;
+        $locals{ $_->{name} } = $_->{type} // 'Any' for grep { $_->{sigil} eq '$' } $anon->params->@*;
+        $self->_closure_locals( $anon->body, \%locals );
+        my %refs;
+        $self->_closure_refs( $anon->body, \%refs );
+        delete @refs{ keys %locals };
+        return \%refs;
+    }
+
+    # The anonymous subs directly reachable in a body, in source order. A nested anonymous sub is not descended
+    # into: the hoisting pass handles it when it recurses into its parent's synthesized function.
+    method _closure_collect_anons( $node, $list ) {
+        return unless defined $node && ref $node;
+        if ( $node->isa('Brocken::Katsuro::AST::Expr::AnonSub') ) { push @$list, $node; return; }
+        $self->_closure_collect_anons( $_, $list ) for $self->_closure_children($node);
+        return;
+    }
+
+    # Hoist every anonymous sub in `$body` to a synthesized top-level function and record which of `$func_name`'s
+    # names must live in a cell. `$available` is the name -> Brocken type map the enclosing function can supply;
+    # a free variable that appears there is captured, anything else is a reference to a global and is left alone.
+    method _hoist_closures( $body, $func_name, $available, $new_decls, $class = undef ) {
+        my @anons;
+        $self->_closure_collect_anons( $body, \@anons );
+        for my $anon (@anons) {
+            if ( grep { defined $_->{default} } $anon->params->@* ) {
+                Carp::croak( "Default parameter values on an anonymous sub are not supported at " . $self->_loc($anon) );
+            }
+            my $free = $self->_closure_free($anon);
+            my @captures;
+            for my $name ( sort keys %$free ) {
+                next unless exists $available->{$name};
+                push @captures, { name => $name, sigil => '$', type => $available->{$name} };
+            }
+            my $hidden = '__closure_' . $anon_counter++;
+            $anon->set_closure( $hidden, \@captures );
+            $closure_cells->{$func_name}{ $_->{name} } = 1 for @captures;
+
+            # Inside the hidden function the same names are visible: its own locals, its parameters, and the names it
+            # binds from its environment (so a nested closure can close over a transitive capture). The hidden
+            # function's own parameters are all `Any`: an anonymous sub is called through a value whose static
+            # signature the caller does not know, so the ABI is uniform and every argument and result is a boxed
+            # `Any`. A `$` parameter's declared type is therefore dropped here.
+            my @hidden_params = map { $_->{sigil} eq '$' ? { %$_, type => 'Any' } : $_ } $anon->params->@*;
+            my %inner;
+            $self->_closure_locals( $anon->body, \%inner );
+            $inner{ $_->{name} } = $_->{type} // 'Any' for grep { $_->{sigil} eq '$' } @hidden_params;
+            $inner{ $_->{name} } = $_->{type} for @captures;
+
+            push @$new_decls, Brocken::Katsuro::AST::Stmt::SubDecl->new(
+                file        => $anon->file,
+                line        => $anon->line,
+                col         => $anon->col,
+                package     => undef,
+                name        => $hidden,
+                params      => \@hidden_params,
+                return_type => 'Any',
+                body        => $anon->body,
+                closure_env => 1,
+                captures    => \@captures,
+                class       => $class,
+            );
+            $self->_hoist_closures( $anon->body, $hidden, \%inner, $new_decls, $class );
+        }
+        return;
+    }
+
+    # Walk every function and method body, hoisting anonymous subs and recording the cells each function must mint.
+    method hoist_all_closures( $decls ) {
+        my @new_decls;
+        for my $stmt ( $decls->@* ) {
+            if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::SubDecl') ) {
+                next if $stmt->prototype;
+                my $name = $self->_qualify( $stmt->name, $stmt->package );
+                my %avail = map { $_->{name} => ( $_->{type} // 'Any' ) } grep { $_->{sigil} eq '$' } $stmt->params->@*;
+                $self->_closure_locals( $stmt->body, \%avail );
+                $self->_hoist_closures( $stmt->body, $name, \%avail, \@new_decls );
+            }
+            elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::ClassDecl') ) {
+                my $class = $self->_qualify( $stmt->name, $stmt->package );
+                for my $m ( $stmt->methods->@* ) {
+                    my $full = $class . '::' . $m->name;
+                    my %avail = ( self => 'ptr' );
+                    $avail{ $_->{name} } = $_->{type} // 'Any' for grep { $_->{sigil} eq '$' } $m->params->@*;
+                    $self->_closure_locals( $m->body, \%avail );
+                    $self->_hoist_closures( $m->body, $full, \%avail, \@new_decls, $class );
+                }
+            }
+        }
+        return @new_decls;
+    }
+
     # Main entry point
     method lower_program($ast) {
         my @decls;
@@ -1122,6 +1334,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 = Brocken::Katsuro::AST::Stmt::SubDecl->new( name => '_BROCKEN_ENTRY', return_type => 'i64', params => [], body => $main_body );
             unshift @decls, $main_sub;
         }
+
+        # Pass 0.4: Hoist every anonymous sub to a synthesized top-level function and record, per function, which of
+        # its locals and parameters must live in a heap cell so a closure outlives the scope that declared it. Runs
+        # before registration so the hidden functions are registered alongside the named ones; the entry body is
+        # included, since a top-level `my $f = sub { ... }` closes over the entry's own locals.
+        push @decls, $self->hoist_all_closures( \@decls );
 
         # Pass 0: collect every class name before any declaration is registered, so a class-typed field or parameter
         # may name a class declared later in the file. `type_from_name` consults this set to treat the name as `ptr`.
@@ -1700,6 +1918,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             unless ( $name eq '_BROCKEN_ENTRY' ) {
                 push @params, Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::i64(), name => '%__want' );
             }
+
+            # A hidden closure receives its captured cells through an environment record: a pointer at offset 0 (the
+            # code address, used by the closure value) followed by one cell pointer per capture. The parameter sits
+            # after the fixed hidden ones so the user parameters keep their usual positions.
+            if ( $ast->closure_env ) {
+                push @params, Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::ptr(), name => '%__env' );
+            }
         }
         for my $p ( $ast->params->@* ) {
             push @params, Brocken::Lindsay::IR::Value->new( type => $self->type_from_name( $p->{type} ), name => '%' . $p->{name} );
@@ -1807,6 +2032,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return if $ast->prototype;
         my $name = $self->_qualify( $ast->name, $ast->package );
         $current_package = $ast->package;
+
+        # A closure hoisted out of a method keeps that method's class, so a field access through the captured `$self`
+        # (`$self->field`) still resolves its class layout while the hidden function is lowered.
+        $current_class = $ast->class;
         $builder->set_current_file( $ast->file // '' );
         $current_func     = $functions->{$name};
         $symbols          = {};
@@ -1820,6 +2049,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $array_owned_elem = {};
         $hash_var         = {};
         $hash_value_type  = {};
+
+        # Names the closure pre-pass found captured by a nested anonymous sub. They are stored in heap cells rather
+        # than stack slots (see `lower_var_decl`) and their scope-exit release is suppressed (see `_emit_rc_release`),
+        # because the cell, not the frame, owns the value.
+        $captured_cell = { %{ $closure_cells->{$name} || {} } };
         $promote_any      = $self->_scan_promotions( $ast->body, { map { $_->{name} => ( $_->{type} // 'Any' ) } $ast->params->@* } );
         $self->_scan_escapes( $ast->body );
         $current_func->set_blocks( [] );
@@ -1828,7 +2062,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $current_block = $entry;
         my $has_hidden_heap_base = $current_func->params->@* && $current_func->params->[0]->name eq '%__heap_base';
         my $has_hidden_want = $current_func->params->@* >= 2 && defined $current_func->params->[1] && $current_func->params->[1]->name eq '%__want';
-        my $hidden_count    = ( $has_hidden_heap_base ? 1 : 0 ) + ( $has_hidden_want ? 1 : 0 );
+        my $has_hidden_env
+            = $has_hidden_heap_base && $current_func->params->@* >= 3 && defined $current_func->params->[2] && $current_func->params->[2]->name eq '%__env';
+        my $hidden_count = ( $has_hidden_heap_base ? 1 : 0 ) + ( $has_hidden_want ? 1 : 0 ) + ( $has_hidden_env ? 1 : 0 );
         {
             if ($has_hidden_heap_base) {
                 my $heap_base_param  = $current_func->params->[0];
@@ -1848,6 +2084,29 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $builder->build_store( $default_want, $want_alloca );
             }
             $symbols->{'__want'} = $want_alloca;
+        }
+
+        # Bind the captured names a hidden closure reads from its environment. Each capture is one cell pointer at
+        # `env + 8*(i+1)` (offset 0 is the code address); the cell's payload is at offset 0, so a CellRef bound to the
+        # cell pointer reads and writes the shared value exactly like an alloca would.
+        if ($has_hidden_env) {
+            my $env_param = $current_func->params->[2];
+            my $i         = 0;
+            for my $cap ( $ast->captures ? $ast->captures->@* : () ) {
+                my $cap_name = $cap->{name};
+                my $off      = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 8 * ( $i + 1 ) );
+                my $slot     = $builder->build_add( $env_param, $off );
+                my $cellptr  = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $slot );
+                my $payload  = $self->_cell_payload_type( $cap->{type} // 'Any' );
+                $symbols->{$cap_name} = Brocken::Lindsay::IR::CellRef->new(
+                    type           => Brocken::Lindsay::IR::Type::ptr(),
+                    name           => $cellptr->name,
+                    allocated_type => $payload
+                );
+                $captured_cell->{$cap_name} = 1;
+                $self->_note_rc($cap_name) if $payload->kind eq 'dynamic';
+                $i++;
+            }
         }
         if ( $current_func->name eq '_BROCKEN_ENTRY' ) {
             my $heap_base = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'} );
@@ -1888,6 +2147,24 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $p      = $current_func->params->[ $i + $hidden_count ];
             my $pname  = $ast->params->[$i]{name};
             my $ptype  = $ast->params->[$i]{type} // 'Any';
+            if ( $captured_cell->{$pname} ) {
+
+                # The parameter's storage is shared with a nested closure, so it lives in a heap cell that outlives
+                # the frame. The cell's payload type is derived from the declared type (`_cell_payload_type`), so a
+                # native parameter is boxed and a pointer parameter stays a raw pointer; the cell takes its own
+                # reference to a boxed value.
+                my $cell_type = $self->_cell_payload_type($ptype);
+                my $cell      = $self->_emit_cell_alloc( $cell_type, 0, 0 );
+                my $boxed     = $self->maybe_convert_type( $p, $cell_type, 0, 0 );
+                $symbols->{$pname} = $cell;
+                if ( $cell_type->kind eq 'dynamic' ) {
+                    $builder->build_incref( $boxed, 0, 0 );
+                    $self->_note_rc($pname);
+                }
+                $builder->build_store( $boxed, $cell, 0, 0 );
+                $borrowed_params->{$pname} = 1 if $ptype eq 'Any';
+                next;
+            }
             my $alloca = $builder->build_alloca( $p->type, '%' . $pname . '.addr', undef, 0, 0, $pname, $ptype );
             $builder->build_store( $p, $alloca );
             $symbols->{$pname} = $alloca;
@@ -2007,6 +2284,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Release one RC-tracked variable: load its slot and hand the value to the right release path. An owned class
     # instance goes through its destructor; everything else (an `Any` box) is a plain decref.
     method _emit_rc_release( $name, $heap_base ) {
+
+        # A captured variable's value lives in an immortal heap cell that the closure, not this frame, owns. Releasing
+        # it here would drop a reference the closure still needs, so every release path is suppressed. The cell's own
+        # reference is deliberately never dropped -- the cell may outlive the frame, and a leak is safer than a dangle.
+        return if $captured_cell->{$name};
         my $addr = $symbols->{$name} or return;
 
         # A heap array of owned (`Any`) boxes releases each element before the block: array_release walks the count and
@@ -2161,6 +2443,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $stmt->isa('Brocken::Katsuro::AST::Expr::UndefOp')     ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::ArrayOp')     ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::MethodCall')  ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::IndirectCall') ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::List')        ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::Hash')        ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::Ternary') ) {
@@ -2171,6 +2454,31 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return;
         }
         Carp::croak( "Unknown statement type: " . ref($stmt) . " at " . $self->_loc($stmt) );
+    }
+
+    # Allocate a heap cell for a captured variable and return a CellRef naming it. The cell is a raw Immix block whose
+    # payload sits at offset 0, so the returned reference reads and writes the payload with a plain load/store while
+    # the cell itself outlives the frame. Cells are never released (see the runtime's `cell_alloc`).
+    method _emit_cell_alloc( $payload_type, $line = 0, $col = 0 ) {
+        my $hb  = $self->_hash_heap_base( $line, $col );
+        my $fn  = $self->_reflect_runtime( 'cell_alloc', undef, $line, $col );
+        my $ptr = $builder->build_call( $fn, [$hb], undef, $line, $col );
+        return Brocken::Lindsay::IR::CellRef->new(
+            type           => Brocken::Lindsay::IR::Type::ptr(),
+            name           => $ptr->name,
+            allocated_type => $payload_type
+        );
+    }
+
+    # The IR type a captured variable's cell holds. A pointer-like value (`String`, a class, a raw `ptr`) stays a raw
+    # pointer: boxing it would make `$self` unusable for field access and would round-trip a class through a tag-4 box
+    # that a `String` also uses. A native scalar is boxed to `dynamic`, so a closure may assign it a value the declared
+    # native type cannot hold without corrupting the cell. Every reader and writer of the cell derives the same type
+    # from the declared name, so the declaring scope and every closure agree.
+    method _cell_payload_type($type_name) {
+        my $t = $self->type_from_name( $type_name // 'Any' );
+        return $t if $t->kind eq 'ptr';
+        return Brocken::Lindsay::IR::Type::dynamic();
     }
 
     method lower_var_decl($ast) {
@@ -2186,16 +2494,31 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             warn sprintf( "Brocken: '%s' is declared '%s' but is assigned a value that type cannot hold; promoting it to Any at %s\n",
                 $ast->name, $ast->type, $self->_loc($ast) );
         }
+        my $captured = ( $ast->sigil eq '$' && $captured_cell->{ $ast->name } ) ? 1 : 0;
+
+        # A captured scalar lives in a heap cell whose payload type is derived from the declared name (see
+        # `_cell_payload_type`): a pointer stays a pointer, a native scalar is boxed so a closure may assign it any
+        # value without corrupting the cell.
         my $ir_type = $promoted ? Brocken::Lindsay::IR::Type::dynamic() : $self->type_from_name( $ast->type );
-        my $alloca
-            = $builder->build_alloca( $ir_type, $self->unique_value_name( '%' . $ast->name . '.addr' ), undef, $line, $col, $ast->name, $ast->type );
+        $ir_type = $self->_cell_payload_type( $ast->type ) if $captured;
+        my $alloca;
+
+        # A scalar some nested anonymous sub closes over is stored in a heap cell rather than a stack slot, so the
+        # storage outlives this frame and every closure shares the same value. The cell payload is at offset 0, so the
+        # rest of this method stores into it exactly as it would an alloca.
+        if ($captured) {
+            $alloca = $self->_emit_cell_alloc( $ir_type, $line, $col );
+        }
+        else {
+            $alloca = $builder->build_alloca( $ir_type, $self->unique_value_name( '%' . $ast->name . '.addr' ), undef, $line, $col, $ast->name, $ast->type );
+        }
         $symbols->{ $ast->name } = $alloca;
         for my $a ( $ast->attrs->@* ) {
             Carp::croak( "Unknown variable attribute ':" . $a->{name} . "' at " . $self->_loc($ast) ) unless $a->{name} eq 'weak';
         }
         my $is_weak = $self->has_attr( $ast->attrs, 'weak' ) ? 1 : 0;
         $weak_var->{ $ast->name } = 1 if $is_weak;
-        if ( ( $ast->type eq 'Any' || $promoted ) && !$is_weak ) {
+        if ( ( $ast->type eq 'Any' || $promoted || ( $captured && $ir_type->kind eq 'dynamic' ) ) && !$is_weak ) {
             $self->_note_rc( $ast->name );
         }
         if ( !defined $ast->init && ( $ir_type->kind eq 'dynamic' || $ir_type->kind eq 'ptr' ) ) {
@@ -3795,6 +4118,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Hash') ) {
             return $self->lower_hash_expr($expr);
         }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::AnonSub') ) {
+            return $self->lower_anon_sub($expr);
+        }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::IndirectCall') ) {
+            return $self->lower_indirect_call($expr);
+        }
         Carp::croak( "Unknown expression type: " . ref($expr) . " at " . $self->_loc($expr) );
     }
 
@@ -3849,6 +4178,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         my $sym = $symbols->{ $ast->name };
         Carp::croak( "Undefined variable '" . $ast->name . "' at " . $self->_loc($ast) ) unless $sym;
+
+        # A captured variable lives in a heap cell: reading it loads the payload from the cell pointer, which the
+        # CellRef names. This must precede the generic SSA-value shortcut below, since a CellRef is a Value.
+        if ( $sym->isa('Brocken::Lindsay::IR::CellRef') ) {
+            return $builder->build_load( $sym->allocated_type // Brocken::Lindsay::IR::Type::i64(), $sym, undef, $line, $col );
+        }
 
         # SSA values (e.g. $self parameter) -- return directly
         if ( $sym->isa('Brocken::Lindsay::IR::Value') && !$sym->isa('Brocken::Lindsay::IR::Instruction') ) {
@@ -5047,6 +5382,84 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             = Brocken::Lindsay::IR::Function->new( name => $rt->name, return_type => Brocken::Lindsay::IR::Type::dynamic(), params => $rt->params );
         $returns_owned->{ $fn->name } = 1;
         return $builder->build_call( $fn, $args, undef, $line, $col );
+    }
+
+    # Lower an anonymous sub expression to a closure value: an environment record holding the hidden function's code
+    # pointer followed by one pointer per captured cell, boxed as a tag-10 `Any`. The body was already hoisted to a
+    # top-level function by the closure pre-pass, and every captured name in this scope is a `CellRef`, so the pointer
+    # stored here is the very storage the declaring scope reads and writes through.
+    method lower_anon_sub($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        Carp::croak( "Closures are not supported on the Wasm target at " . $self->_loc($ast) ) if $target_is_wasm;
+        my $hidden = $ast->hidden_name;
+        Carp::croak( "Anonymous sub was not hoisted at " . $self->_loc($ast) ) unless defined $hidden && length $hidden;
+        my @caps = $ast->captures ? $ast->captures->@* : ();
+        my $hb   = $self->_hash_heap_base( $line, $col );
+
+        # The environment record is `[code, cell0, cell1, ...]`. It is immortal, exactly like the cells it points at.
+        my $ncells = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => scalar @caps );
+        my $env    = $builder->build_call( $self->_reflect_runtime( 'closure_alloc', $ast, $line, $col ), [ $hb, $ncells ], undef, $line, $col );
+
+        my $fnptr = $builder->build_func_addr( $hidden, undef, $line, $col );
+        $builder->build_store( $fnptr, $env, $line, $col );
+
+        my $i = 0;
+        for my $cap (@caps) {
+            my $sym = $symbols->{ $cap->{name} };
+            Carp::croak( "Cannot capture '" . $cap->{name} . "': it is not stored in a heap cell (capturing a for-range or catch variable is not yet supported) at " . $self->_loc($ast) )
+                unless $sym && $sym->isa('Brocken::Lindsay::IR::CellRef');
+            my $off  = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 8 * ( $i + 1 ) );
+            my $slot = $builder->build_add( $env, $off, undef, $line, $col );
+            $builder->build_store( $sym, $slot, $line, $col );
+            $i++;
+        }
+
+        # Box the environment into a tag-10 dynamic value. The runtime helper returns the box as a `ptr`; a
+        # dynamic-returning twin is declared so the front end treats the result as an `Any` box rather than re-boxing
+        # the pointer.
+        my $rt = $self->_reflect_runtime( 'make_closure', $ast, $line, $col );
+        my $fn
+            = Brocken::Lindsay::IR::Function->new( name => $rt->name, return_type => Brocken::Lindsay::IR::Type::dynamic(), params => $rt->params );
+        return $builder->build_call( $fn, [ $hb, $env ], undef, $line, $col );
+    }
+
+    # `$c(args)` -- a call through a closure value. The value is a tag-10 box whose payload is the environment record,
+    # and offset 0 of that record is the code pointer. The hidden function's signature is uniformly
+    # `(%__heap_base, %__want, %__env, user...)` with every user argument and the result boxed as `Any`, so each
+    # argument is converted to a box and the call is made indirectly.
+    method lower_indirect_call($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my $callee_box = $self->lower_expression( $ast->callee );
+
+        # A dynamic value IS the box pointer; unboxing with `$unbox_ptr` reads the eight-byte payload at offset 8,
+        # which is the environment pointer.
+        my $env   = $self->maybe_convert_type( $callee_box, Brocken::Lindsay::IR::Type::ptr(), $line, $col, 1 );
+        my $fnptr = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $env, undef, $line, $col );
+
+        my @args;
+        push @args, $self->_hash_heap_base( $line, $col );
+
+        my $want_val;
+        if ( defined $_want_override ) {
+            $want_val = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $_want_override );
+        }
+        elsif ( $symbols->{'__want'} ) {
+            $want_val = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $symbols->{'__want'}, undef, $line, $col );
+        }
+        else {
+            $want_val = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 1 );
+        }
+        push @args, $want_val;
+        push @args, $env;
+
+        my $dyn = Brocken::Lindsay::IR::Type::dynamic();
+        for my $arg_ast ( $ast->args->@* ) {
+            my $raw = $self->_lower_in_list_context($arg_ast);
+            push @args, $self->maybe_convert_type( $raw, $dyn, $line, $col );
+        }
+
+        $self->_emit_fuel_check( $line, $col );
+        return $builder->build_call_indirect( $fnptr, \@args, $dyn, undef, $line, $col );
     }
 
     method _emit_fuel_check( $line, $col ) {
@@ -6549,6 +6962,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $array_owned_elem = {};
         $hash_var         = {};
         $hash_value_type  = {};
+        $captured_cell    = { %{ $closure_cells->{$full_name} || {} } };
         $current_func->set_blocks( [] );
         my $entry = $current_func->append_block('entry');
         $builder->position_at_end($entry);
@@ -6570,9 +6984,17 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $symbols->{'__want'} = $want_alloca;
         }
 
-        # $self is the third param (ptr) at index 2
+        # $self is the third param (ptr) at index 2. A method whose nested closure closes over `$self` moves it into a
+        # heap cell so the closure can reach it after the method returns; field GEPs below still read the raw param.
         my $self_val = $current_func->params->[2];
-        $symbols->{self} = $self_val;
+        if ( $captured_cell->{self} ) {
+            my $cell = $self->_emit_cell_alloc( Brocken::Lindsay::IR::Type::ptr(), 0, 0 );
+            $builder->build_store( $self_val, $cell, 0, 0 );
+            $symbols->{self} = $cell;
+        }
+        else {
+            $symbols->{self} = $self_val;
+        }
 
         # Pre-populate symbol table with field GEPs for direct field name access
         $self->populate_field_geps( $class_name, $self_val );
@@ -6625,6 +7047,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $array_owned_elem = {};
         $hash_var         = {};
         $hash_value_type  = {};
+        $captured_cell    = {};
         $current_func->set_blocks( [] );
         my $entry = $current_func->append_block('entry');
         $builder->position_at_end($entry);
@@ -6686,6 +7109,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $array_owned_elem = {};
         $hash_var         = {};
         $hash_value_type  = {};
+        $captured_cell    = {};
         $current_func->set_blocks( [] );
         my $entry = $current_func->append_block('entry');
         $builder->position_at_end($entry);
@@ -6757,6 +7181,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $array_owned_elem = {};
         $hash_var         = {};
         $hash_value_type  = {};
+        $captured_cell    = {};
         $current_func->set_blocks( [] );
         my $entry = $current_func->append_block('entry');
         $builder->position_at_end($entry);

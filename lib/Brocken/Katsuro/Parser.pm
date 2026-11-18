@@ -750,10 +750,10 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $self->consume( 'IDENT', undef, $msg )->{value};
     }
 
-    # === Sub declarations ===
-    method parse_sub_decl() {
-        my $sub_token  = $self->advance();
-        my $name_token = $self->consume( 'IDENT', undef, "Expected subroutine name after 'sub'" );
+    # A parenthesised parameter list, shared by named and anonymous subs. Each entry is
+    # `{ type, sigil, name, default }`; the type defaults to `Any` when omitted.
+    method _parse_params() {
+        return [] unless $self->check('(');
         $self->consume('(');
         my @params;
         until ( $self->check(')') || $self->check('EOF') ) {
@@ -776,6 +776,29 @@ class Brocken::Katsuro::Parser v0.0.1 {
             push @params, { type => $ptype, sigil => $psigil, name => $pname, default => $default };
         }
         $self->consume(')');
+        return \@params;
+    }
+
+    # `sub (params) :returns(T) { body }` in expression position. The closure pre-pass later hoists the body into a
+    # synthesized top-level sub and fills in `hidden_name`/`captures`; the parser only records the surface syntax.
+    method parse_anon_sub($sub_token) {
+        my $params      = $self->_parse_params();
+        my $return_type = $self->parse_return_annotation();
+        my $body        = $self->parse_block();
+        return Brocken::Katsuro::AST::Expr::AnonSub->new(
+            $self->_pos_token($sub_token),
+            params      => $params,
+            return_type => $return_type,
+            body        => $body,
+            package     => $current_package
+        );
+    }
+
+    # === Sub declarations ===
+    method parse_sub_decl() {
+        my $sub_token  = $self->advance();
+        my $name_token = $self->consume( 'IDENT', undef, "Expected subroutine name after 'sub'" );
+        my $params      = $self->_parse_params();
         my $return_type = $self->parse_return_annotation();
 
         # `sub f();` is a prototype: the signature is declared but no body exists, so the SubDecl is flagged and the
@@ -785,7 +808,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             return Brocken::Katsuro::AST::Stmt::SubDecl->new(
                 $self->_pos_token($sub_token),
                 name        => $name_token->{value},
-                params      => \@params,
+                params      => $params,
                 return_type => $return_type,
                 body        => Brocken::Katsuro::AST::Stmt::Block->new( statements => [] ),
                 package     => $current_package,
@@ -796,7 +819,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return Brocken::Katsuro::AST::Stmt::SubDecl->new(
             $self->_pos_token($sub_token),
             name        => $name_token->{value},
-            params      => \@params,
+            params      => $params,
             return_type => $return_type,
             body        => $body,
             package     => $current_package
@@ -1105,6 +1128,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             return Brocken::Katsuro::AST::Expr::List->new( $self->_pos_token($token), elements => [ map { $_->{value} } @elements ] );
         }
         if ( $token->{type} eq 'KEYWORD' ) {
+            return $self->parse_anon_sub($token) if $token->{value} eq 'sub';
             return Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => 1, type => 'Bool' ) if $token->{value} =~ /^true$/i;
             return Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => 0, type => 'Bool' ) if $token->{value} =~ /^false$/i;
 
@@ -1349,7 +1373,11 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 $name = $left->name;
             }
             else {
-                Carp::croak( "Only identifiers can be called as functions at " . $self->_loc($token) );
+
+                # A call whose callee is not a statically named sub -- `$c(...)`, `$obj.field(...)`, an element of a
+                # container -- is an indirect call through a runtime closure value.
+                my $args = $self->parse_call_args_after_paren();
+                return Brocken::Katsuro::AST::Expr::IndirectCall->new( $self->_pos_token($token), callee => $left, args => $args );
             }
             my $args = $self->parse_call_args_after_paren();
             if ( $name =~ /^Brocken::([^:]+)$/ ) {
