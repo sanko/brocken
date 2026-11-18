@@ -151,6 +151,10 @@ class Brocken::Katsuro::AST::Expr::HashIndex v0.0.1 : isa(Brocken::Katsuro::AST:
     field $hash : param : reader;                   # expression yielding the hash pointer (usually a % Var)
     field $key  : param : reader;                   # key expression (stringified at the call site)
 };
+class Brocken::Katsuro::AST::Expr::HashSlice v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $hash : param : reader;                   # the `@h` variable; the hash is resolved by its name
+    field $keys : param : reader;                   # Array of key expressions (a comma list, or one local array)
+};
 class Brocken::Katsuro::AST::Expr::Exists v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $expr : param : reader;                   # the hash element to test (an Expr::HashIndex)
 };

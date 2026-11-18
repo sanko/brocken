@@ -3334,6 +3334,47 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         return $h;
     }
 
+    # `@h{@keys}`: a fresh tag-7 list holding the value for each key in $keys, in order. $keys is itself a tag-7 list of
+    # raw NUL-terminated key pointers (the lowerer builds it). A key the table does not hold contributes the null box
+    # (undef). Each present value gets one extra reference for the list, exactly as hash_values does.
+    sub hash_slice( ptr $hb, ptr $h, ptr $keys ) : returns(ptr) {
+        my i64 $n    = Brocken::load_i64( Brocken::ptr_add( $keys, 8 ) );
+        my ptr $list = list_alloc( $hb, $n );
+        my i64 $i    = 0;
+        while ( $i < $n ) {
+            my ptr $key = Brocken::load_i64( Brocken::ptr_add( $keys, 16 + $i * 8 ) );
+            my ptr $val = hash_get( $h, $key );
+            if ( Brocken::ptr_cmp_eq( $val, 0 ) == 0 ) {
+                incref($val);
+            }
+            Brocken::store_i64( Brocken::ptr_add( $list, 16 + $i * 8 ), $val );
+            $i = Brocken::i64_add( $i, 1 );
+        }
+        return $list;
+    }
+
+    # `@h{@keys} = @vals`: store $vals[$i] under $keys[$i]. A key past the end of $vals is set to undef; a value past the
+    # end of $keys is ignored. $keys is a tag-7 list of raw key pointers, $vals a tag-7 list of value boxes. The table
+    # takes a fresh reference to each stored value, and the (possibly reallocated) table is returned.
+    sub hash_slice_set( ptr $hb, ptr $h, ptr $keys, ptr $vals ) : returns(ptr) {
+        my i64 $nk = Brocken::load_i64( Brocken::ptr_add( $keys, 8 ) );
+        my i64 $nv = Brocken::load_i64( Brocken::ptr_add( $vals, 8 ) );
+        my i64 $i  = 0;
+        while ( $i < $nk ) {
+            my ptr $key = Brocken::load_i64( Brocken::ptr_add( $keys, 16 + $i * 8 ) );
+            my ptr $val = 0;
+            if ( $i < $nv ) {
+                $val = Brocken::load_i64( Brocken::ptr_add( $vals, 16 + $i * 8 ) );
+            }
+            if ( Brocken::ptr_cmp_eq( $val, 0 ) == 0 ) {
+                incref($val);
+            }
+            $h = hash_set( $hb, $h, $key, $val );
+            $i = Brocken::i64_add( $i, 1 );
+        }
+        return $h;
+    }
+
     # Fixed anchor inside .text; comparing its runtime PC-relative address against the linked
     # anchor_rva in .brk_line gives the ASLR slide without OS-specific loader APIs.
     sub _bt_anchor() { return; }

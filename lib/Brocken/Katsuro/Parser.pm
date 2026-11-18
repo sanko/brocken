@@ -1324,6 +1324,21 @@ class Brocken::Katsuro::Parser v0.0.1 {
             $self->consume('}');
             return Brocken::Katsuro::AST::Expr::HashIndex->new( $self->_pos_token($token), hash => $left, key => $key );
         }
+
+        # `@h{...}` is a hash slice: the `@` sigil (rather than `%`) distinguishes it from the single-element
+        # `%h{key}`, and a block `{` never follows an expression, so the `{` is unambiguously the slice subscript.
+        if ( $token->{type} eq '{' && $left->isa('Brocken::Katsuro::AST::Expr::Var') && $left->sigil eq '@' ) {
+            my @keys;
+            until ( $self->check('}') || $self->check('EOF') ) {
+                if (@keys) {
+                    last if $self->check('}');
+                    $self->consume(',');
+                }
+                push @keys, $self->parse_expression(0);
+            }
+            $self->consume('}');
+            return Brocken::Katsuro::AST::Expr::HashSlice->new( $self->_pos_token($token), hash => $left, keys => \@keys );
+        }
         if ( $token->{type} eq '(' ) {
             my $name;
             if ( $left->isa('Brocken::Katsuro::AST::Expr::Ident') ) {

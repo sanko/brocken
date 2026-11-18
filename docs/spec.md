@@ -310,6 +310,7 @@ Offset  Size  Field
 - `values %hash` - Returns a Tag 7 List of values in insertion order.
 - `exists %hash{"key"}` - Returns boolean `i1`.
 - `delete %hash{"key"}` - Removes entry and transfers value ownership to caller.
+- `@hash{@keys}` - A hash slice: returns a Tag 7 List of the values for `@keys`, in the keys' order. A key the hash does not hold yields `undef`. The keys are a comma list (`@h{"a", "b"}`) or a single local array (`@h{@keys}`). Assignment `@hash{@keys} = @values` stores each value under its key; a key past the end of the values is set to `undef`, and an extra value is ignored.
 
 **Hash Assignment:** A whole-hash assignment is a copy, never an alias.
 - `%h = %g` copies every entry of `%g` into a fresh table; afterwards `%h` and `%g` are independent.

@@ -2404,6 +2404,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $target = $ast->target;
         my ( $line, $col ) = ( $ast->line, $ast->col );
         return $self->_lower_hash_store( $target, $ast->expr, $line, $col, $ast->op ) if $target->isa('Brocken::Katsuro::AST::Expr::HashIndex');
+        return $self->_lower_hash_slice_store( $target, $ast->expr, $line, $col, $ast->op ) if $target->isa('Brocken::Katsuro::AST::Expr::HashSlice');
 
         # `%h = %g` / `%h = (%h, %g)` / `%h = (%g, a => 1)`: whole-table assignment. These are copies, not aliases:
         # the sources are merged, in order, into a fresh table that replaces the slot's old one. Only a plain `=` on a
@@ -3657,6 +3658,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::HashIndex') ) {
             return $self->lower_hash_index($expr);
         }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::HashSlice') ) {
+            return $self->lower_hash_slice($expr);
+        }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Exists') ) {
             return $self->lower_exists($expr);
         }
@@ -4100,6 +4104,94 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return { kind => 'var',     expr => $expr } if $expr->isa('Brocken::Katsuro::AST::Expr::Var') && $expr->sigil eq '%';
         return { kind => 'literal', expr => $expr } if $expr->isa('Brocken::Katsuro::AST::Expr::Hash');
         return undef;
+    }
+
+    # `@h{@keys}` (spec 6.2): a hash slice read. The `@h` target names the hash by its name (the value is held in the
+    # `%h` slot), the keys inside the braces become a tag-7 list of raw key pointers, and `hash_slice` answers a tag-7
+    # list of the values for those keys in order -- the null box for a key the table does not hold.
+    method lower_hash_slice($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my $slot = $self->_hash_slice_slot( $ast, $line, $col );
+        my $h    = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $slot, undef, $line, $col );
+        my $keys = $self->_lower_hash_slice_keys( $ast, $line, $col );
+        my $hb   = $self->_hash_heap_base( $line, $col );
+        return $builder->build_call( $self->_reflect_runtime( 'hash_slice', $ast, $line, $col ), [ $hb, $h, $keys ], undef, $line, $col );
+    }
+
+    # `@h{@keys} = @vals` (spec 6.2): a hash slice store. Each key takes the value in the matching position; a key past
+    # the end of the values list is set to undef, and an extra value is ignored. The table may grow, so the fresh
+    # pointer is written back into the hash slot. Only a plain `=` is a slice store.
+    method _lower_hash_slice_store( $target, $rhs_ast, $line, $col, $op ) {
+        Carp::croak( "A hash slice supports only plain assignment at line $line, col $col" ) unless $op eq '=';
+        my $slot = $self->_hash_slice_slot( $target, $line, $col );
+        my $h    = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $slot, undef, $line, $col );
+        my $keys = $self->_lower_hash_slice_keys( $target, $line, $col );
+        my $vals = $self->_lower_hash_slice_values( $rhs_ast, $line, $col );
+        my $hb   = $self->_hash_heap_base( $line, $col );
+        my $new  = $builder->build_call( $self->_reflect_runtime( 'hash_slice_set', $target, $line, $col ), [ $hb, $h, $keys, $vals ], undef, $line, $col );
+        $builder->build_store( $new, $slot, $line, $col );
+        return;
+    }
+
+    # A slice target is an `@name` variable, but the table itself lives in the `%name` slot (the two share the symbol
+    # for a local hash). Resolve that slot, or fail if no local hash by that name exists.
+    method _hash_slice_slot( $ast, $line, $col ) {
+        my $name = $ast->hash->name;
+        my $slot = $symbols->{ '%' . $name } // $symbols->{ $name };
+        Carp::croak( "Unknown hash variable '%$name' at " . $self->_loc($ast) ) unless $slot;
+        return $slot;
+    }
+
+    # The keys of a slice as a tag-7 list of raw NUL-terminated key pointers. The brace contents are a comma list of
+    # key expressions; a single local array operand is unrolled into its elements, which (like `for`) needs a
+    # compile-time length.
+    method _lower_hash_slice_keys($ast, $line, $col) {
+        my @key_exprs = $ast->keys->@*;
+        if ( @key_exprs == 1 && $self->_is_local_array( $key_exprs[0] ) ) {
+            @key_exprs = $self->_array_element_exprs( $key_exprs[0], $line, $col );
+        }
+        my @key_ptrs = map { $self->_lower_hash_key( $_, $line, $col ) } @key_exprs;
+        return $self->_lower_ptr_list( \@key_ptrs, $line, $col );
+    }
+
+    # The right-hand side of a slice store as a tag-7 list of boxed values. A comma list, a parenthesized list, or a
+    # single local array (unrolled) is accepted; any other expression is treated as a one-element list, so a lone
+    # scalar (`@h{"a"} = 5`) works.
+    method _lower_hash_slice_values( $rhs, $line, $col ) {
+        my $expr = $rhs;
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::Paren') ) {
+            my $inner    = $expr->expr;
+            my @elements = $self->_is_local_array($inner) ? $self->_array_element_exprs( $inner, $line, $col ) : ($inner);
+            $expr = Brocken::Katsuro::AST::Expr::List->new( file => $inner->file, line => $inner->line, col => $inner->col, elements => \@elements );
+        }
+        elsif ( $self->_is_local_array($expr) ) {
+            my @elements = $self->_array_element_exprs( $expr, $line, $col );
+            $expr = Brocken::Katsuro::AST::Expr::List->new( file => $expr->file, line => $expr->line, col => $expr->col, elements => \@elements );
+        }
+        elsif ( !$expr->isa('Brocken::Katsuro::AST::Expr::List') ) {
+            $expr = Brocken::Katsuro::AST::Expr::List->new( file => $expr->file, line => $expr->line, col => $expr->col, elements => [$expr] );
+        }
+        return $self->lower_list_expr($expr);
+    }
+
+    # A tag-7 list whose slots hold raw pointer values, with no boxing. The list is bump-allocated and never freed,
+    # exactly like the lists `lower_list_expr` builds.
+    method _lower_ptr_list( $values, $line, $col ) {
+        my $i64_type   = Brocken::Lindsay::IR::Type::i64();
+        my $count      = scalar @$values;
+        my $hb         = $self->_hash_heap_base( $line, $col );
+        my $total_size = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 16 + $count * 8 );
+        my $bump_alloc = $functions->{'Brocken::Runtime::bump_alloc'};
+        Carp::croak( "Runtime function bump_alloc not found at line $line, col $col" ) unless $bump_alloc;
+        my $list_ptr = $builder->build_call( $bump_alloc, [ $hb, $total_size ], undef, $line, $col );
+        $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 7 << 24 ), $list_ptr, $line, $col );
+        my $count_addr = $builder->build_add( $list_ptr, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 8 ), undef, $line, $col );
+        $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => $count ), $count_addr, $line, $col );
+        for my $i ( 0 .. $#$values ) {
+            my $elem_addr = $builder->build_add( $list_ptr, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 16 + $i * 8 ), undef, $line, $col );
+            $builder->build_store( $values->[$i], $elem_addr, $line, $col );
+        }
+        return $list_ptr;
     }
 
     # `push @a, v...`, `pop @a`, `shift @a`, `unshift @a, v...` (spec 6.1). These mutate a *growable* local array --
