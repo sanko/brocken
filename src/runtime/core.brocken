@@ -672,7 +672,7 @@ package Brocken::Runtime {
     # count reaches zero mid-sweep is only a *candidate*, and freeing it now would strand the recursion that still has to
     # walk its children. The count is left one lower and the object is painted Gray so Phase 2 can either restore it
     # (ScanBlack) or Phase 3 can reclaim it. Called once per edge out of a Gray object -- from the runtime's list/hash
-    # scanners and from every generated Class::__scan.
+    # scanners and from `gc_scan_instance`, which walks a class instance's owned fields.
     sub gc_decref( ptr $obj, ptr $hb ) {
         if ( Brocken::ptr_cmp_eq( $obj, 0 ) ) {
             return;
@@ -736,6 +736,45 @@ package Brocken::Runtime {
         return;
     }
 
+    # Read a little-endian i64 from an address that is not necessarily 8-byte aligned. A class layout table lives in
+    # rodata, whose blobs the linkers concatenate with no per-blob alignment (ELF pads .rodata to 2 bytes, Mach-O to
+    # 4), so an 8-byte `load_i64` there could be an unaligned access a strict target rejects. Assembling the value
+    # from bytes is alignment-independent.
+    sub load_unaligned_i64( ptr $p ) : returns(i64) {
+        my i64 $v = 0;
+        my i64 $i = 0;
+        while ( Brocken::ptr_cmp_gt( 8, $i ) ) {
+            $v = Brocken::bor( $v, Brocken::shl( Brocken::load_u8( Brocken::ptr_add( $p, $i ) ), Brocken::shl( $i, 3 ) ) );
+            $i = Brocken::i64_add( $i, 1 );
+        }
+        return $v;
+    }
+
+    # Generic class-instance traversal, the managed replacement for the per-class `Class::__scan` the compiler used to
+    # emit. The class layout travels as a rodata table of little-endian i64 field byte offsets, so the compiler emits
+    # data plus a small id dispatch instead of a bespoke body per class. Walk each owned-reference field and
+    # trial-delete it (MarkGray: drop one reference and recurse).
+    sub gc_scan_instance( ptr $obj, ptr $hb, ptr $offsets, i64 $count ) {
+        my i64 $i = 0;
+        while ( Brocken::ptr_cmp_gt( $count, $i ) ) {
+            my i64 $off = load_unaligned_i64( Brocken::ptr_add( $offsets, Brocken::shl( $i, 3 ) ) );
+            gc_decref( Brocken::load_i64( Brocken::ptr_add( $obj, $off ) ), $hb );
+            $i = Brocken::i64_add( $i, 1 );
+        }
+        return;
+    }
+
+    # The Undo counterpart: take each owned-reference field's reference back and repaint its reachable subgraph Black.
+    sub gc_restore_instance( ptr $obj, ptr $offsets, i64 $count ) {
+        my i64 $i = 0;
+        while ( Brocken::ptr_cmp_gt( $count, $i ) ) {
+            my i64 $off = load_unaligned_i64( Brocken::ptr_add( $offsets, Brocken::shl( $i, 3 ) ) );
+            gc_restore_black( Brocken::load_i64( Brocken::ptr_add( $obj, $off ) ) );
+            $i = Brocken::i64_add( $i, 1 );
+        }
+        return;
+    }
+
     sub gc_scan_obj( ptr $obj, ptr $hb ) {
         my i64 $header = Brocken::load_i64($obj);
         my i64 $tag    = Brocken::band( Brocken::shr( $header, 24 ), 255 );
@@ -748,7 +787,8 @@ package Brocken::Runtime {
         elsif ( Brocken::ptr_cmp_eq( $tag, 4 ) ) {
 
             # A class instance carries its dense class id in the auxiliary bits; a boxed `ptr` shares the tag byte but
-            # leaves them zero. The generated dispatch selects the instance's own __scan by that id.
+            # leaves them zero. The generated dispatch selects the instance's offset table by that id and hands it to
+            # `gc_scan_instance`.
             my i64 $class_id = Brocken::shr( $header, 32 );
             if ( Brocken::ptr_cmp_gt( $class_id, 0 ) ) {
                 gc_scan_class( $obj, $hb );
@@ -759,7 +799,7 @@ package Brocken::Runtime {
 
     # Restore the references of a confirmed-live (Black) object: for every out-edge, give the target back the reference
     # MarkGray took and recurse so its reachable subgraph is repainted Black too. Entered from `gc_scan_black`; for a class
-    # instance the generated `Class::__restore` does the same per owned field.
+    # instance `gc_restore_instance` does the same per owned field.
     sub gc_restore_refs( ptr $obj ) {
         my i64 $header = Brocken::load_i64($obj);
         my i64 $tag    = Brocken::band( Brocken::shr( $header, 24 ), 255 );

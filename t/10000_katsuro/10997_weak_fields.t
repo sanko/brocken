@@ -12,6 +12,15 @@ sub find_function {
     return undef;
 }
 
+# Pull the little-endian owned-field offset table a dispatch call hands to the generic walker, as a list of byte
+# offsets. The table travels as rodata, so the label in the call text is looked up in the module's rodata map.
+sub table_offsets {
+    my ( $mod, $fn, $walker ) = @_;
+    my ($label) = $fn->as_string =~ /\@Brocken::Runtime::\Q$walker\E\(.*?ptr (__str_\w+)/;
+    return () unless defined $label;
+    return unpack( 'Q<*', $mod->rodata->{$label} // '' );
+}
+
 # Compile a program, link it natively, run it, and hand back its exit code (undef when not native).
 sub run_brocken {
     my ($source) = @_;
@@ -47,16 +56,17 @@ BROCKEN
     unlike( $set_link, qr/incref|decref/, 'weak writer takes and releases nothing' );
     like( $set_link, qr/store dynamic/, 'weak writer is a plain store' );
 
-    # Neither the destructor nor the cycle-scan hooks may release a field the class does not own.
+    # Neither the destructor nor the collector's offset table may release a field the class does not own. The table
+    # carries only the owned (`tag`) offset; the weak field's offset (16) is absent, so the generic walker skips it.
     my $destroy = find_function( $mod, 'Node::__destroy' )->as_string;
     like( $destroy, qr/tag\.daddr/, 'destructor releases the owned field' );
     unlike( $destroy, qr/link\.daddr/, 'destructor leaves the weak field alone' );
-    my $scan = find_function( $mod, 'Node::__scan' )->as_string;
-    like( $scan, qr/tag\.scan/, 'scan walks the owned field' );
-    unlike( $scan, qr/link\.scan/, 'scan skips the weak field' );
-    my $restore = find_function( $mod, 'Node::__restore' )->as_string;
-    like( $restore, qr/tag\.restore/, 'restore walks the owned field' );
-    unlike( $restore, qr/link\.restore/, 'restore skips the weak field' );
+    my $scan    = find_function( $mod, 'Brocken::Runtime::gc_scan_class' );
+    my $restore = find_function( $mod, 'Brocken::Runtime::gc_restore_class' );
+    ok( !find_function( $mod, 'Node::__scan' ), 'no per-class scan body' );
+    is( [ table_offsets( $mod, $scan,    'gc_scan_instance' ) ],    [8], 'scan table holds the strong field only' );
+    is( [ table_offsets( $mod, $restore, 'gc_restore_instance' ) ], [8], 'restore table holds the strong field only' );
+    ok( !( grep { $_ == 16 } table_offsets( $mod, $scan, 'gc_scan_instance' ) ), 'the weak field offset is omitted' );
 };
 subtest 'a class whose only dynamic field is weak is Leaf' => sub {
     my $c   = Brocken->new;

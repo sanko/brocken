@@ -1239,10 +1239,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $self->generate_class_runtime($stmt);
         }
 
-        # Pass 2.5: Emit the id -> per-class scan/restore dispatch the runtime's cycle collector calls. The runtime
-        # cannot see a class's field layout, so `gc_scan_obj`/`gc_restore_refs` hand a class instance here and this
-        # picks the class's own __scan/__restore by the id in the header. A direct-call chain keeps the runtime free
-        # of indirect calls; it is emitted before Pass 3 so the runtime's calls resolve against it.
+        # Pass 2.5: Emit the id -> class layout dispatch the runtime's cycle collector calls. The runtime cannot see a
+        # class's field layout, so `gc_scan_obj`/`gc_restore_refs` hand a class instance here and this selects the
+        # class's owned-field offset table by the id in the header, passing it to the generic `gc_scan_instance` /
+        # `gc_restore_instance` walker. A direct-call chain keeps the runtime free of indirect calls; it is emitted
+        # before Pass 3 so the runtime's calls resolve against it.
         $self->generate_gc_dispatch;
 
         # Pass 3: Lower sub and method bodies
@@ -1340,7 +1341,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # generated body runs its own code then chains to the nearest ancestor's Class::DESTROY (derived-to-root).
         $self->lower_destroy( $class_name, $ast->destroys ) if $has_destroy;
         $self->lower_class_destroy($class_name);
-        $self->generate_class_gc($class_name);
         $current_class   = undef;
         $current_package = $saved_package;
     }
@@ -6859,52 +6859,23 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $fn;
     }
 
-    # Generate `Class::__scan` (MarkGray: drop one reference to each owned field) and `Class::__restore`
-    # (Undo: take it back). These mirror the field cascade in `Class::__destroy`, but are entered from the runtime's
-    # id dispatch rather than from a compiled release site. A class with no owned reference field against its whole
-    # ancestor chain still gets both methods; they are empty, and the constructor marks such an instance Leaf so
-    # the collector never buffers it.
-    method generate_class_gc($class_name) {
-        my $cd = $classes->{$class_name};
-        return unless $cd;
-        my $gc_decref        = $functions->{'Brocken::Runtime::gc_decref'};
-        my $gc_restore_black = $functions->{'Brocken::Runtime::gc_restore_black'};
-        return unless $gc_decref && $gc_restore_black;
-        my $scan    = $self->_register_plain_function( $class_name . '::__scan',    'void', [ 'self', 'hb' ] );
-        my $restore = $self->_register_plain_function( $class_name . '::__restore', 'void', ['self'] );
-        $self->_lower_gc_method( $class_name, $scan,    $gc_decref,        'scan' );
-        $self->_lower_gc_method( $class_name, $restore, $gc_restore_black, 'restore' );
-    }
-
-    # Walk the whole ancestor chain's fields and call `$callee` on each owned reference field (a dynamic `Any` box
-    # or a class-typed instance pointer). `scan` passes the heap base and calls gc_decref (MarkGray: drop one
-    # reference and recurse); `restore` calls gc_restore_black, which takes the reference back and repaints the
-    # child's reachable subgraph Black.
-    method _lower_gc_method( $class_name, $fn, $callee, $kind ) {
-        $current_func  = $fn;
-        $symbols       = {};
-        $current_block = undef;
-        $fn->set_blocks( [] );
-        my $entry = $fn->append_block('entry');
-        $builder->position_at_end($entry);
-        $current_block = $entry;
-        my $self_val = $fn->params->[0];
-        my $hb       = $kind eq 'scan' ? $fn->params->[1] : undef;
-        my $cd       = $classes->{$class_name};
-
+    # The byte offsets of a class's owned-reference fields over its whole ancestor chain, in chain order. This is the
+    # layout the generic runtime walker reads; a class with none is Leaf and contributes no table.
+    method _gc_offset_table($class_name) {
+        my $cd = $classes->{$class_name} or return;
+        my @offsets;
         for my $fd ( $cd->{fields}->@* ) {
             next unless $self->_field_is_owned_ref($fd);
-            my $fptr = $builder->build_struct_gep( $cd->{struct_type}, $self_val, $fd->{slot_idx}, '%' . $fd->{name} . '.' . $kind );
-            my $fval = $builder->build_load( $fd->{ir_type}, $fptr );
-            my @args = $kind eq 'scan' ? ( $fval, $hb ) : ($fval);
-            $builder->build_call( $callee, \@args, undef );
+            push @offsets, $fd->{offset};
         }
-        $builder->build_ret();
+        return @offsets;
     }
 
     # Emit `Brocken::Runtime::gc_scan_class` and `gc_restore_class`: a direct-call switch over the class id in the
-    # header, calling each class's `__scan`/`__restore`. They are always emitted, even for a class-less program, so
-    # the runtime's `gc_scan_obj`/`gc_restore_refs` always resolve.
+    # header that hands the instance and its owned-field offset table to the generic runtime walker. The layout table
+    # is a rodata blob of little-endian i64 field offsets (see `_gc_offset_table`), so the compiler emits data plus
+    # this small dispatch instead of a bespoke `Class::__scan`/`Class::__restore` body per class. Emitted even for a
+    # class-less program so the runtime's `gc_scan_obj`/`gc_restore_refs` always resolve.
     method generate_gc_dispatch() {
         $self->_lower_gc_dispatch( 'Brocken::Runtime::gc_scan_class',    'scan' );
         $self->_lower_gc_dispatch( 'Brocken::Runtime::gc_restore_class', 'restore' );
@@ -6914,6 +6885,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _lower_gc_dispatch( $name, $kind ) {
         my $restore = $kind eq 'restore';
         my $fn      = $self->_register_plain_function( $name, 'void', $restore ? ['obj'] : [ 'obj', 'hb' ] );
+        my $walker  = $self->_reflect_runtime( $restore ? 'gc_restore_instance' : 'gc_scan_instance' );
         $current_func  = $fn;
         $symbols       = {};
         $current_block = undef;
@@ -6922,7 +6894,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $builder->position_at_end($entry);
         $current_block = $entry;
         my $ret_block = $fn->append_block('ret');
-        my @classes   = sort { $classes->{$a}{id} <=> $classes->{$b}{id} } grep { $classes->{$_}{id} } keys %$classes;
+
+        # Only a class with at least one owned field needs a branch: a Leaf class is never buffered by the collector.
+        my @classes;
+        for my $class_name ( sort { $classes->{$a}{id} <=> $classes->{$b}{id} } grep { $classes->{$_}{id} } keys %$classes ) {
+            my @offsets = $self->_gc_offset_table($class_name);
+            push @classes, [ $class_name, \@offsets ] if @offsets;
+        }
 
         if (@classes) {
             my $obj    = $fn->params->[0];
@@ -6930,10 +6908,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $header = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $obj );
             my $id = $builder->build_lshr( $header, Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 32 ) );
             my $test_block = $entry;
-            for my $class_name (@classes) {
-                my $cid    = $classes->{$class_name}{id};
-                my $target = $functions->{ $class_name . ( $restore ? '::__restore' : '::__scan' ) };
-                next unless $target;
+            for my $pair (@classes) {
+                my ( $class_name, $offsets ) = @$pair;
+                my $cid = $classes->{$class_name}{id};
+
+                # Content-derived label (see `_intern_rodata`): two programs may lay out same-named classes differently,
+                # and the runtime's cached core blobs share this rodata map, so a fixed per-class label could alias
+                # different bytes across compiles.
+                my ( $label, $bytes ) = $self->_intern_rodata( pack( 'Q<*', @$offsets ) );
+                my $table = Brocken::Lindsay::IR::RodataRef->new( label => $label, bytes => $bytes, type => Brocken::Lindsay::IR::Type::ptr() );
                 my $match = $fn->append_block( $kind . '_match_' . $cid );
                 my $next  = $fn->append_block( $kind . '_next_' . $cid );
                 $builder->position_at_end($test_block);
@@ -6941,8 +6924,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $cid ) );
                 $builder->build_cond_br( $cond, $match, $next );
                 $builder->position_at_end($match);
-                my @args = $restore ? ($obj) : ( $obj, $hb );
-                $builder->build_call( $target, \@args, undef );
+                my @args = $restore ? ( $obj, $table, $self->_const_i64( scalar @$offsets ) )
+                                    : ( $obj, $hb, $table, $self->_const_i64( scalar @$offsets ) );
+                $builder->build_call( $walker, \@args, undef );
                 $builder->build_br($ret_block);
                 $test_block = $next;
             }

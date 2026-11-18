@@ -19,6 +19,15 @@ sub find_function {
     return undef;
 }
 
+# Pull the little-endian owned-field offset table a dispatch call hands to the generic walker, as a list of byte
+# offsets. The table travels as rodata, so the label in the call text is looked up in the module's rodata map.
+sub table_offsets {
+    my ( $mod, $fn, $walker ) = @_;
+    my ($label) = $fn->as_string =~ /\@Brocken::Runtime::\Q$walker\E\(.*?ptr (__str_\w+)/;
+    return () unless defined $label;
+    return unpack( 'Q<*', $mod->rodata->{$label} // '' );
+}
+
 # A Probe counts DESTROY runs through a raw i64 store at offset 8; a Node links to another Node through the
 # class-typed field and bumps the Probe when it is finalized.
 my $probe_and_node = <<'BROCKEN';
@@ -50,15 +59,14 @@ exit $p->n;
 BROCKEN
     ok( !$@, 'compiled class program' ) or diag $@;
 
-    # The field slot is an instance pointer, so scan/restore walk it with the object collector's hooks rather than the
-    # boxed-value ones.
-    my $nscan = find_function( $mod, 'Node::__scan' )->as_string;
-    like( $nscan, qr/succ\.scan/,                    'scan addresses the class-typed field' );
-    like( $nscan, qr/load ptr/,                      'the field is loaded as an instance pointer' );
-    like( $nscan, qr/\@Brocken::Runtime::gc_decref/, 'scan drops a reference to the field' );
-    my $nrestore = find_function( $mod, 'Node::__restore' )->as_string;
-    like( $nrestore, qr/succ\.restore/,                        'restore addresses the class-typed field' );
-    like( $nrestore, qr/\@Brocken::Runtime::gc_restore_black/, 'restore takes the reference back' );
+    # The field slot is an instance pointer, so the class's owned-field table carries it and the generic runtime
+    # walker reaches it; the per-class body is gone.
+    my $scan    = find_function( $mod, 'Brocken::Runtime::gc_scan_class' );
+    my $restore = find_function( $mod, 'Brocken::Runtime::gc_restore_class' );
+    ok( !find_function( $mod, 'Node::__scan' ), 'no per-class scan body' );
+    like( $scan->as_string,    qr/\@Brocken::Runtime::gc_scan_instance/,    'scan calls the generic instance walker' );
+    like( $restore->as_string, qr/\@Brocken::Runtime::gc_restore_instance/, 'restore calls the generic instance walker' );
+    is( [ table_offsets( $mod, $scan, 'gc_scan_instance' ) ], [8], 'Node table holds the class-typed field at offset 8' );
 
     # The reclaim thunk releases the field through the child's own destructor, not a bare decref.
     my $destroy = find_function( $mod, 'Node::__destroy' )->as_string;
