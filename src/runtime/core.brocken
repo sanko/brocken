@@ -2695,26 +2695,17 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         return $box;
     }
 
+    # Box a String as a tag-4 box whose payload is the character pointer. The auxiliary bits (bytes 4..7) stay zero,
+    # which is what tells the runtime a tag-4 box is a String rather than a class instance -- a class instance carries
+    # its dense class id there (see `gc_scan_obj` and the object-header tests). A stale length cache used to live there,
+    # but the only reader was a `str_concat_boxed` that no longer exists, and a nonzero length made `inc_dyn`/`unbox_i64`
+    # mistake the box for an instance.
     sub make_box_str( ptr $hb, ptr $bytes ) : returns(ptr) {
         my ptr $box = bump_alloc( $hb, 16 );
 
-        # Header word: tag=4 at byte 3 (big-endian shift 24, but we are little-endian so byte 3 = tag).
-        # Bytes 0..1 = RC=0, byte 2 = gc_flags=0, byte 3 = tag=4. Bytes 4..7 = aux/length (u32).
-        # Write the full 8-byte header word in two 4-byte halves so the aux field is zeroed before we fill it.
+        # Header word: RC=0 (bytes 0..1), gc_flags=0 (byte 2), tag=4 (byte 3). The payload is the characters.
         Brocken::store_i64( $box,                        Brocken::shl( 4, 24 ) );
         Brocken::store_i64( Brocken::ptr_add( $box, 8 ), $bytes );
-
-        # Compute byte-length of the NUL-terminated string and cache it in the aux field (offset 4, u32).
-        # This O(N) walk at box-creation time enables O(1) length reads in str_concat_boxed.
-        my i64 $len = 0;
-        my ptr $p   = $bytes;
-        while (1) {
-            my i8 $c = Brocken::load_i8($p);
-            if ( $c == 0 ) { last; }
-            $len = Brocken::i64_add( $len, 1 );
-            $p   = Brocken::ptr_add( $p, 1 );
-        }
-        Brocken::store_u32( Brocken::ptr_add( $box, 4 ), $len );
         return $box;
     }
 

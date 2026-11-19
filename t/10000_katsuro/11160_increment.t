@@ -84,6 +84,17 @@ subtest 'magical ASCII increment for incrementable strings' => sub {
         '"Z"++ -> "AA"'
     );
     native_case( 'my String $s = "az"; $s++; exit Brocken::load_i8($s);', 98, 'a String slot takes the magical increment too' );
+
+    # A second step must read the box the first step produced. The box a step makes is a fresh String box, and the
+    # runtime tells a String from a class instance by the header's auxiliary bits, so a box that stamped a nonzero
+    # length there would be misread as an instance on the next step and step its pointer as an integer.
+    native_case(
+        'my Any $s = "az"; $s++; $s++; my ptr $p = Brocken::Runtime::unbox_ptr($s);' .
+            ' exit (Brocken::load_i8($p) == 98 && Brocken::load_i8(Brocken::ptr_add($p,1)) == 98' .
+            ' && Brocken::load_i8(Brocken::ptr_add($p,2)) == 0) ? 1 : 0;',
+        1,
+        'a second increment reads the box the first one produced ("az" -> "ba" -> "bb")'
+    );
 };
 subtest 'a non-incrementable string falls back to the numeric 1' => sub {
     native_case( 'my Any $s = "!!"; $s++; exit $s;',                        1,  'symbols numify to 0, then increment to 1' );
