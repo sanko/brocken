@@ -67,6 +67,16 @@ subtest 'anonymous scalar and hash references' => sub {
         'keys walks an anonymous hash reference' );
 };
 
+subtest 'list operators walk an array reference postderef' => sub {
+    my $setup = 'my [i64] @a; push @a, 1; push @a, 2; push @a, 3; my ptr $r = \@a; ';
+    native_answers( $setup . 'my (Any $x, Any $y, Any $z) = map { $_ * 2 } $r->@*; exit $x + $y + $z;', 12,
+        'map walks the elements of $r->@*' );
+    native_answers( $setup . 'my (Any $x, Any $y) = grep { $_ > 1 } $r->@*; exit $x * 10 + $y;', 23,
+        'grep walks the elements of $r->@*' );
+    native_answers( $setup . 'my (Any $x, Any $y, Any $z) = sort { $a <=> $b } $r->@*; exit $x * 100 + $y * 10 + $z;',
+        123, 'sort walks the elements of $r->@*' );
+};
+
 subtest 'anonymous list and code references' => sub {
     native_answers( 'my ptr $r = \(1,2,3); exit $r->[1];', 2, 'a list literal dereferences by index' );
     native_answers( 'my ptr $r = \(1,2,3); exit $r->@*;', 3, 'a list literal reports its length' );

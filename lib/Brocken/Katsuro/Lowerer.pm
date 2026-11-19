@@ -5082,12 +5082,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     # Whether a list operator's source is a tag-7 list rather than a growable i64 array. `keys`/`values` and an array
     # slice answer a tag-7 list, a list literal answers one, and a nested list operator answers one exactly when its own
-    # source does; every other operand (notably a growable array variable) takes the i64-array path.
+    # source does; every other operand (notably a growable array variable) takes the i64-array path. An array reference
+    # postderef also answers a tag-7 list in list context, so `map { ... } $r->@*` must be lowered with `_list_ctx` set;
+    # otherwise the `@*` reads a length and that integer is handed to the helper as a list base.
     method _list_op_list_operand($expr) {
         return 0 unless ref $expr;
         return 1 if $expr->isa('Brocken::Katsuro::AST::Expr::HashKeys');
         return 1 if $expr->isa('Brocken::Katsuro::AST::Expr::HashSlice');
         return 1 if $expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice');
+        return 1 if $expr->isa('Brocken::Katsuro::AST::Expr::PostDeref')
+            && ( $expr->form eq '@*' || $expr->form eq '@[]' || $expr->form eq '@{}' );
         return 1 if $expr->isa('Brocken::Katsuro::AST::Expr::List');
         return $self->_list_op_list_operand( $expr->list ) if $expr->isa('Brocken::Katsuro::AST::Expr::ListOp');
         return 0;
