@@ -107,7 +107,7 @@ BROCKEN
     my $scan = find_function( $mod, 'Brocken::Runtime::gc_scan_class' );
     ok( $scan, 'generated gc_scan_class' );
     my $scan_text = $scan->as_string;
-    like( $scan_text, qr/lshr i64 \S+, 32/, 'reads the class id from the header' );
+    like( $scan_text, qr/lshr i64 \S+, 32/,                     'reads the class id from the header' );
     like( $scan_text, qr/\@Brocken::Runtime::gc_scan_instance/, 'dispatches to the generic scan walker' );
     is( [ table_offsets( $mod, $scan, 'gc_scan_instance' ) ], [8], 'the branch passes the class table' );
     my $restore = find_function( $mod, 'Brocken::Runtime::gc_restore_class' );

@@ -40,25 +40,26 @@ subtest 'unshift prepends in argument order and answers the new length' => sub {
     answers( 'my [i64] @a; push @a, 5; unshift @a, 1; exit @a[0] * 10 + @a[1];', 15, 'grows ahead of the old contents', %native );
 };
 subtest 'splice replaces a run and answers the last removed element' => sub {
-    answers( 'my [i64] @a; push @a, 1, 2, 3; splice @a, 1, 1, 9; exit @a[1];',                       9,   'replaces one element',              %native );
-    answers( 'my [i64] @a; push @a, 1, 2, 3; splice @a, 1, 0, 9; exit @a[1] * 10 + @a[2];',          92,  'a length of 0 inserts without removing', %native );
-    answers( 'my [i64] @a; push @a, 1, 2, 3, 4; splice @a, 1, 2; exit @a[1] * 10 + push @a;',        42,  'removes a run and shrinks the count', %native );
-    answers( 'my [i64] @a; push @a, 1, 2, 3, 4; splice @a, 1, 1, 7, 7, 7; exit @a[1] * 10 + @a[4];', 73, 'grows with several values', %native );
-    answers( 'my [i64] @a; push @a, 1, 2, 3; exit splice @a, 0, 2;',                                 2,   'answers the last removed element',  %native );
-    answers( 'my [i64] @a; exit splice @a, 0, 1;',                                                   0,   'an empty array answers 0',          %native );
-    answers( 'my [i64] @a; push @a, 1, 2; exit splice @a, 1, 0, 7;',                                 0,   'an insert-only splice answers 0',   %native );
+    answers( 'my [i64] @a; push @a, 1, 2, 3; splice @a, 1, 1, 9; exit @a[1];',                9,  'replaces one element',                   %native );
+    answers( 'my [i64] @a; push @a, 1, 2, 3; splice @a, 1, 0, 9; exit @a[1] * 10 + @a[2];',   92, 'a length of 0 inserts without removing', %native );
+    answers( 'my [i64] @a; push @a, 1, 2, 3, 4; splice @a, 1, 2; exit @a[1] * 10 + push @a;', 42, 'removes a run and shrinks the count',    %native );
+    answers( 'my [i64] @a; push @a, 1, 2, 3, 4; splice @a, 1, 1, 7, 7, 7; exit @a[1] * 10 + @a[4];', 73, 'grows with several values',       %native );
+    answers( 'my [i64] @a; push @a, 1, 2, 3; exit splice @a, 0, 2;',                                 2, 'answers the last removed element', %native );
+    answers( 'my [i64] @a; exit splice @a, 0, 1;',                                                   0, 'an empty array answers 0',         %native );
+    answers( 'my [i64] @a; push @a, 1, 2; exit splice @a, 1, 0, 7;',                                 0, 'an insert-only splice answers 0',  %native );
 };
 subtest 'splice offset and length follow the Perl bounds rules' => sub {
-    answers( 'my [i64] @a; push @a, 1, 2, 3, 4; splice @a, 2; exit push @a;',                     2,  'an omitted length removes to the end',  %native );
-    answers( 'my [i64] @a; push @a, 1, 2, 3, 4; splice @a, 2; exit @a[1] * 10 + @a[0];',          21, 'the head is kept',                      %native );
-    answers( 'my [i64] @a; push @a, 1, 2, 3, 4; splice @a, -2, 1; exit @a[2];',                   4,  'a negative offset counts from the end', %native );
-    answers( 'my [i64] @a; push @a, 1, 2, 3, 4, 5; splice @a, 1, -1; exit @a[1] * 10 + push @a;', 52, 'a negative length leaves that many at the end', %native );
-    answers( 'my [i64] @a; push @a, 1, 2; splice @a, 9, 1, 8; exit @a[2];',                       8,  'an offset past the end clamps to the end', %native );
-    answers( 'my [i64] @a; push @a, 1, 2, 3; splice @a, 0, 99; exit push @a;',                    0,  'an over-long length clamps to the array', %native );
+    answers( 'my [i64] @a; push @a, 1, 2, 3, 4; splice @a, 2; exit push @a;',            2,  'an omitted length removes to the end',  %native );
+    answers( 'my [i64] @a; push @a, 1, 2, 3, 4; splice @a, 2; exit @a[1] * 10 + @a[0];', 21, 'the head is kept',                      %native );
+    answers( 'my [i64] @a; push @a, 1, 2, 3, 4; splice @a, -2, 1; exit @a[2];',          4,  'a negative offset counts from the end', %native );
+    answers( 'my [i64] @a; push @a, 1, 2, 3, 4, 5; splice @a, 1, -1; exit @a[1] * 10 + push @a;',
+        52, 'a negative length leaves that many at the end', %native );
+    answers( 'my [i64] @a; push @a, 1, 2; splice @a, 9, 1, 8; exit @a[2];',    8, 'an offset past the end clamps to the end', %native );
+    answers( 'my [i64] @a; push @a, 1, 2, 3; splice @a, 0, 99; exit push @a;', 0, 'an over-long length clamps to the array',  %native );
 };
 subtest 'splice in the parenthesised spelling and as an expression' => sub {
-    answers( 'my [i64] @a; push @a, 1, 2, 3; splice(@a, 1, 1, 9, 8); exit @a[1] * 10 + @a[2];', 98, 'parenthesised splice',      %native );
-    answers( 'my [i64] @a; push @a, 1, 2, 3; my i64 $r = splice @a, 0, 1, 9; exit $r + @a[0];', 10, 'usable as an expression',   %native );
+    answers( 'my [i64] @a; push @a, 1, 2, 3; splice(@a, 1, 1, 9, 8); exit @a[1] * 10 + @a[2];',       98,  'parenthesised splice',         %native );
+    answers( 'my [i64] @a; push @a, 1, 2, 3; my i64 $r = splice @a, 0, 1, 9; exit $r + @a[0];',       10,  'usable as an expression',      %native );
     answers( 'my [i64] @a; push @a, 5; unshift @a, 1; splice @a, 1, 0, 3; exit @a[0] * 100 + @a[2];', 105, 'splice and unshift cooperate', %native );
 };
 subtest 'the parenthesised Perl spelling parses too' => sub {
@@ -83,20 +84,23 @@ subtest 'independent growable arrays do not alias' => sub {
         200, 'two arrays grow separately', %native );
 };
 subtest 'growth is amortized and preserves the contents across regrowths' => sub {
-    answers( 'my [i64] @a; my i64 $i = 0; while ($i < 100) { push @a, $i; $i = $i + 1; } my i64 $s = 0; $i = 0;' .
+    answers(
+        'my [i64] @a; my i64 $i = 0; while ($i < 100) { push @a, $i; $i = $i + 1; } my i64 $s = 0; $i = 0;' .
             ' while ($i < 100) { $s = $s + @a[$i]; $i = $i + 1; } exit $s % 256;',
-        86, 'sum of 100 pushed elements (0..99)', %native );
+        86, 'sum of 100 pushed elements (0..99)', %native
+    );
     answers( 'my [i64] @a; my i64 $i = 0; while ($i < 300) { push @a, $i; $i = $i + 1; } exit push @a;',
         44, 'the count survives many regrowths', %native );
     answers( 'my [i64] @a; my i64 $i = 0; while ($i < 250) { push @a, $i; $i = $i + 1; } exit @a[249];',
         249, 'the last element survives many regrowths', %native );
-    answers( 'my [i64] @a; my i64 $i = 0; while ($i < 100) { unshift @a, $i; $i = $i + 1; } exit @a[0];',
-        99, 'unshift grows the same way', %native );
+    answers( 'my [i64] @a; my i64 $i = 0; while ($i < 100) { unshift @a, $i; $i = $i + 1; } exit @a[0];', 99, 'unshift grows the same way', %native );
     answers( 'my [i64] @a; my i64 $i = 0; while ($i < 50) { splice @a, 0, 0, $i; $i = $i + 1; } exit @a[0];',
         49, 'splice grows the same way', %native );
-    answers( 'my [i64] @a; my i64 $i = 0; while ($i < 64) { push @a, $i; $i = $i + 1; } $i = 0;' .
+    answers(
+        'my [i64] @a; my i64 $i = 0; while ($i < 64) { push @a, $i; $i = $i + 1; } $i = 0;' .
             ' while ($i < 64) { pop @a; $i = $i + 1; } $i = 0; while ($i < 64) { push @a, $i + 1; $i = $i + 1; } exit @a[63];',
-        64, 'a drained array grows again', %native );
+        64, 'a drained array grows again', %native
+    );
     answers( 'my [i64] @a; my [i64] @b; my i64 $i = 0; while ($i < 40) { push @a, $i; push @b, $i * 2; $i = $i + 1; } exit @a[39] + @b[39];',
         117, 'two growing arrays do not alias', %native );
 };

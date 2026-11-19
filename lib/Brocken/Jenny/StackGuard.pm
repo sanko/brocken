@@ -153,7 +153,7 @@ package Brocken::Jenny::StackGuard v0.0.1 {
         $fail->add_instruction( _mi( 'bne', [ $none, _label('%stk.graceful') ], 'stk: no handler -> graceful return' ) );
         my ( $arg0, $arg1 ) = $platform->abi->argument_locations( [ 'int', 'int' ] )->@*;
         my $jb = _vreg( '%stk.jb', $ptr );
-        $fail->add_instruction( _mi( 'load',  [ $jb, _mem( $has, 8, $ptr ) ], 'stk: jmp_buf = handler[8]' ) );
+        $fail->add_instruction( _mi( 'load', [ $jb, _mem( $has, 8, $ptr ) ], 'stk: jmp_buf = handler[8]' ) );
 
         # Park the raw ERR_STACK integer, not a box. This cold block is emitted into *any* guarded function, including
         # hand-built IR that links no Brocken::Runtime::* helper, so it stays runtime-free and calls only the extern

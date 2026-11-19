@@ -25,8 +25,7 @@ subtest 'an empty hash runs the loop zero times' => sub {
 subtest 'the value keeps its declared type' => sub {
     answers( 'my %h; %h{"a"}="hi"; my String $got=""; for my ($k,$v) (each %h) { $got=$v; } exit $got eq "hi" ? 9 : 8;',
         9, 'a String value is unboxed to its payload' );
-    answers( 'my %h; %h{"a"}=42; my i64 $got=0; for my ($k,$v) (each %h) { $got=$v; } exit $got;',
-        42, 'an i64 value is converted back' );
+    answers( 'my %h; %h{"a"}=42; my i64 $got=0; for my ($k,$v) (each %h) { $got=$v; } exit $got;', 42, 'an i64 value is converted back' );
 };
 subtest 'last and next work inside the walk' => sub {
     answers( 'my %h; %h{"a"}=1; %h{"b"}=2; %h{"c"}=3; my i64 $n=0; for my ($k,$v) (each %h) { $n=$n+1; last if $n==2; } exit $n;',
@@ -43,15 +42,16 @@ subtest 'keys resets the cursor' => sub {
         3, 'keys restarts the walk from the head' );
 };
 subtest 'each also works as a one-shot expression' => sub {
-    answers( 'my %h; %h{"a"}=5; my ($k,$v)=each %h; exit $v;',              5, 'the pair binds through a list declaration' );
-    answers( 'my %h; my ($k,$v)=each %h; exit defined $v ? 1 : 0;',        0, 'an empty table yields undef slots' );
+    answers( 'my %h; %h{"a"}=5; my ($k,$v)=each %h; exit $v;',      5, 'the pair binds through a list declaration' );
+    answers( 'my %h; my ($k,$v)=each %h; exit defined $v ? 1 : 0;', 0, 'an empty table yields undef slots' );
 };
 subtest 'the walk survives table growth' => sub {
     answers(
-        'my %h; my i64 $i=0; while ($i<20) { %h{$i}=$i+1; $i=$i+1; } my i64 $n=0; my i64 $sum=0; my i64 $first=0;'
-            . ' for my ($k,$v) (each %h) { if ($n==0) { $first=$v; } $sum=$sum+$v; $n=$n+1; } if ($n != 20) { exit 1; }'
-            . ' if ($first != 1) { exit 2; } exit $sum;',
-        210, 'all twenty pairs are visited in order after the rehashes'
+        'my %h; my i64 $i=0; while ($i<20) { %h{$i}=$i+1; $i=$i+1; } my i64 $n=0; my i64 $sum=0; my i64 $first=0;' .
+            ' for my ($k,$v) (each %h) { if ($n==0) { $first=$v; } $sum=$sum+$v; $n=$n+1; } if ($n != 20) { exit 1; }' .
+            ' if ($first != 1) { exit 2; } exit $sum;',
+        210,
+        'all twenty pairs are visited in order after the rehashes'
     );
 };
 subtest 'each parses to an Expr::Each' => sub {
@@ -59,10 +59,10 @@ subtest 'each parses to an Expr::Each' => sub {
     my $prog = $c->parse('sub foo() :returns(i64) { my %h; my i64 $n=0; for my ($k, $v) (each %h) { $n=$n+1; } return $n; }');
     my $body = $prog->statements->[0]->body->statements;
     my $loop = $body->[2];
-    isa_ok( $loop, ['Brocken::Katsuro::AST::Stmt::For'] );
+    isa_ok( $loop,       ['Brocken::Katsuro::AST::Stmt::For'] );
     isa_ok( $loop->expr, ['Brocken::Katsuro::AST::Expr::Each'] );
-    is( $loop->expr->expr->sigil, '%', 'the operand keeps the % sigil' );
-    is( scalar( $loop->targets->@* ), 2, 'the loop declares a key and a value' );
+    is( $loop->expr->expr->sigil,     '%', 'the operand keeps the % sigil' );
+    is( scalar( $loop->targets->@* ), 2,   'the loop declares a key and a value' );
 };
 subtest 'a malformed walk is rejected at compile time' => sub {
     my $c = Brocken->new;

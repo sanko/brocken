@@ -12,7 +12,6 @@ use Test2::Tools::Brocken qw[executable_targets];
 sub answers ( $source, $want, $label ) {
     Test2::Tools::Brocken::answers( $source, $want, $label, targets => [ executable_targets() ] );
 }
-
 subtest 'str_cmp orders bytes like strcmp' => sub {
     answers( <<'BROCKEN', 0, 'less, equal, greater, and the prefix rule' );
 my ptr $a = "abc";
@@ -29,7 +28,6 @@ if (Brocken::Runtime::str_cmp($e, $e) != 0) { exit 6; }
 exit 0;
 BROCKEN
 };
-
 subtest 'a null pointer compares as the empty string' => sub {
     answers( <<'BROCKEN', 0, 'null is never dereferenced' );
 my ptr $n = 0;
@@ -42,7 +40,6 @@ if (Brocken::Runtime::str_cmp($x, $n) <= 0) { exit 4; }
 exit 0;
 BROCKEN
 };
-
 subtest 'the comparison operators read str_cmp on every target' => sub {
     answers( <<'BROCKEN', 255, 'all seven operators agree' );
 my String $a = "aaa";
@@ -59,5 +56,4 @@ if (($a cmp $a) == 0) { $r = $r + 128; }
 exit $r;
 BROCKEN
 };
-
 done_testing;

@@ -28,10 +28,10 @@ sub snippet ($src) {
     $src =~ s/__KEYS__/$TWO_KEYS/;
     return $src;
 }
+
 sub answers ( $source, $want, $label ) {
     Test2::Tools::Brocken::answers( snippet($source), $want, $label, targets => [@native_targets] );
 }
-
 subtest 'a slice reads the values in key order' => sub {
     answers( <<'BROCKEN', 12, 'a then b reads 1 then 2' );
 my ptr $hb = Brocken::heap_base();

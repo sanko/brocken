@@ -38,6 +38,7 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
   - [x] Implemented re-entrancy sentinel (`suspect_count = -1`) to protect Phase 3 `DESTROY` sweeps from mutating the suspect ring.
   - [x] Implemented MarkGray, ScanBlack, and multi-stage collection across Lists, Hashes, and Class instances via compiler-generated `__scan`/`__restore` hooks.
   - [x] Integrated `gc_destroy_class` to run user `DESTROY` blocks on confirmed cyclic garbage before memory reclamation.
+- [x] **Shared Class Scan Offset Table:** Class instances are scanned through one offset table in `core.brocken` (`a2024db`) instead of the per-class textual `__scan`/`__restore` expansion.
 - [x] **Object Resurrection Protection:** `Class::__destroy` inspects `$self` refcount following user `DESTROY`; if `RC > 0`, reclamation and field cascades abort, keeping the instance alive.
 - [x] **LIFO Field Teardown:** Cascading field teardown in `Class::__destroy` decrefs managed fields in reverse declaration order.
 - [x] **Segregated Free Lists (`free16_head` & `free_big_head`):**
@@ -105,16 +106,18 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 - [ ] **Full Postfix Dereferencing (`postderef`):**
   - [ ] Add lexer and parser support for `->$*`, `->@*`, `->%*`, and array/hash slice syntax `->@[...]`, `->@{...}`.
 - [ ] **Perl Special Variables:**
-  - [ ] Add lexer and parser support for `$_`, `@_`, `@ARGV`, `%ENV`, `$$`, `$!`, `$@`, `$a`, `$b`.
-  - [ ] Implement implicit shifting: `my $x = shift;` operating automatically on `@_`.
+  - [x] A registry (`Brocken::Katsuro::Special`) is the one place that decides what a reserved spelling means. A punctuation `$`-variable (`$$`, `$!`, `$@`, `$?`, `$0`, ...) lexes as a single token, and every reserved name routes through the registry: a *lexical* special lowers through the ordinary variable machinery, a *global* one reads runtime state, and an *unsupported* one is a clear compile error rather than a silent `undef`.
+  - [x] `$_` (the implicit `for`/`foreach` loop variable), `$a`/`$b` (the `sort` comparison variables), and `$@`/`$EVAL_ERROR` (the last failing `try`'s payload, cleared by a later successful `try`).
+  - [x] `@_` (the running sub's arguments) and the implicit `shift`/`pop`: a sub or method written *without* a parameter list (`sub f { ... }`, `method f { ... }`) is variadic, accepting any number of arguments that are boxed into one growable `Any` array bound to `@_`. `shift`/`pop` with no operand act on `@_`, and `push`/`unshift` grow it; the hidden argument array travels as a `%__args` parameter and is released at the callee's scope exit. A declared parameter list (`sub f() {}`, `sub f($x) {}`) keeps its fixed arity and does not expose `@_`, and reading `@_` outside a variadic sub is a clear compile error.
+  - [ ] `@ARGV`, `%ENV`, `$$`, `$!` are reserved but still a compile error until their runtime backing exists.
 - [ ] **Named Parameters in Subroutines:**
   - [ ] Support colon-prefixed named parameters in signatures: `sub configure(String $host, :i64 $port = 8080)`.
   - [ ] Lower call-site fat-comma pairs (`port => 9000`) into matching parameter slots.
 - [ ] **Multi-Value Tuple Returns:**
   - [ ] Extend `:returns(Type, ...)` to return $> 2$ values by allocating hidden return slots on the caller stack frame.
-- [ ] **Anonymous Subs & Closures:**
-  - [ ] Support anonymous subroutine expressions (`sub (...) { ... }`).
-  - [ ] Emit bare function pointers for non-capturing subs and Immix Environment Records for capturing closures.
+- [x] **Anonymous Subs & Closures:**
+  - [x] Support anonymous subroutine expressions (`sub (...) { ... }`).
+  - [x] Emit bare function pointers for non-capturing subs and Immix Environment Records for capturing closures. Captures are by reference through heap cells, a call goes through `Instruction::CallIndirect`, and the Wasm backend rejects closures at lowering rather than miscompiling them.
 - [ ] **Persistent Lexicals (`state`):**
   - [ ] Implement `state` variable declarations once writable program-global storage is available.
 - [x] **Optional trailing semi-colons** on final/only statements in blocks. The `;` is optional on the last statement of a block (Perl's rule): a statement whose next token is `}` or EOF may drop its terminator, while a statement in the middle of a block may not. Every simple-statement form shares one `_semicolon` helper, so a final `return`, `my`, assignment, `say`, `last`/`next`, postfix modifier, or class field may all end a block without one. A bare `return` may also now be followed directly by a postfix `if`/`unless` (`return if $x`).
@@ -127,7 +130,14 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 - [x] **O(1) Open-Addressing Hash Table:** Implemented power-of-two hash tables with linear probing, tombstones, and automatic doubling.
 - [x] **Insertion-Ordered Hash Iteration:** Implemented doubly-linked bucket threading (`prev`/`next` indices) for $O(N)$ insertion-ordered `keys` and `values`.
 - [x] **Hash Builtins:** Implemented `keys %h`, `values %h`, `exists %h{k}`, and `delete %h{k}`.
-- [x] **Array Mutators:** Implemented `push @a, $v`, `pop @a`, `shift @a`, and `unshift @a, $v` for growable Tag 9 arrays.
+- [x] **Hash Slices, Merge & `each`:** `@h{@keys}` slices (`32e15d4`), whole-table merge/copy on assignment (`cb4cf72`), and insertion-ordered `each %h` (`eaa9646`) are managed `core.brocken` routines.
+- [ ] **Hash Aggregation:** Aggregating over a hash's values (e.g. summing them) is still open.
+- [x] **Array Mutators:** Implemented `push @a, $v`, `pop @a`, `shift @a`, and `unshift @a, $v` for growable Tag 9 arrays, for both `i64` and managed (`Any`) element arrays (the latter takes/drops a reference per inserted/removed box).
+- [x] **`splice` & Geometric Growth:** `splice @a, $offset, $length, @list` is a managed `core.brocken` routine (`9fc9ed9`), and Tag 9 arrays grow geometrically (doubling), so a run of appends is amortized O(1) (`b2940b7`).
+- [x] **Array Slices:** `@a[LIST]` reads (a Tag 7 list in list context, the slice's last element in scalar context) and `@a[LIST] = @values` stores are implemented end to end; the lowering still lives in the frontend lowerer, so relocating it to `core.brocken` is open (see §9).
+- [x] **Array `map` / `grep`:** `map { BODY } @a` and `grep { BODY } @a` lower to `Brocken::Runtime::array_map` / `array_grep` over a growable i64 array. The block binds `$_` and is an ordinary anonymous sub, so captures work through the closure machinery. Native targets only; the Wasm backend rejects closures.
+- [x] **`sort`:** `sort { BODY } @a` lowers to `Brocken::Runtime::array_sort`, a stable insertion sort over a copy of the growable i64 array. The block binds `$a`/`$b` and returns the `<=>` ordering (negative/zero/positive), and `<=>` itself is now an operator. Like `map`/`grep`, the block is an ordinary anonymous sub, so captures work; native targets only.
+- [ ] **Array Length in Scalar Context:** `@a` used as a scalar should yield the element count (Perl's rule) or be a clear compile error. Today it lowers through `lower_var_ref` to the array base pointer, so `my i64 $n = @a;` silently yields a truncated address and `my i64 $n = @_;` faults. Fix the scalar-context lowering (load the tag-9 count) and cover `@a`, `@_` and a `for (@a)` iterable, or reject the form with a diagnostic.
 - [x] **Auto-Increment & Decrement (`++` / `--`):**
   - [x] Implemented pre/post increment/decrement for numbers, string pointers, and dynamic `Any` slots.
   - [x] Implemented Perl ASCII carry rules for strings matching `/^[a-zA-Z]*[0-9]*\z/`.
@@ -141,9 +151,11 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
   - [x] Implemented zero-allocation runtime warning infrastructure (`rt_warn`, `rt_print_u64`, `rt_warn_non_numeric`, `str_to_i64_checked`) streaming directly to `stderr` (FD 2).
   - [x] Implemented `warn(@msgs)` formatting messages to `stderr`.
   - [x] Implemented `die(@msgs)` raising SJLJ exceptions or terminating process with status 255.
+  - [x] Dropped the stray `rt_warn("str_is_numeric")` / `rt_warn("str_to_i64_checked")` trace calls that polluted `stderr`.
 - [x] **Core Utility Builtins (`builtin::`):**
   - [x] Implemented `true`, `false`, `is_tainted`, `is_bool`, `created_as_string`, `created_as_number`, `stringify`, `numify`, `refaddr`, `reftype`, `blessed`.
   - [x] Implemented `ceil`, `floor`, `inf`, `nan`, `trim`, `indexed`.
+- [ ] **String Builtins in `core.brocken`:** `str_cmp` moved off libc `strcmp` (`489675f`). Still open: `substr`, `index`, `rindex`, `lc`, `uc`, `lcfirst`, and `ucfirst` — implement them as pure Brocken helpers (`Brocken::load_i8`/`store_i8`, `ptr_add`) instead of lowerer codegen.
 - [ ] **Variadic Float Formatting:**
   - [ ] Lower `sprintf("%f")` float stringification according to architecture variadic ABIs (setting `%al` on x86_64, integer register duplication on RISC-V).
 
@@ -168,10 +180,11 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 ## 7. Exception Handling & SJLJ
 
 - [x] **SJLJ Landing Dispatcher:** `try/catch/finally` lowers to `setjmp`/`longjmp` state machines on `ICB::EXCEPTION_HANDLER_STACK`.
+- [x] **Runtime SJLJ Helpers:** Handler push/pop and throw live in `core.brocken` (`rt_push_handler`/`rt_pop_handler`/`rt_throw`, `c478cf1`) rather than inline in the lowerer's CFG generation.
 - [x] **F4 - Handler Stack Cleanup:** `return`, `last`, and `next` pop active exception handlers before jumping.
 - [x] **F18 - Catch-Variable Scope Safety:** Catch variables are bound by bare name with unique allocas, preventing nested catch clobbering.
-- [ ] **String Exception Payloads in `catch`:**
-  - [ ] Widen `ICB::THROWN_VALUE` handling so `catch ($err)` binds managed string objects from `die`.
+- [x] **String Exception Payloads in `catch`:**
+  - [x] Widen `ICB::THROWN_VALUE` handling so `catch ($err)` binds managed string objects from `die`. Thrown values are carried as boxed `Any`, so `catch` binds strings as well as native values (`d3b4340`).
 - [ ] **Zero-Cost DWARF Unwinding (v0.0.2):**
   - [ ] Transition from `setjmp`/`longjmp` to table-driven DWARF `.eh_frame` unwinding.
   - [ ] Generate Windows SEH `.pdata`/`.xdata` tables on PE32+ targets.
@@ -195,16 +208,21 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 
 - [x] **Parser AST Caching:** Cached parsed `core.brocken` AST structure via `state %core_ast_cache`.
 - [x] **Path Lookup Caching:** Cached `DEFAULT_RUNTIME` resolution across compiler instances.
-- [x] **Stable Rodata Labels:** String constants intern to content-derived labels (`__str_<md5>`), so the back ends' cached core-runtime blobs keep resolving to the right literals across compilations. See Sprint Step 4.
+- [x] **Stable Rodata Labels:** String constants intern to content-derived labels (`__str_<md5>`), so the back ends' cached core-runtime blobs keep resolving to the right literals across compilations (and emitted images are deterministic).
+- [x] **Cache Regression Test:** `t/40000_runtime/40160_runtime_core_cache.t` asserts a shared rodata label never names different bytes in another compile, that a literal always interns to the same label, that repeated compilation is deterministic, and that a second program in one process still prints its own literals.
 - [ ] **Acyclic IR by Construction:**
   - [ ] Weaken container back-references (`Function` $\to$ `Block`, `Block` $\to$ `Instruction`, `Phi` incoming blocks) to allow automatic Perl garbage collection without manual `$module->release()`.
 - [ ] **Lowered Core Module Snapshotting:**
   - [ ] Snapshot lowerer symbol and class state after compiling `core.brocken` to avoid re-lowering runtime IR on every user compile.
-- [ ] **Runtime Relocation to `core.brocken`:**
+- [ ] **Runtime Relocation to `core.brocken`:** Move data-structure heavy lifting into the self-hosted runtime, while lexical scoping, CFG/SSA construction, and register allocation/machine-code emission stay in the compiler (`Katsuro`/`Lindsay`/`Jenny`).
   - [x] Low-level zero-allocation stderr writing (`rt_write_stderr`, `rt_warn`, `rt_print_u64`).
   - [x] Numeric string validation and coercion (`str_is_numeric`, `str_to_i64_checked`).
+  - [ ] String helpers (`substr`, `index`, `rindex`, `lc`, `uc`, `lcfirst`, `ucfirst`); `str_cmp` is already off libc `strcmp` (`489675f`).
   - [ ] **Advanced Container Helpers:** Relocate complex array slicing, mapping/filtering, and hash aggregation logic from frontend lowerers into pure Brocken runtime routines.
-  - [ ] **Exception Handling Frames:** Encapsulate SJLJ handler registration/unwinding helpers into `core.brocken`.
+    - [x] Mapping/filtering (`array_map`/`array_grep`, `46b4d55`), hash merge/slices/`each` (`cb4cf72`, `32e15d4`, `eaa9646`), and `array_splice` (`9fc9ed9`).
+    - [ ] Array slicing (`@a[1..3]`, implemented in the frontend lowerer) and hash aggregation.
+  - [x] **Exception Handling Frames:** Encapsulate SJLJ handler registration/unwinding helpers into `core.brocken` (`c478cf1`).
+  - [x] **Class Scan Hooks:** Scan class instances through a shared offset table in `core.brocken` instead of per-class `__scan`/`__restore` (`a2024db`).
 - [ ] **Staged Freestanding (No-libc) Builds:**
   - [ ] Add `libc => 0|1` configuration flag to `Brocken->new()`.
   - [ ] Implement freestanding I/O: raw `write(2)` syscall for `say`/`print`, inline string comparison, and inline `itoa`/`ftoa`.

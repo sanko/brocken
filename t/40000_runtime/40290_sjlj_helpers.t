@@ -13,7 +13,6 @@ use Test2::Tools::Brocken qw[executable_targets];
 sub answers ( $source, $want, $label ) {
     Test2::Tools::Brocken::answers( $source, $want, $label, targets => [ executable_targets() ] );
 }
-
 subtest 'rt_push_handler links the node and rt_pop_handler unlinks it' => sub {
     answers( <<'BROCKEN', 0, 'the ICB head moves onto the new node and back to the old one' );
 my ptr $hb    = Brocken::heap_base();
@@ -30,7 +29,6 @@ if (Brocken::ptr_cmp_eq(Brocken::Runtime::get_exception_handler_stack($hb), $sta
 exit 0;
 BROCKEN
 };
-
 subtest 'rt_throw with no handler parks the value and records ERR_THROW' => sub {
     answers( <<'BROCKEN', 0, 'no longjmp is taken without a handler' );
 my ptr $hb = Brocken::heap_base();
@@ -41,5 +39,4 @@ if (Brocken::Runtime::get_err_code($hb) != 5) { exit 3; }
 exit 0;
 BROCKEN
 };
-
 done_testing;

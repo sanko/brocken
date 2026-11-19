@@ -2808,7 +2808,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             if ($elem) { $target = $elem; }
             else       { return $self->_lower_array_slice_store( $target, $ast->expr, $line, $col, $ast->op ); }
         }
-        return $self->_lower_hash_store( $target, $ast->expr, $line, $col, $ast->op ) if $target->isa('Brocken::Katsuro::AST::Expr::HashIndex');
+        return $self->_lower_hash_store( $target, $ast->expr, $line, $col, $ast->op )       if $target->isa('Brocken::Katsuro::AST::Expr::HashIndex');
         return $self->_lower_hash_slice_store( $target, $ast->expr, $line, $col, $ast->op ) if $target->isa('Brocken::Katsuro::AST::Expr::HashSlice');
 
         # `%h = %g` / `%h = (%h, %g)` / `%h = (%g, a => 1)`: whole-table assignment. These are copies, not aliases:
@@ -2994,7 +2994,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _emit_handler_pops( $count, $line, $col ) {
         return unless $count && $count > 0;
         my $hb_alloca = $symbols->{'__heap_base'} or return;
-        my $rt_pop    = $self->_reflect_runtime( 'rt_pop_handler' );
+        my $rt_pop    = $self->_reflect_runtime('rt_pop_handler');
         for ( 1 .. $count ) {
             my $hb = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
             $builder->build_call( $rt_pop, [$hb], undef, $line, $col );
@@ -3367,8 +3367,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $ptr_type     = Brocken::Lindsay::IR::Type::ptr();
         my $dynamic_type = Brocken::Lindsay::IR::Type::dynamic();
         my @targets      = $ast->targets->@*;
-        Carp::croak( "for ... (each %h) takes exactly two loop variables (key and value) at " . $self->_loc($ast) )
-            unless @targets == 2;
+        Carp::croak( "for ... (each %h) takes exactly two loop variables (key and value) at " . $self->_loc($ast) ) unless @targets == 2;
         my $each = $ast->expr;
         my $arg  = $each->expr;
         Carp::croak( "each expects a hash variable like %h at " . $self->_loc($each) )
@@ -3410,23 +3409,21 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $h    = $builder->build_load( $ptr_type, $hash_slot, undef, $line, $col );
         my $pair = $builder->build_call( $self->_reflect_runtime( 'hash_each', $each, $line, $col ), [ $hb, $h ], undef, $line, $col );
         $builder->build_store( $pair, $pair_slot, $line, $col );
-        my $count_addr
-            = $builder->build_add( $pair, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 8 ), undef, $line, $col );
-        my $count = $builder->build_load( $i64_type, $count_addr, undef, $line, $col );
-        my $more  = $builder->build_icmp( 'sgt', $count, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 ), undef, $line, $col );
+        my $count_addr = $builder->build_add( $pair, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 8 ), undef, $line, $col );
+        my $count      = $builder->build_load( $i64_type, $count_addr, undef, $line, $col );
+        my $more = $builder->build_icmp( 'sgt', $count, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 ), undef, $line, $col );
         $builder->build_cond_br( $more, $check, $exit, $line, $col );
 
         # Fuel check, exactly as `for`: bail to the exit when the decrement reaches zero.
         $builder->position_at_end($check);
         $current_block = $check;
         if ( $symbols->{'__heap_base'} ) {
-            my $zero      = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 );
-            my $hb_fuel   = $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col );
-            my $fuel_off  = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => Brocken::ICB::FUEL );
-            my $fuel_addr = $builder->build_add( $hb_fuel, $fuel_off, undef, $line, $col );
-            my $fuel      = $builder->build_load( $i64_type, $fuel_addr, undef, $line, $col );
-            my $fuel_after
-                = $builder->build_sub( $fuel, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 1 ), undef, $line, $col );
+            my $zero       = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 );
+            my $hb_fuel    = $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col );
+            my $fuel_off   = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => Brocken::ICB::FUEL );
+            my $fuel_addr  = $builder->build_add( $hb_fuel, $fuel_off, undef, $line, $col );
+            my $fuel       = $builder->build_load( $i64_type, $fuel_addr, undef, $line, $col );
+            my $fuel_after = $builder->build_sub( $fuel, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 1 ), undef, $line, $col );
             $builder->build_store( $fuel_after, $fuel_addr, $line, $col );
             my $exhausted = $builder->build_icmp( 'sle', $fuel_after, $zero, undef, $line, $col );
             $builder->build_cond_br( $exhausted, $exit, $body, $line, $col );
@@ -3442,9 +3439,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $current_block = $body;
         my $pair_now = $builder->build_load( $ptr_type, $pair_slot, undef, $line, $col );
         for my $j ( 0 .. 1 ) {
-            my $t        = $targets[$j];
-            my $ir_type  = $self->type_from_name( $t->{type} );
-            my $slot_off = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 16 + $j * 8 );
+            my $t         = $targets[$j];
+            my $ir_type   = $self->type_from_name( $t->{type} );
+            my $slot_off  = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 16 + $j * 8 );
             my $elem_addr = $builder->build_gep( Brocken::Lindsay::IR::Type::i8(), $pair_now, [$slot_off], undef, $line, $col );
             my $elem_dyn  = $builder->build_load( $dynamic_type, $elem_addr, undef, $line, $col );
             my $elem_val
@@ -3713,8 +3710,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # Load thrown value. The ICB slot normally holds a boxed `Any` (the throw site boxes it), but the native stack
         # guard parks the raw ERR_STACK integer from a runtime-free cold block, so the runtime's `coerce_thrown_box`
         # boxes that one sentinel first. Either way the result is a box pointer, reinterpreted as a dynamic value.
-        my $thrown_box = $builder->build_call(
-            $self->_reflect_runtime( 'coerce_thrown_box', $ast, $line, $col ), [$hb], undef, $line, $col );
+        my $thrown_box = $builder->build_call( $self->_reflect_runtime( 'coerce_thrown_box', $ast, $line, $col ), [$hb], undef, $line, $col );
         my $thrown_val = $self->_reinterpret_dynamic( $thrown_box, $line, $col );
 
         # Store thrown value to catch_var if present. The parser records the binding with its sigil (`$e`), but the
@@ -3841,7 +3837,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             = $builder->build_add( $hb,
             Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::EXCEPTION_HANDLER_STACK ),
             undef, $line, $col );
-        my $handler = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $eh_stack_addr, undef, $line, $col );
+        my $handler         = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $eh_stack_addr, undef, $line, $col );
         my $zero            = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
         my $has_handler     = $builder->build_icmp( 'ne', $handler, $zero, undef, $line, $col );
         my $do_throw_block  = $current_func->append_block( $self->unique_block_name('do_throw') );
@@ -4666,19 +4662,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         elsif ( $rhs_u->isa('Brocken::Katsuro::AST::Expr::List') ) {
             for my $el ( $rhs_u->elements->@* ) {
                 my $eu  = $el->isa('Brocken::Katsuro::AST::Expr::Paren') ? $el->expr : $el;
-                my $src = $self->_hash_source($eu)
-                    or Carp::croak( "A hash assignment list may hold only hash variables or hash literals at " . $self->_loc($el) );
+                my $src = $self->_hash_source($eu) or
+                    Carp::croak( "A hash assignment list may hold only hash variables or hash literals at " . $self->_loc($el) );
                 push @sources, $src;
             }
         }
         else {
             return 0;
         }
-
         my $ptr     = Brocken::Lindsay::IR::Type::ptr();
         my $hb      = $self->_hash_heap_base( $line, $col );
         my $old     = $builder->build_load( $ptr, $slot, undef, $line, $col );
-        my $new     = $builder->build_call( $self->_reflect_runtime( 'hash_new',     $target, $line, $col ), [$hb],        undef, $line, $col );
+        my $new     = $builder->build_call( $self->_reflect_runtime( 'hash_new', $target, $line, $col ), [$hb], undef, $line, $col );
         my $merge   = $self->_reflect_runtime( 'hash_merge',   $target, $line, $col );
         my $release = $self->_reflect_runtime( 'hash_release', $target, $line, $col );
         for my $src (@sources) {
@@ -4705,7 +4700,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # a table, and the caller rejects it rather than storing a non-table pointer into the hash slot.
     method _hash_source($expr) {
         return undef unless defined $expr && ref $expr;
-        return { kind => 'var',     expr => $expr } if $expr->isa('Brocken::Katsuro::AST::Expr::Var') && $expr->sigil eq '%';
+        return { kind => 'var', expr => $expr } if $expr->isa('Brocken::Katsuro::AST::Expr::Var') && $expr->sigil eq '%';
         return { kind => 'literal', expr => $expr } if $expr->isa('Brocken::Katsuro::AST::Expr::Hash');
         return undef;
     }
@@ -4726,13 +4721,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # the end of the values list is set to undef, and an extra value is ignored. The table may grow, so the fresh
     # pointer is written back into the hash slot. Only a plain `=` is a slice store.
     method _lower_hash_slice_store( $target, $rhs_ast, $line, $col, $op ) {
-        Carp::croak( "A hash slice supports only plain assignment at line $line, col $col" ) unless $op eq '=';
+        Carp::croak("A hash slice supports only plain assignment at line $line, col $col") unless $op eq '=';
         my $slot = $self->_hash_slice_slot( $target, $line, $col );
         my $h    = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $slot, undef, $line, $col );
         my $keys = $self->_lower_hash_slice_keys( $target, $line, $col );
         my $vals = $self->_lower_hash_slice_values( $rhs_ast, $line, $col );
         my $hb   = $self->_hash_heap_base( $line, $col );
-        my $new  = $builder->build_call( $self->_reflect_runtime( 'hash_slice_set', $target, $line, $col ), [ $hb, $h, $keys, $vals ], undef, $line, $col );
+        my $new  = $builder->build_call( $self->_reflect_runtime( 'hash_slice_set', $target, $line, $col ), [ $hb, $h, $keys, $vals ], undef, $line,
+            $col );
         $builder->build_store( $new, $slot, $line, $col );
         return;
     }
@@ -4741,7 +4737,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # for a local hash). Resolve that slot, or fail if no local hash by that name exists.
     method _hash_slice_slot( $ast, $line, $col ) {
         my $name = $ast->hash->name;
-        my $slot = $symbols->{ '%' . $name } // $symbols->{ $name };
+        my $slot = $symbols->{ '%' . $name } // $symbols->{$name};
         Carp::croak( "Unknown hash variable '%$name' at " . $self->_loc($ast) ) unless $slot;
         return $slot;
     }
@@ -4749,7 +4745,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # The keys of a slice as a tag-7 list of raw NUL-terminated key pointers. The brace contents are a comma list of
     # key expressions; a single local array operand is unrolled into its elements, which (like `for`) needs a
     # compile-time length.
-    method _lower_hash_slice_keys($ast, $line, $col) {
+    method _lower_hash_slice_keys( $ast, $line, $col ) {
         my @key_exprs = $ast->keys->@*;
         if ( @key_exprs == 1 && $self->_is_local_array( $key_exprs[0] ) ) {
             @key_exprs = $self->_array_element_exprs( $key_exprs[0], $line, $col );
@@ -4786,13 +4782,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $hb         = $self->_hash_heap_base( $line, $col );
         my $total_size = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 16 + $count * 8 );
         my $bump_alloc = $functions->{'Brocken::Runtime::bump_alloc'};
-        Carp::croak( "Runtime function bump_alloc not found at line $line, col $col" ) unless $bump_alloc;
+        Carp::croak("Runtime function bump_alloc not found at line $line, col $col") unless $bump_alloc;
         my $list_ptr = $builder->build_call( $bump_alloc, [ $hb, $total_size ], undef, $line, $col );
         $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 7 << 24 ), $list_ptr, $line, $col );
         my $count_addr = $builder->build_add( $list_ptr, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 8 ), undef, $line, $col );
         $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => $count ), $count_addr, $line, $col );
+
         for my $i ( 0 .. $#$values ) {
-            my $elem_addr = $builder->build_add( $list_ptr, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 16 + $i * 8 ), undef, $line, $col );
+            my $elem_addr
+                = $builder->build_add( $list_ptr, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 16 + $i * 8 ), undef, $line,
+                $col );
             $builder->build_store( $values->[$i], $elem_addr, $line, $col );
         }
         return $list_ptr;
@@ -5920,7 +5919,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # a single scalar. The override covers only the argument's own outermost call; lower_expression drops it before
     # descending into any operator, which imposes its own (scalar) context.
     method _lower_in_list_context($expr) {
-        my $saved = $_want_override;
+        my $saved         = $_want_override;
         my $saved_list_ctx = $_list_ctx;
         $_want_override = 2;
         $_list_ctx      = 1;
@@ -7728,8 +7727,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     method _lower_gc_dispatch( $name, $kind ) {
         my $restore = $kind eq 'restore';
-        my $fn      = $self->_register_plain_function( $name, 'void', $restore ? ['obj'] : [ 'obj', 'hb' ] );
-        my $walker  = $self->_reflect_runtime( $restore ? 'gc_restore_instance' : 'gc_scan_instance' );
+        my $fn      = $self->_register_plain_function( $name, 'void', $restore ? ['obj']               : [ 'obj', 'hb' ] );
+        my $walker  = $self->_reflect_runtime( $restore                        ? 'gc_restore_instance' : 'gc_scan_instance' );
         $current_func  = $fn;
         $symbols       = {};
         $current_block = undef;
@@ -7745,7 +7744,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my @offsets = $self->_gc_offset_table($class_name);
             push @classes, [ $class_name, \@offsets ] if @offsets;
         }
-
         if (@classes) {
             my $obj    = $fn->params->[0];
             my $hb     = $restore ? undef : $fn->params->[1];
@@ -7768,8 +7766,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $cid ) );
                 $builder->build_cond_br( $cond, $match, $next );
                 $builder->position_at_end($match);
-                my @args = $restore ? ( $obj, $table, $self->_const_i64( scalar @$offsets ) )
-                                    : ( $obj, $hb, $table, $self->_const_i64( scalar @$offsets ) );
+                my @args = $restore ? ( $obj, $table, $self->_const_i64( scalar @$offsets ) ) :
+                    ( $obj, $hb, $table, $self->_const_i64( scalar @$offsets ) );
                 $builder->build_call( $walker, \@args, undef );
                 $builder->build_br($ret_block);
                 $test_block = $next;

@@ -12,10 +12,10 @@ use Test2::Tools::Brocken qw[executable_targets];
 # +48 that `keys`/`values` reset, and a restart once the walk has been exhausted. Wasm is excluded because
 # string-literal keys need rodata, which the Wasm backend does not emit yet.
 my @native_targets = grep { $_->[0] ne 'wasm32-unknown-wasi' } executable_targets();
+
 sub answers ( $source, $want, $label ) {
     Test2::Tools::Brocken::answers( $source, $want, $label, targets => [@native_targets] );
 }
-
 subtest 'an empty table yields an empty list' => sub {
     answers( <<'BROCKEN', 0, 'no pair, count zero' );
 my ptr $hb = Brocken::heap_base();
@@ -24,7 +24,6 @@ my ptr $pair = Brocken::Runtime::hash_each($hb, $h);
 exit Brocken::load_i64(Brocken::ptr_add($pair, 8));
 BROCKEN
 };
-
 subtest 'pairs come back in insertion order, then the list empties' => sub {
     answers( <<'BROCKEN', 0, 'c, a, b then nothing' );
 my ptr $hb = Brocken::heap_base();
@@ -47,7 +46,6 @@ if (Brocken::load_i64(Brocken::ptr_add($p4, 8)) != 0) { exit 8; }
 exit 0;
 BROCKEN
 };
-
 subtest 'the value box takes a fresh reference' => sub {
     answers( <<'BROCKEN', 0, 'the box is referenced by the table and the pair' );
 my ptr $hb = Brocken::heap_base();
@@ -60,7 +58,6 @@ if (Brocken::load_u16($x) != 2) { exit 1; }
 exit 0;
 BROCKEN
 };
-
 subtest 'keys resets the cursor' => sub {
     answers( <<'BROCKEN', 0, 'the walk restarts from the head' );
 my ptr $hb = Brocken::heap_base();
@@ -74,7 +71,6 @@ if (Brocken::Runtime::str_eq(Brocken::Runtime::unbox_ptr(Brocken::load_i64(Brock
 exit 0;
 BROCKEN
 };
-
 subtest 'the walk restarts after it is exhausted' => sub {
     answers( <<'BROCKEN', 0, 'a second walk sees both pairs again' );
 my ptr $hb = Brocken::heap_base();
@@ -88,5 +84,4 @@ if (Brocken::load_i64(Brocken::ptr_add(Brocken::Runtime::hash_each($hb, $h), 8))
 exit 0;
 BROCKEN
 };
-
 done_testing;

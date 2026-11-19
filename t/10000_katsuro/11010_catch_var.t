@@ -80,7 +80,6 @@ try { throw "7"; } catch ($e) { $r = $e + 0; }
 exit $r;
 BROCKEN
 };
-
 subtest 'the catch variable is scoped to the catch block' => sub {
     my $ok = eval { Brocken->new->compile('try { throw 1; } catch ($e) { } exit $e;'); 1 };
     ok( !$ok, 'using the catch variable after the block is an error' );
