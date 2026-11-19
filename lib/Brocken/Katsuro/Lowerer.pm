@@ -3103,8 +3103,24 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $builder->position_at_end($else_block);
             $current_block = $else_block;
             if ( $ast->elsif->@* > 0 ) {
-                my $first_elsif = $ast->elsif->[0];
-                $self->lower_elsif_chain( $first_elsif, $merge_block, \@{ $ast->elsif }, 0 );
+
+                # An `elsif` chain is a sequence of tests that share the one `else` arm. That arm, when the source has
+                # one, is its own block, so the last test's false edge lands on it rather than on the merge; without an
+                # `else` the chain simply falls through to the merge. (Falling straight through to the merge is what
+                # used to happen even when an `else` was present, silently dropping the arm.)
+                my $chain_end = $merge_block;
+                if ( defined $ast->else ) {
+                    $chain_end = $func->append_block( $self->unique_block_name('else_body') );
+                }
+                $self->lower_elsif_chain( $ast->elsif->[0], $merge_block, \@{ $ast->elsif }, 0, $chain_end );
+                if ( defined $ast->else ) {
+                    $builder->position_at_end($chain_end);
+                    $current_block = $chain_end;
+                    $self->lower_block( $ast->else );
+                    unless ( $current_block->terminator ) {
+                        $builder->build_br( $merge_block, $line, $col );
+                    }
+                }
             }
             elsif ( defined $ast->else ) {
                 $self->lower_block( $ast->else );
@@ -3117,7 +3133,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $current_block = $merge_block;
     }
 
-    method lower_elsif_chain( $pair, $merge_block, $all_pairs, $idx ) {
+    # Lower one link of an `if`/`elsif` chain. $fallthrough is the block the last test's false edge reaches: an `else`
+    # body when the source has one, otherwise the enclosing merge. The body of each link branches to $merge_block, so a
+    # taken test skips the rest of the chain (including that else arm).
+    method lower_elsif_chain( $pair, $merge_block, $all_pairs, $idx, $fallthrough ) {
         my ( $line, $col ) = ( $pair->[0]->line // 0, $pair->[0]->col // 0 );
         my $cond = $self->as_condition( $self->lower_expression( $pair->[0] ), $line, $col );
         my $body = $pair->[1];
@@ -3131,7 +3150,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $builder->build_cond_br( $cond, $then, $next, $line, $col );
         }
         else {
-            $next = $merge_block;
+            $next = $fallthrough // $merge_block;
             $builder->position_at_end($current_block);
             $builder->build_cond_br( $cond, $then, $next, $line, $col );
         }
@@ -3144,7 +3163,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $next_idx < $all_pairs->@* ) {
             $builder->position_at_end($next);
             $current_block = $next;
-            $self->lower_elsif_chain( $all_pairs->[$next_idx], $merge_block, $all_pairs, $next_idx );
+            $self->lower_elsif_chain( $all_pairs->[$next_idx], $merge_block, $all_pairs, $next_idx, $fallthrough );
         }
     }
 
