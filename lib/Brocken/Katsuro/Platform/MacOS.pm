@@ -5,6 +5,7 @@ class Brocken::Katsuro::Platform::MacOS v0.0.1 : isa(Brocken::Katsuro::Platform)
     method is_macos() {1}
     method lib_ext()  {'.dylib'}
     method format()   {'macho'}
+    method errno_location_name() { '__error' }
 
     method shared_lib_name( $name, $version = undef ) {
         my $pre = $self->lib_prefix . $name;

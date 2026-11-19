@@ -80,8 +80,8 @@ behavior; a *planned* one is reserved but a compile error until its runtime back
 | `$@` / `$EVAL_ERROR` | implemented | Error payload from the last failing `try` block. |
 | `@ARGV` | planned | Command-line invocation arguments. |
 | `%ENV` | planned | Process environment hash. |
-| `$$` / `$PID` | planned | Isolate or process ID. |
-| `$!` / `$ERRNO` | planned | Host platform system call error code (`errno`). |
+| `$$` / `$PID` | implemented | Isolate or process ID (a `getpid` syscall on POSIX, `_getpid` on Windows, zero on Wasm). |
+| `$!` / `$ERRNO` | implemented | Host platform system call error code (`errno`) through the platform's per-thread errno accessor. |
 
 ---
 

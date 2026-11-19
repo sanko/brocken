@@ -29,10 +29,10 @@ package Brocken::Katsuro::Special v0.0.1 {
         '$EVAL_ERROR' => { sigil => '$', name => '@',  status => 'global' },
         '@ARGV'       => { sigil => '@', name => 'ARGV', status => 'unsupported', note => 'the command-line arguments' },
         '%ENV'        => { sigil => '%', name => 'ENV',  status => 'unsupported', note => 'the process environment' },
-        '$$'          => { sigil => '$', name => '$',  status => 'unsupported', note => 'the process ID' },
-        '$PID'        => { sigil => '$', name => '$',  status => 'unsupported' },
-        '$!'          => { sigil => '$', name => '!',  status => 'unsupported', note => 'the host errno' },
-        '$ERRNO'      => { sigil => '$', name => '!',  status => 'unsupported' },
+        '$$'          => { sigil => '$', name => '$',  status => 'global', note => 'the process ID' },
+        '$PID'        => { sigil => '$', name => '$',  status => 'global' },
+        '$!'          => { sigil => '$', name => '!',  status => 'global', note => 'the host errno' },
+        '$ERRNO'      => { sigil => '$', name => '!',  status => 'global' },
     );
 
     # The registry entry for a source spelling, or undef when the spelling is not a reserved special at all.

@@ -145,8 +145,27 @@ exit 0;
 BROCKEN
 };
 
+subtest '$$ and $! read process state' => sub {
+    answers( <<'BROCKEN', 0, 'the process id is positive' );
+my i64 $pid = $$;
+exit $pid > 0 ? 0 : 1;
+BROCKEN
+    answers( <<'BROCKEN', 3, '$PID is the same value as $$' );
+if ($PID == $$) { exit 3; }
+exit 0;
+BROCKEN
+    answers( <<'BROCKEN', 5, 'errno is a non-negative integer' );
+if ($! >= 0) { exit 5; }
+exit 0;
+BROCKEN
+    answers( <<'BROCKEN', 7, '$ERRNO is the same value as $!' );
+if ($ERRNO == $!) { exit 7; }
+exit 0;
+BROCKEN
+};
+
 subtest 'unsupported special variables are a clear compile error' => sub {
-    for my $spec ( '@ARGV', '%ENV', '$$', '$!', '$PID', '$ERRNO' ) {
+    for my $spec ( '@ARGV', '%ENV' ) {
         my $ok = eval { Brocken->new->parse( 'my $x = ' . $spec . ';' ); 1 };
         ok( !$ok, "$spec is rejected" );
         like( $@, qr/reserved but not implemented/, "$spec says why" );

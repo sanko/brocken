@@ -820,6 +820,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Var') ) {
             return 'String' if $expr->sigil eq '$' && $expr->name eq '@';    # `$@`/`$EVAL_ERROR` is a string
+            return 'i64' if $expr->sigil eq '$' && ( $expr->name eq '$' || $expr->name eq '!' );
             return undef unless $expr->sigil eq '$';
             return $types->{ $expr->name };
         }
@@ -4360,6 +4361,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Var') ) {
             return $self->lower_special_var($expr) if $expr->sigil eq '$' && $expr->name eq '@';
+            return $self->lower_process_special($expr)
+                if $expr->sigil eq '$' && ( $expr->name eq '$' || $expr->name eq '!' );
             return $self->lower_array_length($expr) if $expr->sigil eq '@' && !$_list_ctx && $self->_is_local_array($expr);
             return $self->lower_var_ref($expr);
         }
@@ -4520,6 +4523,50 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $builder->position_at_end($merge_blk);
         $current_block = $merge_blk;
         return $builder->build_load( $ptr_type, $res_slot, undef, $line, $col );
+    }
+
+    # `$$`/`$PID` and `$!`/`$ERRNO` (spec 2.3) read process state rather than a lexical binding, so they never enter
+    # `%symbols`. POSIX exposes the process id through a raw `getpid` syscall and errno through a per-thread location;
+    # Windows exposes both through kernel32. Wasm has neither, so both read as zero there. They are integers in Perl,
+    # and both long aliases reach the same branch through the registry's bare names.
+    method lower_process_special($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my $i64_type = Brocken::Lindsay::IR::Type::i64();
+        if ( $target_is_wasm ) {
+            return Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 );
+        }
+        # `Brocken::compile` deliberately leaves the lowerer's platform unset for a host build; resolve the real host
+        # here so these globals still read OS state in the ordinary `answers()` path.
+        require Brocken::Katsuro::Platform;
+        my $proc_platform = $platform // Brocken::Katsuro::Platform::parse();
+        my $value;
+        if ( $ast->name eq '$' ) {
+            if ( $proc_platform->is_windows ) {
+                my $fn = $self->_ensure_extern( '_getpid', $i64_type, [] );
+                $value = $builder->build_call( $fn, [], undef, $line, $col );
+            }
+            else {
+                my $num = $proc_platform->syscall('getpid');
+                Carp::croak( "No getpid syscall for " . $proc_platform->friendly . " at " . $self->_loc($ast) )
+                    unless defined $num;
+                $value = $builder->build_syscall(
+                    [ Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => $num ) ], undef, $line, $col );
+            }
+        }
+        else {
+            if ( $proc_platform->is_windows ) {
+                my $fn  = $self->_ensure_extern( '_errno', Brocken::Lindsay::IR::Type::ptr(), [] );
+                my $loc = $builder->build_call( $fn, [], undef, $line, $col );
+                $value  = $builder->build_load( Brocken::Lindsay::IR::Type::i32(), $loc, undef, $line, $col );
+            }
+            else {
+                my $loc_name = $proc_platform->errno_location_name;
+                my $fn       = $self->_ensure_extern( $loc_name, Brocken::Lindsay::IR::Type::ptr(), [] );
+                my $loc      = $builder->build_call( $fn, [], undef, $line, $col );
+                $value       = $builder->build_load( Brocken::Lindsay::IR::Type::i32(), $loc, undef, $line, $col );
+            }
+        }
+        return $self->maybe_convert_type( $value, $i64_type, $line, $col, 0 );
     }
 
     method lower_var_ref($ast) {
