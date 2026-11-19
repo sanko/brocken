@@ -276,6 +276,8 @@ my [i64] @growable;     # Heap-promoted growable array (Tag 9)
 owns a reference to each stored box, so `push`/`unshift` take one and `pop`/`shift` hand the removed box's reference to
 the caller. `splice` is `i64`-only for now.
 
+- `@arr[LIST]` - An array slice: in list context it returns a Tag 7 List of the selected elements, in subscript order (not array order); in scalar context it is the slice's last element. `LIST` is a comma list of indices (`@arr[3, 0]`), a `from .. to` range (`@arr[1..3]`), or a single local array of indices (`@arr[@idx]`). A lone ordinary index (`@arr[3]`, `@arr[$i]`) is still plain element access. Assignment `@arr[LIST] = @values` stores each value into its subscript; a subscript past the end of the values is set to `undef`, and an extra value is ignored. The right side is read in full before any store, so `@arr[0,1] = @arr[1,0]` swaps. Only plain `=` is a slice store. A range must fold to constant integer bounds.
+
 **Tag 9 Array Layout (Heap):**
 ```
 Offset  Size  Field

@@ -1404,7 +1404,46 @@ class Brocken::Katsuro::Parser v0.0.1 {
             }
         }
         if ( $token->{type} eq '[' ) {
+
+            # `@a[...]` is an array slice (spec 6.1): a comma list of indices, a `from .. to` range, or a single
+            # local array whose elements supply the indices. `$a[i]` stays a single-element access, so a multi-index
+            # subscript under the `$` sigil is reported rather than silently taking one index.
+            if ( $left->isa('Brocken::Katsuro::AST::Expr::Var') && $left->sigil eq '@' ) {
+                my @indices;
+                until ( $self->check(']') || $self->check('EOF') ) {
+                    if (@indices) {
+                        last if $self->check(']');
+                        $self->consume(',');
+                    }
+                    my $element = $self->parse_expression(0);
+
+                    # `from .. to` is a range; `..` carries no binding power, so parse_expression stops in front of it
+                    # (exactly as in a `for` header). A range must be the whole subscript.
+                    if ( $self->check( 'OP', '..' ) ) {
+                        my $range_token = $self->advance();
+                        my $to          = $self->parse_expression(0);
+                        Carp::croak( "a range must be the whole slice subscript at " . $self->_loc($range_token) ) if @indices;
+                        $element = Brocken::Katsuro::AST::Expr::Range->new( $self->_pos_token($range_token), from => $element, to => $to );
+                    }
+                    push @indices, $element;
+                }
+                $self->consume(']');
+                if ( @indices > 1 && grep { $_->isa('Brocken::Katsuro::AST::Expr::Range') } @indices ) {
+                    Carp::croak( "a range must be the whole slice subscript at " . $self->_loc($token) );
+                }
+
+                # A lone ordinary index (`@a[3]`, `@a[$i]`) is the element `$a[...]` and keeps the `ArrayIndex` node, so
+                # the common element forms are unchanged; a comma list, a range, or an array of indices is a real slice.
+                if ( @indices == 1
+                    && !$indices[0]->isa('Brocken::Katsuro::AST::Expr::Range')
+                    && !( $indices[0]->isa('Brocken::Katsuro::AST::Expr::Var') && $indices[0]->sigil eq '@' ) ) {
+                    return Brocken::Katsuro::AST::Expr::ArrayIndex->new( $self->_pos_token($token), array => $left, index => $indices[0] );
+                }
+                return Brocken::Katsuro::AST::Expr::ArraySlice->new( $self->_pos_token($token), array => $left, indices => \@indices );
+            }
             my $index = $self->parse_expression(0);
+            Carp::croak( "an array element takes one index; use the '\@' sigil for a slice at " . $self->_loc($token) )
+                if $self->check(',') || $self->check( 'OP', '..' );
             $self->consume(']');
             return Brocken::Katsuro::AST::Expr::ArrayIndex->new( $self->_pos_token($token), array => $left, index => $index );
         }

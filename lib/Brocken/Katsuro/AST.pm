@@ -152,6 +152,10 @@ class Brocken::Katsuro::AST::Expr::ArrayIndex v0.0.1 : isa(Brocken::Katsuro::AST
     field $array : param : reader;                  # expression (usually Var)
     field $index : param : reader;                  # index expression (usually Const)
 };
+class Brocken::Katsuro::AST::Expr::ArraySlice v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $array   : param : reader;                # the `@a` variable; the array is resolved by its name
+    field $indices : param : reader;                # Array of index expressions, or a single Expr::Range
+};
 class Brocken::Katsuro::AST::Expr::HashIndex v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $hash : param : reader;                   # expression yielding the hash pointer (usually a % Var)
     field $key  : param : reader;                   # key expression (stringified at the call site)

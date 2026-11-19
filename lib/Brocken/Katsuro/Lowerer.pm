@@ -61,6 +61,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $_dyn_scope_stack   = [];    # stack of scope records for each in-progress block/loop (RC ownership)
     field $fuel_exit_block;            # set in lower_function, used by call-site fuel checks
     field $_want_override = undef;     # i64 mask forced on a call while lowering a list-consuming position (a `for` iterable or an argument list)
+    field $_list_ctx      = 0;         # 1 while lowering an expression that sits in list context (a slice there yields its list, not its last element)
     field $closure_cells     = {};     # func_name -> { var_name => 1 } locals/params that a nested closure captures
     field $captured_cell     = {};     # var_name -> 1 (in the function being lowered: names that live in an immortal heap cell)
     field $anon_counter      = 0;      # monotonic counter naming synthesized hidden closure functions
@@ -1057,6 +1058,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $self->_scan_receiver_escapes( $expr->array );
             $self->_scan_value_escapes( $expr->index );
         }
+        elsif ( $expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice') ) {
+            $self->_scan_receiver_escapes( $expr->array );
+            $self->_scan_value_escapes($_) for $expr->indices->@*;
+        }
         elsif ( $expr->isa('Brocken::Katsuro::AST::Expr::HashIndex') ) {
             $self->_scan_receiver_escapes( $expr->hash );
             $self->_scan_value_escapes( $expr->key );
@@ -1170,6 +1175,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') ) { push @kids, $node->args->@* }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::FieldAccess') ){ push @kids, $node->obj }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::ArrayIndex') ) { push @kids, $node->array, $node->index }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::ArraySlice') ) { push @kids, $node->array, $node->indices->@* }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::HashIndex') )  { push @kids, $node->hash, $node->key }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::HashSlice') )  { push @kids, $node->hash, $node->keys->@* }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Exists') )     { push @kids, $node->expr }
@@ -2495,6 +2501,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $stmt->isa('Brocken::Katsuro::AST::Expr::Paren')       ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::FieldAccess') ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::ArrayIndex')  ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::ArraySlice')  ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::HashIndex')   ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::Exists')      ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::Defined')     ||
@@ -2792,6 +2799,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method lower_assign($ast) {
         my $target = $ast->target;
         my ( $line, $col ) = ( $ast->line, $ast->col );
+
+        # `@a[...] = ...` is an array slice store. A one-element subscript is the element `$a[i]`, so it reuses the
+        # ordinary element assignment below (which also carries `+=`, `||=`, ...); a genuine slice takes its values in
+        # order and supports only a plain `=`.
+        if ( $target->isa('Brocken::Katsuro::AST::Expr::ArraySlice') ) {
+            my $elem = $self->_array_slice_single_index($target);
+            if ($elem) { $target = $elem; }
+            else       { return $self->_lower_array_slice_store( $target, $ast->expr, $line, $col, $ast->op ); }
+        }
         return $self->_lower_hash_store( $target, $ast->expr, $line, $col, $ast->op ) if $target->isa('Brocken::Katsuro::AST::Expr::HashIndex');
         return $self->_lower_hash_slice_store( $target, $ast->expr, $line, $col, $ast->op ) if $target->isa('Brocken::Katsuro::AST::Expr::HashSlice');
 
@@ -3225,7 +3241,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # it were a list pointer. The override is set just for the iterable, then the caller's own want is restored.
         my $saved_want = $_want_override;
         $_want_override = 2;
+        my $saved_list_ctx = $_list_ctx;
+        $_list_ctx = 1;
         my $list_ptr = $self->_lower_iterable( $ast->expr, $line, $col );
+        $_list_ctx      = $saved_list_ctx;
         $_want_override = $saved_want;
 
         # Loop variables get their slots before the loop, so the body reads them across iterations and they are bound,
@@ -4116,6 +4135,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             !$expr->isa('Brocken::Katsuro::AST::Expr::Paren') ) {
             $_want_override = undef;
         }
+
+        # Likewise, list context reaches only the node directly in the list position (through `Paren`), where an array
+        # slice yields its whole list; every operator, call, or container below imposes its own context, so the flag is
+        # cleared before descending. Outside list context a slice is scalar, where it yields its last element.
+        if ( $_list_ctx &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::Paren')      &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice') ) {
+            $_list_ctx = 0;
+        }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Const') ) {
             return $self->lower_const($expr);
         }
@@ -4146,6 +4174,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::ArrayIndex') ) {
             return $self->lower_array_index($expr);
+        }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice') ) {
+            return $self->lower_array_slice($expr);
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::HashIndex') ) {
             return $self->lower_hash_index($expr);
@@ -4993,7 +5024,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $ptr_type     = Brocken::Lindsay::IR::Type::ptr();
         my $dynamic_type = Brocken::Lindsay::IR::Type::dynamic();
         my @targets      = $ast->targets->@*;
+        my $saved_ctx    = $_list_ctx;
+        $_list_ctx = 1;
         my $list_ptr     = $self->lower_expression( $self->_list_rhs_expr( $ast->expr, $line, $col ) );
+        $_list_ctx = $saved_ctx;
         for my $i ( 0 .. $#targets ) {
             my $t       = $targets[$i];
             my $ir_type = $self->type_from_name( $t->{type} );
@@ -5122,12 +5156,145 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $elem_type  = $array_base->type;
         }
         my $index_val = $self->lower_expression( $ast->index );
+
+        # An `Any` index (a boxed element read, `@a[@idx]` with an `[Any]` index array) is unboxed to its integer
+        # payload before it scales the element address; a box pointer used as an index would step by the box's address.
+        $index_val = $self->maybe_convert_type( $index_val, Brocken::Lindsay::IR::Type::i64(), $line, $col )
+            if $index_val->type->kind eq 'dynamic';
         return $builder->build_gep( $elem_type, $array_base, [$index_val], '%idx.addr', $line, $col );
     }
 
     method lower_array_index($ast) {
         my $addr = $self->lower_array_addr($ast);
         return $builder->build_load( $addr->base_type, $addr, undef, $ast->line, $ast->col );
+    }
+
+    # `@a[LIST]` (spec 6.1): an array slice. In list context it is a tag-7 list of the selected elements in subscript
+    # order; in scalar context Perl yields the slice's last element (`$a[LIST[-1]]`), and undef for an empty slice. The
+    # subscript list is a comma list, a constant `from .. to` range, or a single local array of indices.
+    method lower_array_slice($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my @indices = $self->_expand_array_slice_indices( $ast, $line, $col );
+        return $self->lower_undef($ast) unless @indices;
+        if ( !$_list_ctx ) {
+            return $self->lower_array_index(
+                Brocken::Katsuro::AST::Expr::ArrayIndex->new(
+                    file => $ast->file, line => $line, col => $col, array => $ast->array, index => $indices[-1]
+                )
+            );
+        }
+        my @elements = map {
+            Brocken::Katsuro::AST::Expr::ArrayIndex->new(
+                file => $ast->file, line => $line, col => $col, array => $ast->array, index => $_
+            )
+        } @indices;
+        return $self->lower_list_expr(
+            Brocken::Katsuro::AST::Expr::List->new( file => $ast->file, line => $line, col => $col, elements => \@elements ) );
+    }
+
+    # Expand a slice's subscript into one index expression per selected element. A lone `from .. to` range folds to its
+    # constants, and a lone local array unrolls into its elements; anything else stays the comma list it parsed as. The
+    # lowerer builds a slice list by unrolling, so the count must be known at compile time -- a runtime range or a
+    # growable index array is rejected, exactly as it is for a hash slice.
+    method _expand_array_slice_indices( $ast, $line, $col ) {
+        my @indices = $ast->indices->@*;
+        if ( @indices == 1 && $indices[0]->isa('Brocken::Katsuro::AST::Expr::Range') ) {
+            my $range         = $indices[0];
+            my ( $from, $to ) = ( $range->from, $range->to );
+            Carp::croak( "an array slice range needs constant integer bounds at " . $self->_loc($range) )
+                unless $from->isa('Brocken::Katsuro::AST::Expr::Const')
+                && $to->isa('Brocken::Katsuro::AST::Expr::Const')
+                && $from->type eq 'Int'
+                && $to->type eq 'Int';
+            my @out;
+            for my $i ( $from->value .. $to->value ) {
+                push @out, Brocken::Katsuro::AST::Expr::Const->new( file => $ast->file, line => $line, col => $col, value => $i, type => 'Int' );
+            }
+            return @out;
+        }
+        if ( @indices == 1 && $self->_is_local_array( $indices[0] ) ) {
+            return $self->_array_element_exprs( $indices[0], $line, $col );
+        }
+        return @indices;
+    }
+
+    # `@a[i]` is a one-element slice, which as a read or an assignment target is exactly the element `$a[i]`. Answer
+    # the equivalent `Expr::ArrayIndex`, or undef when the subscript is a range or a local array (a real, longer slice).
+    method _array_slice_single_index($ast) {
+        my $indices = $ast->indices;
+        return undef unless $indices->@* == 1;
+        my $only = $indices->[0];
+        return undef if $only->isa('Brocken::Katsuro::AST::Expr::Range');
+        return undef if $self->_is_local_array($only);
+        return Brocken::Katsuro::AST::Expr::ArrayIndex->new(
+            file => $ast->file, line => $ast->line, col => $ast->col, array => $ast->array, index => $only );
+    }
+
+    # `@a[i0, i1, ...] = RHS` (spec 6.1): a slice store. The whole right-hand side is materialised first -- Perl
+    # evaluates it before storing, so `@a[0,1] = @a[1,0]` swaps -- then each index takes the value in its position: an
+    # index past the end of the values becomes undef and an extra value is ignored. Only a plain `=` is a store.
+    method _lower_array_slice_store( $target, $rhs_ast, $line, $col, $op ) {
+        Carp::croak("An array slice supports only plain assignment at line $line, col $col") unless $op eq '=';
+        my @indices = $self->_expand_array_slice_indices( $target, $line, $col );
+        return unless @indices;
+
+        # Bind each value to a local before any store, so a later store cannot disturb an earlier read.
+        my @values = $self->_slice_value_exprs( $rhs_ast, $line, $col );
+        my @temps;
+        if (@values) {
+            my @targets;
+            for my $i ( 0 .. $#values ) {
+                my $name = $self->unique_value_name('__slice');
+                push @targets, { sigil => '$', name => $name, type => 'Any' };
+                push @temps,   $name;
+            }
+            $self->lower_list_var_decl(
+                Brocken::Katsuro::AST::Stmt::ListVarDecl->new(
+                    file    => $target->file,
+                    line    => $line,
+                    col     => $col,
+                    targets => \@targets,
+                    expr    => Brocken::Katsuro::AST::Expr::List->new( file => $target->file, line => $line, col => $col, elements => \@values )
+                )
+            );
+        }
+        for my $i ( 0 .. $#indices ) {
+            my $value_ast
+                = $i < @temps
+                ? Brocken::Katsuro::AST::Expr::Var->new( file => $target->file, line => $line, col => $col, sigil => '$', name => $temps[$i] )
+                : Brocken::Katsuro::AST::Expr::Undef->new( file => $target->file, line => $line, col => $col );
+            $self->lower_assign(
+                Brocken::Katsuro::AST::Stmt::Assign->new(
+                    file   => $target->file,
+                    line   => $line,
+                    col    => $col,
+                    target => Brocken::Katsuro::AST::Expr::ArrayIndex->new(
+                        file => $target->file, line => $line, col => $col, array => $target->array, index => $indices[$i]
+                    ),
+                    expr => $value_ast,
+                    op   => '='
+                )
+            );
+        }
+        return;
+    }
+
+    # The right-hand side of a slice store as the list of value expressions, one per index. Mirrors a hash slice store:
+    # a comma list, a parenthesised list, a single local array (unrolled), or a slice (unrolled to its elements) is
+    # accepted; any other expression is a one-element list, so a lone scalar (`@a[0] = 5`) works.
+    method _slice_value_exprs( $rhs, $line, $col ) {
+        my $expr = $rhs;
+        $expr = $expr->expr if $expr->isa('Brocken::Katsuro::AST::Expr::Paren');
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice') ) {
+            my @indices = $self->_expand_array_slice_indices( $expr, $line, $col );
+            return map {
+                Brocken::Katsuro::AST::Expr::ArrayIndex->new(
+                    file => $expr->file, line => $line, col => $col, array => $expr->array, index => $_ )
+            } @indices;
+        }
+        return $self->_array_element_exprs( $expr, $line, $col ) if $self->_is_local_array($expr);
+        return $expr->elements->@* if $expr->isa('Brocken::Katsuro::AST::Expr::List');
+        return ($expr);
     }
 
     method lower_binop($ast) {
@@ -5484,6 +5651,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $prefix = $ast->prefix;
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $operand = $ast->operand;
+
+        # `@a[i]++` is the element `$a[i]++`; a multi-element slice is not a step target.
+        if ( $operand->isa('Brocken::Katsuro::AST::Expr::ArraySlice') ) {
+            my $elem = $self->_array_slice_single_index($operand);
+            Carp::croak( "++/-- on a multi-element slice is not supported at " . $self->_loc($ast) ) unless $elem;
+            $operand = $elem;
+        }
         my ( $addr, $stored_type, $is_field_target, $is_weak_field );
         my $target_name = undef;
         if ( $operand->isa('Brocken::Katsuro::AST::Expr::Var') ) {
@@ -5747,9 +5921,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # descending into any operator, which imposes its own (scalar) context.
     method _lower_in_list_context($expr) {
         my $saved = $_want_override;
+        my $saved_list_ctx = $_list_ctx;
         $_want_override = 2;
+        $_list_ctx      = 1;
         my $val = $self->lower_expression($expr);
         $_want_override = $saved;
+        $_list_ctx      = $saved_list_ctx;
         return $val;
     }
 
@@ -7147,7 +7324,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # listed under Known Bugs in TODO.md.
         my @elements;
         for my $elem ( $ast->elements->@* ) {
+
+            # Every element of a list constructor is in list context: a nested slice there yields its list.
+            my $saved_ctx = $_list_ctx;
+            $_list_ctx = 1;
             my $val = $self->lower_expression($elem);
+            $_list_ctx = $saved_ctx;
             if ( $val->type->kind eq 'dynamic' ) {
                 $builder->build_incref( $val, $line, $col );
                 push @elements, $val;
