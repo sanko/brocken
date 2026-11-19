@@ -67,4 +67,51 @@ subtest 'compound assignment on a field' => sub {
         'a bare field name as the compound target'
     );
 };
+
+# A compound assignment desugars to a read and a write of the same target, so the target is addressed twice. A complex
+# key or index must still be evaluated exactly once, or a side effect in it (a method call here) would run twice. Each
+# case folds the call count and the resulting value into one exit status: count * stride + value.
+subtest "a compound target's key or index is evaluated once" => sub {
+    my $counter = 'class Counter { field i64 $n : param = 0;'
+        . ' method bump() :returns(i64) { $n += 1; return 1; }'
+        . ' method count() :returns(i64) { return $n; } }';
+    native_case(
+        $counter . ' my ptr $o = Counter->new(0); my %m;'
+            . ' $m{$o->bump()} += 5; $m{$o->bump()} += 5;'
+            . ' exit $o->count() * 10 + $m{1};',
+        30, 'a hash-element += evaluates its key once per assignment'
+    );
+    native_case(
+        $counter . ' my ptr $o = Counter->new(0); my [i64; 3] @a; @a[1] = 10;'
+            . ' @a[$o->bump()] += 5;'
+            . ' exit $o->count() * 100 + @a[1];',
+        115, 'an array-element += evaluates its index once'
+    );
+    native_case(
+        $counter . ' my ptr $o = Counter->new(0); my %m;'
+            . ' $m{$o->bump()} //= 7;'
+            . ' exit $o->count() * 10 + $m{1};',
+        17, 'a hash-element //= evaluates its key once'
+    );
+    native_case(
+        $counter . ' my ptr $o = Counter->new(0); my %m;'
+            . ' $m{$o->bump()} ||= 7;'
+            . ' exit $o->count() * 10 + $m{1};',
+        17, 'a hash-element ||= evaluates its key once'
+    );
+    native_case(
+        $counter . ' my ptr $o = Counter->new(0); my %m;'
+            . ' $m{$o->bump()} = "a"; $m{$o->bump()} .= "b";'
+            . ' exit $o->count() * 10 + ($m{1} eq "ab" ? 1 : 0);',
+        21, 'a hash-element .= evaluates its key once per assignment'
+    );
+    native_case(
+        'class Node { field i64 $n : param = 0; field i64 $v : param = 0;'
+            . ' method bump() :returns(Node) { $n += 1; return $self; }'
+            . ' method count() :returns(i64) { return $n; } }'
+            . ' my ptr $o = Node->new(0, 10); $o->bump()->v += 5;'
+            . ' exit $o->count() * 100 + $o->v;',
+        115, 'a field-access target evaluates its receiver once'
+    );
+};
 done_testing;
