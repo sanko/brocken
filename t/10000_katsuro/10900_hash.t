@@ -185,6 +185,25 @@ subtest 'the $ sigil parses a hash element over the %-sigilled hash' => sub {
     is( $store->target->hash->name,  'h', 'the hash keeps the variable name' );
     is( $store->target->key->value,  'a', 'key is the string "a"' );
 };
+subtest '$h{key}++ parses as an Expr::IncDec over the hash element' => sub {
+    my $c    = Brocken->new;
+    my $prog = $c->parse('sub foo() :returns(i64) { my %h; $h{"a"}++; ++$h{"a"}; }');
+    my $body = $prog->statements->[0]->body->statements;
+
+    # `$h{"a"}++;` is a postfix IncDec whose operand is the hash element.
+    my $post = $body->[1];
+    isa_ok( $post,               ['Brocken::Katsuro::AST::Expr::IncDec'] );
+    is( $post->op,               '++', 'postfix operator' );
+    is( $post->prefix,           0,    'postfix form' );
+    isa_ok( $post->operand,      ['Brocken::Katsuro::AST::Expr::HashIndex'] );
+    is( $post->operand->hash->sigil, '%', 'the element is looked up on the %h slot' );
+
+    # `++$h{"a"};` is the prefix form over the same element.
+    my $pre = $body->[2];
+    isa_ok( $pre,          ['Brocken::Katsuro::AST::Expr::IncDec'] );
+    is( $pre->prefix,      1, 'prefix form' );
+    isa_ok( $pre->operand, ['Brocken::Katsuro::AST::Expr::HashIndex'] );
+};
 subtest 'exists %h{key} parses as Expr::Exists over an Expr::HashIndex' => sub {
     my $c    = Brocken->new;
     my $prog = $c->parse('sub foo() :returns(i64) { my %h; if (exists %h{"a"}) { return 1; } return 0; }');

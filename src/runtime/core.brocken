@@ -3721,6 +3721,46 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         return $old;
     }
 
+    # `$h{k}++` / `++$h{k}` (and `--`) step the boxed value at one key. The caller evaluates the key once and passes the
+    # `%h` slot rather than the table, because a grow inside hash_set moves the table: the fresh pointer is written back
+    # into the slot. The pre-value is read borrowed from the table and the successor is a fresh box stored under
+    # hash_set's owning contract, which releases the value it displaces. A missing key reads as undef, so `++` yields 1
+    # and `--` yields -1, exactly as in Perl. Returns an owned reference to the post-value (prefix) or pre-value
+    # (postfix).
+    sub hash_incdec( ptr $hb, ptr $slot, ptr $key, i64 $op, i64 $postfix ) : returns(ptr) {
+        my ptr $h   = Brocken::load_i64($slot);
+        my ptr $old = hash_get( $h, $key );
+        my ptr $new = 0;
+        if ( $op != 0 ) { $new = dec_dyn( $hb, $old ); }
+        else            { $new = inc_dyn( $hb, $old ); }
+        if ( $postfix != 0 ) {
+            incref($old);
+            incref($new);
+            $h = hash_set( $hb, $h, $key, $new );
+            Brocken::store_i64( $slot, $h );
+            return $old;
+        }
+        incref($new);
+        $h = hash_set( $hb, $h, $key, $new );
+        Brocken::store_i64( $slot, $h );
+        incref($new);
+        return $new;
+    }
+
+    # `$h{k}++;` as a statement: nobody keeps the result, so the value is stepped in place and the fresh box is never
+    # handed out. The pre-value is not retained either, so hash_set simply releases it.
+    sub hash_incdec_discard( ptr $hb, ptr $slot, ptr $key, i64 $op ) {
+        my ptr $h   = Brocken::load_i64($slot);
+        my ptr $old = hash_get( $h, $key );
+        my ptr $new = 0;
+        if ( $op != 0 ) { $new = dec_dyn( $hb, $old ); }
+        else            { $new = inc_dyn( $hb, $old ); }
+        incref($new);
+        $h = hash_set( $hb, $h, $key, $new );
+        Brocken::store_i64( $slot, $h );
+        return;
+    }
+
     # Release a table at the end of its owner's life: when this is the last reference, release every stored value and then
     # the table itself. A table that is still shared only drops its own reference, leaving the values for the other owner.
     sub hash_release( ptr $hb, ptr $h ) {

@@ -9,9 +9,9 @@ sub native_case { answers( $_[0], $_[1], $_[2], targets => [@native_targets] ) }
 
 # `++`/`--` (spec 4.4). A native numeric slot is stepped with a plain load/add/store. A `String` slot takes the
 # magical ASCII increment for `++` (Perl's carry rules) or a numeric decrement for `--`. An owned dynamic (`Any`)
-# slot -- a local, an `Any` field, or an owned `Any` array element -- is stepped by the runtime, which carries the
-# owning-store contract and returns the pre- or post-value as an owned reference. A borrowed `Any` parameter is
-# promoted to an owned slot first, so the caller's box is never released.
+# slot -- a local, an `Any` field, an owned `Any` array element, or a hash element -- is stepped by the runtime, which
+# carries the owning-store contract and returns the pre- or post-value as an owned reference. A borrowed `Any`
+# parameter is promoted to an owned slot first, so the caller's box is never released.
 subtest 'native integer pre- and post-increment/decrement' => sub {
     answers( 'my i64 $i = 5; exit $i++;',                 5, 'postfix increment yields the pre-value' );
     answers( 'my i64 $i = 5; exit ++$i;',                 6, 'prefix increment yields the post-value' );
@@ -126,6 +126,20 @@ subtest 'field and array-element targets' => sub {
     answers( 'my [Any; 1] @a; @a[0] = 5; @a[0]++; exit @a[0];',                  6,  'an owned Any element steps through the runtime' );
     answers( 'my [Any; 1] @a; @a[0] = 5; my Any $y = @a[0]++; exit $y + @a[0];', 11, 'postfix on an Any element yields the pre-value' );
 };
+subtest 'hash-element targets' => sub {
+    answers( 'my %h; $h{"n"} = 5; $h{"n"}++; exit $h{"n"};',                       6,  'a hash element steps in place' );
+    answers( 'my %h; $h{"n"} = 5; ++$h{"n"}; exit $h{"n"};',                       6,  'a prefix hash element steps in place' );
+    answers( 'my %h; $h{"n"} = 5; my i64 $y = $h{"n"}++; exit $y + $h{"n"};',      11, 'postfix on a hash element yields the pre-value' );
+    answers( 'my %h; $h{"n"} = 5; my i64 $y = ++$h{"n"}; exit $y + $h{"n"};',      12, 'prefix on a hash element yields the post-value' );
+    answers( 'my %h; $h{"n"} = 5; $h{"n"}--; --$h{"n"}; exit $h{"n"};',            3,  'decrement of a hash element' );
+    answers( 'my %h; my i64 $y = $h{"absent"}++; exit $y + $h{"absent"};',         1,  'a missing key starts from undef' );
+    answers( 'my %h; my i64 $y = $h{"absent"}--; exit $y + 256 + $h{"absent"};',   255, 'a missing key decrements to -1' );
+    answers( 'my %h; %h{"a"} = 5; $h{"a"}++; exit %h{"a"};',                       6,  'a step through $h{k} is visible through %h{k}' );
+    answers( 'my %h; $h{"s"} = "az"; $h{"s"}++;' .
+            ' my ptr $p = Brocken::Runtime::unbox_ptr($h{"s"});' .
+            ' exit (Brocken::load_i8($p) == 98 && Brocken::load_i8(Brocken::ptr_add($p,1)) == 97) ? 1 : 0;',
+        1, 'a String value takes the magical increment' );
+};
 subtest 'a borrowed Any parameter is stepped without releasing the caller value' => sub {
     answers( 'sub step(Any $x) :returns(i64) { $x++; return $x; }' . ' my Any $v = 10; my i64 $r = step($v); exit $r + $v;',
         21, 'the parameter is promoted to an owned slot, leaving the caller box alone' );
@@ -160,8 +174,6 @@ subtest 'discarded Any steps stay bounded' => sub {
 };
 subtest 'unsupported targets are rejected at compile time' => sub {
     my $c = Brocken->new;
-    eval { $c->compile('my %h; %h{"k"}++;') };
-    like( $@, qr/hash element/, 'incrementing a hash element is not supported yet' );
     eval { $c->compile('++5;') };
     like( $@, qr/target must be a variable, field access, or array index/, 'incrementing a literal is rejected' );
     eval { $c->compile('my Any $x = 0; $x++++;') };

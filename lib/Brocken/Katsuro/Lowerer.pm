@@ -5813,7 +5813,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # so the caller's box is never released.
     #
     # A `String` (ptr) slot takes the magical ASCII increment for `++`, or a numeric decrement for `--`; the fresh bytes
-    # are stored plainly, since a string carries no reference count. A hash element is not supported yet.
+    # are stored plainly, since a string carries no reference count. A hash element holds a boxed `Any`, so it steps
+    # through the runtime helpers below.
     method lower_incdec( $ast, $discard = 0 ) {
         my $op     = $ast->op;
         my $prefix = $ast->prefix;
@@ -5859,7 +5860,25 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $stored_type = $addr->base_type;
         }
         elsif ( $operand->isa('Brocken::Katsuro::AST::Expr::HashIndex') ) {
-            Carp::croak( "++/-- on a hash element is not supported yet at " . $self->_loc($ast) );
+
+            # `$h{k}++` / `++$h{k}`: step the boxed value at that key and write it back. The table may grow, so the
+            # helper loads the table from the `%h` slot and stores the fresh pointer back into it. The key is
+            # evaluated once, before the step.
+            my $base = $operand->hash;
+            Carp::croak( "++/-- on a hash element needs a hash variable at " . $self->_loc($ast) )
+                unless $base->isa('Brocken::Katsuro::AST::Expr::Var') && $base->sigil eq '%';
+            my $slot = $symbols->{ '%' . $base->name } // $symbols->{ $base->name };
+            Carp::croak( "Unknown hash variable '%" . $base->name . "' at " . $self->_loc($operand) ) unless $slot;
+            my $key      = $self->_lower_hash_key( $operand->key, $line, $col );
+            my $hb       = $self->_hash_heap_base( $line, $col );
+            my $op_const = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $op eq '++' ? 0 : 1 );
+            if ($discard) {
+                $builder->build_call( $self->_reflect_runtime( 'hash_incdec_discard', $ast, $line, $col ), [ $hb, $slot, $key, $op_const ], undef,
+                    $line, $col );
+                return;
+            }
+            my $postfix_const = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $prefix ? 0 : 1 );
+            return $self->_owned_dynamic_runtime_call( 'hash_incdec', [ $hb, $slot, $key, $op_const, $postfix_const ], $line, $col );
         }
         else {
             Carp::croak( "++/-- target must be a variable, field access, or array index at " . $self->_loc($ast) );
