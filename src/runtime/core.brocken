@@ -3290,6 +3290,35 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         return $list;
     }
 
+    # `@$r` / `$r->@*` in list context over a tag-9 array: expand the whole array into a tag-7 list of boxed values.
+    # `$arr` is the tag-9 header (the frontend reconstructs it from the element-0 base), so the count is at +8 and the
+    # elements start at +24. The element kind uses the same codes as array_slice; a narrow/wide element is rejected by
+    # the frontend before it reaches here. As with every list, the result is bump-allocated and never freed, so an Any
+    # element takes a reference that lives as long as the list.
+    sub array_to_list( ptr $hb, ptr $arr, i64 $kind ) : returns(ptr) {
+        my i64 $n    = Brocken::load_i64( Brocken::ptr_add( $arr, 8 ) );
+        my ptr $list = list_alloc( $hb, $n );
+        my ptr $base = Brocken::ptr_add( $arr, 24 );
+        my i64 $i    = 0;
+        while ( $i < $n ) {
+            my ptr $addr = Brocken::ptr_add( $base, $i * 8 );
+            my ptr $box  = 0;
+            if ( $kind == 0 ) {
+                $box = make_box_i64( $hb, Brocken::load_i64($addr) );
+            }
+            elsif ( $kind == 1 ) {
+                $box = make_box_f64( $hb, Brocken::load_f64($addr) );
+            }
+            else {
+                $box = Brocken::load_i64($addr);
+                incref($box);
+            }
+            Brocken::store_i64( Brocken::ptr_add( $list, 16 + $i * 8 ), $box );
+            $i = $i + 1;
+        }
+        return $list;
+    }
+
     # `@a[LIST] = @values` (spec 6.1): write $vals[$i] into the element at $indices[$i]. A subscript past the end of
     # $vals takes undef; a value past the end of $indices is ignored. `$indices` is a tag-7 list of raw i64 subscripts
     # and `$vals` a tag-7 list of boxed values; `$kind` matches array_slice. An i64/f64 element is unboxed and stored

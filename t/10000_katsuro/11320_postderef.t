@@ -8,8 +8,10 @@ use Test2::Tools::Brocken qw[executable_targets];
 # Postfix dereference over references created with `\`: `$r->$*`, `$r->@*`, `$r->%*`, `$r->@[...]`, `$r->@{...}`.
 # The arrow forms `$r->[i]` and `$r->{key}` share the same lowering. `builtin::reftype` sees the pointee's container
 # shape for array/hash references, while a scalar reference is a plain pointer to the variable's slot.
-my @targets = executable_targets();
-sub answers ( $source, $want, $label ) { Test2::Tools::Brocken::answers( $source, $want, $label, targets => [@targets] ) }
+my @targets        = executable_targets();
+my @native_targets = grep { $_->[0] ne 'wasm32-unknown-wasi' } @targets;
+sub answers        ( $source, $want, $label ) { Test2::Tools::Brocken::answers( $source, $want, $label, targets => [@targets] ) }
+sub native_answers ( $source, $want, $label ) { Test2::Tools::Brocken::answers( $source, $want, $label, targets => [@native_targets] ) }
 
 subtest 'a scalar reference reads and writes through ->$*' => sub {
     answers( 'my i64 $x = 5; my ptr $r = \$x; exit $r->$*;', 5, 'dereferences the scalar' );
@@ -34,6 +36,16 @@ subtest 'an array reference reports its length with ->@*' => sub {
         'a growable array' );
     answers( 'my [i64; 3] @a; @a[0]=2; @a[1]=4; @a[2]=6; my ptr $r = \@a; my i64 $t=0; for my $v ($r->@*) { $t=$t*10+$v; } exit $t;',
         246, 'list context iterates every element' );
+    native_answers( 'my [i64] @a; push @a, 2; push @a, 4; push @a, 6; my ptr $r = \@a; my i64 $t=0; for my $v ($r->@*) { $t=$t*10+$v; } exit $t;',
+        246, 'list context iterates a growable array' );
+    native_answers( 'my [i64] @a; push @a, 3; push @a, 5; push @a, 7; my ptr $r = \@a; my (Any $x, Any $y, Any $z) = $r->@*; exit $x + $y + $z;',
+        15, 'a growable array destructures through ->@*' );
+    native_answers( 'my [i64] @a; my ptr $r = \@a; my i64 $n = 0; for my $v ($r->@*) { $n = $n + 1; } exit $n;',
+        0, 'an empty growable array yields no elements' );
+    native_answers( 'my [Any] @a; push @a, 3; push @a, 4; my ptr $r = \@a; my (Any $x, Any $y) = $r->@*; exit $x + $y;',
+        7, 'a growable Any array yields its boxes' );
+    native_answers( 'my [f64] @a; my ptr $r = \@a; my i64 $n = 0; for my $v ($r->@*) { $n = $n + 1; } exit $n;',
+        0, 'an empty growable f64 array yields no elements' );
 };
 
 subtest 'a hash reference dereferences with ->%* and ->@{}' => sub {

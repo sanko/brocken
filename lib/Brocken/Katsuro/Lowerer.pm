@@ -6228,8 +6228,25 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 }
                 return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $meta->{count} // 0 );
             }
-            Carp::croak( "->\@* over a runtime-sized array needs an explicit index list at " . $self->_loc($ast) )
-                if $meta->{is_heap};
+            if ( $meta->{is_heap} ) {
+                my $elem = $meta->{elem_type};
+                my $kind =
+                      $elem->kind eq 'int' && $elem->bits == 64 && $elem->signed ? 0
+                    : $elem->kind eq 'float' && $elem->bits == 64                ? 1
+                    : $elem->kind eq 'dynamic'                                   ? 2
+                    :                                                              undef;
+                Carp::croak( "->\@* does not support this array element kind at " . $self->_loc($ast) )
+                    unless defined $kind;
+                my $heap = $builder->build_gep(
+                    Brocken::Lindsay::IR::Type::i8(), $ptr,
+                    [ Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => -24 ) ],
+                    undef, $line, $col );
+                return $builder->build_call(
+                    $self->_reflect_runtime( 'array_to_list', $ast, $line, $col ),
+                    [ $self->_hash_heap_base( $line, $col ), $heap,
+                      Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $kind ) ],
+                    undef, $line, $col );
+            }
             my @indices = map {
                 Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $_ )
             } 0 .. ( $meta->{count} // 0 ) - 1;
