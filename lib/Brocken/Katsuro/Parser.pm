@@ -1271,6 +1271,12 @@ class Brocken::Katsuro::Parser v0.0.1 {
             Carp::croak( "Unexpected keyword '$token->{value}' in expression at " . $self->_loc($token) );
         }
         if ( $token->{type} eq 'OP' ) {
+            if ( $token->{value} eq '\\' ) {
+                my $operand = $self->parse_expression(PREC_UNARY);
+                Carp::croak( 'A reference needs a variable; expected \$x, \@a or \%h at ' . $self->_loc($token) )
+                    unless $operand->isa('Brocken::Katsuro::AST::Expr::Var') && $operand->sigil =~ /^[\$@%]$/;
+                return Brocken::Katsuro::AST::Expr::Ref->new( $self->_pos_token($token), operand => $operand );
+            }
             if ( $token->{value} eq '++' || $token->{value} eq '--' ) {
                 return Brocken::Katsuro::AST::Expr::IncDec->new(
                     $self->_pos_token($token),
@@ -1299,7 +1305,69 @@ class Brocken::Katsuro::Parser v0.0.1 {
             if ( $op eq '++' || $op eq '--' ) {
                 return Brocken::Katsuro::AST::Expr::IncDec->new( $self->_pos_token($token), op => $op, prefix => 0, operand => $left );
             }
+            if ( $op =~ /^->(?:\$|@|%)/ ) {
+                ( my $form = $op ) =~ s/^->//;
+                $form = '@[]' if $form eq '@[';
+                $form = '@{}' if $form eq '@{';
+                my @subscripts;
+                if ( $form eq '@[]' ) {
+                    until ( $self->check(']') || $self->check('EOF') ) {
+                        if (@subscripts) {
+                            last if $self->check(']');
+                            $self->consume(',');
+                        }
+                        my $element = $self->parse_expression(0);
+                        if ( $self->check( 'OP', '..' ) ) {
+                            my $range_token = $self->advance();
+                            my $to          = $self->parse_expression(0);
+                            Carp::croak( "a range must be the whole postderef slice subscript at " . $self->_loc($range_token) )
+                                if @subscripts;
+                            $element = Brocken::Katsuro::AST::Expr::Range->new(
+                                $self->_pos_token($range_token), from => $element, to => $to );
+                        }
+                        push @subscripts, $element;
+                    }
+                    $self->consume(']');
+                }
+                elsif ( $form eq '@{}' ) {
+                    until ( $self->check('}') || $self->check('EOF') ) {
+                        if (@subscripts) {
+                            last if $self->check('}');
+                            $self->consume(',');
+                        }
+                        push @subscripts, $self->parse_expression(0);
+                    }
+                    $self->consume('}');
+                }
+                return Brocken::Katsuro::AST::Expr::PostDeref->new(
+                    $self->_pos_token($token), operand => $left, form => $form, subscripts => \@subscripts );
+            }
             if ( $op eq '->' ) {
+                # `$r->{key}` and `$r->[index]` are the ordinary arrow forms for hash/array references. Both reuse the
+                # postderef lowering: the braces become a `%*` deref feeding a hash element, and the brackets become a
+                # one-subscript `@[]` slice (whose scalar context is the element itself).
+                if ( $self->check('{') ) {
+                    $self->advance();
+                    my $key = $self->parse_expression(0);
+                    $self->consume('}');
+                    return Brocken::Katsuro::AST::Expr::HashIndex->new(
+                        $self->_pos_token($token),
+                        hash => Brocken::Katsuro::AST::Expr::PostDeref->new(
+                            $self->_pos_token($token), operand => $left, form => '%*' ),
+                        key => $key
+                    );
+                }
+                if ( $self->check('[') ) {
+                    $self->advance();
+                    my @subscripts;
+                    until ( $self->check(']') || $self->check('EOF') ) {
+                        if (@subscripts) { $self->consume(','); }
+                        push @subscripts, $self->parse_expression(0);
+                    }
+                    $self->consume(']');
+                    return Brocken::Katsuro::AST::Expr::PostDeref->new(
+                        $self->_pos_token($token), operand => $left, form => '@[]', subscripts => \@subscripts );
+                }
                 my $ident;
                 if ( $self->check('IDENT') ) {
                     $ident = $self->advance();
@@ -1569,7 +1637,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         if ( $token->{type} eq 'OP' ) {
             my $op = $token->{value};
             return PREC_ASSIGN  if $ASSIGN_OPS{$op};
-            return PREC_DEREF   if $op eq '->';
+            return PREC_DEREF   if $op eq '->' || $op =~ /^->(?:\$|@|%)/;
             return PREC_POSTFIX if $op eq '++' || $op eq '--';
             return PREC_TERNARY if $op eq '?';
             return PREC_OR      if $op eq '||' || $op eq '//';

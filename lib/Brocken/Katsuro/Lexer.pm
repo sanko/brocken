@@ -113,14 +113,16 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             }
 
             # 5. Match Operators (multi-character first)
+            # Postfix dereference tokens come before `->` so `->@*` is one operator rather than `->` followed by a
+            # sigil the general rules cannot lex (`@*` and `%*` have no identifier after the sigil).
             if ( $remaining
-                =~ /^(<<=|>>=|<<|>>|<=>|==|!=|<=|>=|=>|->|\+\+|\-\-|\&\&|\|\|=|\|\||\/\/=|\/\/|\+=|-=|\*=|\/=|%=|\&=|\|=|\^=|\.=|\.\.\.?)/ ) {
+                =~ /^(->\$\*|->@\*|->%\*|->@\[|->@\{|<<=|>>=|<<|>>|<=>|==|!=|<=|>=|=>|->|\+\+|\-\-|\&\&|\|\|=|\|\||\/\/=|\/\/|\+=|-=|\*=|\/=|%=|\&=|\|=|\^=|\.=|\.\.\.?)/ ) {
                 my $val = $1;
                 push @tokens, $self->_token( 'OP', $val );
                 $self->_advance_pos( length($val) );
                 next;
             }
-            if ( $remaining =~ /^([+\-*\/%=<>!&|^~?:.])/ ) {
+            if ( $remaining =~ /^([+\-*\/%=<>!&|^~?:.\\])/ ) {
                 my $val = $1;
                 push @tokens, $self->_token( 'OP', $val );
                 $self->_advance_pos(1);

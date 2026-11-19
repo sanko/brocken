@@ -238,6 +238,25 @@ class Brocken::Katsuro::AST::Expr::IndirectCall v0.0.1 : isa(Brocken::Katsuro::A
     field $args   : param : reader = [];
 };
 
+# `\$x`, `\@a`, `\%h` -- take a reference to a local's storage. The operand carries the sigil, so the lowerer knows
+# whether the pointer addresses a scalar slot, an array's element 0, or a hash table. Lowering fills in `$meta`
+# (pointee type / element kind) which travels with the node when an assignment records it as the value of a
+# variable; a later `PostDeref` on that variable reads it back to interpret the pointer.
+class Brocken::Katsuro::AST::Expr::Ref v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $operand : param : reader;
+    field $meta;
+    method set_meta($m) { $meta = $m }
+    method meta()       { return $meta }
+};
+
+# Postfix dereference: `$r->$*`, `$r->@*`, `$r->%*`, `$r->@[...]`, `$r->@{...}`. `form` is one of '$*', '@*', '%*',
+# '@[]', '@{}'; `subscripts` holds the index/key expressions for the two slice forms.
+class Brocken::Katsuro::AST::Expr::PostDeref v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $operand     : param : reader;
+    field $form        : param : reader;
+    field $subscripts  : param : reader = [];
+};
+
 # `map { BODY } LIST` / `grep { BODY } LIST` / `sort { BODY } LIST` -- the block is a synthesized anonymous sub whose
 # parameter(s) are `$_` (map/grep) or `$a`/`$b` (sort), and LIST is the growable array it walks. The closure pre-pass
 # hoists the block like any other anonymous sub, and the lowerer calls the matching `array_map`/`array_grep`/`array_sort`

@@ -50,6 +50,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $array_owned_elem          = {};    # '@name' -> 1 (heap array whose `Any` elements are owned; released by array_release)
     field $hash_var                  = {};    # var_name -> 1 (a local %hash; its slot holds a tag-8 table released by hash_release)
     field $hash_value_type           = {};    # var_name -> IR type of the hash's stored values (defaults to dynamic)
+    field $ref_info                  = {};    # var_name -> Expr::Ref whose pointer the variable holds (postderef metadata)
     field $rodata : reader           = {};    # label -> bytes for string constants
     field $writer_map                = {};    # "Class::name" -> class name (auto-generated writers return their receiver)
     field $_loop_header_blocks       = [];    # stack of header block labels
@@ -2676,6 +2677,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             if ( $ir_type->kind ne 'dynamic' ) {
                 $self->_release_owned_call_temp( $raw_val, $line, $col );
             }
+            $ref_info->{ $ast->name } = $ast->init if $ast->init->isa('Brocken::Katsuro::AST::Expr::Ref');
+            $ref_info->{ $ast->name } = $ref_info->{ $ast->init->name }
+                if $ast->init->isa('Brocken::Katsuro::AST::Expr::Var') && $ast->init->sigil eq '$' && $ref_info->{ $ast->init->name };
         }
     }
 
@@ -2816,6 +2820,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $target = $ast->target;
         my ( $line, $col ) = ( $ast->line, $ast->col );
 
+        # A reference carries the pointee's static shape (element type, kind) on its AST node, so record which Ref a
+        # `$` variable holds; a later postderef on that variable reads it back to interpret the raw pointer.
+        $ref_info->{ $target->name } = $ast->expr
+            if $ast->op eq '=' && $ast->expr->isa('Brocken::Katsuro::AST::Expr::Ref') &&
+            $target->isa('Brocken::Katsuro::AST::Expr::Var') && $target->sigil eq '$';
+        $ref_info->{ $target->name } = $ref_info->{ $ast->expr->name }
+            if $ast->op eq '=' && $ast->expr->isa('Brocken::Katsuro::AST::Expr::Var') &&
+            $ast->expr->sigil eq '$' && $ref_info->{ $ast->expr->name } &&
+            $target->isa('Brocken::Katsuro::AST::Expr::Var') && $target->sigil eq '$';
+
         # `@a[...] = ...` is an array slice store. A one-element subscript is the element `$a[i]`, so it reuses the
         # ordinary element assignment below (which also carries `+=`, `||=`, ...); a genuine slice takes its values in
         # order and supports only a plain `=`.
@@ -2880,6 +2894,25 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         elsif ( $target->isa('Brocken::Katsuro::AST::Expr::ArrayIndex') ) {
             $addr        = $self->lower_array_addr($target);
             $stored_type = $addr->base_type;
+        }
+        elsif ( $target->isa('Brocken::Katsuro::AST::Expr::PostDeref') ) {
+            my $meta = $self->_ref_meta_for($target);
+            my $ptr  = $self->lower_expression( $target->operand );
+            if ( $target->form eq '$*' ) {
+                Carp::croak( "Only a scalar reference supports ->\$* at " . $self->_loc($target) ) unless $meta->{sigil} eq '$';
+                $addr        = $ptr;
+                $stored_type = $meta->{ir_type};
+            }
+            elsif ( $target->form eq '@[]' ) {
+                Carp::croak( "Only an array reference supports ->\@[] at " . $self->_loc($target) ) unless $meta->{sigil} eq '@';
+                my $indices = $self->_postderef_index_values( $target, $meta, $line, $col );
+                Carp::croak( "A postderef slice store takes one index at " . $self->_loc($target) ) unless @$indices == 1;
+                $addr        = $builder->build_gep( $meta->{elem_type}, $ptr, [ $indices->[0] ], undef, $line, $col );
+                $stored_type = $meta->{elem_type};
+            }
+            else {
+                Carp::croak( "Unsupported assignment target at " . $self->_loc($target) );
+            }
         }
         else {
             Carp::croak( "Assignment target must be a variable, field access, or array index at " . $self->_loc($target) );
@@ -4173,8 +4206,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # local array is the other node that reads the flag: in list context it stays its base pointer, and in scalar
         # context it lowers to its element count (see `lower_array_length`).
         if ( $_list_ctx &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::Paren')      &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice') &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::Paren')       &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice')  &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::PostDeref')   &&
             !$self->_is_local_array($expr) ) {
             $_list_ctx = 0;
         }
@@ -4269,6 +4303,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::IndirectCall') ) {
             return $self->lower_indirect_call($expr);
+        }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::Ref') ) {
+            return $self->lower_ref($expr);
+        }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::PostDeref') ) {
+            return $self->lower_postderef($expr);
         }
         Carp::croak( "Unknown expression type: " . ref($expr) . " at " . $self->_loc($expr) );
     }
@@ -4560,8 +4600,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $op  = $ast->op;
         my $arg = $ast->expr;
+        my $is_hash_ref = $arg->isa('Brocken::Katsuro::AST::Expr::PostDeref') && $arg->form eq '%*';
         Carp::croak( "$op expects a hash variable like %h at " . $self->_loc($ast) )
-            unless $arg->isa('Brocken::Katsuro::AST::Expr::Var') && $arg->sigil eq '%';
+            unless ( $arg->isa('Brocken::Katsuro::AST::Expr::Var') && $arg->sigil eq '%' ) || $is_hash_ref;
         my $h  = $self->lower_expression($arg);
         my $hb = $self->_hash_heap_base( $line, $col );
         my $fn = $self->_reflect_runtime( $op eq 'keys' ? 'hash_keys' : 'hash_values', $ast, $line, $col );
@@ -4574,8 +4615,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method lower_hash_each($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $arg = $ast->expr;
+        my $is_hash_ref = $arg->isa('Brocken::Katsuro::AST::Expr::PostDeref') && $arg->form eq '%*';
         Carp::croak( "each expects a hash variable like %h at " . $self->_loc($ast) )
-            unless $arg->isa('Brocken::Katsuro::AST::Expr::Var') && $arg->sigil eq '%';
+            unless ( $arg->isa('Brocken::Katsuro::AST::Expr::Var') && $arg->sigil eq '%' ) || $is_hash_ref;
         my $h  = $self->lower_expression($arg);
         my $hb = $self->_hash_heap_base( $line, $col );
         return $builder->build_call( $self->_reflect_runtime( 'hash_each', $ast, $line, $col ), [ $hb, $h ], undef, $line, $col );
@@ -4669,6 +4711,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $self->_reinterpret_dynamic( $val, $line, $col );
     }
 
+    # The slot holding a hash expression's table pointer. For `%h` it is the hash variable's own slot; for a hash
+    # reference (`$r->{key}`) it is the reference variable's slot, which must be updated when a set grows the table.
+    method _hash_slot_for($hash_expr) {
+        if ( $hash_expr->isa('Brocken::Katsuro::AST::Expr::PostDeref') && $hash_expr->form eq '%*' ) {
+            my $operand = $hash_expr->operand;
+            return $symbols->{ $operand->name } if $operand->isa('Brocken::Katsuro::AST::Expr::Var') && $symbols->{ $operand->name };
+        }
+        return $symbols->{ '%' . $hash_expr->name } // $symbols->{ $hash_expr->name }
+            if $hash_expr->isa('Brocken::Katsuro::AST::Expr::Var');
+        return undef;
+    }
+
     # `%h{key} = value`: box the value, take an owned reference for the table, store through hash_set, and write the
     # table pointer back into the slot -- a grow may have moved it.
     method _lower_hash_store( $target, $rhs_ast, $line, $col, $op = '=' ) {
@@ -4691,7 +4745,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $hb = $self->_hash_heap_base( $line, $col );
             my $new
                 = $builder->build_call( $self->_reflect_runtime( 'hash_set', $target, $line, $col ), [ $hb, $h, $key, $val ], undef, $line, $col );
-            my $slot = $symbols->{ '%' . $target->hash->name } // $symbols->{ $target->hash->name };
+            my $slot = $self->_hash_slot_for( $target->hash );
+            Carp::croak( "A hash element store needs a variable at " . $self->_loc($target) ) unless $slot;
             $builder->build_store( $new, $slot, $line, $col );
             $builder->build_br( $merge_block, $line, $col );
             $builder->position_at_end($merge_block);
@@ -4713,7 +4768,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $builder->build_incref( $val, $line, $col ) unless $self->_owned_call_result($raw);
         my $hb   = $self->_hash_heap_base( $line, $col );
         my $new  = $builder->build_call( $self->_reflect_runtime( 'hash_set', $target, $line, $col ), [ $hb, $h, $key, $val ], undef, $line, $col );
-        my $slot = $symbols->{ '%' . $target->hash->name } // $symbols->{ $target->hash->name };
+        my $slot = $self->_hash_slot_for( $target->hash );
+        Carp::croak( "A hash element store needs a variable at " . $self->_loc($target) ) unless $slot;
         $builder->build_store( $new, $slot, $line, $col );
         return;
     }
@@ -6041,6 +6097,150 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         $self->_emit_fuel_check( $line, $col );
         return $builder->build_call_indirect( $fnptr, \@args, $dyn, undef, $line, $col );
+    }
+
+    # `\$x`, `\@a`, `\%h`: hand back the address of the operand's storage. The reference is a raw pointer; the shape of
+    # what it points at is kept on the AST node so a later postderef can interpret the bits (there is no runtime tag on
+    # an ordinary scalar slot). A scalar's slot is already an address; an array's is the element-0 base (stepping past
+    # the heap header for a runtime-sized array); a hash's slot holds the table pointer.
+    method lower_ref($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my $operand = $ast->operand;
+        my $sigil   = $operand->sigil;
+        my $name    = $operand->name;
+
+        if ( $sigil eq '$' ) {
+            my $sym = $symbols->{$name} // Carp::croak( "Undefined variable '\$$name' at " . $self->_loc($ast) );
+            Carp::croak( "Cannot take a reference to '\$$name' at " . $self->_loc($ast) )
+                unless $sym->isa('Brocken::Lindsay::IR::Instruction::Alloca');
+            $ast->set_meta( { sigil => '$', ir_type => $sym->allocated_type } );
+            return $sym;
+        }
+        if ( $sigil eq '@' ) {
+            my ( $base, $elem_type ) = $self->_lower_array_element_base( $operand, $line, $col );
+            my $key    = '@' . $name;
+            my $is_heap = $needs_rc->{$key} ? 1 : 0;
+            my $kind = $elem_type->kind eq 'float' ? 1 : $elem_type->kind eq 'dynamic' ? 2 : 0;
+            $ast->set_meta( {
+                sigil => '@', name => $name, elem_type => $elem_type, kind => $kind,
+                count => $is_heap ? undef : $array_counts->{$key}, is_heap => $is_heap,
+            } );
+            return $base;
+        }
+        if ( $sigil eq '%' ) {
+            my $h = $self->lower_expression($operand);
+            $ast->set_meta( { sigil => '%', name => $name } );
+            return $h;
+        }
+        Carp::croak( "A reference needs a variable at " . $self->_loc($ast) );
+    }
+
+    # The Ref node whose pointer a `$` variable holds, used to interpret a postderef on that variable.
+    method _ref_meta_for($ast) {
+        my $operand = $ast->operand;
+        Carp::croak( "Postderef needs a variable holding a reference at " . $self->_loc($ast) )
+            unless $operand->isa('Brocken::Katsuro::AST::Expr::Var') && $operand->sigil eq '$';
+        my $ref = $ref_info->{ $operand->name }
+            // Carp::croak( "'\$" . $operand->name . "' does not hold a reference at " . $self->_loc($ast) );
+        my $meta = $ref->meta
+            // Carp::croak( "Reference metadata is unavailable at " . $self->_loc($ast) );
+        return $meta;
+    }
+
+    method _postderef_index_values($ast, $meta, $line, $col) {
+        my @values;
+        for my $sub ( $ast->subscripts->@* ) {
+            if ( $sub->isa('Brocken::Katsuro::AST::Expr::Range') ) {
+                my $from = $self->lower_expression( $sub->from );
+                my $to   = $self->lower_expression( $sub->to );
+                Carp::croak( 'A postderef range needs constant bounds at ' . $self->_loc($ast) )
+                    unless $from->isa('Brocken::Lindsay::IR::Constant') && $to->isa('Brocken::Lindsay::IR::Constant');
+                push @values, map {
+                    Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $_ )
+                } $from->value .. $to->value;
+            }
+            else {
+                my $value = $self->lower_expression($sub);
+                $value = $self->maybe_convert_type( $value, Brocken::Lindsay::IR::Type::i64(), $line, $col )
+                    if $value->type->kind eq 'dynamic';
+                push @values, $value;
+            }
+        }
+        return \@values;
+    }
+
+    # Postfix dereference of a reference held in a `$` variable: `$r->$*`, `$r->@*`, `$r->%*`, `$r->@[...]`, `$r->@{...}`.
+    method lower_postderef($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        # Capture the context before lowering the operand: lowering a plain variable clears `_list_ctx`, which would
+        # otherwise make a postderef slice look scalar by the time its form is handled below.
+        my $list_ctx = $_list_ctx;
+        my $meta = $self->_ref_meta_for($ast);
+        my $ptr  = $self->lower_expression( $ast->operand );
+        my $form = $ast->form;
+
+        if ( $form eq '$*' ) {
+            Carp::croak( "Only a scalar reference supports ->\$* at " . $self->_loc($ast) ) unless $meta->{sigil} eq '$';
+            return $builder->build_load( $meta->{ir_type}, $ptr, undef, $line, $col );
+        }
+        if ( $form eq '%*' ) {
+            Carp::croak( "Only a hash reference supports ->%* at " . $self->_loc($ast) ) unless $meta->{sigil} eq '%';
+            return $ptr;
+        }
+        if ( $form eq '@[]' ) {
+            Carp::croak( "Only an array reference supports ->\@[] at " . $self->_loc($ast) ) unless $meta->{sigil} eq '@';
+            my $indices = $self->_postderef_index_values( $ast, $meta, $line, $col );
+            if ( !$list_ctx ) {
+                return $self->lower_undef($ast) unless @$indices;
+                my $addr = $builder->build_gep( $meta->{elem_type}, $ptr, [ $indices->[-1] ], undef, $line, $col );
+                return $builder->build_load( $meta->{elem_type}, $addr, undef, $line, $col );
+            }
+            my $list = $self->_lower_ptr_list( $indices, $line, $col );
+            return $builder->build_call(
+                $self->_reflect_runtime( 'array_slice', $ast, $line, $col ),
+                [ $self->_hash_heap_base( $line, $col ), $ptr,
+                  Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $meta->{kind} ),
+                  $list ], undef, $line, $col );
+        }
+        if ( $form eq '@{}' ) {
+            Carp::croak( "Only a hash reference supports ->\@{} at " . $self->_loc($ast) ) unless $meta->{sigil} eq '%';
+            my @keys = map { $self->_lower_hash_key( $_, $line, $col ) } $ast->subscripts->@*;
+            if ( !$list_ctx ) {
+                return $self->lower_undef($ast) unless @keys;
+                my $val = $builder->build_call( $self->_reflect_runtime( 'hash_get', $ast, $line, $col ),
+                    [ $ptr, $keys[-1] ], undef, $line, $col );
+                return $self->_reinterpret_dynamic( $val, $line, $col );
+            }
+            my $list = $self->_lower_ptr_list( \@keys, $line, $col );
+            return $builder->build_call(
+                $self->_reflect_runtime( 'hash_slice', $ast, $line, $col ),
+                [ $self->_hash_heap_base( $line, $col ), $ptr, $list ], undef, $line, $col );
+        }
+        if ( $form eq '@*' ) {
+            Carp::croak( "Only an array reference supports ->\@* at " . $self->_loc($ast) ) unless $meta->{sigil} eq '@';
+            if ( !$list_ctx ) {
+                if ( $meta->{is_heap} ) {
+                    my $heap = $builder->build_gep(
+                        Brocken::Lindsay::IR::Type::i8(), $ptr,
+                        [ Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => -24 ) ],
+                        undef, $line, $col );
+                    return $builder->build_call( $self->_reflect_runtime( 'array_len', $ast, $line, $col ), [$heap], undef, $line, $col );
+                }
+                return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $meta->{count} // 0 );
+            }
+            Carp::croak( "->\@* over a runtime-sized array needs an explicit index list at " . $self->_loc($ast) )
+                if $meta->{is_heap};
+            my @indices = map {
+                Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $_ )
+            } 0 .. ( $meta->{count} // 0 ) - 1;
+            my $list = $self->_lower_ptr_list( \@indices, $line, $col );
+            return $builder->build_call(
+                $self->_reflect_runtime( 'array_slice', $ast, $line, $col ),
+                [ $self->_hash_heap_base( $line, $col ), $ptr,
+                  Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $meta->{kind} ),
+                  $list ], undef, $line, $col );
+        }
+        Carp::croak( "Unknown postderef form '$form' at " . $self->_loc($ast) );
     }
 
     method _emit_fuel_check( $line, $col ) {
