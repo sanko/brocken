@@ -3266,6 +3266,72 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         return $last;
     }
 
+    # `@a[LIST]` (spec 6.1): read the elements named by the subscripts in $indices, in subscript order, as a fresh tag-7
+    # list of boxed values. `$base` points at element 0 -- the frontend has already stepped past any tag-9 header -- and
+    # `$indices` is a tag-7 list of raw i64 subscripts. `$kind` says how an element is represented, so the loaded value
+    # can be boxed the way the list reader expects:
+    #   0  i64          -- load an eight-byte integer, box as tag 2
+    #   1  f64          -- load a double, box as tag 3
+    #   2  Any/dynamic  -- the element already is a box pointer; take a reference for the list
+    # An element narrower or wider than eight bytes (i8..i32, u8..u32, f32, i128) is not handled here; the frontend
+    # unrolls those slices instead. The list itself, like every tag-7 list, is bump-allocated and never freed.
+    sub array_slice( ptr $hb, ptr $base, i64 $kind, ptr $indices ) : returns(ptr) {
+        my i64 $n    = Brocken::load_i64( Brocken::ptr_add( $indices, 8 ) );
+        my ptr $list = list_alloc( $hb, $n );
+        my i64 $i    = 0;
+        while ( $i < $n ) {
+            my i64 $idx  = Brocken::load_i64( Brocken::ptr_add( $indices, 16 + $i * 8 ) );
+            my ptr $addr = Brocken::ptr_add( $base, $idx * 8 );
+            my ptr $box  = 0;
+            if ( $kind == 0 ) {
+                $box = make_box_i64( $hb, Brocken::load_i64($addr) );
+            }
+            elsif ( $kind == 1 ) {
+                $box = make_box_f64( $hb, Brocken::load_f64($addr) );
+            }
+            else {
+                $box = Brocken::load_i64($addr);
+                incref($box);
+            }
+            Brocken::store_i64( Brocken::ptr_add( $list, 16 + $i * 8 ), $box );
+            $i = $i + 1;
+        }
+        return $list;
+    }
+
+    # `@a[LIST] = @values` (spec 6.1): write $vals[$i] into the element at $indices[$i]. A subscript past the end of
+    # $vals takes undef; a value past the end of $indices is ignored. `$indices` is a tag-7 list of raw i64 subscripts
+    # and `$vals` a tag-7 list of boxed values; `$kind` matches array_slice. An i64/f64 element is unboxed and stored
+    # plainly; an Any element is an owned box, so the store takes a reference to the new box and releases the one it
+    # displaces (an undef value is the null box, whose incref/decref are no-ops). The array never moves on a store, so
+    # there is nothing to hand back.
+    sub array_slice_set( ptr $hb, ptr $base, i64 $kind, ptr $indices, ptr $vals ) {
+        my i64 $n  = Brocken::load_i64( Brocken::ptr_add( $indices, 8 ) );
+        my i64 $nv = Brocken::load_i64( Brocken::ptr_add( $vals, 8 ) );
+        my i64 $i  = 0;
+        while ( $i < $n ) {
+            my i64 $idx  = Brocken::load_i64( Brocken::ptr_add( $indices, 16 + $i * 8 ) );
+            my ptr $addr = Brocken::ptr_add( $base, $idx * 8 );
+            my ptr $box  = 0;
+            if ( $i < $nv ) {
+                $box = Brocken::load_i64( Brocken::ptr_add( $vals, 16 + $i * 8 ) );
+            }
+            if ( $kind == 0 ) {
+                Brocken::store_i64( $addr, unbox_i64($box) );
+            }
+            elsif ( $kind == 1 ) {
+                Brocken::store_f64( $addr, unbox_f64($box) );
+            }
+            else {
+                incref($box);
+                decref( Brocken::load_i64($addr), $hb );
+                Brocken::store_i64( $addr, $box );
+            }
+            $i = $i + 1;
+        }
+        return;
+    }
+
     # `map`/`grep` over an i64 array (spec 6.1). Both take the closure as a tag-10 value (its environment pointer is
     # the payload at offset 8) and call it once per element. A hidden closure's ABI boxes every user argument and its
     # result as `Any`, so an element is passed as a boxed i64 and the boxed answer is unboxed again; `map` collects the

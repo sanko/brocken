@@ -5146,10 +5146,24 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
 
     method lower_array_addr($ast) {
-        my $array_expr = $ast->array;
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my ( $array_base, $elem_type ) = $self->_lower_array_element_base( $ast->array, $line, $col );
+        my $index_val = $self->lower_expression( $ast->index );
+
+        # An `Any` index (a boxed element read, `@a[@idx]` with an `[Any]` index array) is unboxed to its integer
+        # payload before it scales the element address; a box pointer used as an index would step by the box's address.
+        $index_val = $self->maybe_convert_type( $index_val, Brocken::Lindsay::IR::Type::i64(), $line, $col )
+            if $index_val->type->kind eq 'dynamic';
+        return $builder->build_gep( $elem_type, $array_base, [$index_val], '%idx.addr', $line, $col );
+    }
+
+    # The address of element 0 of an array expression, together with the IR type each element is stored as. For a tag-9
+    # heap array the 24-byte header is stepped past, so the result is the element base the runtime helpers address; a
+    # small stack array's alloca is already the base. Shared by `lower_array_addr` (which adds a subscript GEP) and the
+    # array-slice helpers (which hand the base straight to Brocken::Runtime::array_slice).
+    method _lower_array_element_base( $array_expr, $line, $col ) {
         my $array_base;
         my $elem_type;
-        my ( $line, $col ) = ( $ast->line, $ast->col );
         if ( $array_expr->isa('Brocken::Katsuro::AST::Expr::Var') ) {
             my $key = '@' . $array_expr->name;
             my $sym = $symbols->{$key};
@@ -5200,13 +5214,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $array_base = $self->lower_expression($array_expr);
             $elem_type  = $array_base->type;
         }
-        my $index_val = $self->lower_expression( $ast->index );
-
-        # An `Any` index (a boxed element read, `@a[@idx]` with an `[Any]` index array) is unboxed to its integer
-        # payload before it scales the element address; a box pointer used as an index would step by the box's address.
-        $index_val = $self->maybe_convert_type( $index_val, Brocken::Lindsay::IR::Type::i64(), $line, $col )
-            if $index_val->type->kind eq 'dynamic';
-        return $builder->build_gep( $elem_type, $array_base, [$index_val], '%idx.addr', $line, $col );
+        return ( $array_base, $elem_type );
     }
 
     method lower_array_index($ast) {
@@ -5217,6 +5225,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # `@a[LIST]` (spec 6.1): an array slice. In list context it is a tag-7 list of the selected elements in subscript
     # order; in scalar context Perl yields the slice's last element (`$a[LIST[-1]]`), and undef for an empty slice. The
     # subscript list is a comma list, a constant `from .. to` range, or a single local array of indices.
+    #
+    # The list itself is built by Brocken::Runtime::array_slice: the frontend hands it the element base, an element-kind
+    # code, and a tag-7 list of raw subscripts. A base whose element kind the runtime does not handle (a narrow integer,
+    # f32, i128, or a non-variable expression) falls back to unrolling the slice into one element access per subscript.
     method lower_array_slice($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my @indices = $self->_expand_array_slice_indices( $ast, $line, $col );
@@ -5228,6 +5240,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 )
             );
         }
+        my $kind = $self->_array_slice_runtime_kind( $ast->array );
+        if ( defined $kind ) {
+            my ($base) = $self->_lower_array_element_base( $ast->array, $line, $col );
+            my $index_list = $self->_lower_index_list( \@indices, $line, $col );
+            my $hb         = $self->_hash_heap_base( $line, $col );
+            return $builder->build_call( $self->_reflect_runtime( 'array_slice', $ast, $line, $col ),
+                [ $hb, $base, $self->_const_i64($kind), $index_list ], undef, $line, $col );
+        }
         my @elements = map {
             Brocken::Katsuro::AST::Expr::ArrayIndex->new(
                 file => $ast->file, line => $line, col => $col, array => $ast->array, index => $_
@@ -5237,10 +5257,49 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             Brocken::Katsuro::AST::Expr::List->new( file => $ast->file, line => $line, col => $col, elements => \@elements ) );
     }
 
+    # The Brocken::Runtime::array_slice element-kind code for an array expression, or undef when the element kind is one
+    # the runtime helper does not handle. Only a local variable array or a field array is classified; any other base is
+    # left to the unrolled fallback, which lowers the base expression itself. Kind codes match the runtime: 0 i64,
+    # 1 f64, 2 Any.
+    method _array_slice_runtime_kind($array_expr) {
+        my $elem_type;
+        if ( $array_expr->isa('Brocken::Katsuro::AST::Expr::Var') ) {
+            my $key = '@' . $array_expr->name;
+            my $sym = $symbols->{$key};
+            return undef unless $sym;
+            my $is_field_gep = $sym->isa('Brocken::Lindsay::IR::Instruction::GetElementPtr') && $sym->base_type && $sym->base_type->kind eq 'struct';
+            my $fd           = $is_field_gep ? $self->field_array_record( $current_class, $array_expr->name ) : undef;
+            $elem_type = $fd ? $fd->{elem_ir_type} : $array_elem_types->{$key};
+        }
+        elsif ( $array_expr->isa('Brocken::Katsuro::AST::Expr::FieldAccess') ) {
+            my $class_name = $self->resolve_class_name($array_expr);
+            my $fd         = $self->field_array_record( $class_name, $array_expr->field );
+            $elem_type = $fd ? $fd->{elem_ir_type} : undef;
+        }
+        else {
+            return undef;
+        }
+        return undef unless $elem_type;
+        my $kind = $elem_type->kind;
+        return 0 if $kind eq 'int'   && $elem_type->bits == 64 && $elem_type->signed;
+        return 1 if $kind eq 'float' && $elem_type->bits == 64;
+        return 2 if $kind eq 'dynamic';
+        return undef;
+    }
+
+    # A slice's subscripts as a tag-7 list of raw i64 indices, the shape the runtime slice helpers read. A dynamic (`Any`)
+    # subscript is unboxed to its integer payload; a native integer is widened to i64. The list is bump-allocated and
+    # never freed, exactly like every other list the compiler builds.
+    method _lower_index_list( $index_exprs, $line, $col ) {
+        my $i64  = Brocken::Lindsay::IR::Type::i64();
+        my @vals = map { $self->maybe_convert_type( $self->lower_expression($_), $i64, $line, $col ) } @$index_exprs;
+        return $self->_lower_ptr_list( \@vals, $line, $col );
+    }
+
     # Expand a slice's subscript into one index expression per selected element. A lone `from .. to` range folds to its
     # constants, and a lone local array unrolls into its elements; anything else stays the comma list it parsed as. The
-    # lowerer builds a slice list by unrolling, so the count must be known at compile time -- a runtime range or a
-    # growable index array is rejected, exactly as it is for a hash slice.
+    # subscript list is handed to the runtime as a fixed tag-7 list, so its length must be known at compile time -- a
+    # runtime range or a growable index array is rejected, exactly as it is for a hash slice.
     method _expand_array_slice_indices( $ast, $line, $col ) {
         my @indices = $ast->indices->@*;
         if ( @indices == 1 && $indices[0]->isa('Brocken::Katsuro::AST::Expr::Range') ) {
@@ -5278,10 +5337,27 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # `@a[i0, i1, ...] = RHS` (spec 6.1): a slice store. The whole right-hand side is materialised first -- Perl
     # evaluates it before storing, so `@a[0,1] = @a[1,0]` swaps -- then each index takes the value in its position: an
     # index past the end of the values becomes undef and an extra value is ignored. Only a plain `=` is a store.
+    #
+    # The common element kinds are written by Brocken::Runtime::array_slice_set (see its comment for the ownership it
+    # carries); the frontend only marshals the subscript list and the boxed value list. A base whose element kind the
+    # runtime does not handle falls back to binding each value to an `Any` temp and storing them one element at a time.
     method _lower_array_slice_store( $target, $rhs_ast, $line, $col, $op ) {
         Carp::croak("An array slice supports only plain assignment at line $line, col $col") unless $op eq '=';
         my @indices = $self->_expand_array_slice_indices( $target, $line, $col );
         return unless @indices;
+
+        my $kind = $self->_array_slice_runtime_kind( $target->array );
+        if ( defined $kind ) {
+            my ($base) = $self->_lower_array_element_base( $target->array, $line, $col );
+            my $index_list = $self->_lower_index_list( \@indices, $line, $col );
+            my @values     = $self->_slice_value_exprs( $rhs_ast, $line, $col );
+            my $value_list = $self->lower_list_expr(
+                Brocken::Katsuro::AST::Expr::List->new( file => $target->file, line => $line, col => $col, elements => \@values ) );
+            my $hb = $self->_hash_heap_base( $line, $col );
+            $builder->build_call( $self->_reflect_runtime( 'array_slice_set', $target, $line, $col ),
+                [ $hb, $base, $self->_const_i64($kind), $index_list, $value_list ], undef, $line, $col );
+            return;
+        }
 
         # Bind each value to a local before any store, so a later store cannot disturb an earlier read.
         my @values = $self->_slice_value_exprs( $rhs_ast, $line, $col );
