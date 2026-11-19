@@ -187,9 +187,13 @@ subtest 'Return annotation :returns(Type)' => sub {
     eval { $c->parse('sub old() -> i64 { return 0; }') };
     ok( $@, 'legacy -> TYPE syntax rejected' );
 
-    # Tuple returns parse far enough to give a clear "not yet implemented" error.
-    eval { $c->parse('sub pair() :returns(i64, bool) { return 0; }') };
-    like( $@, qr/Tuple returns are not yet implemented/, 'tuple returns rejected with a clear message' );
+    # A multi-type annotation is recorded as a list of type names.
+    my $tuple = $c->parse('sub pair() :returns(i64, bool) { return (1, 1); }');
+    is( $tuple->statements->[0]->return_type, [qw[i64 bool]], 'tuple return types parsed in order' );
+
+    # Anonymous subs do not have a static signature at the call site, so they keep the uniform boxed closure ABI.
+    eval { $c->parse('my $f = sub () :returns(i64, bool) { return (1, 1); };') };
+    like( $@, qr/Tuple returns are only supported on named subs and methods/, 'tuple returns rejected on anonymous subs' );
 
     # ':returns' is the only understood sub/method attribute.
     eval { $c->parse('sub weird() :nope(1) { return 0; }') };

@@ -111,9 +111,9 @@ C<Type> is a type keyword or a class name. The annotation is optional; without i
 from the body. The older C<< -> RetType >> spelling has been removed, and a C<sub> or C<method> that still uses it
 fails to parse.
 
-Tuple returns such as C<:returns(i64, bool)> are not implemented yet: the parser accepts the attribute name and the
-first type, then rejects the comma with a clear message. C<:returns> is currently the only attribute understood on a
-subroutine or method; any other name is rejected.
+A tuple return such as C<:returns(i64, bool)> is parsed as an ordered list of type names and is supported on named subs
+and methods. Anonymous subs keep the uniform boxed closure ABI, so a tuple annotation on one is rejected. C<:returns> is
+currently the only attribute understood on a subroutine or method; any other name is rejected.
 
 =head2 C<if>
 

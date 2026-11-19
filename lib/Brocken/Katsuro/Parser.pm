@@ -744,13 +744,13 @@ class Brocken::Katsuro::Parser v0.0.1 {
         Carp::croak( "Unknown sub/method attribute ':" . $attr->{value} . "' at line $attr->{line}, col $attr->{col}" )
             unless $attr->{value} eq 'returns';
         $self->consume('(');
-        my $type = $self->_parse_type_name("Expected type in ':returns(...)'");
-        if ( $self->check(',') ) {
-            my $t = $self->peek();
-            Carp::croak("Tuple returns are not yet implemented at line $t->{line}, col $t->{col} (see TODO 3)");
+        my @types = ( $self->_parse_type_name("Expected type in ':returns(...)'") );
+        while ( $self->check(',') ) {
+            $self->advance();
+            push @types, $self->_parse_type_name("Expected type in ':returns(...)'");
         }
         $self->consume(')');
-        return $type;
+        return @types == 1 ? $types[0] : \@types;
     }
 
     method _parse_type_name($msg) {
@@ -847,6 +847,10 @@ class Brocken::Katsuro::Parser v0.0.1 {
     method parse_anon_sub($sub_token) {
         my ( $params, undef ) = $self->_parse_params(0);
         my $return_type = $self->parse_return_annotation();
+        if ( ref $return_type ) {
+            my $t = $self->peek();
+            Carp::croak("Tuple returns are only supported on named subs and methods at line $t->{line}, col $t->{col}");
+        }
         my $body        = $self->parse_block();
         return Brocken::Katsuro::AST::Expr::AnonSub->new(
             $self->_pos_token($sub_token),

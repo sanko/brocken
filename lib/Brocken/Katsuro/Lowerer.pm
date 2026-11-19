@@ -32,6 +32,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $value_id                  = 0;     # monotonic counter making local SSA storage names unique
     field $var_class                 = {};    # var_name -> class_name (for ptr vars from constructors)
     field $function_return_class     = {};    # func_name -> class_name (for functions returning a class ptr)
+    field $function_tuple_returns    = {};    # func_name -> [ IR type, ... ] for a multi-value `:returns(...)`
+    field $function_tuple_type_names = {};    # func_name -> [ surface type name, ... ] for `want(TYPE)`
     field $param_defaults            = {};    # "name" -> [ {name, default}, ... ] per user parameter, for omitted trailing args
     field $param_ref_shapes          = {};    # func_name -> [ ref metadata or undef, ... ] per user parameter
     field $needs_rc                  = {};    # var_name -> 1 (RC-tracked variable: an Any box or a class instance)
@@ -293,7 +295,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # is assigned has been promoted to an owned slot and no longer qualifies. Owned functions normalize every dynamic
     # return to +1 in `lower_return`, so a single flag describes the whole function even when its returns mix.
     method _classify_return_ownership( $name, $return_type_name, $params_ast, $body, $field_names = {} ) {
-        return unless defined $return_type_name && $return_type_name eq 'Any';
+        return unless defined $return_type_name && !ref($return_type_name) && $return_type_name eq 'Any';
         my %any_param = map { $_->{name} => 1 } grep { ( $_->{type} // 'Any' ) eq 'Any' } $params_ast->@*;
         my %assigned;
         my %locals;
@@ -1451,8 +1453,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     $self->_classify_return_ownership( $full, $ret, $m->params, $m->body, \%fields );
 
                     # Method return classes are resolved as written against the global class map, matching
-                    # `register_function_raw` (which registers them later, in Pass 2).
-                    $self->_classify_class_return_ownership( $full, ( $classes->{$ret} ? $ret : undef ), $m->params, $m->body );
+                    # `register_function_raw` (which registers them later, in Pass 2). A tuple annotation is an array
+                    # reference, not a class name.
+                    my $ret_class = !ref($ret) && $classes->{$ret} ? $ret : undef;
+                    $self->_classify_class_return_ownership( $full, $ret_class, $m->params, $m->body );
                 }
             }
         }
@@ -1983,9 +1987,20 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( !defined $ret_type_name ) {
             $ret_type_name = $self->_infer_return_type($ast);
         }
-        my ( $ret_class, $ir_ret_name ) = $self->_resolve_return_type( $ret_type_name, $ast );
-        $function_return_class->{$name} = $ret_class;
-        my $ret_type = $self->type_from_name($ir_ret_name);
+        my $ret_type;
+        if ( ref $ret_type_name ) {
+            Carp::croak( "A tuple return needs at least two types at " . $self->_loc($ast) ) if $ret_type_name->@* < 2;
+            my ( $tuple_types, $tuple_names ) = $self->_resolve_tuple_return_types( $ret_type_name, $ast );
+            $function_tuple_returns->{$name}    = $tuple_types;
+            $function_tuple_type_names->{$name} = $tuple_names;
+            $function_return_class->{$name}     = undef;
+            $ret_type = Brocken::Lindsay::IR::Type::void();
+        }
+        else {
+            my ( $ret_class, $ir_ret_name ) = $self->_resolve_return_type( $ret_type_name, $ast );
+            $function_return_class->{$name} = $ret_class;
+            $ret_type = $self->type_from_name($ir_ret_name);
+        }
         my @params;
         unless ( $name =~ /^Brocken::Runtime::/ ) {
             push @params, Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::ptr(), name => '%__heap_base' );
@@ -2011,6 +2026,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         for my $p ( $ast->params->@* ) {
             push @params, Brocken::Lindsay::IR::Value->new( type => $self->type_from_name( $self->_param_ir_type_name($p) ), name => '%' . $p->{name} );
         }
+
+        # A tuple's result slots come last so every existing hidden and user parameter keeps its position. The caller
+        # allocates one stack cell per result and passes its address; the callee stores into them before returning void.
+        if ( my $tuple_types = $function_tuple_returns->{$name} ) {
+            for my $i ( 0 .. $#$tuple_types ) {
+                push @params, Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::ptr(), name => '%__ret' . $i );
+            }
+        }
         $self->_record_named_params( $name, $ast->params );
         $self->_record_param_ref_shapes( $name, $ast->params );
 
@@ -2024,12 +2047,29 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $functions->{$name} = $fn;
     }
 
+    # The tuple types recorded for a function, or undef for an ordinary single-value function. The IR function itself
+    # returns `void` for a tuple; its results arrive through hidden `%__ret0..N` pointer parameters at the end of the
+    # parameter list.
+    method _tuple_return_types($name) { return $function_tuple_returns->{$name} }
+
+    # Resolve every type in a `:returns(A, B, ...)` annotation with the same class-aware rules as a single return.
+    method _resolve_tuple_return_types( $type_names, $ast ) {
+        my ( @types, @names );
+        for my $type_name ( $type_names->@* ) {
+            my ( undef, $ir_name ) = $ast ? $self->_resolve_return_type( $type_name, $ast ) :
+                ( $classes->{$type_name} ? ( $type_name, 'ptr' ) : ( undef, $type_name ) );
+            push @types, $self->type_from_name($ir_name);
+            push @names, $type_name;
+        }
+        return ( \@types, \@names );
+    }
+
     # Resolve a return type name as `register_function` records it: the class the name denotes (or undef) and the IR
     # type name it maps to (`ptr` for a class). A class name written inside a package resolves against the global
     # class map, matching the qualified spelling.
     method _resolve_return_type( $ret_type_name, $ast ) {
         my $resolved_ret = $ret_type_name;
-        if ( defined $ret_type_name ) {
+        if ( defined $ret_type_name && $ast ) {
             my $qualified = $self->_qualify( $ret_type_name, $ast->package );
             $resolved_ret = $qualified if $classes->{$qualified};
         }
@@ -2050,9 +2090,20 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
 
     method register_function_raw( $name, $return_type_name, $params_ast, $variadic = 0 ) {
-        my $ir_ret_type_name = $classes->{$return_type_name} ? 'ptr' : $return_type_name;
-        $function_return_class->{$name} = $classes->{$return_type_name} ? $return_type_name : undef;
-        my $ret_type = $self->type_from_name($ir_ret_type_name);
+        my $ret_type;
+        if ( ref $return_type_name ) {
+            Carp::croak( "A tuple return needs at least two types at $name" ) if $return_type_name->@* < 2;
+            my ( $tuple_types, $tuple_names ) = $self->_resolve_tuple_return_types( $return_type_name, undef );
+            $function_tuple_returns->{$name}    = $tuple_types;
+            $function_tuple_type_names->{$name} = $tuple_names;
+            $function_return_class->{$name}     = undef;
+            $ret_type = Brocken::Lindsay::IR::Type::void();
+        }
+        else {
+            my $ir_ret_type_name = $classes->{$return_type_name} ? 'ptr' : $return_type_name;
+            $function_return_class->{$name} = $classes->{$return_type_name} ? $return_type_name : undef;
+            $ret_type = $self->type_from_name($ir_ret_type_name);
+        }
         my @params   = (
             Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::ptr(), name => '%__heap_base' ),
             Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::i64(), name => '%__want' ),
@@ -2069,6 +2120,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ($variadic) {
             push @params, Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::ptr(), name => '%__args' );
             $variadic_functions->{$name} = 1;
+        }
+        if ( my $tuple_types = $function_tuple_returns->{$name} ) {
+            for my $i ( 0 .. $#$tuple_types ) {
+                push @params, Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::ptr(), name => '%__ret' . $i );
+            }
         }
         $param_defaults->{$name} = [ map { { name => $_->{name}, default => $_->{default} } } $params_ast->@* ]
             if grep { defined $_->{default} } $params_ast->@*;
@@ -2087,12 +2143,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # void return follows. `_BROCKEN_ENTRY` never takes an implicit return, because its value is the process exit code
     # and a top-level statement must not set it by accident.
     method _lower_function_body($body) {
-        my $implicit = $self->_implicit_return_expr($body);
+        my $implicit   = $self->_implicit_return_expr($body);
+        my $is_tuple   = $self->_tuple_return_types( $current_func->name ) ? 1 : 0;
         my $returns_value
             = defined $implicit                     &&
             $current_func->name ne '_BROCKEN_ENTRY' &&
-            $current_func->return_type              &&
-            $current_func->return_type->kind ne 'void';
+            ( $is_tuple || ( $current_func->return_type && $current_func->return_type->kind ne 'void' ) );
         if ( !$returns_value ) {
             $self->lower_block_body($body);
             return;
@@ -3111,6 +3167,39 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $current_func->name eq '_BROCKEN_ENTRY' && !$target_is_wasm ) {
             $self->_emit_stderr_write( $self->_reflect_rodata('Brocken: return outside of a subroutine'), $line, $col );
         }
+
+        # A tuple return writes one value into each hidden caller-provided slot and returns void. The slots are the
+        # last parameters of the IR function, so the normal hidden/user parameter positions remain untouched.
+        if ( my $tuple_types = $self->_tuple_return_types( $current_func->name ) ) {
+            my $count = scalar @$tuple_types;
+            my $expr  = $ast->expr;
+            $expr = $expr->expr if $expr && $expr->isa('Brocken::Katsuro::AST::Expr::Paren');
+            Carp::croak( "A tuple-returning sub must return exactly $count values at " . $self->_loc($ast) )
+                unless $expr && $expr->isa('Brocken::Katsuro::AST::Expr::List') && $expr->elements->@* == $count;
+
+            my @vals;
+            for my $i ( 0 .. $count - 1 ) {
+                my $raw = $self->lower_expression( $expr->elements->[$i] );
+                if ( $raw->type->kind eq 'dynamic' ) {
+                    $builder->build_incref( $raw, $line, $col ) unless $self->_owned_call_result($raw);
+                }
+                push @vals, $self->maybe_convert_type( $raw, $tuple_types->[$i], $line, $col, 1 );
+            }
+
+            my @rc_names = sort keys %$needs_rc;
+            if (@rc_names) {
+                my $hb = $symbols->{'__heap_base'} ? $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'} ) : undef;
+                $self->_emit_rc_release( $_, $hb ) for @rc_names;
+            }
+            $self->_emit_handler_pops( $_try_handler_depth, $line, $col );
+            my $slot_base = $current_func->params->@* - $count;
+            for my $i ( 0 .. $count - 1 ) {
+                $builder->build_store( $vals[$i], $current_func->params->[ $slot_base + $i ], $line, $col );
+            }
+            $builder->build_ret( undef, $line, $col );
+            return;
+        }
+
         if ( defined $ast->expr ) {
             my $ret_type = $current_func->return_type;
             my $val      = $self->lower_expression( $ast->expr );
@@ -4251,13 +4340,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $_want_override = undef;
         }
 
-        # Likewise, list context reaches only the node directly in the list position (through `Paren`), where an array
-        # slice yields its whole list; every operator, call, or container below imposes its own context, so the flag is
+        # Likewise, list context reaches the node directly in the list position, through `Paren` and through a call:
+        # an array slice there yields its whole list, and a tuple-returning call materializes its hidden slots rather
+        # than collapsing to one scalar. Every operator or container below imposes its own context, so the flag is
         # cleared before descending. Outside list context a slice is scalar, where it yields its last element. A bare
         # local array is the other node that reads the flag: in list context it stays its base pointer, and in scalar
         # context it lowers to its element count (see `lower_array_length`).
         if ( $_list_ctx &&
             !$expr->isa('Brocken::Katsuro::AST::Expr::Paren')       &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::Call')        &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::MethodCall')  &&
             !$expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice')  &&
             !$expr->isa('Brocken::Katsuro::AST::Expr::PostDeref')   &&
             !$self->_is_local_array($expr) ) {
@@ -6625,6 +6717,21 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return [ map { $slot[$_] } 0 .. $user_params - 1 ];
     }
 
+    # Allocate the caller-side cells a tuple callee writes into. They are ordinary stack allocas of the result types;
+    # only their addresses cross the call boundary, so no native backend has to grow a multi-result ABI.
+    method _build_tuple_return_slots( $tuple_types, $line, $col ) {
+        return [ map {
+            $builder->build_alloca( $tuple_types->[$_], $self->unique_value_name( '%tuple.ret' . $_ ), undef, $line, $col )
+        } 0 .. $#$tuple_types ];
+    }
+
+    method _tuple_slots_to_list_ptr( $tuple_types, $slots, $line, $col ) {
+        my @values = map {
+            $builder->build_load( $tuple_types->[$_], $slots->[$_], undef, $line, $col )
+        } 0 .. $#$tuple_types;
+        return $self->_build_list_ptr_from_values( \@values, $line, $col );
+    }
+
     method lower_call_expr($ast) {
         my $name     = $ast->func_name;
         my $callee   = $functions->{$name};
@@ -6665,7 +6772,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         # `say`/`print` hand their argument to `puts(ptr)`, so a non-string value is stringified first: an int or float
         # would otherwise be passed straight through as a pointer and dereferenced (`say(42)` read address 42).
+        my $list_ctx       = $_list_ctx;
         my $stringify_args = ( $resolved eq 'say' || $resolved eq 'print' );
+        my $tuple_types    = $function_tuple_returns->{$resolved};
+        my $ret_count      = $tuple_types ? scalar @$tuple_types : 0;
         my @args;
         my $callee_has_heap_base = $callee->params->@* && defined $callee->params->[0]->name && $callee->params->[0]->name eq '%__heap_base';
         if ($callee_has_heap_base) {
@@ -6689,8 +6799,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # (they stringify and concatenate every argument), so they are exempt; every other named call is matched
         # one-to-one against the callee's user parameters (the hidden `%__heap_base`/`%__want` are not user arguments
         # and are excluded).
-        my $hidden_count = ( $callee_has_heap_base ? 1 : 0 ) + ( $callee_has_want ? 1 : 0 );
-        my $user_params  = $callee->params->@* - $hidden_count;
+        my $hidden_prefix = ( $callee_has_heap_base ? 1 : 0 ) + ( $callee_has_want ? 1 : 0 );
+        my $hidden_count  = $hidden_prefix + $ret_count;
+        my $user_params   = $callee->params->@* - $hidden_count;
+        my $user_limit    = $callee->params->@* - $ret_count;
 
         # A variadic callee (`sub f { ... }`) takes any number of arguments: they are boxed into one array it binds to
         # `@_`, so the fixed-arity checks below do not apply.
@@ -6718,7 +6830,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         elsif ($named_map) {
             push @args,
-                $self->_lower_named_args( $callee, $ast, $resolved, $hidden_count, $callee_has_heap_base ? 1 : 0, $user_params )->@*;
+                $self->_lower_named_args( $callee, $ast, $resolved, $hidden_prefix, $callee_has_heap_base ? 1 : 0, $user_params )->@*;
         }
         else {
             # A default for one omitted trailing argument may reference an earlier one, so each value that lands in a
@@ -6726,7 +6838,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # restored afterwards so they never leak into the caller's scope.
             for my $arg ( $ast->args->@* ) {
                 my $val = $self->_lower_in_list_context($arg);
-                $self->_check_ref_arg_slot( $shapes, $param_idx - $hidden_count, $arg, $callee->params->[$param_idx], $resolved,
+                $self->_check_ref_arg_slot( $shapes, $param_idx - $hidden_prefix, $arg, $callee->params->[$param_idx], $resolved,
                     $self->_loc($ast) );
                 if ( $param_idx < $callee->params->@* ) {
 
@@ -6753,8 +6865,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # default: a required parameter cannot be skipped so that a later one can be provided. A named-parameter call
         # has already filled every slot (defaults included) in `_lower_named_args`.
         if ( $defaults && !$named_map ) {
-            my $base = ( $callee_has_heap_base ? 1 : 0 ) + ( $callee_has_want ? 1 : 0 );
-            while ( $param_idx < $callee->params->@* ) {
+            my $base = $hidden_prefix;
+            while ( $param_idx < $user_limit ) {
                 my $di  = $param_idx - $base;
                 my $rec = $di < $defaults->@* ? $defaults->[$di] : undef;
                 last unless $rec && defined $rec->{default};
@@ -6770,13 +6882,24 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # ... and a required parameter left unfilled is the other half of the same check: the call site must supply every
         # argument that has no default, rather than leaving the callee to read an uninitialised slot. The arguments are
         # still lowered before this runs, so a bad argument is reported first and an arity error never hides one.
-        if ( !$stringify_args && !$is_variadic && !$named_map && $param_idx < $callee->params->@* ) {
-            my $missing = $param_idx - $hidden_count + 1;    # 1-based index of the first unfilled user parameter
+        if ( !$stringify_args && !$is_variadic && !$named_map && $param_idx < $user_limit ) {
+            my $missing = $param_idx - $hidden_prefix + 1;    # 1-based index of the first unfilled user parameter
             Carp::croak( "Missing required argument $missing of '$name' (its parameter has no default) at " . $self->_loc($ast) );
         }
+        my $tuple_slots = $tuple_types ? $self->_build_tuple_return_slots( $tuple_types, $line, $col ) : undef;
+        push @args, @$tuple_slots if $tuple_slots;
         $symbols->{ $_->[0] } = $_->[1] for @saved;
         $self->_emit_fuel_check( $line, $col );
         my $call = $builder->build_call( $callee, \@args, undef, $line, $col );
+
+        # A tuple call has no single IR result: in list context its hidden slots become a tag-7 list for the usual
+        # destructuring paths (`my ($a, $b) = f()`, `for (f())`, ...). In scalar context there is no sensible value to
+        # hand back, so fail clearly instead of leaking a list pointer into an expression that expects a scalar.
+        if ($tuple_types) {
+            Carp::croak( "A call to '$name' returns a tuple and must be used in list context at " . $self->_loc($ast) )
+                unless $list_ctx;
+            return $self->_tuple_slots_to_list_ptr( $tuple_types, $tuple_slots, $line, $col );
+        }
 
         # `say`/`print` return true on success and false on a write error, as Perl's do. `puts` reports success as a
         # non-negative count and failure as EOF, so the call's result is compared against zero to yield the bool.
@@ -7679,6 +7802,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
 
     method lower_method_call($ast) {
+        my $list_ctx     = $_list_ctx;
         my $obj_is_class = $ast->obj->isa('Brocken::Katsuro::AST::Expr::Ident');
         my $method       = $ast->method;
         my ( $line, $col ) = ( $ast->line, $ast->col );
@@ -7895,14 +8019,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Undefined method '" . $method . "' in class '" . $class_name . "' at " . $self->_loc($ast) ) unless $callee;
         my $obj_ptr = $obj_is_class ? Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 ) :
             $self->_lower_object_ptr( $ast->obj, $line, $col );
-        my @args      = ( $hb, $want_val, $obj_ptr );
-        my $param_idx = 3;
-        my $defaults  = $param_defaults->{$full_name};
+        my @args       = ( $hb, $want_val, $obj_ptr );
+        my $param_idx  = 3;
+        my $defaults   = $param_defaults->{$full_name};
+        my $tuple_types = $function_tuple_returns->{$full_name};
+        my $ret_count   = $tuple_types ? scalar @$tuple_types : 0;
+        my $user_limit  = $callee->params->@* - $ret_count;
 
         # Arity, as for plain calls: a method's hidden `%__heap_base`, `%__want`, and `$self` are not user arguments, so
-        # the user parameters are everything past the first three. A variadic method (`method f { ... }`) accepts any
-        # number of arguments, so the fixed-arity checks are skipped for it.
-        my $method_user_params = $callee->params->@* - 3;
+        # the user parameters are everything past the first three. Tuple result slots are appended after every user
+        # parameter and are not user arguments either. A variadic method (`method f { ... }`) accepts any number of
+        # arguments, so the fixed-arity checks are skipped for it.
+        my $method_user_params = $callee->params->@* - 3 - $ret_count;
         my $is_variadic        = $variadic_functions->{$full_name} ? 1 : 0;
         my $named_map          = $named_params->{$full_name};
         my $shapes             = $param_ref_shapes->{$full_name};
@@ -7943,7 +8071,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $param_idx++;
             }
             if ($defaults) {
-                while ( $param_idx < $callee->params->@* ) {
+                while ( $param_idx < $user_limit ) {
                     my $rec = $param_idx - 3 < $defaults->@* ? $defaults->[ $param_idx - 3 ] : undef;
                     last unless $rec && defined $rec->{default};
                     my $val = $self->lower_expression( $rec->{default} );
@@ -7954,14 +8082,22 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     $param_idx++;
                 }
             }
-            if ( $param_idx < $callee->params->@* ) {
+            if ( $param_idx < $user_limit ) {
                 my $missing = $param_idx - 3 + 1;    # 1-based index of the first unfilled user parameter
                 Carp::croak( "Missing required argument $missing of '$method' (its parameter has no default) at " . $self->_loc($ast) );
             }
         }
+        my $tuple_slots = $tuple_types ? $self->_build_tuple_return_slots( $tuple_types, $line, $col ) : undef;
+        push @args, @$tuple_slots if $tuple_slots;
         $symbols->{ $_->[0] } = $_->[1] for @saved;
         $self->_emit_fuel_check( $line, $col );
-        return $builder->build_call( $callee, \@args, undef, $line, $col );
+        my $call = $builder->build_call( $callee, \@args, undef, $line, $col );
+        if ($tuple_types) {
+            Carp::croak( "A call to '$method' returns a tuple and must be used in list context at " . $self->_loc($ast) )
+                unless $list_ctx;
+            return $self->_tuple_slots_to_list_ptr( $tuple_types, $tuple_slots, $line, $col );
+        }
+        return $call;
     }
 
     method lower_ternary($ast) {
@@ -7983,6 +8119,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             Carp::croak( "Runtime function '$rt_fn_name' not found at " . $self->_loc($ast) ) unless $rt_fn;
             my $want_val = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $symbols->{'__want'}, undef, $line, $col );
             return $builder->build_call( $rt_fn, [$want_val], undef, $line, $col );
+        }
+        if ( my $tuple_names = $function_tuple_type_names->{ $current_func->name } ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 1 )
+                if grep { $_ eq $context } @$tuple_names;
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
         }
         my $return_type_name = $current_func->return_type->kind ne 'void' ? $current_func->return_type->as_string() : 'void';
         if ( $context eq $return_type_name ) {
@@ -8029,11 +8170,20 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 push @elements, $boxed;
             }
         }
-        my $count         = scalar @elements;
-        my $hb            = $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col );
-        my $total_size    = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 16 + $count * 8 );
+        return $self->_build_list_ptr_from_values( \@elements, $line, $col );
+    }
+
+    # Build the tag-7 list a list consumer expects from an array of already-boxed values. Tuple calls use this to turn
+    # their hidden result slots into the same shape a `return (a, b);` list literal produces.
+    method _build_list_ptr_from_values( $values, $line, $col ) {
+        my $i64_type     = Brocken::Lindsay::IR::Type::i64();
+        my $ptr_type     = Brocken::Lindsay::IR::Type::ptr();
+        my $dynamic_type = Brocken::Lindsay::IR::Type::dynamic();
+        my $count        = scalar @$values;
+        my $hb           = $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col );
+        my $total_size   = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 16 + $count * 8 );
         my $bump_alloc_fn = $functions->{'Brocken::Runtime::bump_alloc'};
-        Carp::croak( "Runtime function bump_alloc not found at " . $self->_loc($ast) ) unless $bump_alloc_fn;
+        Carp::croak( "Runtime function bump_alloc not found at line $line, col $col" ) unless $bump_alloc_fn;
         my $list_ptr   = $builder->build_call( $bump_alloc_fn, [ $hb, $total_size ], undef, $line, $col );
         my $header_val = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 7 << 24 );
         $builder->build_store( $header_val, $list_ptr, $line, $col );
@@ -8041,10 +8191,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $count_addr = $builder->build_add( $list_ptr, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 8 ), undef, $line, $col );
         $builder->build_store( $count_val, $count_addr, $line, $col );
 
-        for my $i ( 0 .. $#elements ) {
+        for my $i ( 0 .. $#$values ) {
+            my $slot_val = $values->[$i];
+            $slot_val = $self->maybe_convert_type( $slot_val, $dynamic_type, $line, $col ) if $slot_val->type->kind ne 'dynamic';
             my $offset    = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 16 + $i * 8 );
             my $elem_addr = $builder->build_add( $list_ptr, $offset, undef, $line, $col );
-            $builder->build_store( $elements[$i], $elem_addr, $line, $col );
+            $builder->build_store( $slot_val, $elem_addr, $line, $col );
         }
         return $list_ptr;
     }

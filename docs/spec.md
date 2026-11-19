@@ -399,13 +399,22 @@ Functions receive a hidden `%__want` argument (0 = void, 1 = scalar, 2 = list). 
 
 ### 7.1 Signatures & Calling Conventions
 
-Subroutines can return multi-value tuples mapping directly to hardware registers (`rax:rdx` on x86_64, `x0:x1` on ARM64, `a0:a1` on RISC-V).
+A sub or method can return a typed tuple with `:returns(A, B, ...)`. The callee writes each value into a hidden caller-stack slot and returns `void`; the ABI needs no multi-register return convention. A tuple-returning call is a list expression: in list context it materializes a tag-7 list, so `my (i64 $a, i64 $b) = pair();` unpacks the values. Using a tuple call in scalar context is a compile error. Anonymous subs keep the uniform boxed closure ABI and do not declare tuple returns.
+
+```perl
+sub pair(i64 $x) :returns(i64, bool) {
+    return ($x + 1, $x > 0);
+}
+my (i64 $n, bool $ok) = pair(2);
+```
 
 **Hidden Parameters:**
 - Free functions receive `%__heap_base` (`ptr`) and `%__want` (`i64`).
 - Methods receive `%__heap_base` (`ptr`), `%__want` (`i64`), and `%self` (`ptr`).
 - A capturing closure additionally receives `%__env` (`ptr`), and a variadic sub or method (see below) receives
   `%__args` (`ptr`), a growable array of its boxed arguments. Each is appended after the parameters listed above.
+- A tuple-returning callable receives one hidden `%__ret0..N` (`ptr`) result slot per returned value. These are appended
+  **after** every hidden and user parameter, so all other parameter positions stay stable.
 
 **Forward Prototypes:**
 ```perl
