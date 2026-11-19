@@ -27,7 +27,7 @@ subtest 'the entrance stub exit displacement tracks the final .got rva' => sub {
     close $fh;
     my $text_sec = $linker->layout->get('.text');
     my $got_sec  = $linker->layout->get('.got');
-    is( substr( $bin, $text_sec->{off}, 4 ), "\x48\x83\xE4\xF0", '.text starts with the entrance stub' );
+    is( substr( $bin, $text_sec->{off}, 3 ), "\x49\x89\xE4", '.text starts with the entrance stub' );
     my $stub_len = $linker->entry_stub_len($platform);
 
     # The exit call is `FF 15 <rel32>` immediately before the trailing ud2 of the stub, so the rip at the end of the

@@ -15,6 +15,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # carries the one target fact the front end needs: the Wasm lowerer cannot yet push a rodata reference, so the
     # runtime type-mismatch diagnostic -- which `warn`/`die` share -- is native-only.
     field $target_is_wasm : param = 0;
+
+    # The actual link target. `$platform` is deliberately left unset by `Brocken->compile` so runtime source keeps its
+    # portable C symbol names, but the entry prologue still needs to know whether it is building a Windows image.
+    field $target_platform : param = undef;
+
+    # Set when the user program reads a process-backed global. The Wasm linker uses it to decide whether to emit WASI
+    # argv/environ imports; programs that never mention @ARGV or %ENV keep the old import-free module shape.
+    field $uses_process_state : param : reader = 0;
     field $fuel           : param = $Brocken::default_fuel;
     field $mem_limit      : param = $Brocken::default_mem_limit;
     field $capabilities   : param = $Brocken::default_capabilities;
@@ -821,8 +829,22 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Var') ) {
             return 'String' if $expr->sigil eq '$' && $expr->name eq '@';    # `$@`/`$EVAL_ERROR` is a string
             return 'i64' if $expr->sigil eq '$' && ( $expr->name eq '$' || $expr->name eq '!' );
+            return 'i64' if $expr->sigil eq '@' && $expr->name eq 'ARGV';    # scalar @ARGV is a count
+            return 'Hash' if $expr->sigil eq '%' && $expr->name eq 'ENV';
             return undef unless $expr->sigil eq '$';
             return $types->{ $expr->name };
+        }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::ArrayIndex') ) {
+            my $a = $expr->array;
+            return 'String'
+                if $a->isa('Brocken::Katsuro::AST::Expr::Var') && $a->name eq 'ARGV';
+            return undef;
+        }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::HashIndex') ) {
+            my $h = $expr->hash;
+            return 'String'
+                if $h->isa('Brocken::Katsuro::AST::Expr::Var') && $h->sigil eq '%' && $h->name eq 'ENV';
+            return undef;
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::UnOp') ) {
             my $op = $expr->op;
@@ -2279,7 +2301,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $builder->build_call( $_init_fn, [ $heap_base, $heap_size ], undef );
             }
 
-            # Initialize fuel at [hb+FUEL] to default_fuel
+            # Initialize fuel at [hb+FUEL] to default_fuel. This has to happen before the process containers are built:
+            # their construction loops are fuel-guarded, and _init deliberately leaves fuel at zero.
             my $fuel_const = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $fuel );
             my $hb_fuel    = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'} );
             my $fuel_off   = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::FUEL );
@@ -2305,6 +2328,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $caps_off   = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::CAPABILITIES );
             my $caps_addr  = $builder->build_add( $hb_caps, $caps_off );
             $builder->build_store( $caps_const, $caps_addr );
+
+            # _init deliberately leaves the raw process fields alone, so the argc/argv/environment the linker stored in
+            # the ICB are still intact here. Windows has to fill them from msvcrt first; POSIX and Wasm were already
+            # written by their entry stubs. The managed containers are built lazily by their getters, so a program that
+            # never reads @ARGV or %ENV pays nothing for them.
+            $self->_capture_windows_process_state($heap_base) if $uses_process_state;
         }
         for my $i ( 0 .. $ast->params->@* - 1 ) {
             my $p      = $current_func->params->[ $i + $hidden_count ];
@@ -4363,6 +4392,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $self->lower_special_var($expr) if $expr->sigil eq '$' && $expr->name eq '@';
             return $self->lower_process_special($expr)
                 if $expr->sigil eq '$' && ( $expr->name eq '$' || $expr->name eq '!' );
+            return $self->lower_process_argv_expr($expr) if $expr->sigil eq '@' && $expr->name eq 'ARGV';
+            return $self->lower_process_env_expr($expr) if $expr->sigil eq '%' && $expr->name eq 'ENV';
             return $self->lower_array_length($expr) if $expr->sigil eq '@' && !$_list_ctx && $self->_is_local_array($expr);
             return $self->lower_var_ref($expr);
         }
@@ -4569,6 +4600,71 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $self->maybe_convert_type( $value, $i64_type, $line, $col, 0 );
     }
 
+    # A PE entry point is not handed the C runtime's argc/argv/environment, so Windows captures them through msvcrt's
+    # `__getmainargs`. This mirrors `$$`/`$!`: it is an IR-level extern, which lets PE.pm discover the import through
+    # its normal msvcrt route instead of adding a kernel32 dependency to the fixed import list. POSIX stubs write the
+    # same ICB fields directly, and Wasm fills them from the WASI imports in the linker.
+    method _capture_windows_process_state( $heap_base, $line = 0, $col = 0 ) {
+        require Brocken::Katsuro::Platform;
+        my $proc_platform = $target_platform // $platform // Brocken::Katsuro::Platform::parse();
+        return unless $proc_platform->is_windows;
+
+        my $i32_type = Brocken::Lindsay::IR::Type::i32();
+        my $i64_type = Brocken::Lindsay::IR::Type::i64();
+        my $ptr_type = Brocken::Lindsay::IR::Type::ptr();
+
+        # `__getmainargs(int *argc, char ***argv, char ***envp, int wildCard, _startupinfo *info)`. The startup info
+        # struct is one `int`, so four bytes of zeroed stack are enough and no managed allocation is involved.
+        my $argc_slot = $builder->build_alloca( $i32_type, '%__main_argc' );
+        my $argv_slot = $builder->build_alloca( $ptr_type, '%__main_argv' );
+        my $envp_slot = $builder->build_alloca( $ptr_type, '%__main_envp' );
+        my $info_slot = $builder->build_alloca( $i32_type, '%__main_startinfo' );
+        $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => $i32_type, value => 0 ), $info_slot, $line, $col );
+
+        my $getmainargs = $self->_ensure_extern( '__getmainargs', $i32_type, [ $ptr_type, $ptr_type, $ptr_type, $i64_type, $ptr_type ] );
+        $builder->build_call(
+            $getmainargs,
+            [ $argc_slot, $argv_slot, $envp_slot,
+              Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 ), $info_slot ],
+            undef, $line, $col
+        );
+
+        my $argc = $builder->build_zext( $builder->build_load( $i32_type, $argc_slot, undef, $line, $col ), $i64_type, undef, $line, $col );
+        my $argv = $builder->build_load( $ptr_type, $argv_slot, undef, $line, $col );
+        my $envp = $builder->build_load( $ptr_type, $envp_slot, undef, $line, $col );
+        my $setter = $functions->{'Brocken::Runtime::set_process_state'};
+        $builder->build_call(
+            $setter,
+            [ $heap_base, $argc, $argv,
+              Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 ), $envp ],
+            undef, $line, $col
+        ) if $setter;
+        return;
+    }
+
+    # The converted containers are cached in the ICB, so reading a process-backed global is a single getter call. `@ARGV`
+    # follows the ordinary bare-array rule: a list position yields the tag-9 array pointer and a scalar position yields
+    # its element count. `%ENV` is always its table pointer. Marking the lowerer here is what lets the Wasm linker add
+    # the WASI imports these values need without changing modules that never mention them.
+    method _process_container_ptr( $helper, $line, $col ) {
+        my $hb = $self->_hash_heap_base( $line, $col );
+        return $builder->build_call( $self->_reflect_runtime( $helper ), [$hb], undef, $line, $col );
+    }
+
+    method lower_process_argv_expr($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $uses_process_state = 1;
+        my $arr = $self->_process_container_ptr( 'get_process_argv_value', $line, $col );
+        return $arr if $_list_ctx;
+        return $builder->build_call( $self->_reflect_runtime( 'array_len' ), [$arr], undef, $line, $col );
+    }
+
+    method lower_process_env_expr($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $uses_process_state = 1;
+        return $self->_process_container_ptr( 'get_process_env_value', $line, $col );
+    }
+
     method lower_var_ref($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
 
@@ -4635,6 +4731,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # base pointer (see `lower_var_ref`), which is what `for`, slices, and `builtin::indexed` consume.
     method lower_array_length($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
+        if ( $ast->name eq 'ARGV' ) {
+            $uses_process_state = 1;
+            my $arr = $self->_process_container_ptr( 'get_process_argv_value', $line, $col );
+            return $builder->build_call( $self->_reflect_runtime( 'array_len' ), [$arr], undef, $line, $col );
+        }
         my $key = '@' . $ast->name;
         my $sym = $symbols->{$key};
         Carp::croak( "Unknown array variable '$key' at " . $self->_loc($ast) ) unless $sym;
@@ -4892,12 +4993,17 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::dynamic(), value => 0 );
     }
 
-    # `%h{key}` read: the stored box pointer, reinterpreted as a dynamic value.
+    # `%h{key}` read: the stored box pointer, reinterpreted as a dynamic value. `%ENV` is the exception: the entries
+    # built from the process environment hold raw String pointers, not boxes, so reinterpreting one as a box would read
+    # garbage as its tag and route an ordinary string compare through the C `sprintf` stringifier.
     method lower_hash_index($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $h   = $self->lower_expression( $ast->hash );
         my $key = $self->_lower_hash_key( $ast->key, $line, $col );
         my $val = $builder->build_call( $self->_reflect_runtime( 'hash_get', $ast, $line, $col ), [ $h, $key ], undef, $line, $col );
+        my $hash = $ast->hash;
+        return $val
+            if $hash->isa('Brocken::Katsuro::AST::Expr::Var') && $hash->sigil eq '%' && $hash->name eq 'ENV';
         return $self->_reinterpret_dynamic( $val, $line, $col );
     }
 
@@ -5473,6 +5579,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _lower_array_element_base( $array_expr, $line, $col ) {
         my $array_base;
         my $elem_type;
+
+        # `$ARGV[i]` parses as a `$`-sigilled scalar followed by a subscript, so its base never reaches the ordinary
+        # `@name` lookup. The cached process array is a tag-9 heap array like any other; step over its header to reach
+        # the element area and let the caller's GEP scale by its raw String element type.
+        if ( $array_expr->isa('Brocken::Katsuro::AST::Expr::Var') && $array_expr->name eq 'ARGV' ) {
+            $uses_process_state = 1;
+            my $arr  = $self->_process_container_ptr( 'get_process_argv_value', $line, $col );
+            my $hdr  = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 24 );
+            $array_base = $builder->build_gep( Brocken::Lindsay::IR::Type::i8(), $arr, [$hdr], undef, $line, $col );
+            return ( $array_base, Brocken::Lindsay::IR::Type::ptr() );
+        }
+
         if ( $array_expr->isa('Brocken::Katsuro::AST::Expr::Var') ) {
             my $key = '@' . $array_expr->name;
             my $sym = $symbols->{$key};
@@ -7083,6 +7201,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return undef;
         }
 
+        # WASI hands back an array of 32-bit linear-memory addresses. Widening one to the 64-bit pointer Brocken uses
+        # everywhere else is a plain zero extension; native targets never take this path.
+        if ( $name eq 'i32_to_ptr' ) {
+            return $builder->build_zext( $args[0], Brocken::Lindsay::IR::Type::ptr(), undef, $line, $col );
+        }
+
         # A boxed float has to be read as a float. load_i64 on an f64 payload hands back the bit pattern instead of the
         # value, which is what an unbox in an integer context used to see.
         return $builder->build_load( Brocken::Lindsay::IR::Type::f64(), $args[0], undef, $line, $col ) if $name eq 'load_f64';
@@ -7147,6 +7271,30 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # hardcoding the ICB size and the block trailer offsets a second time.
         if ( $name eq 'icb_size' ) {
             return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::SIZE() );
+        }
+        if ( $name eq 'process_ptr_size' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $target_is_wasm ? 4 : 8 );
+        }
+        if ( $name eq 'process_state_is_wasi' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $target_is_wasm ? 1 : 0 );
+        }
+        if ( $name eq 'icb_process_argc' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::PROCESS_ARGC() );
+        }
+        if ( $name eq 'icb_process_argv' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::PROCESS_ARGV() );
+        }
+        if ( $name eq 'icb_process_envc' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::PROCESS_ENVC() );
+        }
+        if ( $name eq 'icb_process_envp' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::PROCESS_ENVP() );
+        }
+        if ( $name eq 'icb_process_argv_value' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::PROCESS_ARGV_VALUE() );
+        }
+        if ( $name eq 'icb_process_env_value' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::PROCESS_ENV_VALUE() );
         }
         if ( $name eq 'block_size' ) {
             return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::BLOCK_SIZE() );

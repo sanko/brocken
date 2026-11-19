@@ -100,7 +100,7 @@ sub _macho_sections {
 }
 
 sub _macho_entry_exit_target {
-    my ( $path, $platform ) = @_;
+    my ( $path, $platform, $esize ) = @_;
     my $sec = _macho_sections($path);
     my ( $addr, $off ) = ( $sec->{__text}{addr}, $sec->{__text}{off} );
     open my $fh, '<:raw', $path or die $!;
@@ -108,18 +108,22 @@ sub _macho_entry_exit_target {
     my $d = <$fh>;
     close $fh;
     if ( $platform->is_arm64 ) {
-        my $adrp  = unpack 'V', substr( $d, $off + 12, 4 );
-        my $immlo = ( $adrp >> 29 ) & 3;
-        my $immhi = ( $adrp >> 5 ) & 0x7FFFF;
-        my $imm   = ( $immhi << 2 ) | $immlo;
+        my $adrp_off = $esize - 16;
+        my $ldr_off  = $esize - 12;
+        my $adrp     = unpack 'V', substr( $d, $off + $adrp_off, 4 );
+        my $immlo    = ( $adrp >> 29 ) & 3;
+        my $immhi    = ( $adrp >> 5 ) & 0x7FFFF;
+        my $imm      = ( $immhi << 2 ) | $immlo;
         $imm -= 0x200000 if $imm & 0x100000;
-        my $page  = ( ( $addr + 12 ) & ~0xFFF ) + ( $imm << 12 );
-        my $ldr   = unpack 'V', substr( $d, $off + 16, 4 );
+        my $page  = ( ( $addr + $adrp_off ) & ~0xFFF ) + ( $imm << 12 );
+        my $ldr   = unpack 'V', substr( $d, $off + $ldr_off, 4 );
         my $imm12 = ( $ldr >> 10 ) & 0xFFF;
         return $page + ( $imm12 << 3 );
     }
-    my $disp = unpack 'l<', substr( $d, $off + 24, 4 );
-    return $addr + 28 + $disp;
+    my $rip_off  = $esize - 2;
+    my $disp_off = $esize - 6;
+    my $disp     = unpack 'l<', substr( $d, $off + $disp_off, 4 );
+    return $addr + $rip_off + $disp;
 }
 subtest 'Mach-O entry-stub exit() GOT reference survives a .got shift' => sub {
     my $tmp = Brocken->new->tmpdir;
@@ -140,7 +144,7 @@ subtest 'Mach-O entry-stub exit() GOT reference survives a .got shift' => sub {
             my $lnk = Brocken::Jenny::Linker::MachO->new();
             $lnk->write_executable( $out, $funcs, $platform );
             my $sec    = _macho_sections($out);
-            my $target = _macho_entry_exit_target( $out, $platform );
+            my $target = _macho_entry_exit_target( $out, $platform, $esize );
             my $got    = $sec->{__got};
             push @bad, sprintf( 'pad=%#x target=%#x not in .got [%#x,%#x)', $pad, $target, $got->{addr}, $got->{addr} + $got->{size} )
                 unless $target >= $got->{addr} && $target < $got->{addr} + $got->{size};

@@ -29,7 +29,12 @@ class Brocken::Jenny::Linker v0.0.1 {
     field $line_entries   : reader = [];               # [ { offset => text_off, file => $str, line => $n, col => $n }, ... ]
     field $anchor_offset  : reader = 0;                # byte offset of Brocken::Runtime::_bt_anchor inside .text
 
+    # Whether the compiled program reads @ARGV or %ENV. Only the Wasm linker needs it today, to add WASI imports just
+    # for those modules; the setter lives on the shared base so Brocken->compile can report the fact unconditionally.
+    field $uses_process_state : reader = 0;
+
     #
+    method set_process_state_imports($value = 1) { $uses_process_state = $value ? 1 : 0; }
     method set_preserved_regs($r) { $preserved_regs = $r; }
     method set_frame_size($s)     { $frame_size     = $s; }
     method set_rodata($r)         { $rodata         = $r; }

@@ -3,6 +3,7 @@ use feature qw[class];
 no warnings qw[experimental::class portable];
 use Brocken::Jenny::Linker;
 use Brocken::Katsuro::Platform;
+use Brocken::ICB ();
 use Symbol 'gensym';
 class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
     use Fcntl qw[O_WRONLY O_CREAT O_EXCL O_TRUNC O_RDWR];
@@ -40,18 +41,38 @@ class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
     method _build_entry_stub( $platform, $func_offsets, $got_exit, $text_rva ) {
         if ( $platform->is_arm64 ) {
             require Brocken::Jenny::Codegen::ARM64::Inst;
-            my $sub  = 0xD1000000 | ( 1 << 22 ) | ( 0x100 << 10 ) | ( 31 << 5 ) | 31;
-            my $add  = Brocken::Jenny::Codegen::ARM64::Inst::add_imm( 0, 31, 0 );
-            my $bl   = Brocken::Jenny::Codegen::ARM64::Inst::bl( 20 + ( $func_offsets->{_BROCKEN_ENTRY} // 0 ) );
-            my $adrp = Brocken::Jenny::Codegen::ARM64::Inst::adrp( 8, $got_exit, $text_rva + 12 );
-            my $ldr  = Brocken::Jenny::Codegen::ARM64::Inst::ldr_64( 8, 8, $got_exit & 0xFFF );
-            my $blr  = Brocken::Jenny::Codegen::ARM64::Inst::blr(8);
-            my $brk  = Brocken::Jenny::Codegen::ARM64::Inst::brk(0);
-            return pack( 'V7', $sub, $add, $bl, $adrp, $ldr, $blr, $brk );
+            my $add_imm = \&Brocken::Jenny::Codegen::ARM64::Inst::add_imm;
+            my $ldr_64  = \&Brocken::Jenny::Codegen::ARM64::Inst::ldr_64;
+            my $str_64  = \&Brocken::Jenny::Codegen::ARM64::Inst::str_64;
+            my $save_sp = $add_imm->( 19, 31, 0 );                     # mov x19, sp
+            my $sub     = 0xD1000000 | ( 1 << 22 ) | ( 0x100 << 10 ) | ( 31 << 5 ) | 31;
+            my $add     = $add_imm->( 3, 31, 0 );                      # mov x3, sp -- ICB base
+            my $argc    = $ldr_64->( 1, 19, 0 );                       # ldr x1, [x19]
+            my $argv    = $add_imm->( 2, 19, 8 );                      # add x2, x19, #8
+            my $st_argc = $str_64->( 1, 3, Brocken::ICB::PROCESS_ARGC() );
+            my $st_argv = $str_64->( 2, 3, Brocken::ICB::PROCESS_ARGV() );
+            my $st_envc = $str_64->( 31, 3, Brocken::ICB::PROCESS_ENVC() );
+            my $st_envp = $str_64->( 31, 3, Brocken::ICB::PROCESS_ENVP() );
+            my $heap    = $add_imm->( 0, 3, 0 );                       # mov x0, x3
+            my $bl      = Brocken::Jenny::Codegen::ARM64::Inst::bl( 20 + ( $func_offsets->{_BROCKEN_ENTRY} // 0 ) );
+            my $adrp    = Brocken::Jenny::Codegen::ARM64::Inst::adrp( 8, $got_exit, $text_rva + 44 );
+            my $ldr     = Brocken::Jenny::Codegen::ARM64::Inst::ldr_64( 8, 8, $got_exit & 0xFFF );
+            my $blr     = Brocken::Jenny::Codegen::ARM64::Inst::blr(8);
+            my $brk     = Brocken::Jenny::Codegen::ARM64::Inst::brk(0);
+            return pack 'V15', $save_sp, $sub, $add, $argc, $argv, $st_argc, $st_argv, $st_envc, $st_envp, $heap,
+                $bl, $adrp, $ldr, $blr, $brk;
         }
-        my $stub = pack( 'C4', 0x48, 0x83, 0xE4, 0xF0 );
-        $stub .= pack( 'C3 V', 0x48, 0x81, 0xEC, 0x10_00_00 );
-        $stub .= pack( 'C3', 0x48, 0x89, 0xE7 );
+        my $stub = pack 'C3 C4 C3 V C3',
+            0x49, 0x89, 0xE4,                    # mov r12, rsp
+            0x48, 0x83, 0xE4, 0xF0,              # and rsp, -16
+            0x48, 0x81, 0xEC, 0x10_00_00,        # sub rsp, HEAP_SIZE
+            0x48, 0x89, 0xE7;                    # mov rdi, rsp
+        $stub .= pack 'C4', 0x49, 0x8B, 0x04, 0x24;                              # mov rax, [r12]
+        $stub .= pack 'C5', 0x49, 0x8D, 0x54, 0x24, 0x08;                        # lea rdx, [r12+8]
+        $stub .= pack 'C3 V', 0x49, 0x89, 0x87, Brocken::ICB::PROCESS_ARGC();    # mov [rdi+argc], rax
+        $stub .= pack 'C3 V', 0x49, 0x89, 0x97, Brocken::ICB::PROCESS_ARGV();    # mov [rdi+argv], rdx
+        $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVC(), 0;
+        $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVP(), 0;
 
         # Calculate call main target dynamically
         my $final_len      = length($stub) + 5 + 3 + 6 + 2;

@@ -78,8 +78,8 @@ behavior; a *planned* one is reserved but a compile error until its runtime back
 | `@_` | implemented | The arguments of a variadic `sub`/`method` (one written without a parameter list), in call order; a bare `shift`/`pop` operates on it. |
 | `$a`, `$b` | implemented | The comparison variables for `sort { ... }`. |
 | `$@` / `$EVAL_ERROR` | implemented | Error payload from the last failing `try` block. |
-| `@ARGV` | planned | Command-line invocation arguments. |
-| `%ENV` | planned | Process environment hash. |
+| `@ARGV` | supported | Command-line invocation arguments (excluding the program name). |
+| `%ENV` | supported | Process environment hash. |
 | `$$` / `$PID` | implemented | Isolate or process ID (a `getpid` syscall on POSIX, `_getpid` on Windows, zero on Wasm). |
 | `$!` / `$ERRNO` | implemented | Host platform system call error code (`errno`) through the platform's per-thread errno accessor. |
 

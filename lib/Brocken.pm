@@ -122,18 +122,26 @@ class Brocken v0.0.1 {
         my $user_ast = $self->parse( $source, $filename );
         push @all_stmts, $user_ast->statements->@*;
         my $merged_ast = Brocken::Katsuro::AST::Program->new( statements => \@all_stmts );
+
+        # The entry prologue is lowered before the rest of the program, so a Windows capture helper there cannot wait for
+        # a use site to set `uses_process_state`. A cheap source scan is enough: a false positive only costs an unused
+        # msvcrt import or WASI imports, while a miss would leave raw process state uninitialized at the first read.
+        my $uses_process_state = ( $source =~ /\@ARGV\b|\$ARGV\s*\[|\$ENV\s*\{|%ENV\b/ ) ? 1 : 0;
         my $lowerer    = Brocken::Katsuro::Lowerer->new(
-            platform       => $platform,
-            fuel           => $fuel,
-            mem_limit      => $mem_limit,
-            capabilities   => $capabilities,
-            target_is_wasm => ( $self->platform && $self->platform->can('is_wasm') && $self->platform->is_wasm ) ? 1 : 0
+            platform            => $platform,
+            fuel                => $fuel,
+            mem_limit           => $mem_limit,
+            capabilities        => $capabilities,
+            target_is_wasm      => ( $self->platform && $self->platform->can('is_wasm') && $self->platform->is_wasm ) ? 1 : 0,
+            target_platform     => $self->platform,
+            uses_process_state  => $uses_process_state
         );
         my $module = $lowerer->lower_program($merged_ast);
         $module->set_class_info( $lowerer->classes );
         $module->set_rodata( $lowerer->rodata );
         $module->set_package_versions( $lowerer->package_versions );
         $linker->set_rodata( $lowerer->rodata ) if $linker;
+        $linker->set_process_state_imports( $lowerer->uses_process_state ) if $linker;
         return $module;
     }
     #

@@ -53,6 +53,29 @@ package Brocken::Runtime {
     sub get_los_head( ptr $hb ) : returns(ptr)      { return Brocken::load_i64( Brocken::ptr_add( $hb, 176 ) ); }
     sub set_los_head( ptr $hb, ptr $val )           { Brocken::store_i64( Brocken::ptr_add( $hb, 176 ), $val ); }
 
+    # Process state captured at entry. Only the entry prologue writes the raw fields through `set_process_*`; `_init`
+    # deliberately leaves them alone. The converted @ARGV array and %ENV table are built once, after the heap is live,
+    # and cached here so every scope reads the same container without another hidden parameter.
+    sub get_process_argc( ptr $hb ) : returns(i64) { return Brocken::load_i64( Brocken::ptr_add( $hb, Brocken::icb_process_argc() ) ); }
+    sub get_process_argv( ptr $hb ) : returns(ptr) { return Brocken::load_i64( Brocken::ptr_add( $hb, Brocken::icb_process_argv() ) ); }
+    sub get_process_envc( ptr $hb ) : returns(i64) { return Brocken::load_i64( Brocken::ptr_add( $hb, Brocken::icb_process_envc() ) ); }
+    sub get_process_envp( ptr $hb ) : returns(ptr) { return Brocken::load_i64( Brocken::ptr_add( $hb, Brocken::icb_process_envp() ) ); }
+    sub get_process_argv_value( ptr $hb ) : returns(ptr) {
+        ensure_process_containers($hb);
+        return Brocken::load_i64( Brocken::ptr_add( $hb, Brocken::icb_process_argv_value() ) );
+    }
+    sub get_process_env_value( ptr $hb ) : returns(ptr) {
+        ensure_process_containers($hb);
+        return Brocken::load_i64( Brocken::ptr_add( $hb, Brocken::icb_process_env_value() ) );
+    }
+    sub set_process_state( ptr $hb, i64 $argc, ptr $argv, i64 $envc, ptr $envp ) {
+        Brocken::store_i64( Brocken::ptr_add( $hb, Brocken::icb_process_argc() ), $argc );
+        Brocken::store_i64( Brocken::ptr_add( $hb, Brocken::icb_process_argv() ), $argv );
+        Brocken::store_i64( Brocken::ptr_add( $hb, Brocken::icb_process_envc() ), $envc );
+        Brocken::store_i64( Brocken::ptr_add( $hb, Brocken::icb_process_envp() ), $envp );
+        return;
+    }
+
     # Push a suspect once the queue reaches this many entries.
     sub gc_suspect_threshold() : returns(i64) { return 256; }
 
@@ -4148,6 +4171,96 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             if ( Brocken::i64_sub( $next_fp, $fp ) > 0x400000 ) { last; }
             $fp    = $next_fp;
             $depth = Brocken::i64_add( $depth, 1 );
+        }
+        return;
+    }
+
+    # === Process-backed globals ==========================================================
+    # `@ARGV` and `%ENV` are ordinary managed containers built from the raw process state the entry prologue captured.
+    # WASI writes 32-bit pointers into its argv/envp arrays; native ABIs write 64-bit ones, so the reader branches on
+    # `process_ptr_size()` instead of trusting one width everywhere.
+    sub load_process_ptr( ptr $table, i64 $idx ) : returns(ptr) {
+        if ( Brocken::ptr_cmp_eq( $table, 0 ) ) { return 0; }
+        if ( Brocken::process_ptr_size() == 4 ) {
+            my u32 $addr = Brocken::load_u32( Brocken::ptr_add( $table, $idx * 4 ) );
+            return Brocken::i32_to_ptr($addr);
+        }
+        return Brocken::load_i64( Brocken::ptr_add( $table, $idx * 8 ) );
+    }
+
+    # Perl's `@ARGV` omits the program name, so element zero is `argv[1]`. Each C string is copied into the managed heap
+    # and stored as the raw String pointer a `[String]` array holds; String values are not reference-counted.
+    sub build_process_argv( ptr $hb ) : returns(ptr) {
+        my i64 $argc  = get_process_argc($hb);
+        my ptr $argv  = get_process_argv($hb);
+
+        # Native argv includes the program name, which Perl's @ARGV does not. WASI's argv already excludes it, so the
+        # first element differs by target.
+        my i64 $first = 0;
+        if ( Brocken::process_state_is_wasi() == 0 ) { $first = 1; }
+        my i64 $count = 0;
+        if ( $argc > $first && Brocken::ptr_cmp_eq( $argv, 0 ) == 0 ) { $count = $argc - $first; }
+        else { $count = 0; }
+        my ptr $arr = alloc_array( $hb, $count, 8 );
+        my i64 $i   = 0;
+        while ( $i < $count ) {
+            my ptr $cstr  = load_process_ptr( $argv, $i + $first );
+            my ptr $bytes = str_substr_rest( $hb, $cstr, 0 );
+            Brocken::store_i64( Brocken::ptr_add( $arr, 24 + $i * 8 ), $bytes );
+            $i = $i + 1;
+        }
+        return $arr;
+    }
+
+    # `%ENV` entries are `KEY=VALUE` C strings. Keys stay raw NUL-terminated bytes, as every hash table key does; values
+    # are raw String pointers, matching the values of an ordinary String-valued hash.
+    sub build_process_env( ptr $hb ) : returns(ptr) {
+        my ptr $envp = get_process_envp($hb);
+
+        # Native entry stubs only need to capture argc and argv: on POSIX the environment vector follows argv's NULL
+        # terminator in the initial stack, so derive it here instead of hand-encoding that arithmetic in three ISAs.
+        # WASI supplies envp explicitly, so a null table there really is an empty environment.
+        if ( Brocken::ptr_cmp_eq( $envp, 0 ) && Brocken::process_state_is_wasi() == 0 ) {
+            my i64 $argc = get_process_argc($hb);
+            my ptr $argv = get_process_argv($hb);
+            if ( $argc > 0 && Brocken::ptr_cmp_eq( $argv, 0 ) == 0 ) {
+                $envp = Brocken::ptr_add( $argv, ( $argc + 1 ) * 8 );
+            }
+        }
+        my i64 $envc = get_process_envc($hb);
+        my ptr $h    = hash_new($hb);
+        my i64 $i    = 0;
+        while ( Brocken::ptr_cmp_eq( $envp, 0 ) == 0 ) {
+            if ( $envc > 0 && $i >= $envc ) { last; }
+            my ptr $entry = load_process_ptr( $envp, $i );
+            if ( Brocken::ptr_cmp_eq( $entry, 0 ) ) { last; }
+            my i64 $eq = 0;
+            while (1) {
+                my i64 $b = Brocken::load_u8( Brocken::ptr_add( $entry, $eq ) );
+                if ( $b == 0 || $b == 61 ) { last; }    # NUL or '='
+                $eq = $eq + 1;
+            }
+            my ptr $key   = str_substr( $hb, $entry, 0, $eq );
+            my ptr $bytes = $eq > 0 ? str_substr_rest( $hb, $entry, $eq + 1 ) : _empty_str($hb);
+            $h = hash_set( $hb, $h, $key, $bytes );
+            $i = $i + 1;
+        }
+        return $h;
+    }
+
+    sub init_process_containers( ptr $hb ) {
+        Brocken::store_i64( Brocken::ptr_add( $hb, Brocken::icb_process_argv_value() ), build_process_argv($hb) );
+        Brocken::store_i64( Brocken::ptr_add( $hb, Brocken::icb_process_env_value() ),  build_process_env($hb) );
+        return;
+    }
+
+    # Container construction is lazy: a program that never reads @ARGV/%ENV should not pay for an array and a hash (or
+    # inherit an allocation error from them). A zero cached argv pointer is the untouched sentinel; `init_process_containers`
+    # fills it before either container is handed out.
+    sub ensure_process_containers( ptr $hb ) {
+        my ptr $slot = Brocken::ptr_add( $hb, Brocken::icb_process_argv_value() );
+        if ( Brocken::ptr_cmp_eq( Brocken::load_i64($slot), 0 ) ) {
+            init_process_containers($hb);
         }
         return;
     }

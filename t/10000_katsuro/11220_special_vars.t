@@ -3,7 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
-use Test2::Tools::Brocken qw[executable_targets];
+use Test2::Tools::Brocken qw[executable_targets node_binary];
 
 # Perl special variables (spec 2.3). `$_` is the implicit `for` loop variable, `$a`/`$b` are the `sort` comparison
 # variables, and `$@`/`$EVAL_ERROR` carry the last failing `try`'s payload. `sort`, `map` and `grep` all lower through
@@ -11,8 +11,13 @@ use Test2::Tools::Brocken qw[executable_targets];
 # unsupported-variable errors need no closure and are checked on every target that can run here.
 my @native_targets = grep { $_->[0] ne 'wasm32-unknown-wasi' } executable_targets();
 
+# `@ARGV`/`%ENV` also run on Wasm, but only Node's import object can supply argv to a directly called entry: wasmtime's
+# `--invoke` spends its trailing arguments on the entry's own parameters. Include the Wasm lane when Node is present.
+my @process_targets = @native_targets;
+push @process_targets, grep { $_->[0] =~ /wasm/ } executable_targets() if node_binary();
+
 sub answers( $source, $want, $label, %args ) {
-    Test2::Tools::Brocken::answers( $source, $want, $label, targets => [ @{ $args{targets} // [@native_targets] } ] );
+    Test2::Tools::Brocken::answers( $source, $want, $label, %args, targets => [ @{ $args{targets} // [@native_targets] } ] );
 }
 
 # `<=>` is the ordering operator `sort` blocks are written with: -1, 0 or 1. It is an ordinary expression, so it runs
@@ -164,13 +169,28 @@ exit 0;
 BROCKEN
 };
 
-subtest 'unsupported special variables are a clear compile error' => sub {
-    for my $spec ( '@ARGV', '%ENV' ) {
-        my $ok = eval { Brocken->new->parse( 'my $x = ' . $spec . ';' ); 1 };
-        ok( !$ok, "$spec is rejected" );
-        like( $@, qr/reserved but not implemented/, "$spec says why" );
-    }
+subtest '@ARGV reads the process arguments' => sub {
+    answers( <<'BROCKEN', 15, 'count and indexed arguments', targets => \@process_targets, runner => 'node', args => [qw[alpha beta gamma]] );
+my i64 $r = 0;
+if (@ARGV == 3) { $r = $r + 1; }
+if ($ARGV[0] eq "alpha") { $r = $r + 2; }
+if ($ARGV[1] eq "beta") { $r = $r + 4; }
+if ($ARGV[2] eq "gamma") { $r = $r + 8; }
+exit $r;
+BROCKEN
+};
 
+subtest '%ENV reads the process environment' => sub {
+    answers( <<'BROCKEN', 7, 'present and absent keys', targets => \@process_targets, runner => 'node', env => { BROCKEN_TEST_ENV => 'value', BROCKEN_TEST_OTHER => 'second' } );
+my i64 $r = 0;
+if ($ENV{"BROCKEN_TEST_ENV"} eq "value") { $r = $r + 1; }
+if ($ENV{"BROCKEN_TEST_OTHER"} eq "second") { $r = $r + 2; }
+if ($ENV{"BROCKEN_TEST_ABSENT"} eq "") { $r = $r + 4; }
+exit $r;
+BROCKEN
+};
+
+subtest 'unsupported special variables are a clear compile error' => sub {
     # `@_` is now supported, but only inside a variadic sub (`sub f { ... }`). Anywhere else it has no binding, so the
     # lowerer reports the unknown array rather than letting a read of it silently become `undef`.
     my $ok = eval { Brocken->new->compile('sub f() { return 1; } my i64 $x = @_[0]; exit $x;'); 1 };

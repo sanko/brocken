@@ -10,6 +10,7 @@ package Test2::Tools::Brocken v0.0.1 {
     use Carp                  qw[croak];
     use File::Spec;
     use File::Temp;
+    use JSON::PP ();
     our @EXPORT_OK = qw[run_exec temp_path cross_available wasm_runner wasmtime_binary node_binary wasm_platform wasm_entry_value
         wasm_validates validates executable_targets answers phys_operands];
     our %EXPORT_TAGS = ( all => [@EXPORT_OK] );
@@ -150,8 +151,16 @@ package Test2::Tools::Brocken v0.0.1 {
         my $runner = $args{runner} // wasm_runner();
         return ( undef, "no Wasm runner is available\n" ) unless $runner;
         my $memory = $args{memory} // 1024;
+        my @argv   = @{ $args{args} // [] };
+        my %env    = %{ $args{env} // {} };
+        local %ENV = ( %ENV, map { $_ => "$env{$_}" } keys %env );
         my $output;
+
         if ( $runner eq 'wasmtime' ) {
+
+            # `--invoke` takes the heap base as a function argument, so trailing words cannot also be WASI argv. Environment
+            # variables are inherited, though, which is enough for tests that only need %ENV. Callers that need argv on
+            # Wasm select the Node runner, whose import object supplies it directly.
             $output = qx["@{[ wasmtime_binary() ]}" run --invoke _BROCKEN_ENTRY "$file" $memory 2>&1];
         }
         else {
@@ -159,11 +168,63 @@ package Test2::Tools::Brocken v0.0.1 {
             # (`>= -2^53 && <= 2^53`), so a wide return value threw `ERR_OUT_OF_RANGE` and the process died as exit
             # status 1 before the number was ever delivered. Write the value through fd 1 instead, which routes the
             # whole symbol the same way `wasmtime run --invoke` prints it.
-            my $js
-                = "const fs=require('fs');const buf=fs.readFileSync('$file');" .
-                'WebAssembly.instantiate(buf).then(r=>{fs.writeSync(1,String(' .
-                "r.instance.exports._BROCKEN_ENTRY(BigInt($memory)))+'\\n');})" .
-                '.catch(e=>{console.error(e);process.exit(1);});';
+            #
+            # A module that reads @ARGV/%ENV imports four WASI helpers. Supplying them here keeps `_BROCKEN_ENTRY`
+            # directly callable: no `_start`, no `proc_exit`, and no loss of the returned value. The linker reserves
+            # separate pointer-table and string regions above the literals, so these imports follow the real WASI
+            # contract and write into the addresses the module passes them.
+            my $payload = JSON::PP->new->canonical->encode( { args => \@argv, env => \%env } );
+            local $ENV{BROCKEN_WASM_PROCESS_JSON} = $payload;
+            local $ENV{BROCKEN_WASM_PROCESS_FILE} = $file;
+            local $ENV{BROCKEN_WASM_PROCESS_HEAP} = $memory;
+            my $js = <<'JS';
+const fs = require('fs');
+const payload = JSON.parse(process.env.BROCKEN_WASM_PROCESS_JSON);
+const file = process.env.BROCKEN_WASM_PROCESS_FILE;
+const heapArg = BigInt(process.env.BROCKEN_WASM_PROCESS_HEAP);
+let memory = null;
+let bytes = null;
+let view = null;
+function ensureMemory() {
+    if (!bytes) { bytes = new Uint8Array(memory.buffer); view = new DataView(memory.buffer); }
+}
+function put32(at, value) { ensureMemory(); view.setUint32(at, value >>> 0, true); }
+function encoded(parts) { return parts.map(s => Buffer.from(String(s), 'utf8')); }
+function totalSize(parts) { return encoded(parts).reduce((n, b) => n + b.length + 1, 0); }
+function writeTable(parts, tablePtr, bufPtr) {
+    const values = encoded(parts);
+    let at = bufPtr;
+    ensureMemory();
+    for (let i = 0; i < values.length; i++) {
+        put32(tablePtr + i * 4, at);
+        bytes.set(values[i], at);
+        bytes[at + values[i].length] = 0;
+        at += values[i].length + 1;
+    }
+    put32(tablePtr + parts.length * 4, 0);
+    return 0;
+}
+function envParts() { return Object.keys(payload.env).map(k => k + '=' + payload.env[k]); }
+const wasi = {
+    args_sizes_get(argcPtr, sizePtr) {
+        put32(argcPtr, payload.args.length);
+        put32(sizePtr, totalSize(payload.args));
+        return 0;
+    },
+    args_get(argvPtr, argvBuf) { return writeTable(payload.args, argvPtr, argvBuf); },
+    environ_sizes_get(envcPtr, sizePtr) {
+        const parts = envParts();
+        put32(envcPtr, parts.length);
+        put32(sizePtr, totalSize(parts));
+        return 0;
+    },
+    environ_get(envpPtr, envBuf) { return writeTable(envParts(), envpPtr, envBuf); }
+};
+WebAssembly.instantiate(fs.readFileSync(file), { wasi_snapshot_preview1: wasi }).then(r => {
+    memory = r.instance.exports.memory;
+    fs.writeSync(1, String(r.instance.exports._BROCKEN_ENTRY(heapArg)) + '\n');
+}).catch(e => { console.error(e); process.exit(1); });
+JS
             open my $node, '-|', node_binary(), '-e', $js or do {
                 $output = "could not start node: $!\n";
                 return ( undef, $output );
@@ -185,6 +246,8 @@ package Test2::Tools::Brocken v0.0.1 {
         require Brocken::Jenny::Linker::Wasm;
         my @targets  = @{ $args{targets} // [ executable_targets() ] };
         my $basename = $args{basename} // 'brocken';
+        my $argv     = $args{args} // [];
+        my $env      = $args{env}  // {};
         for my $target (@targets) {
             my ( $tag, $platform ) = @$target;
             my $label   = $tag eq 'host' ? $name                                 : "$name [$tag]";
@@ -207,9 +270,16 @@ package Test2::Tools::Brocken v0.0.1 {
             if ( $platform && $platform->arch =~ /^wasm/ ) {
                 my $file   = temp_path($basename) . '.wasm';
                 my $linker = Brocken::Jenny::Linker::Wasm->new;
+                my $uses_process_state = $brocken->linker->uses_process_state;
+                $linker->set_process_state_imports($uses_process_state);
                 $linker->set_rodata($rodata) if $rodata && keys %$rodata;
                 $linker->write_executable( $file, $funcs, $platform );
-                my ( $got, $output ) = wasm_entry_value($file);
+                my ( $got, $output ) = wasm_entry_value(
+                    $file,
+                    runner => $args{runner},
+                    args   => $argv,
+                    env    => $env,
+                );
                 is( $got + 0, $want, $label ) or diag($output);
                 unlink $file if -e $file;
                 next;
@@ -220,7 +290,7 @@ package Test2::Tools::Brocken v0.0.1 {
             # MachO reads `->arch` and `->os` off it to pick the slice.
             my $file = temp_path($basename) . $brocken->ext;
             $brocken->linker->write_executable( $file, $funcs, $brocken->platform );
-            run_exec( $file, expected_exit => $want, platform => $platform, name => $label );
+            run_exec( $file, expected_exit => $want, platform => $platform, name => $label, args => $argv, env => $env );
             unlink $file if -e $file;
         }
         return;
@@ -239,6 +309,7 @@ package Test2::Tools::Brocken v0.0.1 {
         if ($@) { fail("$name: compile died: $@"); return }
         my $file   = temp_path($basename) . '.wasm';
         my $linker = Brocken::Jenny::Linker::Wasm->new;
+        $linker->set_process_state_imports( $brocken->linker->uses_process_state );
         my $rodata = $module->rodata;
         $linker->set_rodata($rodata) if $rodata && keys %$rodata;
         $linker->write_executable( $file, $brocken->codegen->emit_functions( $module->functions ), $platform );
@@ -278,6 +349,8 @@ package Test2::Tools::Brocken v0.0.1 {
         my $do_gdb   = $args{gdb}  // 0;
         my $keep     = $args{keep} // 0;
         my $argv     = $args{args} // [];
+        my $env      = $args{env}  // {};
+        local %ENV   = ( %ENV, map { $_ => "$env->{$_}" } keys %$env );
         my $ctx      = context();
 
         # A foreign target needs an emulator, and this one is not always present.  Returning nothing leaves the caller

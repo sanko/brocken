@@ -4,6 +4,7 @@ no warnings qw[experimental::class];
 #
 class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
     use Brocken::Katsuro::Platform;
+    use Brocken::ICB ();
     use Fcntl qw[O_WRONLY O_CREAT O_EXCL O_TRUNC O_RDWR];
     field $_extern_got_offsets : reader = {};
 
@@ -62,39 +63,70 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
     method _build_entry_stub( $platform, $func_offsets, $text_rva, $got_exit, $got_init_tls = undef, $got_rtld_call_init = undef ) {
         if ( $platform->is_arm64 ) {
             require Brocken::Jenny::Codegen::ARM64::Inst;
+            my $add_imm = \&Brocken::Jenny::Codegen::ARM64::Inst::add_imm;
+            my $ldr_64  = \&Brocken::Jenny::Codegen::ARM64::Inst::ldr_64;
+            my $str_64  = \&Brocken::Jenny::Codegen::ARM64::Inst::str_64;
+            my $save_sp = $add_imm->( 19, 31, 0 );                     # mov x19, sp
             my $sub     = 0xD1000000 | ( 1 << 22 ) | ( 0x100 << 10 ) | ( 31 << 5 ) | 31;
-            my $add     = Brocken::Jenny::Codegen::ARM64::Inst::add_imm( 0, 31, 0 );
+            my $add     = $add_imm->( 3, 31, 0 );                      # mov x3, sp -- ICB base
+            my $argc    = $ldr_64->( 1, 19, 0 );                       # ldr x1, [x19]
+            my $argv    = $add_imm->( 2, 19, 8 );                      # add x2, x19, #8
+            my $st_argc = $str_64->( 1, 3, Brocken::ICB::PROCESS_ARGC() );
+            my $st_argv = $str_64->( 2, 3, Brocken::ICB::PROCESS_ARGV() );
+            my $st_envc = $str_64->( 31, 3, Brocken::ICB::PROCESS_ENVC() );
+            my $st_envp = $str_64->( 31, 3, Brocken::ICB::PROCESS_ENVP() );
+            my $heap    = $add_imm->( 0, 3, 0 );                       # mov x0, x3
+
+            # The instructions after the call are unchanged, so the branch displacement from the call to the entry is
+            # still the original 20 bytes past the entry offset. The ADRP page, however, is now at byte 44.
             my $bl_main = Brocken::Jenny::Codegen::ARM64::Inst::bl( 20 + ( $func_offsets->{_BROCKEN_ENTRY} // 0 ) );
-            my $adrp    = Brocken::Jenny::Codegen::ARM64::Inst::adrp( 8, $got_exit, $text_rva + 12 );
+            my $adrp    = Brocken::Jenny::Codegen::ARM64::Inst::adrp( 8, $got_exit, $text_rva + 44 );
             my $ldr     = Brocken::Jenny::Codegen::ARM64::Inst::ldr_64( 8, 8, $got_exit & 0xFFF );
             my $blr     = Brocken::Jenny::Codegen::ARM64::Inst::blr(8);
             my $brk     = Brocken::Jenny::Codegen::ARM64::Inst::brk(0);
-            return pack 'V7', $sub, $add, $bl_main, $adrp, $ldr, $blr, $brk;
+            return pack 'V15', $save_sp, $sub, $add, $argc, $argv, $st_argc, $st_argv, $st_envc, $st_envp, $heap,
+                $bl_main, $adrp, $ldr, $blr, $brk;
         }
         if ( $platform->is_riscv64 ) {
-            my $auipc_pc = $text_rva + 16;
+            my $auipc_pc = $text_rva + 48;
             my $diff     = $got_exit - $auipc_pc;
             my $hi20     = ( $diff + 0x800 ) >> 12;
             my $lo12     = $diff & 0xFFF;
-            my $lui      = ( 256 << 12 ) | ( 5 << 7 ) | 0x37;
-            my $sub      = 0x40510133;
-            my $mv       = ( 0 << 20 ) | ( 2 << 15 ) | ( 0 << 12 ) | ( 10 << 7 ) | 0x13;
-            my $auipc    = ( ( $hi20 & 0xFFFFF ) << 12 ) | ( 5 << 7 ) | 0x17;
-            my $ld       = ( ( $lo12 & 0xFFF ) << 20 ) | ( 5 << 15 ) | ( 3 << 12 ) | ( 5 << 7 ) | 0x03;
-            my $jalr     = ( 0 << 20 ) | ( 5 << 15 ) | ( 0 << 12 ) | ( 0 << 7 ) | 0x67;
+            my $sd       = sub ( $rs2, $rs1, $imm ) {
+                return ( ( ( $imm >> 5 ) & 0x7F ) << 25 ) | ( $rs2 << 20 ) | ( $rs1 << 15 ) | ( 3 << 12 ) |
+                    ( ( $imm & 0x1F ) << 7 ) | 0x23;
+            };
+            my $save_sp = ( 2 << 15 ) | ( 8 << 7 ) | 0x13;                    # mv s0, sp
+            my $lui     = ( 256 << 12 ) | ( 5 << 7 ) | 0x37;
+            my $sub     = 0x40510133;
+            my $heap    = ( 2 << 15 ) | ( 13 << 7 ) | 0x13;                   # addi a3, sp, 0
+            my $argc    = ( 3 << 12 ) | ( 8 << 7 ) | 0x03;                    # ld t0, 0(s0)
+            my $argv    = ( 8 << 20 ) | ( 8 << 15 ) | ( 6 << 7 ) | 0x13;      # addi t1, s0, 8
+            my $st_argc = $sd->( 5, 13, Brocken::ICB::PROCESS_ARGC() );
+            my $st_argv = $sd->( 6, 13, Brocken::ICB::PROCESS_ARGV() );
+            my $st_envc = $sd->( 0, 13, Brocken::ICB::PROCESS_ENVC() );
+            my $st_envp = $sd->( 0, 13, Brocken::ICB::PROCESS_ENVP() );
+            my $mv      = ( 13 << 15 ) | ( 10 << 7 ) | 0x13;                  # mv a0, a3
+            my $auipc   = ( ( $hi20 & 0xFFFFF ) << 12 ) | ( 5 << 7 ) | 0x17;
+            my $ld      = ( ( $lo12 & 0xFFF ) << 20 ) | ( 5 << 15 ) | ( 3 << 12 ) | ( 5 << 7 ) | 0x03;
+            my $jalr    = ( 0 << 20 ) | ( 5 << 15 ) | ( 0 << 12 ) | ( 0 << 7 ) | 0x67;
+
+            # Four words still follow the call, so the original 20-byte displacement remains correct.
             my $jal_ofs  = 20 + ( $func_offsets->{_BROCKEN_ENTRY} // 0 );
             my $half     = $jal_ofs >> 1;
             my $jal_imm
                 = ( ( $half >> 19 ) & 1 ) << 31 | ( ( $half & 0x3FF ) << 21 ) | ( ( $half >> 10 ) & 1 ) << 20 | ( ( $half >> 11 ) & 0xFF ) << 12;
             my $jal  = $jal_imm | ( 1 << 7 ) | 0x6F;
             my $ebrk = 0x00100073;
-            return pack 'V8', $lui, $sub, $mv, $jal, $auipc, $ld, $jalr, $ebrk;
+            return pack 'V16', $save_sp, $lui, $sub, $heap, $argc, $argv, $st_argc, $st_argv, $st_envc, $st_envp, $mv,
+                $jal, $auipc, $ld, $jalr, $ebrk;
         }
         my $HEAP_SIZE = 1048576;
-        my $stub      = pack 'C4 C3 V C3',    #
-            0x48, 0x83, 0xE4, 0xF0,           # and rsp, -16
-            0x48, 0x81, 0xEC, $HEAP_SIZE,     # sub rsp, HEAP_SIZE
-            0x48, 0x89, 0xE7;                 # mov rdi, rsp
+        my $stub      = pack 'C3 C4 C3 V C3',    #
+            0x49, 0x89, 0xE4,                    # mov r12, rsp -- keep the initial process stack
+            0x48, 0x83, 0xE4, 0xF0,              # and rsp, -16
+            0x48, 0x81, 0xEC, $HEAP_SIZE,        # sub rsp, HEAP_SIZE
+            0x48, 0x89, 0xE7;                    # mov rdi, rsp
 
         # DragonFly: call _init_tls and _rtld_call_init before main for TLS setup
         my $pre_main = '';
@@ -112,6 +144,16 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             $pre_main .= pack 'C4',    0x48, 0x83, 0xC4, 0x08;                     # add rsp, 8
         }
         $stub .= $pre_main;
+
+        # The kernel puts argc at [r12] and argv[0] at [r12+8]. Store just those two values: the runtime derives envp
+        # from argv's NULL terminator, so no instruction here has to do 64-bit arithmetic on argc. `envc=0` selects the
+        # runtime's NULL-terminated scan.
+        $stub .= pack 'C4', 0x49, 0x8B, 0x04, 0x24;                             # mov rax, [r12]
+        $stub .= pack 'C5', 0x49, 0x8D, 0x54, 0x24, 0x08;                       # lea rdx, [r12+8]
+        $stub .= pack 'C3 V', 0x49, 0x89, 0x87, Brocken::ICB::PROCESS_ARGC();  # mov [rdi+argc], rax
+        $stub .= pack 'C3 V', 0x49, 0x89, 0x97, Brocken::ICB::PROCESS_ARGV();  # mov [rdi+argv], rdx
+        $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVC(), 0;
+        $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVP(), 0;
 
         # Calculate dynamic call target offset (call main)
         my $tail_len       = length($pre_main) + 5 + 3 + 6 + 2;                                  # pre_main + call(5) + mov(3) + call exit(6) + ud2(2)
