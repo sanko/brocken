@@ -22,7 +22,7 @@ package Brocken::Katsuro::Special v0.0.1 {
     # beyond the bare name.
     our %SPECIAL = (
         '$_'          => { sigil => '$', name => '_',  status => 'lexical', note => 'the default loop variable' },
-        '@_'          => { sigil => '@', name => '_',  status => 'unsupported', note => "the running sub's arguments" },
+        '@_'          => { sigil => '@', name => '_',  status => 'lexical', note => "the running sub's arguments" },
         '$a'          => { sigil => '$', name => 'a',  status => 'lexical', note => 'the sort comparison variable (left)' },
         '$b'          => { sigil => '$', name => 'b',  status => 'lexical', note => 'the sort comparison variable (right)' },
         '$@'          => { sigil => '$', name => '@',  status => 'global',  note => 'the error from the last failing try' },

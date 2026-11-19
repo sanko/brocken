@@ -42,6 +42,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $promote_any               = {};    # var_name -> 1 (a `bool` local widened to a boxed `Any`; see _scan_promotions)
     field $returns_owned             = {};    # func_name -> 1 (a dynamic return hands the caller an owned +1 reference)
     field $class_returns_owned       = {};    # func_name -> 1 (a class-returning call hands the caller an owned instance)
+    field $variadic_functions        = {};    # func_name -> 1 (no parameter list: arguments bind to `@_`; no arity checks)
     field $array_elem_types          = {};    # '@name' -> element IR type (for heap-array GEP scaling)
     field $array_counts              = {};    # '@name' -> compile-time element count, when it is a constant
     field $growable_arrays           = {};    # '@name' -> element-type name for a runtime-sized (growable) local array
@@ -1527,7 +1528,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             if ( !defined $ret_type ) {
                 $ret_type = $self->_infer_return_type($m);
             }
-            $self->register_method( $class_name, $m->name, $ret_type, $m->params );
+            $self->register_method( $class_name, $m->name, $ret_type, $m->params, $m->variadic );
             $self->lower_method( $class_name, $m );
         }
 
@@ -1931,6 +1932,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             if ( $ast->closure_env ) {
                 push @params, Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::ptr(), name => '%__env' );
             }
+
+            # A sub written without a parameter list (`sub f { ... }`) is variadic: its arguments travel as one hidden
+            # tag-9 array pointer (`%__args`), which the prologue binds to `@_`. It is appended after the other hidden
+            # parameters and before any user parameters (there are none -- variadic and a declared list are exclusive).
+            if ( $ast->variadic ) {
+                push @params, Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::ptr(), name => '%__args' );
+                $variadic_functions->{$name} = 1;
+            }
         }
         for my $p ( $ast->params->@* ) {
             push @params, Brocken::Lindsay::IR::Value->new( type => $self->type_from_name( $p->{type} ), name => '%' . $p->{name} );
@@ -1966,12 +1975,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $self->_resolve_return_type( $self->_infer_return_type($ast), $ast );
     }
 
-    method register_method( $class_name, $method_name, $return_type_name, $params_ast ) {
+    method register_method( $class_name, $method_name, $return_type_name, $params_ast, $variadic = 0 ) {
         my $full_name = $class_name . '::' . $method_name;
-        $self->register_function_raw( $full_name, $return_type_name, $params_ast );
+        $self->register_function_raw( $full_name, $return_type_name, $params_ast, $variadic );
     }
 
-    method register_function_raw( $name, $return_type_name, $params_ast ) {
+    method register_function_raw( $name, $return_type_name, $params_ast, $variadic = 0 ) {
         my $ir_ret_type_name = $classes->{$return_type_name} ? 'ptr' : $return_type_name;
         $function_return_class->{$name} = $classes->{$return_type_name} ? $return_type_name : undef;
         my $ret_type = $self->type_from_name($ir_ret_type_name);
@@ -1982,6 +1991,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         );
         for my $p ( $params_ast->@* ) {
             push @params, Brocken::Lindsay::IR::Value->new( type => $self->type_from_name( $p->{type} ), name => '%' . $p->{name} );
+        }
+
+        # A method written without a parameter list (`method f { ... }`) is variadic like a free sub: the arguments
+        # travel as a hidden `%__args` array pointer after `$self`, and the prologue binds them to `@_`.
+        if ($variadic) {
+            push @params, Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::ptr(), name => '%__args' );
+            $variadic_functions->{$name} = 1;
         }
         $param_defaults->{$name} = [ map { { name => $_->{name}, default => $_->{default} } } $params_ast->@* ]
             if grep { defined $_->{default} } $params_ast->@*;
@@ -2070,7 +2086,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $has_hidden_want = $current_func->params->@* >= 2 && defined $current_func->params->[1] && $current_func->params->[1]->name eq '%__want';
         my $has_hidden_env
             = $has_hidden_heap_base && $current_func->params->@* >= 3 && defined $current_func->params->[2] && $current_func->params->[2]->name eq '%__env';
-        my $hidden_count = ( $has_hidden_heap_base ? 1 : 0 ) + ( $has_hidden_want ? 1 : 0 ) + ( $has_hidden_env ? 1 : 0 );
+
+        # A variadic sub's hidden argument-array pointer is the last hidden parameter (variadic and a declared parameter
+        # list are exclusive, so no user parameters follow it).
+        my $hidden_before_args = ( $has_hidden_heap_base ? 1 : 0 ) + ( $has_hidden_want ? 1 : 0 ) + ( $has_hidden_env ? 1 : 0 );
+        my $has_hidden_args
+            = $current_func->params->@* > $hidden_before_args && defined $current_func->params->[$hidden_before_args] &&
+            $current_func->params->[$hidden_before_args]->name eq '%__args';
+        my $hidden_count = $hidden_before_args + ( $has_hidden_args ? 1 : 0 );
         {
             if ($has_hidden_heap_base) {
                 my $heap_base_param  = $current_func->params->[0];
@@ -2114,6 +2137,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $i++;
             }
         }
+
+        # A variadic sub receives its arguments as one heap array and binds it to `@_`. The array's elements are boxes
+        # the callee now owns, so it is RC-tracked like any managed-element heap array and released at scope exit.
+        $self->_bind_variadic_args( $current_func->params->[$hidden_before_args] ) if $has_hidden_args;
         if ( $current_func->name eq '_BROCKEN_ENTRY' ) {
             my $heap_base = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'} );
             my $_init_fn  = $functions->{'Brocken::Runtime::_init'};
@@ -2275,6 +2302,23 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $builder->set_current_file( $stmt->file ) if defined $stmt->file && length $stmt->file;
             $self->lower_statement($stmt);
         }
+    }
+
+    # Bind a variadic call's hidden argument array to `@_`. The pointer arrives as the `%__args` parameter and is
+    # stashed in a slot so `@_` behaves exactly like a growable managed-element local array: `$_[i]` seeks past the
+    # tag-9 header, `shift`/`pop`/`push`/`unshift` route through the array mutators, and the scope-exit release walks
+    # the elements before the block. The caller built the array with refcount 1 and incref'd every element it stored,
+    # so the array is the callee's to free -- ownership transfers at the call.
+    method _bind_variadic_args($args_param) {
+        my $ptr  = Brocken::Lindsay::IR::Type::ptr();
+        my $slot = $builder->build_alloca( $ptr, '%@_.addr' );
+        $builder->build_store( $args_param, $slot );
+        $symbols->{'@_'}                = $slot;
+        $growable_arrays->{'@_'}        = 'Any';
+        $array_owned_elem->{'@_'}       = 1;
+        $array_elem_types->{'@_'}       = Brocken::Lindsay::IR::Type::dynamic();
+        $self->_note_rc('@_');
+        return;
     }
 
     # Register an RC-tracked variable, recording the innermost dynamic (block/loop) scope that declares it.  The
@@ -4349,6 +4393,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_load( Brocken::Lindsay::IR::Type::dynamic(), $slot, undef, $line, $col );
     }
 
+    # The inverse: read a box pointer as the plain i64 the tag-9 array mutators take. The runtime treats an `Any`
+    # element and an i64 element identically (both are one 8-byte slot), so a managed-element array can reuse the i64
+    # helpers once its box pointers are reinterpreted as i64 -- the reference counting around the call is what differs.
+    method _reinterpret_to_i64( $val, $line, $col ) {
+        my $slot = $builder->build_alloca( Brocken::Lindsay::IR::Type::i64(), undef, undef, $line, $col );
+        $builder->build_store( $val, $slot, $line, $col );
+        return $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $slot, undef, $line, $col );
+    }
+
     # `exists %h{key}`: a boolean membership test. It returns i1 directly, so it drops into a condition without the
     # truthiness round-trip a boxed value would need, and it touches no reference counts -- the key is borrowed and
     # nothing is read out of the value slot.
@@ -4718,7 +4771,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # one declared without a compile-time element count (`my [i64] @a;` or `my [i64; $n] @a;`), which is therefore
     # heap-backed with the tag-9 header the runtime helpers need. Growth re-allocates the block, so push/unshift store
     # the fresh base back into the array's slot and answer the new element count; pop/shift mutate the count in place
-    # and answer the removed element (0 when the array is empty). Only i64 element arrays are wired up for now.
+    # and answer the removed element (0 when the array is empty).
+    #
+    # Both `i64` and managed (`Any`) element arrays are wired up. A managed element is a box pointer the array owns, so
+    # push/unshift take a reference to each inserted box (unless the value already carries one) and pop/shift hand the
+    # removed box's reference to the caller -- the tag-9 mutators themselves are element-size agnostic (one 8-byte slot
+    # either way), so the box pointers are simply reinterpreted as the i64 the helpers take. `splice` stays i64-only.
     method lower_array_op($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $op    = $ast->op;
@@ -4731,21 +4789,30 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $elem_type = $growable_arrays->{$key};
         Carp::croak( "$op needs a growable array; declare $key without a compile-time element count (e.g. `my [i64] $key;`) at " . $self->_loc($ast) )
             unless defined $elem_type;
-        Carp::croak( "$op currently supports only i64 element arrays, but $key holds $elem_type at " . $self->_loc($ast) ) unless $elem_type eq 'i64';
-        my $ptr = Brocken::Lindsay::IR::Type::ptr();
-        my $i64 = Brocken::Lindsay::IR::Type::i64();
-        my $hb  = $self->_hash_heap_base( $line, $col );
+        Carp::croak( "$op currently supports only i64 or Any element arrays, but $key holds $elem_type at " . $self->_loc($ast) )
+            unless $elem_type eq 'i64' || $elem_type eq 'Any';
+        my $managed = $elem_type eq 'Any';
+        my $ptr     = Brocken::Lindsay::IR::Type::ptr();
+        my $i64     = Brocken::Lindsay::IR::Type::i64();
+        my $hb      = $self->_hash_heap_base( $line, $col );
 
         if ( $op eq 'push' || $op eq 'unshift' ) {
             my $grow = $self->_reflect_runtime( $op eq 'push' ? 'array_push_i64' : 'array_unshift_i64', $ast, $line, $col );
-            my @vals = map { $self->maybe_convert_type( $self->lower_expression($_), $i64, $line, $col, 1 ) } $ast->args->@*;
+            my @vals
+                = $managed
+                ? map { $self->_box_owned_value( $self->lower_expression($_), $line, $col ) } $ast->args->@*
+                : map { $self->maybe_convert_type( $self->lower_expression($_), $i64, $line, $col, 1 ) } $ast->args->@*;
 
             # `unshift @a, 1, 2` yields (1, 2, @a): insert from the last value back so each one lands ahead of the
             # previous, matching Perl's argument order.
             @vals = reverse @vals if $op eq 'unshift';
             my $base = $builder->build_load( $ptr, $slot, undef, $line, $col );
             for my $v (@vals) {
-                $base = $builder->build_call( $grow, [ $hb, $base, $v ], undef, $line, $col );
+
+                # A managed element is stored as its box pointer, reinterpreted to the i64 slot the mutator writes; the
+                # reference `_box_owned_value` took is what `array_release` drops at scope exit.
+                my $stored = $managed ? $self->_reinterpret_to_i64( $v, $line, $col ) : $v;
+                $base = $builder->build_call( $grow, [ $hb, $base, $stored ], undef, $line, $col );
 
                 # The grow returned a fresh block (refcount 1); point the array's slot at it before the next step.
                 $builder->build_store( $base, $slot, $line, $col );
@@ -4753,6 +4820,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $builder->build_call( $self->_reflect_runtime( 'array_len', $ast, $line, $col ), [$base], undef, $line, $col );
         }
         if ( $op eq 'splice' ) {
+            Carp::croak( "splice is only supported for i64 element arrays, but $key holds $elem_type at " . $self->_loc($ast) ) if $managed;
             my @args = $ast->args->@*;
             Carp::croak( "splice expects an offset at " . $self->_loc($ast) ) unless @args >= 1;
             my $splice = $self->_reflect_runtime( 'array_splice_i64', $ast, $line, $col );
@@ -4783,8 +4851,21 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $builder->build_call( $splice, [ $hb, $slot, $offset, $length, $self->_const_i64($has_length), $vals_ptr, $nvals ],
                 undef, $line, $col );
         }
-        my $shrink = $self->_reflect_runtime( $op eq 'pop' ? 'array_pop_i64' : 'array_shift_i64', $ast, $line, $col );
-        my $base   = $builder->build_load( $ptr, $slot, undef, $line, $col );
+        my $rt_name = $op eq 'pop' ? 'array_pop_i64' : 'array_shift_i64';
+        my $base    = $builder->build_load( $ptr, $slot, undef, $line, $col );
+        if ($managed) {
+
+            # The removed box's reference moves from the array to the caller, so the result is an *owned* dynamic value:
+            # as a discarded statement it is released, and a slot that stores it consumes the reference. The callee is a
+            # synthetic declaration whose return type is `dynamic` rather than the runtime's `i64` -- the ABI shape is
+            # identical (a box pointer is a pointer-sized value in the integer return register), and it is what marks the
+            # call as an owned dynamic return to the reference counting.
+            my $rt = $self->_reflect_runtime( $rt_name, $ast, $line, $col );
+            my $fn = Brocken::Lindsay::IR::Function->new( name => $rt->name, return_type => Brocken::Lindsay::IR::Type::dynamic(), params => $rt->params );
+            $returns_owned->{ $fn->name } = 1;
+            return $builder->build_call( $fn, [$base], undef, $line, $col );
+        }
+        my $shrink = $self->_reflect_runtime( $rt_name, $ast, $line, $col );
         return $builder->build_call( $shrink, [$base], undef, $line, $col );
     }
 
@@ -5672,6 +5753,43 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $val;
     }
 
+    # Box a lowered value for a slot that owns an `Any` reference, taking the reference the slot will later release. A
+    # dynamic value keeps its box: a borrowed one (a local, a parameter) gets a fresh reference, while an owned call
+    # result already carries one and is consumed. A native value is boxed fresh, and a fresh box starts at refcount 0,
+    # so the owning slot takes the reference for it. Returns the dynamic value to store.
+    method _box_owned_value( $val, $line, $col ) {
+        if ( $val->type->kind eq 'dynamic' ) {
+            $builder->build_incref( $val, $line, $col ) unless $self->_owned_call_result($val);
+            return $val;
+        }
+        my $boxed = $self->maybe_convert_type( $val, Brocken::Lindsay::IR::Type::dynamic(), $line, $col );
+        $builder->build_incref( $boxed, $line, $col );
+        return $boxed;
+    }
+
+    # Build the argument array a variadic callee receives as `@_`: a fresh tag-9 growable array holding one boxed
+    # argument per element. It is allocated through `alloc_array`, so it carries the capacity field the mutators
+    # (push/shift/...) need, and each element is stored with a reference the callee's scope-exit release will drop.
+    # Ownership of the array and of every box it holds transfers to the callee at the call, so the call site keeps no
+    # reference of its own -- exactly the shape `_bind_variadic_args` binds on the other side.
+    method _build_args_array( $arg_exprs, $line, $col ) {
+        my $i64_type = Brocken::Lindsay::IR::Type::i64();
+        my $hb       = $self->_hash_heap_base( $line, $col );
+        my @elements;
+        for my $arg ( $arg_exprs->@* ) {
+            push @elements, $self->_box_owned_value( $self->_lower_in_list_context($arg), $line, $col );
+        }
+        my $count = scalar @elements;
+        my $arr   = $builder->build_call( $self->_reflect_runtime( 'alloc_array', undef, $line, $col ),
+            [ $hb, $self->_const_i64($count), $self->_const_i64(8) ], undef, $line, $col );
+        for my $i ( 0 .. $#elements ) {
+            my $offset    = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 24 + $i * 8 );
+            my $elem_addr = $builder->build_add( $arr, $offset, undef, $line, $col );
+            $builder->build_store( $elements[$i], $elem_addr, $line, $col );
+        }
+        return $arr;
+    }
+
     method lower_call_expr($ast) {
         my $name     = $ast->func_name;
         my $callee   = $functions->{$name};
@@ -5737,7 +5855,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # and are excluded).
         my $hidden_count = ( $callee_has_heap_base ? 1 : 0 ) + ( $callee_has_want ? 1 : 0 );
         my $user_params  = $callee->params->@* - $hidden_count;
-        if ( !$stringify_args && $ast->args->@* > $user_params ) {
+
+        # A variadic callee (`sub f { ... }`) takes any number of arguments: they are boxed into one array it binds to
+        # `@_`, so the fixed-arity checks below do not apply.
+        my $is_variadic = $variadic_functions->{$resolved} ? 1 : 0;
+        if ( !$stringify_args && !$is_variadic && $ast->args->@* > $user_params ) {
             Carp::croak( "Too many arguments to '$name': $user_params expected, got " . $ast->args->@* . " at " . $self->_loc($ast) );
         }
         my @saved;
@@ -5747,6 +5869,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # pointer `puts` takes, so `say('a', 'b')` prints "ab" rather than dropping every argument but the first.
             # `say()`/`print()` with no argument still prints one line, so an empty list becomes the empty string.
             push @args, $self->_concat_stringified( $ast->args, $ast, $line, $col );
+        }
+        elsif ($is_variadic) {
+
+            # The arguments travel as the single hidden array the callee binds to `@_`; ownership of the array and of
+            # every box it holds transfers to the callee, which releases them at its scope exit.
+            push @args, $self->_build_args_array( $ast->args, $line, $col );
         }
         else {
             # A default for one omitted trailing argument may reference an earlier one, so each value that lands in a
@@ -5795,7 +5923,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # ... and a required parameter left unfilled is the other half of the same check: the call site must supply every
         # argument that has no default, rather than leaving the callee to read an uninitialised slot. The arguments are
         # still lowered before this runs, so a bad argument is reported first and an arity error never hides one.
-        if ( !$stringify_args && $param_idx < $callee->params->@* ) {
+        if ( !$stringify_args && !$is_variadic && $param_idx < $callee->params->@* ) {
             my $missing = $param_idx - $hidden_count + 1;    # 1-based index of the first unfilled user parameter
             Carp::croak( "Missing required argument $missing of '$name' (its parameter has no default) at " . $self->_loc($ast) );
         }
@@ -6914,47 +7042,55 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $defaults  = $param_defaults->{$full_name};
 
         # Arity, as for plain calls: a method's hidden `%__heap_base`, `%__want`, and `$self` are not user arguments, so
-        # the user parameters are everything past the first three.
+        # the user parameters are everything past the first three. A variadic method (`method f { ... }`) accepts any
+        # number of arguments, so the fixed-arity checks are skipped for it.
         my $method_user_params = $callee->params->@* - 3;
-        if ( $ast->args->@* > $method_user_params ) {
+        my $is_variadic        = $variadic_functions->{$full_name} ? 1 : 0;
+        if ( !$is_variadic && $ast->args->@* > $method_user_params ) {
             Carp::croak( "Too many arguments to '$method': $method_user_params expected, got " . $ast->args->@* . " at " . $self->_loc($ast) );
         }
 
         # Same omitted-argument handling as plain calls: defaults fill the trailing parameters in order, and a default
         # may reference an earlier one because each landed value is bound to its parameter name until the call is done.
+        # A variadic method instead takes its arguments as one hidden array it binds to `@_`.
         my @saved;
-        for my $arg ( $ast->args->@* ) {
-            my $val = $self->_lower_in_list_context($arg);
-            if ( $param_idx < $callee->params->@* ) {
-
-                # As at a plain call: a `ptr`-shaped user parameter (`String`/class/`ptr`) takes the box's payload.
-                $val = $self->maybe_convert_type( $val, $callee->params->[$param_idx]->type, $line, $col, 1 );
-            }
-            push @args, $val;
-            if ($defaults) {
-                my $rec = $param_idx - 3 < $defaults->@* ? $defaults->[ $param_idx - 3 ] : undef;
-                if ($rec) {
-                    push @saved, [ $rec->{name}, $symbols->{ $rec->{name} } ];
-                    $symbols->{ $rec->{name} } = $val;
-                }
-            }
-            $param_idx++;
+        if ($is_variadic) {
+            push @args, $self->_build_args_array( $ast->args, $line, $col );
         }
-        if ($defaults) {
-            while ( $param_idx < $callee->params->@* ) {
-                my $rec = $param_idx - 3 < $defaults->@* ? $defaults->[ $param_idx - 3 ] : undef;
-                last unless $rec && defined $rec->{default};
-                my $val = $self->lower_expression( $rec->{default} );
-                $val = $self->maybe_convert_type( $val, $callee->params->[$param_idx]->type, $line, $col, 1 );
-                push @args,  $val;
-                push @saved, [ $rec->{name}, $symbols->{ $rec->{name} } ];
-                $symbols->{ $rec->{name} } = $val;
+        else {
+            for my $arg ( $ast->args->@* ) {
+                my $val = $self->_lower_in_list_context($arg);
+                if ( $param_idx < $callee->params->@* ) {
+
+                    # As at a plain call: a `ptr`-shaped user parameter (`String`/class/`ptr`) takes the box's payload.
+                    $val = $self->maybe_convert_type( $val, $callee->params->[$param_idx]->type, $line, $col, 1 );
+                }
+                push @args, $val;
+                if ($defaults) {
+                    my $rec = $param_idx - 3 < $defaults->@* ? $defaults->[ $param_idx - 3 ] : undef;
+                    if ($rec) {
+                        push @saved, [ $rec->{name}, $symbols->{ $rec->{name} } ];
+                        $symbols->{ $rec->{name} } = $val;
+                    }
+                }
                 $param_idx++;
             }
-        }
-        if ( $param_idx < $callee->params->@* ) {
-            my $missing = $param_idx - 3 + 1;    # 1-based index of the first unfilled user parameter
-            Carp::croak( "Missing required argument $missing of '$method' (its parameter has no default) at " . $self->_loc($ast) );
+            if ($defaults) {
+                while ( $param_idx < $callee->params->@* ) {
+                    my $rec = $param_idx - 3 < $defaults->@* ? $defaults->[ $param_idx - 3 ] : undef;
+                    last unless $rec && defined $rec->{default};
+                    my $val = $self->lower_expression( $rec->{default} );
+                    $val = $self->maybe_convert_type( $val, $callee->params->[$param_idx]->type, $line, $col, 1 );
+                    push @args,  $val;
+                    push @saved, [ $rec->{name}, $symbols->{ $rec->{name} } ];
+                    $symbols->{ $rec->{name} } = $val;
+                    $param_idx++;
+                }
+            }
+            if ( $param_idx < $callee->params->@* ) {
+                my $missing = $param_idx - 3 + 1;    # 1-based index of the first unfilled user parameter
+                Carp::croak( "Missing required argument $missing of '$method' (its parameter has no default) at " . $self->_loc($ast) );
+            }
         }
         $symbols->{ $_->[0] } = $_->[1] for @saved;
         $self->_emit_fuel_check( $line, $col );
@@ -7140,6 +7276,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 # exit. Track it as borrowed, not owned; a store into the slot (or an escape) takes its own reference.
                 $borrowed_params->{$pname} = 1;
             }
+        }
+
+        # A variadic method (`method f { ... }`) carries its arguments as a hidden `%__args` array pointer after
+        # `$self`; bind it to `@_` exactly like a free variadic sub.
+        if ( $method_ast->variadic ) {
+            $self->_bind_variadic_args( $current_func->params->[3] );
         }
         $promote_any = $self->_scan_promotions( $method_ast->body, { map { $_->{name} => ( $_->{type} // 'Any' ) } $method_ast->params->@* } );
         $self->_scan_escapes( $method_ast->body );

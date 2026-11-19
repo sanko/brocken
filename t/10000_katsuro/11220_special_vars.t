@@ -146,14 +146,20 @@ BROCKEN
 };
 
 subtest 'unsupported special variables are a clear compile error' => sub {
-    for my $spec ( '@_', '@ARGV', '%ENV', '$$', '$!', '$PID', '$ERRNO' ) {
+    for my $spec ( '@ARGV', '%ENV', '$$', '$!', '$PID', '$ERRNO' ) {
         my $ok = eval { Brocken->new->parse( 'my $x = ' . $spec . ';' ); 1 };
         ok( !$ok, "$spec is rejected" );
         like( $@, qr/reserved but not implemented/, "$spec says why" );
     }
 
+    # `@_` is now supported, but only inside a variadic sub (`sub f { ... }`). Anywhere else it has no binding, so the
+    # lowerer reports the unknown array rather than letting a read of it silently become `undef`.
+    my $ok = eval { Brocken->new->compile('sub f() { return 1; } my i64 $x = @_[0]; exit $x;'); 1 };
+    ok( !$ok, '`@_` outside a variadic sub is rejected' );
+    like( $@, qr/Unknown array variable '\@_'/, 'and names the missing binding' );
+
     # A punctuation `$` name the registry does not know is still reserved, not a stray sigil.
-    my $ok = eval { Brocken->new->parse('my $x = $;'); 1 };
+    $ok = eval { Brocken->new->parse('my $x = $;'); 1 };
     ok( !$ok, 'an unknown punctuation special is rejected' );
     like( $@, qr/Unknown special variable/, 'and says it is unknown' );
 };

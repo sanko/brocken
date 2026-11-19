@@ -759,9 +759,11 @@ class Brocken::Katsuro::Parser v0.0.1 {
     }
 
     # A parenthesised parameter list, shared by named and anonymous subs. Each entry is
-    # `{ type, sigil, name, default }`; the type defaults to `Any` when omitted.
+    # `{ type, sigil, name, default }`; the type defaults to `Any` when omitted. The second return value says whether
+    # the parentheses were present: a `sub` written without them (`sub f { ... }`) is variadic and binds its arguments
+    # to `@_`, while `sub f() { ... }` declares a (zero-length) fixed parameter list.
     method _parse_params() {
-        return [] unless $self->check('(');
+        return ( [], 0 ) unless $self->check('(');
         $self->consume('(');
         my @params;
         until ( $self->check(')') || $self->check('EOF') ) {
@@ -784,13 +786,13 @@ class Brocken::Katsuro::Parser v0.0.1 {
             push @params, { type => $ptype, sigil => $psigil, name => $pname, default => $default };
         }
         $self->consume(')');
-        return \@params;
+        return ( \@params, 1 );
     }
 
     # `sub (params) :returns(T) { body }` in expression position. The closure pre-pass later hoists the body into a
     # synthesized top-level sub and fills in `hidden_name`/`captures`; the parser only records the surface syntax.
     method parse_anon_sub($sub_token) {
-        my $params      = $self->_parse_params();
+        my ( $params, undef ) = $self->_parse_params();
         my $return_type = $self->parse_return_annotation();
         my $body        = $self->parse_block();
         return Brocken::Katsuro::AST::Expr::AnonSub->new(
@@ -806,7 +808,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     method parse_sub_decl() {
         my $sub_token  = $self->advance();
         my $name_token = $self->consume( 'IDENT', undef, "Expected subroutine name after 'sub'" );
-        my $params      = $self->_parse_params();
+        my ( $params, $has_parens ) = $self->_parse_params();
         my $return_type = $self->parse_return_annotation();
 
         # `sub f();` is a prototype: the signature is declared but no body exists, so the SubDecl is flagged and the
@@ -820,7 +822,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 return_type => $return_type,
                 body        => Brocken::Katsuro::AST::Stmt::Block->new( statements => [] ),
                 package     => $current_package,
-                prototype   => 1
+                prototype   => 1,
+                variadic    => $has_parens ? 0 : 1
             );
         }
         my $body = $self->parse_block();
@@ -830,7 +833,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
             params      => $params,
             return_type => $return_type,
             body        => $body,
-            package     => $current_package
+            package     => $current_package,
+            variadic    => $has_parens ? 0 : 1
         );
     }
 
@@ -993,36 +997,16 @@ class Brocken::Katsuro::Parser v0.0.1 {
     method parse_method_decl() {
         my $method_tok = $self->advance();                                                          # consume 'method'
         my $name_token = $self->consume( 'IDENT', undef, "Expected method name after 'method'" );
-        $self->consume('(');
-        my @params;
-        until ( $self->check(')') || $self->check('EOF') ) {
-            if (@params) {
-                $self->consume(',');
-                last if $self->check(')');
-            }
-            my $ptype = 'Any';
-            if ( $self->is_type( $self->peek() ) ) {
-                $ptype = $self->advance()->{value};
-            }
-            my $var_token = $self->consume( 'VAR', undef, "Expected parameter variable" );
-            my $psigil    = substr( $var_token->{value}, 0, 1 );
-            my $pname     = substr( $var_token->{value}, 1 );
-            my $default   = undef;
-            if ( $self->check( 'OP', '=' ) ) {
-                $self->advance();
-                $default = $self->parse_expression( PREC_ASSIGN - 1 );
-            }
-            push @params, { type => $ptype, sigil => $psigil, name => $pname, default => $default };
-        }
-        $self->consume(')');
+        my ( $params, $has_parens ) = $self->_parse_params();
         my $return_type = $self->parse_return_annotation();
         my $body        = $self->parse_block();
         return Brocken::Katsuro::AST::Stmt::MethodDecl->new(
             $self->_pos_token($method_tok),
             name        => $name_token->{value},
-            params      => \@params,
+            params      => $params,
             return_type => $return_type,
-            body        => $body
+            body        => $body,
+            variadic    => $has_parens ? 0 : 1
         );
     }
 
@@ -1031,6 +1015,17 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $stmt = $tok->{value} eq 'last' ? Brocken::Katsuro::AST::Stmt::Break->new( $self->_pos_token($tok) ) :
             Brocken::Katsuro::AST::Stmt::Continue->new( $self->_pos_token($tok) );
         return $self->_end_statement( $stmt, "Expected ';' after '$tok->{value}'" );
+    }
+
+    # Whether the token at the cursor can begin an expression operand. Used to tell an omitted operand (a bare
+    # `shift`/`pop`, or the empty parens of `shift()`) apart from a real one: a terminator or end of input means the
+    # operand was left out. An open `(` is only consumed before this test, so a `)` here closes the operator's own
+    # parenthesised form.
+    method _starts_operand($paren) {
+        my $t = $self->peek();
+        return 0 unless $t;
+        return 0 if $t->{type} eq ';' || $t->{type} eq ')' || $t->{type} eq ',' || $t->{type} eq '}' || $t->{type} eq ']';
+        return 1;
     }
 
     # `push @a, LIST` / `pop @a` / `shift @a` / `unshift @a, LIST` / `splice @a, OFFSET, LENGTH, LIST`, in both the bare
@@ -1042,7 +1037,18 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $op    = $token->{value};
         my $paren = $self->check('(');
         $self->advance() if $paren;
-        my $array = $self->parse_expression(PREC_UNARY);
+
+        # `shift`/`pop` with no operand act on `@_`, the running sub's argument array (spec 2.3). The operand is
+        # omitted when the next token cannot begin one -- a terminator like `;`, `)`, `,`, `}`, or end of input -- so
+        # `shift;`, `shift)`, `f(shift, 1)` and `shift()` all resolve to the implicit `@_`. The lowerer rejects `@_`
+        # outside a variadic sub, so an implicit shift there is a clear diagnostic rather than a stray operand.
+        my $array;
+        if ( ( $op eq 'shift' || $op eq 'pop' ) && !$self->_starts_operand($paren) ) {
+            $array = Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => '@', name => '_' );
+        }
+        else {
+            $array = $self->parse_expression(PREC_UNARY);
+        }
         my @args;
         if ( $op eq 'push' || $op eq 'unshift' || $op eq 'splice' ) {
             while ( $self->check(',') ) {

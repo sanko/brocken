@@ -103,8 +103,8 @@ subtest 'growth is amortized and preserves the contents across regrowths' => sub
 subtest 'unsupported forms are compile errors, not silent no-ops' => sub {
     ok( !eval { Brocken->new->compile('my [i64; 3] @a; push @a, 1; exit 0;'); 1 }, 'a compile-time-sized array rejects push' );
     like( $@, qr/needs a growable array/, '...with a growable-array message' );
-    ok( !eval { Brocken->new->compile('my [String] @a; push @a, 1; exit 0;'); 1 }, 'a non-i64 element array rejects push' );
-    like( $@, qr/only i64 element arrays/, '...with an i64-only message' );
+    ok( !eval { Brocken->new->compile('my [String] @a; push @a, 1; exit 0;'); 1 }, 'a non-i64/Any element array rejects push' );
+    like( $@, qr/only i64 or Any element arrays/, '...with an i64-or-Any message' );
     ok( !eval { Brocken->new->compile('push @missing, 1; exit 0;'); 1 }, 'an unknown array rejects push' );
     like( $@, qr/Unknown array variable/, '...with an unknown-variable message' );
     ok( !eval { Brocken->new->compile('my [i64; 3] @a; splice @a, 0, 1; exit 0;'); 1 }, 'a compile-time-sized array rejects splice' );

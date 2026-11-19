@@ -89,6 +89,7 @@ class Brocken::Katsuro::AST::Stmt::SubDecl v0.0.1 : isa(Brocken::Katsuro::AST::N
     field $closure_env : param : reader = 0;        # hidden closure: bind captured names from a `%__env` parameter
     field $captures    : param : reader = undef;    # [{ name, sigil, type }, ...] the hidden closure closes over
     field $class       : param : reader = undef;    # the class whose method hoisted this closure (for `$self` resolution)
+    field $variadic    : param : reader = 0;        # no parameter list: any number of arguments bind to `@_`
 };
 class Brocken::Katsuro::AST::Stmt::ClassDecl v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $name     : param : reader;
@@ -130,6 +131,7 @@ class Brocken::Katsuro::AST::Stmt::MethodDecl v0.0.1 : isa(Brocken::Katsuro::AST
     field $params      : param : reader = [];       # Array of {type, sigil, name}; does NOT include $self
     field $return_type : param : reader = undef;    # undef -> infer from body
     field $body        : param : reader;            # AST::Stmt::Block
+    field $variadic    : param : reader = 0;        # no parameter list: any number of arguments bind to `@_`
 };
 class Brocken::Katsuro::AST::Stmt::Adjust v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $body : param : reader;                   # AST::Stmt::Block
