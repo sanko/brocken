@@ -67,6 +67,21 @@ subtest 'anonymous scalar and hash references' => sub {
         'keys walks an anonymous hash reference' );
 };
 
+subtest 'anonymous list and code references' => sub {
+    native_answers( 'my ptr $r = \(1,2,3); exit $r->[1];', 2, 'a list literal dereferences by index' );
+    native_answers( 'my ptr $r = \(1,2,3); exit $r->@*;', 3, 'a list literal reports its length' );
+    native_answers( 'my ptr $r = \(1,2,3); my i64 $t = 0; for my $v ($r->@*) { $t += $v; } exit $t;', 6,
+        'a list literal expands through ->@*' );
+    native_answers( 'my ptr $r = \(1,2,3); exit $r->@[2];', 3, 'a list literal slices through ->@[...]' );
+    native_answers( 'my ptr $r = \(sub { return 7; }); exit $r->();', 7, 'a code reference is callable with ->()' );
+    native_answers( 'my ptr $r = \(sub { return 7; }); my $c = $r->$*; exit $c();', 7,
+        'a code reference dereferences to the closure box' );
+    native_answers(
+        'sub call_code(ptr $r :ref_scalar(Any)) :returns(i64) { return $r->(); } exit call_code(\(sub { return 8; }));',
+        8, 'a code reference passes through an annotated parameter'
+    );
+};
+
 subtest 'a scalar reference passes through sub parameters' => sub {
     answers(
         'sub read_scalar(ptr $r :ref_scalar(i64)) :returns(i64) { return $r->$*; } my i64 $x = 7; exit read_scalar(\$x);',
@@ -192,7 +207,7 @@ subtest 'the parser records reference and postderef nodes' => sub {
 subtest 'unsupported reference forms are rejected' => sub {
     my $c = Brocken->new;
     eval { $c->compile('my ptr $r = \42;') };
-    like( $@, qr/A reference needs a variable, string literal, or hash literal/, 'a numeric literal cannot be referenced yet' );
+    like( $@, qr/A reference needs a variable, string literal/, 'a numeric literal cannot be referenced yet' );
     eval { $c->compile('my i64 $x = 1; my i64 $y = $x->$*;') };
     like( $@, qr/does not hold a reference/, 'a plain scalar is not a reference' );
 };

@@ -250,6 +250,11 @@ my $arr_ref = \@arr;
 my %config = (host => "localhost", port => 8080);
 my $hash_ref = \(host => "localhost", port => 8080);
 
+# Anonymous list and code references:
+my $list_ref = \(10, 20, 30);
+my $code_ref = \(sub { return 7; });
+$code_ref->();
+
 # Element Access
 say( $arr[0] );
 say( $config{"host"} );
@@ -272,6 +277,11 @@ sub read_key(ptr $r :ref_hash) :returns(i64) { return $r->{"key"}; }
 (omitting `N` declares a growable array), and `:ref_hash` declares a hash-table reference. Annotations may be written on
 `ptr` or `Any` parameters; an annotated `Any` still travels as a raw pointer. The ABI is unchanged -- only a pointer is
 passed -- and metadata follows a copy of the reference into another `$` variable.
+
+`\(1,2,3)` materializes a growable `Any` array and returns a reference to its first element; `\(sub {...})` stores the
+closure in a scalar cell. A code reference recovers the closure with `->$*` and calls it through `$r->()`, the same
+indirect-call path a closure-valued `$c()` uses. Code references need a native target: the Wasm backend has no
+`call_indirect`.
 
 ---
 

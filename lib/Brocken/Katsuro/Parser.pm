@@ -1310,11 +1310,14 @@ class Brocken::Katsuro::Parser v0.0.1 {
         if ( $token->{type} eq 'OP' ) {
             if ( $token->{value} eq '\\' ) {
                 my $operand = $self->parse_expression(PREC_UNARY);
+                $operand = $operand->expr while $operand->isa('Brocken::Katsuro::AST::Expr::Paren');
                 my $ok = $operand->isa('Brocken::Katsuro::AST::Expr::Var') && $operand->sigil =~ /^[\$@%]$/;
                 $ok ||= $operand->isa('Brocken::Katsuro::AST::Expr::Const') && $operand->type eq 'String';
                 $ok ||= $operand->isa('Brocken::Katsuro::AST::Expr::Hash');
-                Carp::croak( 'A reference needs a variable, string literal, or hash literal at ' . $self->_loc($token) )
-                    unless $ok;
+                $ok ||= $operand->isa('Brocken::Katsuro::AST::Expr::List');
+                $ok ||= $operand->isa('Brocken::Katsuro::AST::Expr::AnonSub');
+                Carp::croak( 'A reference needs a variable, string literal, list, hash literal, or anonymous sub at '
+                    . $self->_loc($token) ) unless $ok;
                 return Brocken::Katsuro::AST::Expr::Ref->new( $self->_pos_token($token), operand => $operand );
             }
             if ( $token->{value} eq '++' || $token->{value} eq '--' ) {
@@ -1383,6 +1386,18 @@ class Brocken::Katsuro::Parser v0.0.1 {
                     $self->_pos_token($token), operand => $left, form => $form, subscripts => \@subscripts );
             }
             if ( $op eq '->' ) {
+                # `$r->()` calls a code reference. The scalar deref yields the closure box that `\(sub {...})` stored,
+                # and the call goes through the same indirect-call path as `$c()`.
+                if ( $self->check('(') ) {
+                    $self->advance();
+                    my $args = $self->parse_call_args_after_paren();
+                    return Brocken::Katsuro::AST::Expr::IndirectCall->new(
+                        $self->_pos_token($token),
+                        callee => Brocken::Katsuro::AST::Expr::PostDeref->new(
+                            $self->_pos_token($token), operand => $left, form => '$*' ),
+                        args => $args
+                    );
+                }
                 # `$r->{key}` and `$r->[index]` are the ordinary arrow forms for hash/array references. Both reuse the
                 # postderef lowering: the braces become a `%*` deref feeding a hash element, and the brackets become a
                 # one-subscript `@[]` slice (whose scalar context is the element itself).

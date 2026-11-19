@@ -1174,6 +1174,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::UnOp') )       { push @kids, $node->expr }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::IncDec') )     { push @kids, $node->operand }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Paren') )      { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Ref') )        { push @kids, $node->operand }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Call') )       { push @kids, $node->args->@* }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') ) { push @kids, $node->args->@* }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::FieldAccess') ){ push @kids, $node->obj }
@@ -6149,11 +6150,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_call_indirect( $fnptr, \@args, $dyn, undef, $line, $col );
     }
 
-    # `\$x`, `\@a`, `\%h`, `\"text"`, `\(a => 1)`: hand back the address of the operand's storage. The reference is a
-    # raw pointer; the shape of what it points at is kept on the AST node so a later postderef can interpret the bits
-    # (there is no runtime tag on an ordinary scalar slot). A scalar's slot is already an address; an array's is the
-    # element-0 base (stepping past the heap header for a runtime-sized array); a hash's slot holds the table pointer.
-    # An anonymous string or hash literal is materialized into storage that outlives the expression.
+    # `\$x`, `\@a`, `\%h`, `\"text"`, `\(a => 1)`, `\(1,2,3)`, `\(sub {...})`: hand back the address of the operand's
+    # storage. The reference is a raw pointer; the shape of what it points at is kept on the AST node so a later
+    # postderef can interpret the bits (there is no runtime tag on an ordinary scalar slot). A scalar's slot is already
+    # an address; an array's is the element-0 base (stepping past the heap header for a runtime-sized array); a hash's
+    # slot holds the table pointer. An anonymous literal is materialized into storage that outlives the expression.
     method lower_ref($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $operand = $ast->operand;
@@ -6200,7 +6201,42 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $h;
         }
 
-        Carp::croak( "A reference needs a variable, string literal, or hash literal at " . $self->_loc($ast) );
+        # A list literal becomes a tag-9 growable `Any` array, the same representation a variadic callee's `@_` uses.
+        # Every element is boxed with a reference the immortal array owns, so `->@*` and `->@[...]` can read it with the
+        # existing kind-2 paths. As for `\@a`, the pointer handed out is the element-0 base, not the tag-9 header.
+        if ( $operand->isa('Brocken::Katsuro::AST::Expr::List') ) {
+            my @elements = map {
+                $self->_box_owned_value( $self->_lower_in_list_context($_), $line, $col )
+            } $operand->elements->@*;
+            my $count = scalar @elements;
+            my $arr   = $builder->build_call( $self->_reflect_runtime( 'alloc_array', undef, $line, $col ),
+                [ $self->_hash_heap_base( $line, $col ), $self->_const_i64($count), $self->_const_i64(8) ],
+                undef, $line, $col );
+            for my $i ( 0 .. $#elements ) {
+                my $offset    = $self->_const_i64( 24 + $i * 8 );
+                my $elem_addr = $builder->build_add( $arr, $offset, undef, $line, $col );
+                $builder->build_store( $elements[$i], $elem_addr, $line, $col );
+            }
+            my $base = $builder->build_add( $arr, $self->_const_i64(24), undef, $line, $col );
+            $ast->set_meta( {
+                sigil => '@', elem_type => Brocken::Lindsay::IR::Type::dynamic(), kind => 2,
+                count => undef, is_heap => 1, anonymous => 1,
+            } );
+            return $base;
+        }
+
+        # A code reference is a scalar cell holding the closure box, so `->$*` recovers the box and `$r->()` calls it.
+        if ( $operand->isa('Brocken::Katsuro::AST::Expr::AnonSub') ) {
+            my $box  = $self->_box_owned_value( $self->lower_anon_sub($operand), $line, $col );
+            my $cell = $self->_emit_cell_alloc( Brocken::Lindsay::IR::Type::dynamic(), $line, $col );
+            $builder->build_store( $box, $cell, $line, $col );
+            $ast->set_meta( {
+                sigil => '$', ir_type => Brocken::Lindsay::IR::Type::dynamic(), anonymous => 1, code => 1,
+            } );
+            return $cell;
+        }
+
+        Carp::croak( "A reference needs a variable, string literal, list, hash literal, or anonymous sub at " . $self->_loc($ast) );
     }
 
     # The reference metadata a `$` variable holds, used to interpret a postderef on that variable. A parameter seeded
