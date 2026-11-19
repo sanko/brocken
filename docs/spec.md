@@ -265,6 +265,10 @@ my [i64; 10] @fixed;   # Stack-allocated array of 10 elements
 my [i64] @growable;     # Heap-promoted growable array (Tag 9)
 ```
 
+A bare `@arr` is its element count in scalar context (`my $n = @arr;`, `@_`) and its elements in list context (a `for`
+iterable, an argument list). A constant-sized stack array folds to a constant count; a growable array reads the count
+field of its tag-9 header at runtime.
+
 **Array Builtins:**
 - `push @arr, $val` (Appends, returns new length)
 - `pop @arr` (Removes and returns last element)

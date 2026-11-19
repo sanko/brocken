@@ -4134,10 +4134,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         # Likewise, list context reaches only the node directly in the list position (through `Paren`), where an array
         # slice yields its whole list; every operator, call, or container below imposes its own context, so the flag is
-        # cleared before descending. Outside list context a slice is scalar, where it yields its last element.
+        # cleared before descending. Outside list context a slice is scalar, where it yields its last element. A bare
+        # local array is the other node that reads the flag: in list context it stays its base pointer, and in scalar
+        # context it lowers to its element count (see `lower_array_length`).
         if ( $_list_ctx &&
             !$expr->isa('Brocken::Katsuro::AST::Expr::Paren')      &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice') ) {
+            !$expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice') &&
+            !$self->_is_local_array($expr) ) {
             $_list_ctx = 0;
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Const') ) {
@@ -4145,6 +4148,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Var') ) {
             return $self->lower_special_var($expr) if $expr->sigil eq '$' && $expr->name eq '@';
+            return $self->lower_array_length($expr) if $expr->sigil eq '@' && !$_list_ctx && $self->_is_local_array($expr);
             return $self->lower_var_ref($expr);
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::BinOp') ) {
@@ -4358,6 +4362,29 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $sym;
         }
         return $builder->build_load( $loaded_type, $sym, undef, $line, $col );
+    }
+
+    # A bare local array in scalar context yields its element count, matching Perl (`my $n = @a;`, `@_`). A growable or
+    # heap-promoted array carries its length in the tag-9 header, read through `array_len`; a small stack array has no
+    # header, so its count is the constant the declaration folded to. In list context a bare array keeps lowering to its
+    # base pointer (see `lower_var_ref`), which is what `for`, slices, and `builtin::indexed` consume.
+    method lower_array_length($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my $key = '@' . $ast->name;
+        my $sym = $symbols->{$key};
+        Carp::croak( "Unknown array variable '$key' at " . $self->_loc($ast) ) unless $sym;
+        my $i64 = Brocken::Lindsay::IR::Type::i64();
+
+        # A stack array is not RC-tracked and its count is known at compile time.
+        if ( !$needs_rc->{$key} ) {
+            my $count = $array_counts->{$key};
+            Carp::croak( "The length of '\@" . $ast->name . "' is not known at compile time at " . $self->_loc($ast) ) unless defined $count;
+            return Brocken::Lindsay::IR::Constant->new( type => $i64, value => $count );
+        }
+
+        # A heap array's slot holds the tag-9 base pointer; its length is the count field at +8.
+        my $base = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $sym, undef, $line, $col );
+        return $builder->build_call( $self->_reflect_runtime( 'array_len', $ast, $line, $col ), [$base], undef, $line, $col );
     }
 
     # == Hashes ==
@@ -7091,8 +7118,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             Carp::croak( "Too many positional constructor arguments for class '$class_name' at " . $self->_loc($ast) ) if @positional > @param_fields;
             my %seen;
             for my $i ( 0 .. $#positional ) {
-                my $fd  = $param_fields[$i];
-                my $val = $self->lower_expression( $positional[$i] );
+                my $fd = $param_fields[$i];
+
+                # Constructor arguments are an argument list, so each is evaluated in list context exactly as a call's
+                # arguments are (a bare array there is its base pointer, not its element count).
+                my $val = $self->_lower_in_list_context( $positional[$i] );
                 my $field_ptr
                     = $builder->build_struct_gep( $cd->{struct_type}, $self_ptr, $fd->{slot_idx}, '%' . $fd->{name} . '.init', $line, $col );
                 $self->_emit_field_value_store( $val, $field_ptr, $fd, $line, $col, $positional[$i] );
@@ -7117,8 +7147,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     }
                 }
                 Carp::croak( "Unknown field '$key' in class '$class_name' at " . $self->_loc($ast) ) unless defined $fi;
-                my $fd  = $cd->{fields}[$fi];
-                my $val = $self->lower_expression( $pair->{value} );
+                my $fd = $cd->{fields}[$fi];
+
+                # A named field value is part of the same argument list, so it too is evaluated in list context.
+                my $val = $self->_lower_in_list_context( $pair->{value} );
                 my $field_ptr
                     = $builder->build_struct_gep( $cd->{struct_type}, $self_ptr, $fd->{slot_idx}, '%' . $fd->{name} . '.init', $line, $col );
                 $self->_emit_field_value_store( $val, $field_ptr, $fd, $line, $col, $pair->{value} );
