@@ -173,6 +173,18 @@ subtest 'hash element access parses as Expr::HashIndex' => sub {
     isa_ok( $ret,       ['Brocken::Katsuro::AST::Stmt::Return'] );
     isa_ok( $ret->expr, ['Brocken::Katsuro::AST::Expr::HashIndex'] );
 };
+subtest 'the $ sigil parses a hash element over the %-sigilled hash' => sub {
+    my $c    = Brocken->new;
+    my $prog = $c->parse('sub foo() :returns(i64) { my %h; $h{"a"} = 1; return $h{"a"}; }');
+    my $body = $prog->statements->[0]->body->statements;
+    my $store = $body->[1];
+    isa_ok( $store,               ['Brocken::Katsuro::AST::Stmt::Assign'] );
+    isa_ok( $store->target,       ['Brocken::Katsuro::AST::Expr::HashIndex'] );
+    isa_ok( $store->target->hash, ['Brocken::Katsuro::AST::Expr::Var'] );
+    is( $store->target->hash->sigil, '%', 'the element is looked up on the %h slot' );
+    is( $store->target->hash->name,  'h', 'the hash keeps the variable name' );
+    is( $store->target->key->value,  'a', 'key is the string "a"' );
+};
 subtest 'exists %h{key} parses as Expr::Exists over an Expr::HashIndex' => sub {
     my $c    = Brocken->new;
     my $prog = $c->parse('sub foo() :returns(i64) { my %h; if (exists %h{"a"}) { return 1; } return 0; }');

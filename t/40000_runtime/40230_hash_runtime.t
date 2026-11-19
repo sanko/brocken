@@ -5,7 +5,8 @@ use blib;
 use Brocken;
 use Test2::Tools::Brocken qw[executable_targets];
 
-# `%h{...}` is lowered to the runtime open-addressing table (src/runtime/core.brocken). Keys are NUL-terminated strings;
+# `$h{...}` (the element form; the older `%h{...}` still works) is lowered to the runtime open-addressing table
+# (src/runtime/core.brocken). Keys are NUL-terminated strings;
 # values are owned dynamic boxes, so these snippets pin down the observable behaviour: last-write-wins, a missing key
 # reading as undef (0 when unboxed), growth rehashing without losing entries, and integer keys being stringified. Wasm is
 # excluded because string-literal keys need rodata, which the Wasm backend does not emit yet.
@@ -72,5 +73,13 @@ subtest 'exists survives a rehash' => sub {
     my $src = 'my %h;' . join( '', map {qq{ %h{"k$_"} = $_;}} 0 .. 15 );
     answers( $src . ' if (exists %h{"k0"}) { exit 1; } exit 0;',   1, 'the first key still exists after growing' );
     answers( $src . ' if (exists %h{"nope"}) { exit 1; } exit 0;', 0, 'an absent key is still absent after growing' );
+};
+subtest 'the $ sigil reads and writes a hash element' => sub {
+    answers( 'my %h; $h{"a"} = 42; exit $h{"a"};',                       42, 'a store and read through $h{k}' );
+    answers( 'my %h; $h{"a"} = 1; $h{"b"} = 2; exit $h{"a"} + $h{"b"};', 3,  'two elements stay independent' );
+    answers( 'my %h; $h{"a"} = 5; if (exists $h{"a"}) { exit 1; } exit 0;', 1, 'exists accepts $h{k}' );
+    answers( 'my %h; $h{"a"} = 5; delete $h{"a"}; if (exists $h{"a"}) { exit 1; } exit 0;', 0, 'delete accepts $h{k}' );
+    answers( 'my %h; $h{"n"} = 4; $h{"n"} += 3; exit $h{"n"};',          7,  'compound assignment through $h{k}' );
+    answers( 'my %h; %h{"a"} = 8; exit $h{"a"};',                        8,  '$h{k} reads a key stored through %h{k}' );
 };
 done_testing;

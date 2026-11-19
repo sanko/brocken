@@ -1506,7 +1506,7 @@ package Brocken::Runtime {
 
     # Read a boxed payload as an integer, truncating a float toward zero. A payload narrower than i64 needs no extra care,
     # because a narrow read of a wide little-endian payload is exactly a truncation. A null box is undef, which reads as 0
-    # rather than faulting -- `%h{...}` returns a null box for a missing key, and `return %h{$k}` from an int function then
+    # rather than faulting -- `$h{...}` returns a null box for a missing key, and `return $h{$k}` from an int function then
     # unboxes that null.
     sub unbox_i64( ptr $dyn, ptr $file = 0, i64 $line = 0, i64 $col = 0 ) : returns(i64) {
         #rt_warn("unbox_i64");

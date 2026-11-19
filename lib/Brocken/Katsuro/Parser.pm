@@ -1463,14 +1463,25 @@ class Brocken::Katsuro::Parser v0.0.1 {
             $self->consume(']');
             return Brocken::Katsuro::AST::Expr::ArrayIndex->new( $self->_pos_token($token), array => $left, index => $index );
         }
+
+        # `$h{key}` is a hash element, exactly as `$a[i]` is an array element: the `$` sigil marks the single element
+        # and the braces say its container is the hash `%h` (spec 2.1). The subscript is looked up on the `%h` slot, so
+        # the node carries a `%`-sigilled base and the rest of the pipeline is unchanged. `%h{key}` still parses to the
+        # same node, so the older spelling keeps working.
+        if ( $token->{type} eq '{' && $left->isa('Brocken::Katsuro::AST::Expr::Var') && $left->sigil eq '$' ) {
+            my $key = $self->parse_expression(0);
+            $self->consume('}');
+            my $hash = Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => '%', name => $left->name );
+            return Brocken::Katsuro::AST::Expr::HashIndex->new( $self->_pos_token($token), hash => $hash, key => $key );
+        }
         if ( $token->{type} eq '{' && $left->isa('Brocken::Katsuro::AST::Expr::Var') && $left->sigil eq '%' ) {
             my $key = $self->parse_expression(0);
             $self->consume('}');
             return Brocken::Katsuro::AST::Expr::HashIndex->new( $self->_pos_token($token), hash => $left, key => $key );
         }
 
-        # `@h{...}` is a hash slice: the `@` sigil (rather than `%`) distinguishes it from the single-element
-        # `%h{key}`, and a block `{` never follows an expression, so the `{` is unambiguously the slice subscript.
+        # `@h{...}` is a hash slice: the `@` sigil (rather than `$`) distinguishes it from the single-element
+        # `$h{key}`, and a block `{` never follows an expression, so the `{` is unambiguously the slice subscript.
         if ( $token->{type} eq '{' && $left->isa('Brocken::Katsuro::AST::Expr::Var') && $left->sigil eq '@' ) {
             my @keys;
             until ( $self->check('}') || $self->check('EOF') ) {

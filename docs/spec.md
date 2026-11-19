@@ -40,15 +40,17 @@ This is the design of record, written ahead of certain upcoming milestones:
 
 ## 2. Lexical Structure, Variables & Sigils
 
-### 2.1 Invariant Sigils
+### 2.1 Element Sigils
 
-Unlike older versions of Perl where sigils change based on context (e.g., `$arr[0]` vs `@arr`), Brocken enforces **invariant sigils**. The sigil dictates the container type and never changes.
+Brocken follows Perl's element sigils: a single element is read with `$`, a whole array or a slice with `@`, and a whole hash with `%`. The sigil on an access names what the expression yields, while the bracket picks the container: `$arr[0]` and `$map{"key"}` are elements, `@arr[LIST]` and `@map{KEYS}` are slices, and `%map` is the whole table.
 
-| Sigil | Container | Access / Dereference | Reference |
-|---|---|---|---|
-| `$` | Scalar / Object / Reference | `$x` | `\$x` |
-| `@` | Array | `@arr[0]` | `\@arr` |
-| `%` | Hash | `%map{"key"}` | `\%map` |
+| Sigil | Container | Whole container | Single element | Slice |
+|---|---|---|---|---|
+| `$` | Scalar / Object / Reference | `$x` | — | — |
+| `@` | Array | `@arr` | `$arr[0]` | `@arr[LIST]` |
+| `%` | Hash | `%map` | `$map{"key"}` | `@map{KEYS}` |
+
+The declaration sigil is fixed: `my @arr` and `my %map` always name an array and a hash. For compatibility the older `@arr[0]` and `%map{"key"}` element spellings are still accepted, but `$` is the form to write. A reference is taken with `\$x`, `\@arr`, or `\%map`.
 
 ### 2.2 Scoping, Declarations & Special Constants
 
@@ -198,7 +200,7 @@ The string comparison operators `eq`, `ne`, `lt`, `gt`, `le`, `ge`, and `cmp` st
 Inside double quotes (`"..."`):
 1. **Scalars interpolate:** `say("Hello, $name!");`
 2. **Disambiguated Scalars:** `say("Total: ${count}kg");`
-3. **Container Elements interpolate:** `say("Item: @arr[0]");` and `say("Value: %map{key}");`
+3. **Container Elements interpolate:** `say("Item: $arr[0]");` and `say("Value: $map{key}");`
 4. **Method calls DO NOT interpolate:**
    ```perl
    say("Point: (" . $pt->x . ")"); # Correct concatenation
@@ -249,8 +251,8 @@ my %config = (host => "localhost", port => 8080);
 my $hash_ref = \(host => "localhost", port => 8080);
 
 # Element Access
-say( @arr[0] );
-say( %config{"host"} );
+say( $arr[0] );
+say( $config{"host"} );
 ```
 
 ---
@@ -323,8 +325,8 @@ Offset  Size  Field
 **Hash Builtins:**
 - `keys %hash` - Returns a Tag 7 List of string keys in insertion order.
 - `values %hash` - Returns a Tag 7 List of values in insertion order.
-- `exists %hash{"key"}` - Returns boolean `i1`.
-- `delete %hash{"key"}` - Removes entry and transfers value ownership to caller.
+- `exists $hash{"key"}` - Returns boolean `i1`.
+- `delete $hash{"key"}` - Removes entry and transfers value ownership to caller.
 - `@hash{@keys}` - A hash slice: returns a Tag 7 List of the values for `@keys`, in the keys' order. A key the hash does not hold yields `undef`. The keys are a comma list (`@h{"a", "b"}`) or a single local array (`@h{@keys}`). Assignment `@hash{@keys} = @values` stores each value under its key; a key past the end of the values is set to `undef`, and an extra value is ignored.
 - `each %hash` - Returns the next `(key, value)` pair in insertion order as a Tag 7 List of two boxes, or an empty list once the walk has passed the last entry. A per-table cursor remembers the position; the walk restarts from the head after it is exhausted, and `keys`/`values` reset it. The idiomatic loop is `for my ($k, $v) (each %h) { ... }`.
 
