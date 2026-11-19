@@ -66,18 +66,20 @@ Variables are lexically scoped:
 
 ### 2.3 Perl Special Variables
 
-**Planned, not yet implemented** (TODO §3). Brocken reserves Perl's punctuation variables. Using an unsupported punctuation variable is a compile error, never a silent `undef`.
+Brocken reserves Perl's punctuation variables and routes every one through a single registry
+(`Brocken::Katsuro::Special`) that decides what a reserved spelling means. An *implemented* variable lowers to real
+behavior; a *planned* one is reserved but a compile error until its runtime backing exists, never a silent `undef`.
 
-| Variable | Meaning |
-|---|---|
-| `$_` | The default argument / loop variable. |
-| `@_` | The arguments of the running `sub`/`method`, in call order. |
-| `$a`, `$b` | The comparison variables for `sort`. |
-| `@ARGV` | Command-line invocation arguments. |
-| `%ENV` | Process environment hash. |
-| `$$` / `$PID` | Isolate or process ID. |
-| `$!` / `$ERRNO` | Host platform system call error code (`errno`). |
-| `$@` / `$EVAL_ERROR` | Error payload from the last failing `try` block. |
+| Variable | Status | Meaning |
+|---|---|---|
+| `$_` | implemented | The implicit `for`/`foreach` loop variable and the `map`/`grep` block parameter. |
+| `@_` | implemented | The arguments of a variadic `sub`/`method` (one written without a parameter list), in call order; a bare `shift`/`pop` operates on it. |
+| `$a`, `$b` | implemented | The comparison variables for `sort { ... }`. |
+| `$@` / `$EVAL_ERROR` | implemented | Error payload from the last failing `try` block. |
+| `@ARGV` | planned | Command-line invocation arguments. |
+| `%ENV` | planned | Process environment hash. |
+| `$$` / `$PID` | planned | Isolate or process ID. |
+| `$!` / `$ERRNO` | planned | Host platform system call error code (`errno`). |
 
 ---
 
@@ -270,6 +272,10 @@ my [i64] @growable;     # Heap-promoted growable array (Tag 9)
 - `unshift @arr, $val` (Prepends, returns new length)
 - `splice @arr, $offset, $length, @list` (Removes `$length` elements from `$offset` and replaces them with the list, returning the last removed element; `$length` is optional and defaults to "to the end", a negative `$offset` counts from the end, and a negative `$length` leaves that many elements at the end)
 
+`push`, `pop`, `shift` and `unshift` work on both `i64` and managed (`Any`) element arrays; for an `Any` array the array
+owns a reference to each stored box, so `push`/`unshift` take one and `pop`/`shift` hand the removed box's reference to
+the caller. `splice` is `i64`-only for now.
+
 **Tag 9 Array Layout (Heap):**
 ```
 Offset  Size  Field
@@ -362,6 +368,8 @@ Subroutines can return multi-value tuples mapping directly to hardware registers
 **Hidden Parameters:**
 - Free functions receive `%__heap_base` (`ptr`) and `%__want` (`i64`).
 - Methods receive `%__heap_base` (`ptr`), `%__want` (`i64`), and `%self` (`ptr`).
+- A capturing closure additionally receives `%__env` (`ptr`), and a variadic sub or method (see below) receives
+  `%__args` (`ptr`), a growable array of its boxed arguments. Each is appended after the parameters listed above.
 
 **Forward Prototypes:**
 ```perl
@@ -384,6 +392,19 @@ zero-parameter sub is an ordinary arity error. A known sub name stays a bareword
 ```perl
 sub connect(String $host, i64 $port = 8080) { ... }
 ```
+
+**Variadic Subs (`@_`):**
+A `sub`/`method` written *without* a parameter list (`sub f { ... }`, `method f { ... }`) is variadic: it accepts any
+number of arguments, which are boxed into one growable `Any` array bound to `@_`. The array travels as the hidden
+`%__args` parameter and the callee owns it, releasing each element and then the array at scope exit. A bare `shift`
+or `pop` acts on `@_`, and `push`/`unshift` grow it:
+```perl
+sub first { return $_[0]; }        # any number of arguments, indexed by position
+sub take { return shift; }         # a bare shift takes the first argument
+```
+A declared parameter list keeps its fixed arity and does not expose `@_`: `sub f() {}` takes no arguments, and
+`sub f($x) {}` takes exactly one. Reading `@_` in either is a compile error, as is an implicit `shift` outside a
+variadic sub.
 
 ### 7.2 Variable & Field Attributes
 
