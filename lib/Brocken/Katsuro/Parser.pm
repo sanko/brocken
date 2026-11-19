@@ -1273,8 +1273,11 @@ class Brocken::Katsuro::Parser v0.0.1 {
         if ( $token->{type} eq 'OP' ) {
             if ( $token->{value} eq '\\' ) {
                 my $operand = $self->parse_expression(PREC_UNARY);
-                Carp::croak( 'A reference needs a variable; expected \$x, \@a or \%h at ' . $self->_loc($token) )
-                    unless $operand->isa('Brocken::Katsuro::AST::Expr::Var') && $operand->sigil =~ /^[\$@%]$/;
+                my $ok = $operand->isa('Brocken::Katsuro::AST::Expr::Var') && $operand->sigil =~ /^[\$@%]$/;
+                $ok ||= $operand->isa('Brocken::Katsuro::AST::Expr::Const') && $operand->type eq 'String';
+                $ok ||= $operand->isa('Brocken::Katsuro::AST::Expr::Hash');
+                Carp::croak( 'A reference needs a variable, string literal, or hash literal at ' . $self->_loc($token) )
+                    unless $ok;
                 return Brocken::Katsuro::AST::Expr::Ref->new( $self->_pos_token($token), operand => $operand );
             }
             if ( $token->{value} eq '++' || $token->{value} eq '--' ) {

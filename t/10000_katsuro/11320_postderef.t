@@ -58,6 +58,15 @@ subtest 'a hash reference dereferences with ->%* and ->@{}' => sub {
     answers( $setup . 'exit exists $r->{"b"};', 1, 'exists works through a reference' );
 };
 
+subtest 'anonymous scalar and hash references' => sub {
+    answers( 'my ptr $r = \"hi"; exit Brocken::load_i8($r->$*);', 104, 'a string literal dereferences through ->$*' );
+    answers( 'my ptr $r = \"hello"; my String $s = $r->$*; exit length($s);', 5, 'the string value is preserved' );
+    answers( 'my ptr $r = \(a => 3); exit $r->{"a"};', 3, 'a hash literal dereferences by key' );
+    answers( 'my ptr $r = \(a => 3, b => 4); $r->{"a"} = 9; exit $r->{"a"};', 9, 'a hash literal can be written through' );
+    answers( 'my ptr $r = \(a => 3, b => 4); my i64 $t = 0; for my $k (keys $r->%*) { $t = $t + 1; } exit $t;', 2,
+        'keys walks an anonymous hash reference' );
+};
+
 subtest 'the parser records reference and postderef nodes' => sub {
     my $c    = Brocken->new;
     my $prog = $c->parse('my i64 $x = 1; my ptr $r = \$x; my i64 $y = $r->$*;');
@@ -72,10 +81,10 @@ subtest 'the parser records reference and postderef nodes' => sub {
     is( scalar( $slice->subscripts->@* ), 2, 'both subscripts are captured' );
 };
 
-subtest 'a reference needs a variable' => sub {
+subtest 'unsupported reference forms are rejected' => sub {
     my $c = Brocken->new;
     eval { $c->compile('my ptr $r = \42;') };
-    like( $@, qr/A reference needs a variable/, 'a literal cannot be referenced' );
+    like( $@, qr/A reference needs a variable, string literal, or hash literal/, 'a numeric literal cannot be referenced yet' );
     eval { $c->compile('my i64 $x = 1; my i64 $y = $x->$*;') };
     like( $@, qr/does not hold a reference/, 'a plain scalar is not a reference' );
 };

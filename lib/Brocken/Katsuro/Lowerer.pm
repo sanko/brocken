@@ -6099,40 +6099,58 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_call_indirect( $fnptr, \@args, $dyn, undef, $line, $col );
     }
 
-    # `\$x`, `\@a`, `\%h`: hand back the address of the operand's storage. The reference is a raw pointer; the shape of
-    # what it points at is kept on the AST node so a later postderef can interpret the bits (there is no runtime tag on
-    # an ordinary scalar slot). A scalar's slot is already an address; an array's is the element-0 base (stepping past
-    # the heap header for a runtime-sized array); a hash's slot holds the table pointer.
+    # `\$x`, `\@a`, `\%h`, `\"text"`, `\(a => 1)`: hand back the address of the operand's storage. The reference is a
+    # raw pointer; the shape of what it points at is kept on the AST node so a later postderef can interpret the bits
+    # (there is no runtime tag on an ordinary scalar slot). A scalar's slot is already an address; an array's is the
+    # element-0 base (stepping past the heap header for a runtime-sized array); a hash's slot holds the table pointer.
+    # An anonymous string or hash literal is materialized into storage that outlives the expression.
     method lower_ref($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $operand = $ast->operand;
-        my $sigil   = $operand->sigil;
-        my $name    = $operand->name;
 
-        if ( $sigil eq '$' ) {
-            my $sym = $symbols->{$name} // Carp::croak( "Undefined variable '\$$name' at " . $self->_loc($ast) );
-            Carp::croak( "Cannot take a reference to '\$$name' at " . $self->_loc($ast) )
-                unless $sym->isa('Brocken::Lindsay::IR::Instruction::Alloca');
-            $ast->set_meta( { sigil => '$', ir_type => $sym->allocated_type } );
-            return $sym;
+        if ( $operand->isa('Brocken::Katsuro::AST::Expr::Var') ) {
+            my $sigil = $operand->sigil;
+            my $name  = $operand->name;
+            if ( $sigil eq '$' ) {
+                my $sym = $symbols->{$name} // Carp::croak( "Undefined variable '\$$name' at " . $self->_loc($ast) );
+                Carp::croak( "Cannot take a reference to '\$$name' at " . $self->_loc($ast) )
+                    unless $sym->isa('Brocken::Lindsay::IR::Instruction::Alloca');
+                $ast->set_meta( { sigil => '$', ir_type => $sym->allocated_type } );
+                return $sym;
+            }
+            if ( $sigil eq '@' ) {
+                my ( $base, $elem_type ) = $self->_lower_array_element_base( $operand, $line, $col );
+                my $key     = '@' . $name;
+                my $is_heap = $needs_rc->{$key} ? 1 : 0;
+                my $kind    = $elem_type->kind eq 'float' ? 1 : $elem_type->kind eq 'dynamic' ? 2 : 0;
+                $ast->set_meta( {
+                    sigil => '@', name => $name, elem_type => $elem_type, kind => $kind,
+                    count => $is_heap ? undef : $array_counts->{$key}, is_heap => $is_heap,
+                } );
+                return $base;
+            }
+            if ( $sigil eq '%' ) {
+                my $h = $self->lower_expression($operand);
+                $ast->set_meta( { sigil => '%', name => $name } );
+                return $h;
+            }
         }
-        if ( $sigil eq '@' ) {
-            my ( $base, $elem_type ) = $self->_lower_array_element_base( $operand, $line, $col );
-            my $key    = '@' . $name;
-            my $is_heap = $needs_rc->{$key} ? 1 : 0;
-            my $kind = $elem_type->kind eq 'float' ? 1 : $elem_type->kind eq 'dynamic' ? 2 : 0;
-            $ast->set_meta( {
-                sigil => '@', name => $name, elem_type => $elem_type, kind => $kind,
-                count => $is_heap ? undef : $array_counts->{$key}, is_heap => $is_heap,
-            } );
-            return $base;
+
+        if ( $operand->isa('Brocken::Katsuro::AST::Expr::Const') && $operand->type eq 'String' ) {
+            my $str  = $self->lower_expression($operand);
+            my $cell = $self->_emit_cell_alloc( Brocken::Lindsay::IR::Type::ptr(), $line, $col );
+            $builder->build_store( $str, $cell, $line, $col );
+            $ast->set_meta( { sigil => '$', ir_type => Brocken::Lindsay::IR::Type::ptr(), anonymous => 1 } );
+            return $cell;
         }
-        if ( $sigil eq '%' ) {
-            my $h = $self->lower_expression($operand);
-            $ast->set_meta( { sigil => '%', name => $name } );
+
+        if ( $operand->isa('Brocken::Katsuro::AST::Expr::Hash') ) {
+            my $h = $self->lower_hash_expr($operand);
+            $ast->set_meta( { sigil => '%', anonymous => 1 } );
             return $h;
         }
-        Carp::croak( "A reference needs a variable at " . $self->_loc($ast) );
+
+        Carp::croak( "A reference needs a variable, string literal, or hash literal at " . $self->_loc($ast) );
     }
 
     # The Ref node whose pointer a `$` variable holds, used to interpret a postderef on that variable.
