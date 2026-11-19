@@ -3824,7 +3824,11 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                     my @where;
                     my ( $gp_idx, $fp_idx, $stk_idx ) = ( 0, 0, 0 );
                     my $is_darwin_var = $platform->is_macos && $callee->can('variadic') && $callee->variadic;
-                    my $num_fixed     = $callee->params ? scalar( $callee->params->@* ) : 0;
+
+                    # An indirect call's `callee` is the IR value holding the code pointer (a `Load`), not a
+                    # `Function`, so it has no `params`; the fixed-argument count only feeds the variadic paths above,
+                    # which an indirect call does not take.
+                    my $num_fixed = $callee->can('params') ? scalar( $callee->params->@* ) : 0;
                     for my $i ( 0 .. $#args ) {
                         my $arg_type = $args[$i]->type;
                         my $is_float = $arg_type  && $arg_type->kind eq 'float';
