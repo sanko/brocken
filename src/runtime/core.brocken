@@ -3401,6 +3401,85 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         return $out;
     }
 
+    # == List `map`/`grep`/`sort` (tag 7) ==
+    # The same three operators over a tag-7 list -- the shape `keys`/`values`/`each` and an array slice produce. A list
+    # slot already holds a box, so an element is loaded as `Any` (Brocken::load_dynamic) and handed to the closure
+    # through its uniform boxed `Any` ABI without re-boxing; a raw `i64` load would let the call site box the pointer a
+    # second time. `map` collects each answer box (the new list takes a reference to it), `grep` keeps the element boxes
+    # whose answer is true (taking a reference for the new list), and `sort` orders the boxes by the comparison block.
+    # Every result is a fresh tag-7 list; like every tag-7 list it is bump-allocated and never freed, so the references
+    # a list takes are never dropped.
+    sub list_map( ptr $hb, ptr $list, ptr $closure ) : returns(ptr) {
+        my ptr $env   = unbox_ptr($closure);
+        my i64 $count = Brocken::load_i64( Brocken::ptr_add( $list, 8 ) );
+        my ptr $out   = list_alloc( $hb, $count );
+        my i64 $i     = 0;
+        while ( $i < $count ) {
+            my Any $elem = Brocken::load_dynamic( Brocken::ptr_add( $list, 16 + $i * 8 ) );
+            my $res      = $env($elem);
+
+            # The answer is borrowed when the block hands back its argument (`map { $_ }`), owned when it builds a
+            # fresh box. The new list keeps one reference either way, so take one here: for a borrowed answer this is
+            # the list's only reference, and without it the box would be recycled when `$res` drops its own at the end
+            # of the iteration.
+            incref($res);
+            Brocken::store_i64( Brocken::ptr_add( $out, 16 + $i * 8 ), $res );
+            $i = $i + 1;
+        }
+        return $out;
+    }
+
+    sub list_grep( ptr $hb, ptr $list, ptr $closure ) : returns(ptr) {
+        my ptr $env   = unbox_ptr($closure);
+        my i64 $count = Brocken::load_i64( Brocken::ptr_add( $list, 8 ) );
+        my ptr $out   = list_alloc( $hb, $count );
+        my i64 $n     = 0;
+        my i64 $i     = 0;
+        while ( $i < $count ) {
+            my Any $elem = Brocken::load_dynamic( Brocken::ptr_add( $list, 16 + $i * 8 ) );
+            my $keep     = $env($elem);
+            if ( is_truthy($keep) != 0 ) {
+                my $box = $elem;
+                incref($box);
+                Brocken::store_i64( Brocken::ptr_add( $out, 16 + $n * 8 ), $box );
+                $n = $n + 1;
+            }
+            $i = $i + 1;
+        }
+        Brocken::store_i64( Brocken::ptr_add( $out, 8 ), $n );
+        return $out;
+    }
+
+    sub list_sort( ptr $hb, ptr $list, ptr $closure ) : returns(ptr) {
+        my ptr $env   = unbox_ptr($closure);
+        my i64 $count = Brocken::load_i64( Brocken::ptr_add( $list, 8 ) );
+        my ptr $out   = list_alloc( $hb, $count );
+        my i64 $i     = 0;
+        while ( $i < $count ) {
+            my Any $box = Brocken::load_dynamic( Brocken::ptr_add( $list, 16 + $i * 8 ) );
+            incref($box);
+            Brocken::store_i64( Brocken::ptr_add( $out, 16 + $i * 8 ), $box );
+            $i = $i + 1;
+        }
+        my i64 $j = 1;
+        while ( $j < $count ) {
+            my Any $key = Brocken::load_dynamic( Brocken::ptr_add( $out, 16 + $j * 8 ) );
+            my i64 $k   = $j - 1;
+            while ( $k >= 0 ) {
+                my Any $prev = Brocken::load_dynamic( Brocken::ptr_add( $out, 16 + $k * 8 ) );
+                my $cmp      = $env($prev, $key);
+                if ( unbox_i64($cmp) <= 0 ) {
+                    last;
+                }
+                Brocken::store_i64( Brocken::ptr_add( $out, 16 + ( $k + 1 ) * 8 ), $prev );
+                $k = $k - 1;
+            }
+            Brocken::store_i64( Brocken::ptr_add( $out, 16 + ( $k + 1 ) * 8 ), $key );
+            $j = $j + 1;
+        }
+        return $out;
+    }
+
     # == Hash tables (tag 8) ==
     # O(1) open addressing with linear probing and tombstones, per spec 6.2. Layout:
     #   [0]  header (refcount | tag 8 << 24)

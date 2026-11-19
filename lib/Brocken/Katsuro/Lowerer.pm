@@ -2514,6 +2514,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $stmt->isa('Brocken::Katsuro::AST::Expr::MethodCall')  ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::IndirectCall') ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::List')        ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::ListOp')      ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::Hash')        ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::Ternary') ) {
             my $val = $self->lower_expression($stmt);
@@ -4945,15 +4946,46 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_call( $shrink, [$base], undef, $line, $col );
     }
 
+    # Whether a list operator's source is a tag-7 list rather than a growable i64 array. `keys`/`values` and an array
+    # slice answer a tag-7 list, a list literal answers one, and a nested list operator answers one exactly when its own
+    # source does; every other operand (notably a growable array variable) takes the i64-array path.
+    method _list_op_list_operand($expr) {
+        return 0 unless ref $expr;
+        return 1 if $expr->isa('Brocken::Katsuro::AST::Expr::HashKeys');
+        return 1 if $expr->isa('Brocken::Katsuro::AST::Expr::HashSlice');
+        return 1 if $expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice');
+        return 1 if $expr->isa('Brocken::Katsuro::AST::Expr::List');
+        return $self->_list_op_list_operand( $expr->list ) if $expr->isa('Brocken::Katsuro::AST::Expr::ListOp');
+        return 0;
+    }
+
     # `map { BODY } @a` / `grep { BODY } @a`. The block was wrapped by the parser in an anonymous sub binding `$_`; the
     # closure pre-pass has already hoisted it, so lowering it here yields the closure value. The matching runtime
     # helper walks the array, calls the closure once per element through the uniform boxed `Any` ABI, and answers a
     # fresh growable array. Like the array mutators, the source must be a growable i64 array: a stack array carries no
     # element count for the helper to read, and the helper stores raw i64 elements.
+    #
+    # A tag-7 list source -- `keys`/`values`, an array slice, a list literal, or a nested list operator over one of
+    # those -- instead takes the `list_map`/`list_grep`/`list_sort` helpers, which walk boxes. The two families differ
+    # only in how an element is stored; the closure ABI is the same.
     method lower_list_op($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $op   = $ast->op;
         my $list = $ast->list;
+
+        if ( $self->_list_op_list_operand($list) ) {
+
+            # The operand sits in list context: an array slice there yields its whole tag-7 list, not its last
+            # element, which is what `list_map`/`list_grep`/`list_sort` walk.
+            my $saved_ctx = $_list_ctx;
+            $_list_ctx = 1;
+            my $base = $self->lower_expression($list);
+            $_list_ctx = $saved_ctx;
+            my $hb      = $self->_hash_heap_base( $line, $col );
+            my $closure = $self->lower_expression( $ast->block );
+            my $rt      = $self->_reflect_runtime( $op eq 'map' ? 'list_map' : $op eq 'grep' ? 'list_grep' : 'list_sort', $ast, $line, $col );
+            return $builder->build_call( $rt, [ $hb, $base, $closure ], undef, $line, $col );
+        }
 
         my $ptr  = Brocken::Lindsay::IR::Type::ptr();
         my $base;
@@ -6340,6 +6372,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_icmp( 'ule', $args[0], $args[1], undef, $line, $col )                            if $name eq 'ptr_cmp_le';
         return $builder->build_icmp( 'eq', $args[0], $args[1], undef, $line, $col )                             if $name eq 'ptr_cmp_eq';
         return $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $args[0], undef, $line, $col )          if $name eq 'load_i64';
+
+        # Load a slot as a dynamic (`Any`) value: the eight bytes are read back as the box pointer they already are,
+        # with no boxing. A tag-7 list stores its elements as box pointers, so a runtime helper that hands an element
+        # to a closure needs this -- reading it as `i64` and letting the uniform closure ABI box it again would wrap
+        # the pointer in a second box.
+        return $builder->build_load( Brocken::Lindsay::IR::Type::dynamic(), $args[0], undef, $line, $col )      if $name eq 'load_dynamic';
 
         if ( $name eq 'store_i64' ) {
             $builder->build_store( $args[1], $args[0], $line, $col, Brocken::Lindsay::IR::Type::i64() );
