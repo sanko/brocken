@@ -43,6 +43,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $returns_owned             = {};    # func_name -> 1 (a dynamic return hands the caller an owned +1 reference)
     field $class_returns_owned       = {};    # func_name -> 1 (a class-returning call hands the caller an owned instance)
     field $variadic_functions        = {};    # func_name -> 1 (no parameter list: arguments bind to `@_`; no arity checks)
+    field $named_params              = {};    # func_name -> { param_name => user_index } for colon-prefixed named parameters
     field $array_elem_types          = {};    # '@name' -> element IR type (for heap-array GEP scaling)
     field $array_counts              = {};    # '@name' -> compile-time element count, when it is a constant
     field $growable_arrays           = {};    # '@name' -> element-type name for a runtime-sized (growable) local array
@@ -1916,6 +1917,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return undef;
     }
 
+    # Record a signature's named parameters (`:i64 $port`) as a name -> user-parameter-index map, used at a call
+    # site to route a trailing fat-comma pair (`port => 9000`) to the matching slot.
+    method _record_named_params( $name, $params_ast ) {
+        my %named;
+        my $di = 0;
+        for my $p ( $params_ast->@* ) {
+            $named{ $p->{name} } = $di if $p->{named};
+            $di++;
+        }
+        $named_params->{$name} = \%named if %named;
+    }
+
     method register_function($ast) {
         my $name          = $self->_qualify( $ast->name, $ast->package );
         my $ret_type_name = $ast->return_type;
@@ -1950,6 +1963,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         for my $p ( $ast->params->@* ) {
             push @params, Brocken::Lindsay::IR::Value->new( type => $self->type_from_name( $p->{type} ), name => '%' . $p->{name} );
         }
+        $self->_record_named_params( $name, $ast->params );
 
         # Only a callable with at least one default needs its parameter names bound while its arguments are lowered, so
         # that a later default can read an earlier argument. Seeding the list for a default-less callable made the
@@ -1998,6 +2012,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         for my $p ( $params_ast->@* ) {
             push @params, Brocken::Lindsay::IR::Value->new( type => $self->type_from_name( $p->{type} ), name => '%' . $p->{name} );
         }
+        $self->_record_named_params( $name, $params_ast );
 
         # A method written without a parameter list (`method f { ... }`) is variadic like a free sub: the arguments
         # travel as a hidden `%__args` array pointer after `$self`, and the prologue binds them to `@_`.
@@ -6120,6 +6135,86 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $arr;
     }
 
+    # Fill a fixed-arity call's argument slots when the callee declares named parameters. Positional arguments fill
+    # the leading slots in order; a trailing hash literal's pairs fill the named parameters by name (`port => 9000`).
+    # Every parameter left unfilled takes its default, and a required one left unfilled is an error. The returned list
+    # is in parameter order, ready to append after the hidden arguments. `$base` is the number of hidden parameters
+    # (so `$base + $di` addresses user parameter `$di` in the IR function) and `$convert_flag` is the `maybe_convert_type`
+    # unbox flag, which differs between free functions and methods.
+    method _lower_named_args( $callee, $ast, $name, $base, $convert_flag, $user_params ) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my $named_map = $named_params->{$name};
+        my @raw       = $ast->args->@*;
+
+        # A trailing hash literal is the named-argument list; without one every argument is positional.
+        my @pairs;
+        if ( @raw && $raw[-1]->isa('Brocken::Katsuro::AST::Expr::Hash') ) {
+            my $hash = pop @raw;
+            @pairs = $hash->pairs->@*;
+        }
+        my @positional = @raw;
+        Carp::croak( "Too many arguments to '$name': $user_params expected, got " . @positional . " at " . $self->_loc($ast) )
+            if @positional > $user_params;
+
+        my @slot;    # user-parameter index -> lowered IR value
+        my @saved;
+
+        # A value that lands in a parameter is bound to that parameter's name while the rest of the call is lowered, so
+        # a later default may reference an earlier argument. Binding is only needed when the callee has a default, for
+        # the same shadowing reason as the positional path.
+        my $defaults = $param_defaults->{$name};
+        my $bind     = sub ( $di, $val ) {
+            return unless $defaults;
+            my $rec = $defaults->[$di];
+            push @saved, [ $rec->{name}, $symbols->{ $rec->{name} } ];
+            $symbols->{ $rec->{name} } = $val;
+        };
+        my $convert = sub ( $val, $di ) {
+            return $self->maybe_convert_type( $val, $callee->params->[ $base + $di ]->type, $line, $col, $convert_flag );
+        };
+
+        for my $di ( 0 .. $#positional ) {
+            my $val = $convert->( $self->_lower_in_list_context( $positional[$di] ), $di );
+            $slot[$di] = $val;
+            $bind->( $di, $val );
+        }
+
+        # A named pair fills the parameter of that name. Naming a parameter that was already filled positionally, or
+        # one the signature does not declare, is an error.
+        for my $pair (@pairs) {
+            my $key_node = $pair->{key};
+            Carp::croak( "Named arguments must use a string key in a call to '$name' at " . $self->_loc($ast) )
+                unless $key_node->isa('Brocken::Katsuro::AST::Expr::Const') && $key_node->type eq 'String';
+            my $key = $key_node->value;
+            my $di  = $named_map->{$key};
+            Carp::croak( "Unknown named parameter '$key' in a call to '$name' at " . $self->_loc($ast) )
+                unless defined $di;
+            Carp::croak( "Parameter '$key' is already set in a call to '$name' at " . $self->_loc($ast) )
+                if defined $slot[$di];
+            my $val = $convert->( $self->_lower_in_list_context( $pair->{value} ), $di );
+            $slot[$di] = $val;
+            $bind->( $di, $val );
+        }
+
+        # Every parameter still unfilled takes its default; a required one (no default) is an error.
+        for my $di ( 0 .. $user_params - 1 ) {
+            next if defined $slot[$di];
+            my $rec = $defaults ? $defaults->[$di] : undef;
+            if ( $rec && defined $rec->{default} ) {
+                my $val = $convert->( $self->lower_expression( $rec->{default} ), $di );
+                $slot[$di] = $val;
+                $bind->( $di, $val );
+            }
+            else {
+                my $missing = $di + 1;
+                Carp::croak( "Missing required argument $missing of '$name' (its parameter has no default) at " . $self->_loc($ast) );
+            }
+        }
+
+        $symbols->{ $_->[0] } = $_->[1] for @saved;
+        return [ map { $slot[$_] } 0 .. $user_params - 1 ];
+    }
+
     method lower_call_expr($ast) {
         my $name     = $ast->func_name;
         my $callee   = $functions->{$name};
@@ -6189,7 +6284,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # A variadic callee (`sub f { ... }`) takes any number of arguments: they are boxed into one array it binds to
         # `@_`, so the fixed-arity checks below do not apply.
         my $is_variadic = $variadic_functions->{$resolved} ? 1 : 0;
-        if ( !$stringify_args && !$is_variadic && $ast->args->@* > $user_params ) {
+        my $named_map   = $named_params->{$resolved};
+
+        # A named-parameter callee receives its trailing hash literal as named arguments, not as one positional
+        # argument, so the positional arity check would count it wrong; `_lower_named_args` validates it instead.
+        if ( !$stringify_args && !$is_variadic && !$named_map && $ast->args->@* > $user_params ) {
             Carp::croak( "Too many arguments to '$name': $user_params expected, got " . $ast->args->@* . " at " . $self->_loc($ast) );
         }
         my @saved;
@@ -6205,6 +6304,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # The arguments travel as the single hidden array the callee binds to `@_`; ownership of the array and of
             # every box it holds transfers to the callee, which releases them at its scope exit.
             push @args, $self->_build_args_array( $ast->args, $line, $col );
+        }
+        elsif ($named_map) {
+            push @args,
+                $self->_lower_named_args( $callee, $ast, $resolved, $hidden_count, $callee_has_heap_base ? 1 : 0, $user_params )->@*;
         }
         else {
             # A default for one omitted trailing argument may reference an earlier one, so each value that lands in a
@@ -6234,8 +6337,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
 
         # Omitted trailing parameters take their defaults in order. Filling stops at the first parameter without a
-        # default: a required parameter cannot be skipped so that a later one can be provided.
-        if ($defaults) {
+        # default: a required parameter cannot be skipped so that a later one can be provided. A named-parameter call
+        # has already filled every slot (defaults included) in `_lower_named_args`.
+        if ( $defaults && !$named_map ) {
             my $base = ( $callee_has_heap_base ? 1 : 0 ) + ( $callee_has_want ? 1 : 0 );
             while ( $param_idx < $callee->params->@* ) {
                 my $di  = $param_idx - $base;
@@ -6253,7 +6357,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # ... and a required parameter left unfilled is the other half of the same check: the call site must supply every
         # argument that has no default, rather than leaving the callee to read an uninitialised slot. The arguments are
         # still lowered before this runs, so a bad argument is reported first and an arity error never hides one.
-        if ( !$stringify_args && !$is_variadic && $param_idx < $callee->params->@* ) {
+        if ( !$stringify_args && !$is_variadic && !$named_map && $param_idx < $callee->params->@* ) {
             my $missing = $param_idx - $hidden_count + 1;    # 1-based index of the first unfilled user parameter
             Carp::croak( "Missing required argument $missing of '$name' (its parameter has no default) at " . $self->_loc($ast) );
         }
@@ -7387,7 +7491,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # number of arguments, so the fixed-arity checks are skipped for it.
         my $method_user_params = $callee->params->@* - 3;
         my $is_variadic        = $variadic_functions->{$full_name} ? 1 : 0;
-        if ( !$is_variadic && $ast->args->@* > $method_user_params ) {
+        my $named_map          = $named_params->{$full_name};
+
+        # A named-parameter method receives its trailing hash literal as named arguments, so the positional arity
+        # check would count it wrong; `_lower_named_args` validates it instead.
+        if ( !$is_variadic && !$named_map && $ast->args->@* > $method_user_params ) {
             Carp::croak( "Too many arguments to '$method': $method_user_params expected, got " . $ast->args->@* . " at " . $self->_loc($ast) );
         }
 
@@ -7397,6 +7505,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my @saved;
         if ($is_variadic) {
             push @args, $self->_build_args_array( $ast->args, $line, $col );
+        }
+        elsif ($named_map) {
+            push @args, $self->_lower_named_args( $callee, $ast, $full_name, 3, 1, $method_user_params )->@*;
         }
         else {
             for my $arg ( $ast->args->@* ) {

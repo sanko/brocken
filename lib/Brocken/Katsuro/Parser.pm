@@ -759,18 +759,34 @@ class Brocken::Katsuro::Parser v0.0.1 {
     }
 
     # A parenthesised parameter list, shared by named and anonymous subs. Each entry is
-    # `{ type, sigil, name, default }`; the type defaults to `Any` when omitted. The second return value says whether
-    # the parentheses were present: a `sub` written without them (`sub f { ... }`) is variadic and binds its arguments
-    # to `@_`, while `sub f() { ... }` declares a (zero-length) fixed parameter list.
-    method _parse_params() {
+    # `{ type, sigil, name, default, named }`; the type defaults to `Any` when omitted. The second return value says
+    # whether the parentheses were present: a `sub` written without them (`sub f { ... }`) is variadic and binds its
+    # arguments to `@_`, while `sub f() { ... }` declares a (zero-length) fixed parameter list.
+    #
+    # A leading `:` marks a named parameter (`:i64 $port = 8080`): a call site may fill it with a trailing fat-comma
+    # pair (`port => 9000`) instead of by position. Named parameters must follow the positional ones, so a positional
+    # argument always has an unambiguous slot. They are rejected in an anonymous sub, whose call site is an indirect
+    # call that has no signature to match names against.
+    method _parse_params( $allow_named = 1 ) {
         return ( [], 0 ) unless $self->check('(');
         $self->consume('(');
         my @params;
+        my $seen_named = 0;
         until ( $self->check(')') || $self->check('EOF') ) {
             if (@params) {
                 $self->consume(',');
                 last if $self->check(')');
             }
+            my $named = 0;
+            if ( $self->check( 'OP', ':' ) ) {
+                my $colon = $self->advance();
+                Carp::croak( "Named parameters are only supported in sub and method signatures at " . $self->_loc($colon) )
+                    unless $allow_named;
+                $named = 1;
+            }
+            Carp::croak( "A positional parameter cannot follow a named one at " . $self->_loc( $self->peek() ) )
+                if $seen_named && !$named;
+            $seen_named ||= $named;
             my $ptype = 'Any';
             if ( $self->is_type( $self->peek() ) ) {
                 $ptype = $self->advance()->{value};
@@ -783,7 +799,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 $self->advance();
                 $default = $self->parse_expression( PREC_ASSIGN - 1 );
             }
-            push @params, { type => $ptype, sigil => $psigil, name => $pname, default => $default };
+            push @params, { type => $ptype, sigil => $psigil, name => $pname, default => $default, named => $named };
         }
         $self->consume(')');
         return ( \@params, 1 );
@@ -792,7 +808,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # `sub (params) :returns(T) { body }` in expression position. The closure pre-pass later hoists the body into a
     # synthesized top-level sub and fills in `hidden_name`/`captures`; the parser only records the surface syntax.
     method parse_anon_sub($sub_token) {
-        my ( $params, undef ) = $self->_parse_params();
+        my ( $params, undef ) = $self->_parse_params(0);
         my $return_type = $self->parse_return_annotation();
         my $body        = $self->parse_block();
         return Brocken::Katsuro::AST::Expr::AnonSub->new(

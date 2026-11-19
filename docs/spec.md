@@ -399,6 +399,22 @@ zero-parameter sub is an ordinary arity error. A known sub name stays a bareword
 sub connect(String $host, i64 $port = 8080) { ... }
 ```
 
+**Named Parameters:**
+A parameter prefixed with `:` is a *named parameter*. A call site may fill it with a trailing fat-comma pair instead of
+by position; the pair's key is the parameter name. Positional arguments still fill the leading parameters in order, so a
+named parameter may also be supplied positionally, and a named parameter must follow the positional ones:
+```perl
+sub configure(String $host, :i64 $port = 8080) :returns(i64) { ... }
+
+configure('localhost');                 # $port takes its default
+configure('localhost', 9000);           # $port = 9000, positionally
+configure('localhost', port => 9000);   # $port = 9000, by name
+```
+An omitted named parameter takes its default. Naming a parameter the signature does not declare, or one already
+supplied positionally, is a compile error, as is a required parameter left unfilled. Named parameters are supported in
+`sub` and `method` signatures; an anonymous sub rejects them, because an indirect call has no signature to match names
+against.
+
 **Variadic Subs (`@_`):**
 A `sub`/`method` written *without* a parameter list (`sub f { ... }`, `method f { ... }`) is variadic: it accepts any
 number of arguments, which are boxed into one growable `Any` array bound to `@_`. The array travels as the hidden
