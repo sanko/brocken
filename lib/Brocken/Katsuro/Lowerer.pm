@@ -4462,8 +4462,20 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _lower_hash_key( $expr, $line, $col ) {
         my $key  = $self->lower_expression($expr);
         my $kind = $key->type->kind;
-        return $key                                                                                 if $kind eq 'ptr';
-        return $self->maybe_convert_type( $key, Brocken::Lindsay::IR::Type::ptr(), $line, $col, 1 ) if $kind eq 'dynamic';
+        return $key if $kind eq 'ptr';
+
+        # A dynamic key is a boxed `Any`. Reading its payload as a pointer is only right when the box holds a String;
+        # an integer or float box carries its value there, so handing that payload out dereferences a small integer
+        # (e.g. a closure call as a key, whose result is always a box, faults on the key `1`). Stringify through the
+        # box's tag instead -- `str_sprintf("%s")` renders an int, float, String, or undef -- into a fresh
+        # bump-allocated buffer. The table keeps the key pointer, so the bytes must outlive the box.
+        if ( $kind eq 'dynamic' ) {
+            return $builder->build_call(
+                $self->_reflect_runtime( 'str_sprintf', $expr, $line, $col ),
+                [ $self->_reflect_rodata('%s'), $key, $self->_hash_heap_base( $line, $col ) ],
+                undef, $line, $col
+            );
+        }
         if ( $kind eq 'int' ) {
             return $builder->build_call(
                 $self->_reflect_runtime( 'i64_to_str', $expr, $line, $col ),
