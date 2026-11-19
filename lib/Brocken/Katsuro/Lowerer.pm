@@ -33,6 +33,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $var_class                 = {};    # var_name -> class_name (for ptr vars from constructors)
     field $function_return_class     = {};    # func_name -> class_name (for functions returning a class ptr)
     field $param_defaults            = {};    # "name" -> [ {name, default}, ... ] per user parameter, for omitted trailing args
+    field $param_ref_shapes          = {};    # func_name -> [ ref metadata or undef, ... ] per user parameter
     field $needs_rc                  = {};    # var_name -> 1 (RC-tracked variable: an Any box or a class instance)
     field $rc_owner                  = {};    # var_name -> owning $_dyn_scope_stack entry (declaring block/loop scope)
     field $class_owned               = {};    # var_name -> class_name (an owned class instance; released through its destructor)
@@ -1930,6 +1931,51 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $named_params->{$name} = \%named if %named;
     }
 
+    # A reference annotation describes the shape of a raw pointer, so an annotated parameter travels as `ptr` even
+    # when its surface type is `Any`: boxing the pointer would hide it behind a dynamic value that no postderef can
+    # interpret.
+    method _param_ir_type_name($param) { return $param->{ref} ? 'ptr' : $param->{type} }
+
+    # Normalize a parameter's reference annotation into the metadata shape a postderef reads. `:ref_array(T)` with no
+    # count means a heap/runtime-sized array; with a count it means a fixed array of that many elements.
+    method _normalize_ref_shape($param) {
+        my $ref = $param->{ref} // return undef;
+        Carp::croak("A reference annotation requires a ptr or Any parameter '\$$param->{name}'")
+            unless $param->{type} eq 'ptr' || $param->{type} eq 'Any';
+        if ( $ref->{sigil} eq '$' ) {
+            return { sigil => '$', ir_type => $self->type_from_name( $ref->{type} // 'Any' ) };
+        }
+        if ( $ref->{sigil} eq '@' ) {
+            my $elem_type = $self->type_from_name( $ref->{elem_type} // 'Any' );
+            my $kind = $elem_type->kind eq 'float' && $elem_type->bits == 64 ? 1
+                     : $elem_type->kind eq 'dynamic'                         ? 2
+                     :                                                         0;
+            my $count = defined $ref->{count} ? $ref->{count} + 0 : undef;
+            return { sigil => '@', elem_type => $elem_type, kind => $kind, count => $count, is_heap => defined($count) ? 0 : 1 };
+        }
+        if ( $ref->{sigil} eq '%' ) {
+            return { sigil => '%' };
+        }
+        return undef;
+    }
+
+    method _record_param_ref_shapes( $name, $params_ast ) {
+        my @shapes = map { $self->_normalize_ref_shape($_) } $params_ast->@*;
+        $param_ref_shapes->{$name} = \@shapes if grep { defined $_ } @shapes;
+    }
+
+    # Seed a callee's reference-variable metadata from its annotated parameters. The shape is compile-time metadata on
+    # the pointer, not a runtime tag, so a parameter that will be postdereferenced must start the body already knowing
+    # what its pointer addresses.
+    method _seed_param_ref_info( $name, $params_ast ) {
+        my $shapes = $param_ref_shapes->{$name} // return;
+        for my $di ( 0 .. $#$shapes ) {
+            my $shape = $shapes->[$di] // next;
+            my $param = $params_ast->[$di] // next;
+            $ref_info->{ $param->{name} } = $shape;
+        }
+    }
+
     method register_function($ast) {
         my $name          = $self->_qualify( $ast->name, $ast->package );
         my $ret_type_name = $ast->return_type;
@@ -1962,9 +2008,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             }
         }
         for my $p ( $ast->params->@* ) {
-            push @params, Brocken::Lindsay::IR::Value->new( type => $self->type_from_name( $p->{type} ), name => '%' . $p->{name} );
+            push @params, Brocken::Lindsay::IR::Value->new( type => $self->type_from_name( $self->_param_ir_type_name($p) ), name => '%' . $p->{name} );
         }
         $self->_record_named_params( $name, $ast->params );
+        $self->_record_param_ref_shapes( $name, $ast->params );
 
         # Only a callable with at least one default needs its parameter names bound while its arguments are lowered, so
         # that a later default can read an earlier argument. Seeding the list for a default-less callable made the
@@ -2011,9 +2058,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::ptr(), name => '%self' )
         );
         for my $p ( $params_ast->@* ) {
-            push @params, Brocken::Lindsay::IR::Value->new( type => $self->type_from_name( $p->{type} ), name => '%' . $p->{name} );
+            push @params, Brocken::Lindsay::IR::Value->new( type => $self->type_from_name( $self->_param_ir_type_name($p) ), name => '%' . $p->{name} );
         }
         $self->_record_named_params( $name, $params_ast );
+        $self->_record_param_ref_shapes( $name, $params_ast );
 
         # A method written without a parameter list (`method f { ... }`) is variadic like a free sub: the arguments
         # travel as a hidden `%__args` array pointer after `$self`, and the prologue binds them to `@_`.
@@ -2093,12 +2141,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $array_owned_elem = {};
         $hash_var         = {};
         $hash_value_type  = {};
+        $ref_info         = {};
+        $self->_seed_param_ref_info( $name, $ast->params );
 
         # Names the closure pre-pass found captured by a nested anonymous sub. They are stored in heap cells rather
         # than stack slots (see `lower_var_decl`) and their scope-exit release is suppressed (see `_emit_rc_release`),
         # because the cell, not the frame, owns the value.
         $captured_cell = { %{ $closure_cells->{$name} || {} } };
-        $promote_any      = $self->_scan_promotions( $ast->body, { map { $_->{name} => ( $_->{type} // 'Any' ) } $ast->params->@* } );
+        $promote_any      = $self->_scan_promotions( $ast->body, { map { $_->{name} => ( $_->{ref} ? 'ptr' : ( $_->{type} // 'Any' ) ) } $ast->params->@* } );
         $self->_scan_escapes( $ast->body );
         $current_func->set_blocks( [] );
         my $entry = $current_func->append_block('entry');
@@ -2201,7 +2251,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         for my $i ( 0 .. $ast->params->@* - 1 ) {
             my $p      = $current_func->params->[ $i + $hidden_count ];
             my $pname  = $ast->params->[$i]{name};
-            my $ptype  = $ast->params->[$i]{type} // 'Any';
+            my $ptype  = $self->_param_ir_type_name( $ast->params->[$i] ) // 'Any';
             if ( $captured_cell->{$pname} ) {
 
                 # The parameter's storage is shared with a nested closure, so it lives in a heap cell that outlives
@@ -6153,16 +6203,63 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "A reference needs a variable, string literal, or hash literal at " . $self->_loc($ast) );
     }
 
-    # The Ref node whose pointer a `$` variable holds, used to interpret a postderef on that variable.
+    # The reference metadata a `$` variable holds, used to interpret a postderef on that variable. A parameter seeded
+    # with a ref annotation stores the metadata hash directly; a local stores the Ref node whose meta was filled in.
     method _ref_meta_for($ast) {
         my $operand = $ast->operand;
         Carp::croak( "Postderef needs a variable holding a reference at " . $self->_loc($ast) )
             unless $operand->isa('Brocken::Katsuro::AST::Expr::Var') && $operand->sigil eq '$';
         my $ref = $ref_info->{ $operand->name }
             // Carp::croak( "'\$" . $operand->name . "' does not hold a reference at " . $self->_loc($ast) );
-        my $meta = $ref->meta
-            // Carp::croak( "Reference metadata is unavailable at " . $self->_loc($ast) );
+        my $meta = ( ref($ref) eq 'HASH' && $ref->{sigil} ) ? $ref : $ref->meta;
+        Carp::croak( "Reference metadata is unavailable at " . $self->_loc($ast) ) unless $meta;
         return $meta;
+    }
+
+    # The shape metadata an argument expression carries into a call. A `\...` expression records its own shape when
+    # lowered; a `$` variable carries the shape recorded when it was bound to a reference, including an annotated
+    # parameter. This is what lets a caller prove that an argument really has the shape the callee's annotation claims.
+    method _ref_meta_from_expr($expr) {
+        $expr = $expr->expr while $expr->isa('Brocken::Katsuro::AST::Expr::Paren');
+        return $expr->meta if $expr->isa('Brocken::Katsuro::AST::Expr::Ref');
+        return undef unless $expr->isa('Brocken::Katsuro::AST::Expr::Var') && $expr->sigil eq '$';
+        my $ref = $ref_info->{ $expr->name } // return undef;
+        return ( ref($ref) eq 'HASH' && $ref->{sigil} ) ? $ref : $ref->meta;
+    }
+
+    method _ref_types_compatible( $want, $got ) {
+        return 0 unless $want->kind eq $got->kind && $want->bits == $got->bits;
+        return $want->is_signed == $got->is_signed if $want->kind eq 'int';
+        return 1;
+    }
+
+    method _ref_shapes_compatible( $want, $got ) {
+        return 0 unless $want->{sigil} eq $got->{sigil};
+        if ( $want->{sigil} eq '$' ) {
+            return $self->_ref_types_compatible( $want->{ir_type}, $got->{ir_type} );
+        }
+        if ( $want->{sigil} eq '@' ) {
+            return 0 unless $self->_ref_types_compatible( $want->{elem_type}, $got->{elem_type} );
+            return 0 unless !!$want->{is_heap} == !!$got->{is_heap};
+            return 0 if defined($want->{count}) != defined($got->{count});
+            return 0 if defined($want->{count}) && $want->{count} != $got->{count};
+            return 1;
+        }
+        return 1;    # every hash reference has the same shape
+    }
+
+    # Validate one argument against a callee's reference annotation. The ABI still passes a bare pointer, so without
+    # this check a wrong-shaped argument would be reinterpreted by the callee's postderef with no runtime guard.
+    method _check_ref_arg_slot( $shapes, $di, $arg_ast, $param_ir, $call_name, $loc ) {
+        return unless $shapes && defined $shapes->[$di];
+        my $pname = ( $param_ir && defined $param_ir->name ) ? $param_ir->name : '$' . ( $di + 1 );
+        $pname =~ s/^%//;
+        my $want = $shapes->[$di];
+        my $got  = $self->_ref_meta_from_expr($arg_ast);
+        Carp::croak( "Argument for reference parameter '\$$pname' of '$call_name' must be a reference at $loc" )
+            unless $got && $got->{sigil};
+        Carp::croak( "Reference argument for '\$$pname' of '$call_name' has the wrong shape at $loc" )
+            unless $self->_ref_shapes_compatible( $want, $got );
     }
 
     method _postderef_index_values($ast, $meta, $line, $col) {
@@ -6410,6 +6507,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _lower_named_args( $callee, $ast, $name, $base, $convert_flag, $user_params ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $named_map = $named_params->{$name};
+        my $shapes    = $param_ref_shapes->{$name};
         my @raw       = $ast->args->@*;
 
         # A trailing hash literal is the named-argument list; without one every argument is positional.
@@ -6440,7 +6538,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         };
 
         for my $di ( 0 .. $#positional ) {
-            my $val = $convert->( $self->_lower_in_list_context( $positional[$di] ), $di );
+            my $arg = $positional[$di];
+            my $val = $self->_lower_in_list_context($arg);
+            $self->_check_ref_arg_slot( $shapes, $di, $arg, $callee->params->[ $base + $di ], $name, $self->_loc($ast) );
+            $val = $convert->( $val, $di );
             $slot[$di] = $val;
             $bind->( $di, $val );
         }
@@ -6457,7 +6558,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 unless defined $di;
             Carp::croak( "Parameter '$key' is already set in a call to '$name' at " . $self->_loc($ast) )
                 if defined $slot[$di];
-            my $val = $convert->( $self->_lower_in_list_context( $pair->{value} ), $di );
+            my $arg = $pair->{value};
+            my $val = $self->_lower_in_list_context($arg);
+            $self->_check_ref_arg_slot( $shapes, $di, $arg, $callee->params->[ $base + $di ], $name, $self->_loc($ast) );
+            $val = $convert->( $val, $di );
             $slot[$di] = $val;
             $bind->( $di, $val );
         }
@@ -6539,6 +6643,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         my $param_idx = ( $callee_has_heap_base ? 1 : 0 ) + ( $callee_has_want ? 1 : 0 );
         my $defaults  = $param_defaults->{$resolved};
+        my $shapes    = $param_ref_shapes->{$resolved};
 
         # Arity: an excess argument is a compile error rather than a silently ignored value. `say`/`print` are variadic
         # (they stringify and concatenate every argument), so they are exempt; every other named call is matched
@@ -6581,6 +6686,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # restored afterwards so they never leak into the caller's scope.
             for my $arg ( $ast->args->@* ) {
                 my $val = $self->_lower_in_list_context($arg);
+                $self->_check_ref_arg_slot( $shapes, $param_idx - $hidden_count, $arg, $callee->params->[$param_idx], $resolved,
+                    $self->_loc($ast) );
                 if ( $param_idx < $callee->params->@* ) {
 
                     # A user parameter whose Brocken type maps to `ptr` (`String`, a class, a raw `ptr`) wants the box's
@@ -7758,6 +7865,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $method_user_params = $callee->params->@* - 3;
         my $is_variadic        = $variadic_functions->{$full_name} ? 1 : 0;
         my $named_map          = $named_params->{$full_name};
+        my $shapes             = $param_ref_shapes->{$full_name};
 
         # A named-parameter method receives its trailing hash literal as named arguments, so the positional arity
         # check would count it wrong; `_lower_named_args` validates it instead.
@@ -7778,6 +7886,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         else {
             for my $arg ( $ast->args->@* ) {
                 my $val = $self->_lower_in_list_context($arg);
+                $self->_check_ref_arg_slot( $shapes, $param_idx - 3, $arg, $callee->params->[$param_idx], $full_name, $self->_loc($ast) );
                 if ( $param_idx < $callee->params->@* ) {
 
                     # As at a plain call: a `ptr`-shaped user parameter (`String`/class/`ptr`) takes the box's payload.
@@ -7948,6 +8057,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $array_owned_elem = {};
         $hash_var         = {};
         $hash_value_type  = {};
+        $ref_info         = {};
+        $self->_seed_param_ref_info( $full_name, $method_ast->params );
         $captured_cell    = { %{ $closure_cells->{$full_name} || {} } };
         $current_func->set_blocks( [] );
         my $entry = $current_func->append_block('entry');
@@ -7989,7 +8100,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         for my $i ( 0 .. $method_ast->params->@* - 1 ) {
             my $p      = $current_func->params->[ $i + 3 ];
             my $pname  = $method_ast->params->[$i]{name};
-            my $ptype  = $method_ast->params->[$i]{type} // 'Any';
+            my $ptype  = $self->_param_ir_type_name( $method_ast->params->[$i] ) // 'Any';
             my $alloca = $builder->build_alloca( $p->type, '%' . $pname . '.addr', undef, 0, 0, $pname, $ptype );
             $builder->build_store( $p, $alloca );
             $symbols->{$pname} = $alloca;
@@ -8006,7 +8117,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $method_ast->variadic ) {
             $self->_bind_variadic_args( $current_func->params->[3] );
         }
-        $promote_any = $self->_scan_promotions( $method_ast->body, { map { $_->{name} => ( $_->{type} // 'Any' ) } $method_ast->params->@* } );
+        $promote_any = $self->_scan_promotions( $method_ast->body, { map { $_->{name} => ( $_->{ref} ? 'ptr' : ( $_->{type} // 'Any' ) ) } $method_ast->params->@* } );
         $self->_scan_escapes( $method_ast->body );
         $self->_lower_function_body( $method_ast->body );
         unless ( $current_block && $current_block->terminator ) {
@@ -8039,6 +8150,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $array_owned_elem = {};
         $hash_var         = {};
         $hash_value_type  = {};
+        $ref_info         = {};
         $captured_cell    = {};
         $current_func->set_blocks( [] );
         my $entry = $current_func->append_block('entry');
@@ -8101,6 +8213,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $array_owned_elem = {};
         $hash_var         = {};
         $hash_value_type  = {};
+        $ref_info         = {};
         $captured_cell    = {};
         $current_func->set_blocks( [] );
         my $entry = $current_func->append_block('entry');

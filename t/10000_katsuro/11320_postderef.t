@@ -67,6 +67,114 @@ subtest 'anonymous scalar and hash references' => sub {
         'keys walks an anonymous hash reference' );
 };
 
+subtest 'a scalar reference passes through sub parameters' => sub {
+    answers(
+        'sub read_scalar(ptr $r :ref_scalar(i64)) :returns(i64) { return $r->$*; } my i64 $x = 7; exit read_scalar(\$x);',
+        7, 'a scalar reference is read through an annotated parameter'
+    );
+    answers(
+        'sub write_scalar(ptr $r :ref_scalar(i64)) { $r->$* = 9; } my i64 $x = 1; write_scalar(\$x); exit $x;',
+        9, 'a scalar reference is written through an annotated parameter'
+    );
+    answers(
+        'sub relay(ptr $r :ref_scalar(i64)) :returns(i64) { my ptr $p = $r; return $p->$*; } my i64 $x = 6; exit relay(\$x);',
+        6, 'the shape follows a local copy of the parameter'
+    );
+    answers(
+        'sub read_any(Any $r :ref_scalar(i64)) :returns(i64) { return $r->$*; } my i64 $x = 8; exit read_any(\$x);',
+        8, 'an annotated Any parameter still carries a raw pointer'
+    );
+    answers(
+        'sub read_named( :ptr $r :ref_scalar(i64) ) :returns(i64) { return $r->$*; } my i64 $x = 13; exit read_named(r => \$x);',
+        13, 'a named reference parameter receives its argument'
+    );
+};
+
+subtest 'an array reference passes through sub parameters' => sub {
+    answers(
+        'sub read_fixed(ptr $r :ref_array(i64,3)) :returns(i64) { return $r->@[2]; } my [i64;3] @a; @a[2]=7; exit read_fixed(\@a);',
+        7, 'a fixed array reference keeps its element type and count'
+    );
+    native_answers(
+        'sub sum_grow(ptr $r :ref_array(i64)) :returns(i64) { my i64 $t=0; for my $v ($r->@*) { $t += $v; } return $t; } '
+            . 'my [i64] @a; push @a, 2; push @a, 4; push @a, 6; exit sum_grow(\@a);',
+        12, 'a growable array reference expands in list context'
+    );
+    answers(
+        'sub write_elem(ptr $r :ref_array(i64)) { $r->[1] = 5; } my [i64] @a; push @a, 0; push @a, 0; write_elem(\@a); exit @a[1];',
+        5, 'an array reference parameter is writable'
+    );
+};
+
+subtest 'a hash reference passes through sub parameters' => sub {
+    my $setup = 'my %h; %h{"a"}=3; ';
+    answers(
+        'sub read_key(ptr $r :ref_hash) :returns(i64) { return $r->{"a"}; } ' . $setup . 'exit read_key(\%h);',
+        3, 'a hash reference reads through an annotated parameter'
+    );
+    answers(
+        'sub set_key(ptr $r :ref_hash) { $r->{"b"} = 6; } ' . $setup . 'set_key(\%h); exit %h{"b"};',
+        6, 'a hash reference writes through an annotated parameter'
+    );
+    answers(
+        'sub key_count(ptr $r :ref_hash) :returns(i64) { my i64 $n=0; for my $k (keys $r->%*) { $n += 1; } return $n; } '
+            . $setup . '%h{"b"}=4; exit key_count(\%h);',
+        2, 'keys walks a hash reference parameter'
+    );
+    answers(
+        'sub has_key(ptr $r :ref_hash) :returns(i64) { return exists $r->{"a"}; } ' . $setup . 'exit has_key(\%h);',
+        1, 'exists works through a hash reference parameter'
+    );
+};
+
+subtest 'anonymous references pass through sub parameters' => sub {
+    answers(
+        'sub string_head(ptr $r :ref_scalar(ptr)) :returns(i64) { return Brocken::load_i8($r->$*); } exit string_head(\"hi");',
+        104, 'an anonymous string reference reaches the callee'
+    );
+    answers(
+        'sub anon_key(ptr $r :ref_hash) :returns(i64) { return $r->{"a"}; } exit anon_key(\(a => 3));',
+        3, 'an anonymous hash reference reaches the callee'
+    );
+};
+
+subtest 'a reference passes through a method parameter' => sub {
+    my $class = 'class RefUser { '
+        . 'method read(ptr $r :ref_scalar(i64)) :returns(i64) { return $r->$*; } '
+        . 'method write(ptr $r :ref_scalar(i64)) { $r->$* = 11; } '
+        . 'method read_hash(ptr $r :ref_hash) :returns(i64) { return $r->{"a"}; } } ';
+    answers( $class . 'my i64 $x = 4; my $u = RefUser->new(); $u->write(\$x); exit $x;',
+        11, 'a method writes through a scalar reference parameter' );
+    answers( $class . 'my i64 $x = 4; my $u = RefUser->new(); exit $u->read(\$x);',
+        4, 'a method reads through a scalar reference parameter' );
+    answers( $class . 'my %h; %h{"a"}=5; my $u = RefUser->new(); exit $u->read_hash(\%h);',
+        5, 'a method reads through a hash reference parameter' );
+};
+
+subtest 'the parser records reference parameter annotations' => sub {
+    my $c      = Brocken->new;
+    my $params = $c->parse('sub f(ptr $r :ref_scalar(i64), ptr $a :ref_array(f64,3), ptr $h :ref_hash) { return $r->$*; }')
+        ->statements->[0]->params;
+    is( $params->[0]{ref}{sigil}, '$', 'a scalar annotation records its sigil' );
+    is( $params->[0]{ref}{type}, 'i64', 'a scalar annotation records its pointee type' );
+    is( $params->[1]{ref}{sigil}, '@', 'an array annotation records its sigil' );
+    is( $params->[1]{ref}{elem_type}, 'f64', 'an array annotation records its element type' );
+    is( $params->[1]{ref}{count}, 3, 'an array annotation records its count' );
+    is( $params->[2]{ref}{sigil}, '%', 'a hash annotation records its sigil' );
+};
+
+subtest 'a reference argument must match its parameter annotation' => sub {
+    my $c = Brocken->new;
+    eval { $c->compile('sub need_scalar(ptr $r :ref_scalar(i64)) :returns(i64) { return $r->$*; } my i64 $x = 1; need_scalar($x);') };
+    like( $@, qr/must be a reference/, 'a plain value is rejected' );
+    eval {
+        $c->compile(
+            'sub need_heap(ptr $r :ref_array(i64)) :returns(i64) { return $r->@*; } my [i64;2] @a; need_heap(\@a);'
+        );
+    };
+    like( $@, qr/wrong shape/, 'a fixed array is rejected where a growable array is declared' );
+};
+
 subtest 'the parser records reference and postderef nodes' => sub {
     my $c    = Brocken->new;
     my $prog = $c->parse('my i64 $x = 1; my ptr $r = \$x; my i64 $y = $r->$*;');

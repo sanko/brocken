@@ -255,6 +255,24 @@ say( $arr[0] );
 say( $config{"host"} );
 ```
 
+A reference is a raw pointer: the shape of the pointee is compile-time metadata, not a runtime tag. Postfix dereference
+reads that metadata with `->$*`, `->@*`, `->%*`, `->@[...]`, and `->@{...}`; `$r->[i]` and `$r->{"key"}` are the
+arrow-element spellings of the same paths. A sub or method that postdereferences a reference parameter must declare the
+shape with a trailing annotation, so the callee knows how to interpret the pointer and every call site can validate the
+argument:
+
+```perl
+sub read_i64(ptr $r :ref_scalar(i64)) :returns(i64) { return $r->$*; }
+sub sum_growable(ptr $r :ref_array(i64)) :returns(i64) { my $n = 0; for my $v ($r->@*) { $n += $v; } return $n; }
+sub read_fixed(ptr $r :ref_array(i64, 3)) :returns(i64) { return $r->@[2]; }
+sub read_key(ptr $r :ref_hash) :returns(i64) { return $r->{"key"}; }
+```
+
+`:ref_scalar(T)` names the pointee type, `:ref_array(T[,N])` names the element type and optionally a fixed element count
+(omitting `N` declares a growable array), and `:ref_hash` declares a hash-table reference. Annotations may be written on
+`ptr` or `Any` parameters; an annotated `Any` still travels as a raw pointer. The ABI is unchanged -- only a pointer is
+passed -- and metadata follows a copy of the reference into another `$` variable.
+
 ---
 
 ## 6. Containers & Built-in Functions

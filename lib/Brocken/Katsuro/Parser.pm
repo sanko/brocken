@@ -759,14 +759,17 @@ class Brocken::Katsuro::Parser v0.0.1 {
     }
 
     # A parenthesised parameter list, shared by named and anonymous subs. Each entry is
-    # `{ type, sigil, name, default, named }`; the type defaults to `Any` when omitted. The second return value says
-    # whether the parentheses were present: a `sub` written without them (`sub f { ... }`) is variadic and binds its
-    # arguments to `@_`, while `sub f() { ... }` declares a (zero-length) fixed parameter list.
+    # `{ type, sigil, name, default, named, ref }`; the type defaults to `Any` when omitted. The second return value
+    # says whether the parentheses were present: a `sub` written without them (`sub f { ... }`) is variadic and binds
+    # its arguments to `@_`, while `sub f() { ... }` declares a (zero-length) fixed parameter list.
     #
     # A leading `:` marks a named parameter (`:i64 $port = 8080`): a call site may fill it with a trailing fat-comma
     # pair (`port => 9000`) instead of by position. Named parameters must follow the positional ones, so a positional
     # argument always has an unambiguous slot. They are rejected in an anonymous sub, whose call site is an indirect
     # call that has no signature to match names against.
+    #
+    # A trailing `:ref_scalar(T)`, `:ref_array(T)`/`:ref_array(T, N)`, or `:ref_hash` annotates a `ptr` parameter with
+    # the shape of the reference it holds, so postderef can interpret it inside the callee.
     method _parse_params( $allow_named = 1 ) {
         return ( [], 0 ) unless $self->check('(');
         $self->consume('(');
@@ -799,10 +802,44 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 $self->advance();
                 $default = $self->parse_expression( PREC_ASSIGN - 1 );
             }
-            push @params, { type => $ptype, sigil => $psigil, name => $pname, default => $default, named => $named };
+            my $ref = undef;
+            if ( $self->check( 'OP', ':' ) && $self->_peek_ref_param_annotation() ) {
+                $self->advance();    # ':'
+                $ref = $self->_parse_ref_param_annotation();
+            }
+            push @params, { type => $ptype, sigil => $psigil, name => $pname, default => $default, named => $named, ref => $ref };
         }
         $self->consume(')');
         return ( \@params, 1 );
+    }
+
+    method _peek_ref_param_annotation() {
+        my $tok = $tokens->[ $pos + 1 ] // return 0;
+        return 0 unless $tok->{type} eq 'IDENT';
+        return $tok->{value} eq 'ref_scalar' || $tok->{value} eq 'ref_array' || $tok->{value} eq 'ref_hash';
+    }
+
+    method _parse_ref_param_annotation() {
+        my $kind = $self->consume( 'IDENT', undef, "Expected reference parameter annotation" )->{value};
+        if ( $kind eq 'ref_hash' ) {
+            return { sigil => '%' };
+        }
+        $self->consume('(');
+        my $elem = $self->_parse_type_name("Expected element type in ':$kind(...)'");
+        my $count = undef;
+        if ( $kind eq 'ref_array' && $self->check(',') ) {
+            $self->advance();
+            my $count_tok = $self->consume( 'NUM', undef, "Expected array count in ':ref_array(...)'" );
+            $count = $count_tok->{value} + 0;
+        }
+        $self->consume(')');
+        if ( $kind eq 'ref_scalar' ) {
+            return { sigil => '$', type => $elem };
+        }
+        if ( $kind eq 'ref_array' ) {
+            return { sigil => '@', elem_type => $elem, count => $count };
+        }
+        Carp::croak("Unknown reference parameter annotation ':$kind'");
     }
 
     # `sub (params) :returns(T) { body }` in expression position. The closure pre-pass later hoists the body into a

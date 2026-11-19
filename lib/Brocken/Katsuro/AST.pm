@@ -82,7 +82,7 @@ class Brocken::Katsuro::AST::Expr::Var v0.0.1 : isa(Brocken::Katsuro::AST::Node)
 # Subroutine / Class Declarations
 class Brocken::Katsuro::AST::Stmt::SubDecl v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $name        : param : reader;            # subroutine name
-    field $params      : param : reader = [];       # Array of {type, sigil, name}
+    field $params      : param : reader = [];       # Array of {type, sigil, name, default, named, ref}
     field $return_type : param : reader = undef;    # undef -> infer from body
     field $body        : param : reader;            # AST::Stmt::Block
     field $prototype   : param : reader = 0;        # `sub f();` -- signature only; a definition must follow
@@ -128,7 +128,7 @@ class Brocken::Katsuro::AST::Stmt::FieldDecl v0.0.1 : isa(Brocken::Katsuro::AST:
 };
 class Brocken::Katsuro::AST::Stmt::MethodDecl v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $name        : param : reader;
-    field $params      : param : reader = [];       # Array of {type, sigil, name}; does NOT include $self
+    field $params      : param : reader = [];       # Array of {type, sigil, name, default, named, ref}; does NOT include $self
     field $return_type : param : reader = undef;    # undef -> infer from body
     field $body        : param : reader;            # AST::Stmt::Block
     field $variadic    : param : reader = 0;        # no parameter list: any number of arguments bind to `@_`
