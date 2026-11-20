@@ -706,6 +706,19 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return Brocken::Katsuro::AST::Expr::Want->new( $self->_pos_token($token), context => $context );
     }
 
+    # Bare `caller(...)` is Perl spelling for `builtin::caller(...)`. Parentheses are required so a bareword call
+    # cannot swallow a following postfix modifier or list expression.
+    method parse_caller($token) {
+        Carp::croak( "caller requires parentheses at " . $self->_loc($token) ) unless $self->check('(');
+        $self->advance();
+        my @args = $self->parse_call_args_after_paren()->@*;
+        return Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+            $self->_pos_token($token),
+            name => 'builtin::caller',
+            args => \@args,
+        );
+    }
+
     method parse_builtin_print() {
         my $tok  = $self->advance();
         my $name = $tok->{value};
@@ -1259,6 +1272,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 if $token->{value} eq '__FILE__';
             return Brocken::Katsuro::AST::Expr::ClassConst->new( $self->_pos_token($token) ) if $token->{value} eq '__CLASS__';
             return $self->parse_want($token)                                                 if $token->{value} eq 'want';
+            return $self->parse_caller($token)                                               if $token->{value} eq 'caller';
             if ( $token->{value} eq 'exists' ) {
                 my $arg = $self->parse_expression(PREC_UNARY);
                 return Brocken::Katsuro::AST::Expr::Exists->new( $self->_pos_token($token), expr => $arg );

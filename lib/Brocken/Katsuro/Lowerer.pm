@@ -4675,8 +4675,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # directly in that position. Any other node -- an operator, a ternary, a list constructor -- gives its own
         # operands their own context, so the override is dropped before we descend into it. `Paren` is transparent.
         if ( defined $_want_override &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::Call')       &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::MethodCall') &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::Call')            &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::MethodCall')      &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall')   &&
             !$expr->isa('Brocken::Katsuro::AST::Expr::Paren') ) {
             $_want_override = undef;
         }
@@ -4688,10 +4689,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # local array is the other node that reads the flag: in list context it stays its base pointer, and in scalar
         # context it lowers to its element count (see `lower_array_length`).
         if ( $_list_ctx &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::Paren')       &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::Call')        &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::MethodCall')  &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice')  &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::Paren')          &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::Call')           &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::MethodCall')     &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall')  &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice')     &&
             !$expr->isa('Brocken::Katsuro::AST::Expr::PostDeref')   &&
             !$self->_is_local_array($expr) ) {
             $_list_ctx = 0;
@@ -7733,7 +7735,48 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $self->lower_special_float_builtin( $name, $ast, $line, $col ) if $name eq 'inf'  || $name eq 'nan';
         return $self->lower_trim_builtin( $ast, $line, $col )                 if $name eq 'trim';
         return $self->lower_indexed_builtin( $ast, $line, $col )              if $name eq 'indexed';
+        return $self->lower_caller_builtin( $ast, $line, $col )               if $name eq 'caller';
+        return $self->lower_backtrace_builtin( $ast, $line, $col )            if $name eq 'backtrace';
+        return $self->lower_backtrace_string_builtin( $ast, $line, $col )     if $name eq 'backtrace_string';
         Carp::croak( "Unknown builtin 'builtin::$name' at " . $self->_loc($ast) );
+    }
+
+    # `caller($frame)` is context-sensitive like Perl's: scalar context yields the caller package, list context yields
+    # the eleven documented fields. Both forms are answered by runtime helpers that walk the native FP chain, so the
+    # runtime frames that implement the builtin are invisible to the numbering.
+    method lower_caller_builtin( $ast, $line, $col ) {
+        my @args = $ast->args->@*;
+        Carp::croak( "builtin::caller expects at most one argument at " . $self->_loc($ast) ) if @args > 1;
+
+        # Capture the caller's context before lowering the frame argument: a literal argument is not itself a list
+        # position, and lowering it clears the flag that tells us which runtime helper to call.
+        my $list  = $_list_ctx || ( defined($_want_override) && $_want_override == 2 );
+        my $frame = @args ? $self->lower_expression( $args[0] ) : $self->_const_i64(0);
+        my $hb    = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col );
+        my $fn    = $self->_reflect_runtime( $list ? 'rt_caller_list' : 'rt_caller_package', $ast, $line, $col );
+        return $builder->build_call( $fn, [ $hb, $frame ], undef, $line, $col );
+    }
+
+    # `builtin::backtrace` returns a tag-7 list with five boxed fields per frame: subroutine, package, file, line,
+    # column. `builtin::backtrace_string` returns the same frames in the human-readable form rt_print_backtrace uses.
+    method lower_backtrace_builtin( $ast, $line, $col ) {
+        my @args = $ast->args->@*;
+        Carp::croak( "builtin::backtrace expects at most two arguments at " . $self->_loc($ast) ) if @args > 2;
+        my $skip = @args > 0 ? $self->lower_expression( $args[0] ) : $self->_const_i64(0);
+        my $max  = @args > 1 ? $self->lower_expression( $args[1] ) : $self->_const_i64(64);
+        my $hb   = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col );
+        my $fn   = $self->_reflect_runtime( 'rt_backtrace_flat', $ast, $line, $col );
+        return $builder->build_call( $fn, [ $hb, $skip, $max ], undef, $line, $col );
+    }
+
+    method lower_backtrace_string_builtin( $ast, $line, $col ) {
+        my @args = $ast->args->@*;
+        Carp::croak( "builtin::backtrace_string expects at most two arguments at " . $self->_loc($ast) ) if @args > 2;
+        my $skip = @args > 0 ? $self->lower_expression( $args[0] ) : $self->_const_i64(0);
+        my $max  = @args > 1 ? $self->lower_expression( $args[1] ) : $self->_const_i64(64);
+        my $hb   = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col );
+        my $fn   = $self->_reflect_runtime( 'rt_backtrace_string', $ast, $line, $col );
+        return $builder->build_call( $fn, [ $hb, $skip, $max ], undef, $line, $col );
     }
 
     # `builtin::weaken`/`unweaken`/`is_weak` take a variable, not a value. Weakness is a static property of the

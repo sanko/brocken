@@ -4175,6 +4175,233 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         return;
     }
 
+    # Return a tag-7 list with four boxed fields -- sub, file, line, column -- for the $target-th non-runtime frame.
+    #
+    # A return address at [fp+8] names the function that was called into (the frame we want), and _bt_find_line resolves
+    # the call instruction in *that function's caller*. A list is returned rather than taking output-array parameters:
+    # the back end's calling convention only marshals a single stack array argument safely, and these helpers need four.
+    sub _bt_frame_info( ptr $hb, ptr $sym_tbl, ptr $line_tbl, i64 $slide, i64 $target ) : returns(ptr) {
+        my ptr $fp    = Brocken::frame_addr();
+        my i64 $depth = 0;
+        my i64 $seen  = 0;
+        while ( Brocken::ptr_cmp_eq( $fp, 0 ) == 0 && $depth < 64 ) {
+            if ( Brocken::band( $fp, 7 ) != 0 ) { last; }
+            my ptr $next_fp  = Brocken::load_i64($fp);
+            my ptr $ret_addr = Brocken::load_i64( Brocken::ptr_add( $fp, 8 ) );
+            if ( Brocken::ptr_cmp_eq( $ret_addr, 0 ) ) { last; }
+
+            my i64 $call_rva = Brocken::i64_sub( Brocken::i64_sub( $ret_addr, 1 ), $slide );
+            my ptr $fn_name  = _bt_find_sym( $sym_tbl, $call_rva );
+            if ( Brocken::ptr_cmp_eq( $fn_name, 0 ) ) { last; }
+
+            if ( _bt_str_starts_with( $fn_name, "Brocken::Runtime::", 18 ) == 0 ) {
+                if ( $seen == $target ) {
+                    my [i64; 1] @f;
+                    my [i64; 1] @l;
+                    my [i64; 1] @c;
+                    @f[0] = 0; @l[0] = 0; @c[0] = 0;
+                    _bt_find_line( $line_tbl, $call_rva, @f, @l, @c );
+                    my ptr $info = list_alloc( $hb, 4 );
+                    Brocken::store_i64( Brocken::ptr_add( $info, 16 ), make_box_str( $hb, $fn_name ) );
+                    if ( Brocken::ptr_cmp_eq( @f[0], 0 ) == 0 ) {
+                        Brocken::store_i64( Brocken::ptr_add( $info, 24 ), make_box_str( $hb, @f[0] ) );
+                    }
+                    else {
+                        Brocken::store_i64( Brocken::ptr_add( $info, 24 ), 0 );
+                    }
+                    Brocken::store_i64( Brocken::ptr_add( $info, 32 ), make_box_i64( $hb, @l[0] ) );
+                    Brocken::store_i64( Brocken::ptr_add( $info, 40 ), make_box_i64( $hb, @c[0] ) );
+                    return $info;
+                }
+                $seen = Brocken::i64_add( $seen, 1 );
+            }
+
+            if ( Brocken::ptr_cmp_le( $next_fp, $fp ) ) { last; }
+            if ( Brocken::i64_sub( $next_fp, $fp ) > 0x400000 ) { last; }
+            $fp    = $next_fp;
+            $depth = Brocken::i64_add( $depth, 1 );
+        }
+        return 0;
+    }
+
+    # Package name of a qualified symbol. Top-level symbols such as `_BROCKEN_ENTRY` belong to `main`.
+    sub _bt_package_from_sym( ptr $hb, ptr $sym ) : returns(ptr) {
+        if ( Brocken::ptr_cmp_eq( $sym, 0 ) ) { return "main"; }
+        my i64 $sep = str_rindex_end( $sym, "::" );
+        if ( $sep <= 0 ) { return "main"; }
+        return str_substr( $hb, $sym, 0, $sep );
+    }
+
+    # Scalar context for `caller($frame)`: just the caller package, or null when the frame does not exist.
+    sub rt_caller_package( ptr $hb, i64 $frame = 0 ) : returns(ptr) {
+        my ptr $sym_tbl  = Brocken::rodata_addr("__brk_sym_table");
+        my ptr $line_tbl = Brocken::rodata_addr("__brk_line_table");
+        if ( Brocken::ptr_cmp_eq( $sym_tbl, 0 ) || Brocken::ptr_cmp_eq( $line_tbl, 0 ) ) { return 0; }
+        my i64 $slide = _bt_slide($line_tbl);
+        my ptr $info  = _bt_frame_info( $hb, $sym_tbl, $line_tbl, $slide, Brocken::i64_add( $frame, 1 ) );
+        if ( Brocken::ptr_cmp_eq( $info, 0 ) ) { return 0; }
+        my ptr $sym_box = Brocken::load_i64( Brocken::ptr_add( $info, 16 ) );
+        return _bt_package_from_sym( $hb, Brocken::load_i64( Brocken::ptr_add( $sym_box, 8 ) ) );
+    }
+
+    # List context for `caller($frame)`: the Perl 5.42 eleven-field result. Fields 0..3 are derived from the frame
+    # chain and line table. Brocken has no string eval, require, lexical-hint or per-frame `wantarray` metadata, so the
+    # remaining fields are present but undefined rather than guessed.
+    sub rt_caller_list( ptr $hb, i64 $frame = 0 ) : returns(ptr) {
+        my ptr $list = list_alloc( $hb, 11 );
+        my ptr $sym_tbl  = Brocken::rodata_addr("__brk_sym_table");
+        my ptr $line_tbl = Brocken::rodata_addr("__brk_line_table");
+        if ( Brocken::ptr_cmp_eq( $sym_tbl, 0 ) || Brocken::ptr_cmp_eq( $line_tbl, 0 ) ) { return $list; }
+        my i64 $slide = _bt_slide($line_tbl);
+        my ptr $info0 = _bt_frame_info( $hb, $sym_tbl, $line_tbl, $slide, $frame );
+        my ptr $info1 = _bt_frame_info( $hb, $sym_tbl, $line_tbl, $slide, Brocken::i64_add( $frame, 1 ) );
+
+        my ptr $pkg  = 0;
+        my ptr $file = 0;
+        my ptr $sub  = 0;
+        my i64 $line_no = 0;
+        my i64 $have_frame = 0;
+
+        if ( Brocken::ptr_cmp_eq( $info0, 0 ) == 0 ) {
+            $have_frame = 1;
+            my ptr $sym_box  = Brocken::load_i64( Brocken::ptr_add( $info0, 16 ) );
+            my ptr $file_box = Brocken::load_i64( Brocken::ptr_add( $info0, 24 ) );
+            my ptr $ln_box   = Brocken::load_i64( Brocken::ptr_add( $info0, 32 ) );
+            if ( Brocken::ptr_cmp_eq( $sym_box, 0 ) == 0 )  { $sub  = Brocken::load_i64( Brocken::ptr_add( $sym_box, 8 ) ); }
+            if ( Brocken::ptr_cmp_eq( $file_box, 0 ) == 0 ) { $file = Brocken::load_i64( Brocken::ptr_add( $file_box, 8 ) ); }
+            if ( Brocken::ptr_cmp_eq( $ln_box, 0 ) == 0 )   { $line_no = Brocken::load_i64( Brocken::ptr_add( $ln_box, 8 ) ); }
+        }
+        if ( Brocken::ptr_cmp_eq( $info1, 0 ) == 0 ) {
+            my ptr $sym_box = Brocken::load_i64( Brocken::ptr_add( $info1, 16 ) );
+            if ( Brocken::ptr_cmp_eq( $sym_box, 0 ) == 0 ) {
+                $pkg = _bt_package_from_sym( $hb, Brocken::load_i64( Brocken::ptr_add( $sym_box, 8 ) ) );
+            }
+        }
+
+        my i64 $i = 0;
+        while ( $i < 11 ) {
+            my ptr $box = 0;
+            if ( $i == 0 && Brocken::ptr_cmp_eq( $pkg, 0 ) == 0 )  { $box = make_box_str( $hb, $pkg ); }
+            if ( $i == 1 && Brocken::ptr_cmp_eq( $file, 0 ) == 0 ) { $box = make_box_str( $hb, $file ); }
+            if ( $i == 2 && $have_frame != 0 )                     { $box = make_box_i64( $hb, $line_no ); }
+            if ( $i == 3 && Brocken::ptr_cmp_eq( $sub, 0 ) == 0 )  { $box = make_box_str( $hb, $sub ); }
+            Brocken::store_i64( Brocken::ptr_add( $list, Brocken::i64_add( 16, $i * 8 ) ), $box );
+            $i = Brocken::i64_add( $i, 1 );
+        }
+        return $list;
+    }
+
+    # Programmatic backtrace: five boxed fields per frame -- sub, package, file, line, column.
+    sub rt_backtrace_flat( ptr $hb, i64 $skip = 0, i64 $max = 64 ) : returns(ptr) {
+        if ( $skip < 0 ) { $skip = 0; }
+        if ( $max  < 0 ) { $max  = 0; }
+        if ( $max  > 64 ) { $max = 64; }
+        my ptr $list = list_alloc( $hb, $max * 5 );
+        my ptr $sym_tbl  = Brocken::rodata_addr("__brk_sym_table");
+        my ptr $line_tbl = Brocken::rodata_addr("__brk_line_table");
+        if ( Brocken::ptr_cmp_eq( $sym_tbl, 0 ) || Brocken::ptr_cmp_eq( $line_tbl, 0 ) ) { return $list; }
+        my i64 $slide = _bt_slide($line_tbl);
+        my i64 $written = 0;
+        my i64 $i = 0;
+
+        while ( $i < $max ) {
+            my ptr $info = _bt_frame_info( $hb, $sym_tbl, $line_tbl, $slide, Brocken::i64_add( $skip, $i ) );
+            if ( Brocken::ptr_cmp_eq( $info, 0 ) ) { last; }
+            my ptr $sym_box = Brocken::load_i64( Brocken::ptr_add( $info, 16 ) );
+            my ptr $file_box = Brocken::load_i64( Brocken::ptr_add( $info, 24 ) );
+            my ptr $ln_box   = Brocken::load_i64( Brocken::ptr_add( $info, 32 ) );
+            my ptr $col_box  = Brocken::load_i64( Brocken::ptr_add( $info, 40 ) );
+            my ptr $sym = 0;
+            if ( Brocken::ptr_cmp_eq( $sym_box, 0 ) == 0 ) { $sym = Brocken::load_i64( Brocken::ptr_add( $sym_box, 8 ) ); }
+            my ptr $dst = Brocken::ptr_add( $list, Brocken::i64_add( 16, $written * 8 ) );
+            Brocken::store_i64( $dst, make_box_str( $hb, $sym ) );
+            Brocken::store_i64( Brocken::ptr_add( $dst, 8 ),  make_box_str( $hb, _bt_package_from_sym( $hb, $sym ) ) );
+            Brocken::store_i64( Brocken::ptr_add( $dst, 16 ), $file_box );
+            Brocken::store_i64( Brocken::ptr_add( $dst, 24 ), $ln_box );
+            Brocken::store_i64( Brocken::ptr_add( $dst, 32 ), $col_box );
+            $written = Brocken::i64_add( $written, 5 );
+            $i = Brocken::i64_add( $i, 1 );
+        }
+        Brocken::store_i64( Brocken::ptr_add( $list, 8 ), $written );
+        return $list;
+    }
+
+    # Stringified backtrace. The text format intentionally matches rt_print_backtrace so diagnostics and the value
+    # returned by `builtin::backtrace_string()` can be compared directly.
+    sub rt_backtrace_string( ptr $hb, i64 $skip = 0, i64 $max = 64 ) : returns(ptr) {
+        if ( $skip < 0 ) { $skip = 0; }
+        if ( $max  < 0 ) { $max  = 0; }
+        if ( $max  > 64 ) { $max = 64; }
+        my ptr $sym_tbl  = Brocken::rodata_addr("__brk_sym_table");
+        my ptr $line_tbl = Brocken::rodata_addr("__brk_line_table");
+        my ptr $out = "Stack trace:\n";
+        if ( Brocken::ptr_cmp_eq( $sym_tbl, 0 ) || Brocken::ptr_cmp_eq( $line_tbl, 0 ) ) { return $out; }
+        my i64 $slide = _bt_slide($line_tbl);
+
+        my i64 $i = 0;
+
+        while ( $i < $max ) {
+            my ptr $info = _bt_frame_info( $hb, $sym_tbl, $line_tbl, $slide, Brocken::i64_add( $skip, $i ) );
+            if ( Brocken::ptr_cmp_eq( $info, 0 ) ) { last; }
+            my ptr $sym_box  = Brocken::load_i64( Brocken::ptr_add( $info, 16 ) );
+            my ptr $file_box = Brocken::load_i64( Brocken::ptr_add( $info, 24 ) );
+            my ptr $ln_box   = Brocken::load_i64( Brocken::ptr_add( $info, 32 ) );
+            my ptr $col_box  = Brocken::load_i64( Brocken::ptr_add( $info, 40 ) );
+            my ptr $sym  = 0;
+            my ptr $file = 0;
+            my i64 $line = 0;
+            my i64 $col  = 0;
+            if ( Brocken::ptr_cmp_eq( $sym_box, 0 ) == 0 )  { $sym  = Brocken::load_i64( Brocken::ptr_add( $sym_box, 8 ) ); }
+            if ( Brocken::ptr_cmp_eq( $file_box, 0 ) == 0 ) { $file = Brocken::load_i64( Brocken::ptr_add( $file_box, 8 ) ); }
+            if ( Brocken::ptr_cmp_eq( $ln_box, 0 ) == 0 )   { $line = Brocken::load_i64( Brocken::ptr_add( $ln_box, 8 ) ); }
+            if ( Brocken::ptr_cmp_eq( $col_box, 0 ) == 0 )  { $col  = Brocken::load_i64( Brocken::ptr_add( $col_box, 8 ) ); }
+
+            # Copy the pieces into one managed buffer. `str_sprintf`'s boxed-argument path is for compiler-emitted
+            # literals, and `str_concat` would make every helper call visible to the Wasm string-concat lowering test.
+            # A plain byte copy keeps the output identical to rt_print_backtrace without either route.
+            my [i64; 10] @parts;
+            my i64 $n = 3;
+            @parts[0] = "  at ";
+            @parts[1] = $sym;
+            @parts[2] = "\n";
+            if ( $line > 0 && Brocken::ptr_cmp_eq( $file, 0 ) == 0 ) {
+                @parts[2] = " (";
+                @parts[3] = $file;
+                @parts[4] = " line ";
+                @parts[5] = i64_to_str( $hb, $line );
+                @parts[6] = ", col ";
+                @parts[7] = i64_to_str( $hb, $col );
+                @parts[8] = ")";
+                @parts[9] = "\n";
+                $n = 10;
+            }
+
+            my i64 $p = 0;
+            while ( $p < $n ) {
+                my ptr $part = @parts[$p];
+                my i64 $old_len = str_len($out);
+                my i64 $add_len = str_len($part);
+                my ptr $joined  = bump_alloc( $hb, Brocken::i64_add( Brocken::i64_add( $old_len, $add_len ), 1 ) );
+                my i64 $src = 0;
+                while ( $src < $old_len ) {
+                    Brocken::store_i8( Brocken::ptr_add( $joined, $src ), Brocken::load_i8( Brocken::ptr_add( $out, $src ) ) );
+                    $src = Brocken::i64_add( $src, 1 );
+                }
+                my i64 $dst = 0;
+                while ( $dst < $add_len ) {
+                    Brocken::store_i8( Brocken::ptr_add( $joined, Brocken::i64_add( $old_len, $dst ) ),
+                        Brocken::load_i8( Brocken::ptr_add( $part, $dst ) ) );
+                    $dst = Brocken::i64_add( $dst, 1 );
+                }
+                Brocken::store_i8( Brocken::ptr_add( $joined, Brocken::i64_add( $old_len, $add_len ) ), 0 );
+                $out = $joined;
+                $p = Brocken::i64_add( $p, 1 );
+            }
+            $i = Brocken::i64_add( $i, 1 );
+        }
+        return $out;
+    }
+
     # === Process-backed globals ==========================================================
     # `@ARGV` and `%ENV` are ordinary managed containers built from the raw process state the entry prologue captured.
     # WASI writes 32-bit pointers into its argv/envp arrays; native ABIs write 64-bit ones, so the reader branches on

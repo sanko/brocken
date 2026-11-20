@@ -392,6 +392,23 @@ Functions receive a hidden `%__want` argument (0 = void, 1 = scalar, 2 = list). 
 | `builtin::inf(SIGN)` / `nan()` | Returns IEEE 754 infinity or NaN as `f64`. |
 | `builtin::trim($v)` | Strips leading/trailing ASCII whitespace. |
 | `builtin::indexed(@arr)` | Unrolls array into flat `(index, value)` lists. |
+| `builtin::caller([FRAME])` / `caller([FRAME])` | Perl-style frame introspection (see below); the unqualified spelling requires parentheses. |
+| `builtin::backtrace([SKIP[, MAX]])` | Returns a flat tag-7 list, five fields per non-runtime frame. |
+| `builtin::backtrace_string([SKIP[, MAX]])` | Returns the same frames in `rt_print_backtrace`'s text format. |
+
+`caller(FRAME)` is context-sensitive, as in Perl. In scalar context it returns the package name of the frame's caller, or
+`undef` when the frame does not exist. In list context it returns all eleven documented fields as a fixed-width list:
+`($package, $filename, $line, $subroutine, $hasargs, $wantarray, $evaltext, $is_require, $hints, $bitmask, $hinthash)`.
+Frame 0 is the current subroutine: field 3 names that subroutine and fields 0-2 describe where it was called from.
+Runtime frames are skipped when numbering. Brocken has no string `eval`, `require`, lexical hint, or per-frame
+`wantarray` metadata, so fields 4 through 10 are present but `undef`; an out-of-range frame yields an empty result.
+
+`builtin::backtrace()` returns subroutine, package, file, line, and column for each frame, innermost first, as five
+consecutive elements per frame. `builtin::backtrace_string()` renders the same frames as `Stack trace:\n` followed by
+`  at SUB (FILE line N, col M)\n` lines, exactly like the runtime's own backtrace printer. Both accept an optional
+frame `SKIP` and a `MAX` capped at 64. Native frame pointers, function symbols, and line tables back these helpers; on
+Wasm the frame helpers degrade to `undef`/empty results. Source-level `warn` and `die` keep their existing messages and
+do not append a location suffix.
 
 ---
 
