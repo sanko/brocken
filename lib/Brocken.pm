@@ -8,6 +8,7 @@ class Brocken v0.0.1 {
     use File::Temp;
     #
     use Brocken::Katsuro;
+    use Brocken::Katsuro::Pass::Perceus;
     use Brocken::Lindsay;
     use Brocken::Lindsay::IR;
     use Brocken::Jenny;
@@ -177,6 +178,11 @@ class Brocken v0.0.1 {
 
         my $user_ast = $self->parse( $source, $filename );
         my $module = $lowerer->lower_program($user_ast);
+
+        # The middle-end ownership pass runs after lowering, once the whole IR graph is available, and only over the
+        # functions this compile contributed. Snapshotted runtime functions are shared across compiles, so they are
+        # left untouched by the retained-prefix boundary on the module.
+        $module->set_perceus_annotations( Brocken::Katsuro::Pass::Perceus->new->run($module) );
         $module->set_class_info( $lowerer->classes );
         $module->set_rodata( $lowerer->rodata );
         $module->set_package_versions( $lowerer->package_versions );

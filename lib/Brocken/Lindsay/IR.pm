@@ -576,7 +576,15 @@ class Brocken::Lindsay::IR::Module v0.0.1 {
     # every module's lifetime, so release() must leave their blocks alone; only the module's own functions are torn
     # down after code generation.
     field $_retained = 0;
-    method retain_first($n) { $_retained = $n }
+    method retained()        { return $_retained }
+    method retain_first($n)  { $_retained = $n }
+
+    # Middle-end ownership facts inferred by Katsuro's Perceus pass. They are metadata only: the pass has already
+    # rewritten the RC instructions by the time this is set, so later stages just see fewer incref/decref calls.
+    field $_perceus_annotations = {};
+    method perceus_annotations()          { return $_perceus_annotations }
+    method set_perceus_annotations($v)    { $_perceus_annotations = $v; return }
+
     field $_class_info = {};
     method class_info         { return $_class_info }
     method set_class_info($v) { $_class_info = $v }

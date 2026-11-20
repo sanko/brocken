@@ -28,8 +28,8 @@ Brocken is a systems programming language with the ergonomics and expressiveness
 
 This is the design of record, written ahead of certain upcoming milestones:
 
-- **Perceus (10.1):** Borrow inference, RC elision, and reuse analysis are not fully automated; the Caller-Borrows contract is currently enforced via lowering conventions.
-- **Concurrency (11):** Isolates, the fiber scheduler, and thread-local heaps are shipped. The bounded channel ring buffer, inlined mutex/condvar synchronization, and zero-copy affine moves are not.
+- **Perceus (10.1):** Borrow annotations, RC-pair elision, and terminal affine moves are inferred in the middle end; general reuse analysis is still future work, and the Caller-Borrows contract remains enforced by the lowering conventions.
+- **Concurrency (11):** Isolates, the fiber scheduler, thread-local heaps, bounded channels, and inlined mutex/condvar synchronization are shipped. Channel aggregates are deep-copied across heap boundaries.
 - **Exceptions (9.2):** `try`/`catch`/`finally` lower via `setjmp`/`longjmp` landing pads on the ICB; zero-cost DWARF `.eh_frame` unwinding is planned for v0.0.2.
 - **Language Surface:** Invariant postderef tokens (`->$*`, `->@*`, `->%*`) (5), anonymous closures (7.3), Perl punctuation variables (2.3), and versioned packages are specified or partially implemented.
 - **Backends:** x86_64 is the reference backend; ARM64 and RISC-V are fully supported. WebAssembly currently lacks full data-segment support for static literal addresses.
@@ -562,6 +562,8 @@ The thrown value is carried as a boxed `Any`, so `catch ($err)` binds a dynamic 
 - Callers pass references without incrementing refcounts.
 - Callees borrow arguments and must not decrement them on exit.
 - Returning a field promotes it to an **owned** reference (`incref` on return).
+
+The Katsuro middle end now infers the corresponding ownership facts from lowered IR: borrowed parameters are recorded on the module, redundant return-affine `incref`/`decref` pairs on the same lexical slot are cancelled, and a terminal use of a local transfers its existing reference to the caller instead of incrementing and immediately releasing it.
 
 ### 10.2 Immix Bump Allocator, Compaction & Large Object Space
 
