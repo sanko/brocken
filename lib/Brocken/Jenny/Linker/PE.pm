@@ -5,6 +5,74 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
     use Brocken::Katsuro::Platform;
     use Fcntl qw[O_WRONLY O_CREAT O_EXCL O_TRUNC O_RDWR];
 
+    my %X64_UNWIND_REG = (
+        rax => 0, rcx => 1, rdx => 2, rbx => 3, rsp => 4, rbp => 5, rsi => 6, rdi => 7,
+        map { ( "r$_" => $_ ) } 8 .. 15,
+    );
+
+    # Build one UNWIND_INFO record plus its RUNTIME_FUNCTION entry from a codegen frame descriptor. The flags stay at
+    # zero in this phase: the SJLJ dispatcher still owns exception delivery, so these records describe stack shape for
+    # debuggers and the OS unwinder without advertising a language-specific handler yet.
+    method _build_x64_unwind ( $frame, $prolog_end, $alloc_end, $alloc_ops = undef ) {
+        my @codes;
+
+        for my $saved ( ( $frame->{saved_regs} // [] )->@* ) {
+            my $reg = $X64_UNWIND_REG{ $saved->{reg} };
+            next unless defined $reg;
+            if ( $saved->{reg} eq 'rbp' && ( $saved->{at} // 0 ) == 1 ) {
+                push @codes, [ 1, 0, 5 ];                                  # UWOP_PUSH_NONVOL rbp
+                next;
+            }
+            my $off = $saved->{stack_offset};
+            next unless defined $off && $off >= 0 && $off % 8 == 0;
+            my $scaled = int( $off / 8 );
+            if ( $scaled < 0x10000 ) {
+                push @codes, [ $saved->{at} // 0, 4, $reg, $scaled ];        # UWOP_SAVE_NONVOL
+            }
+            else {
+                push @codes, [ $saved->{at} // 0, 5, $reg, $off & 0xFFFF, ( $off >> 16 ) & 0xFFFF ];
+            }
+        }
+
+        my @allocs = $alloc_ops
+            ? $alloc_ops->@*
+            : ( [ $alloc_end // $prolog_end, $frame->{frame_size} // 0 ] );
+        for my $alloc (@allocs) {
+            my ( $offset, $size ) = @$alloc;
+            next unless $size > 0;
+            if ( $size <= 128 && $size % 8 == 0 ) {
+                push @codes, [ $offset, 2, ( $size / 8 ) - 1 ];              # UWOP_ALLOC_SMALL
+            }
+            elsif ( $size <= 512 * 1024 - 8 ) {
+                push @codes, [ $offset, 1, 0, int( $size / 8 ) ];            # UWOP_ALLOC_LARGE, scaled
+            }
+            else {
+                push @codes, [ $offset, 1, 1, $size & 0xFFFF, ( $size >> 16 ) & 0xFFFF ];
+            }
+        }
+
+        # rbp is pushed and restored, but it is deliberately not declared as a Windows frame register: the generated
+        # prologue sets it before allocating the fixed frame, so describing the saves as RSP-relative keeps their
+        # offsets aligned with the actual `mov [rsp+off], reg` instructions and avoids the frame-register encoding
+        # limit for large frames.
+        @codes = sort { $b->[0] <=> $a->[0] || $a->[1] <=> $b->[1] } @codes;
+        my @slots;
+        for my $c (@codes) {
+            push @slots, pack( 'CC', $c->[0], $c->[1] | ( $c->[2] << 4 ) );
+            if ( $c->[1] == 4 || $c->[1] == 1 && $c->[2] == 0 ) {
+                push @slots, pack( 'v', $c->[3] );
+            }
+            elsif ( $c->[1] == 5 || $c->[1] == 1 && $c->[2] == 1 ) {
+                push @slots, pack( 'v', $c->[3] ), pack( 'v', $c->[4] );
+            }
+        }
+        my $code_slot_count = scalar @slots;
+        push @slots, pack( 'v', 0 ) if @slots % 2;
+        my $record = pack( 'CCCC', 1, $prolog_end, $code_slot_count, 0 ) . join( '', @slots );
+        $record .= "\0" x ( ( 4 - length($record) % 4 ) % 4 );
+        return $record;
+    }
+
     method write_executable ( $output_file, $code_data, $platform, $passed_argument = undef, $debug_bytes = undef ) {
 
         # Ensure $platform is normalized into a platform object if a raw string is passed
@@ -591,6 +659,50 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             $has_pdata = length($pdata_bytes) > 0;
         }
 
+        # x64 uses 12-byte RUNTIME_FUNCTION entries that point at separate UNWIND_INFO records. The records are built
+        # from the same frame descriptors that feed .eh_frame, so the two unwind formats cannot drift apart silently.
+        my @x64_unwind_records;
+        my @x64_pdata_entries;
+        my @x64_record_offsets;
+        my $xdata_bytes     = '';
+        my $xdata_rva_base  = 0;
+        my $has_xdata       = 0;
+        if ( $platform->is_x64 && !$ENV{BROCKEN_SKIP_PDATA} ) {
+            if ( $self->type eq 'exe' && $entry_size > 0 ) {
+                push @x64_pdata_entries,
+                    {
+                    rva    => 0x1000,
+                    end    => 0x1000 + $entry_size,
+                    record => scalar @x64_unwind_records,
+                    };
+                push @x64_unwind_records,
+                    $self->_build_x64_unwind( {}, 14, undef, [ [ 7, 1048576 ], [ 14, 40 ] ] );
+            }
+            if ( ref $code_data eq 'ARRAY' ) {
+                for my $fd ( $code_data->@* ) {
+                    next unless length( $fd->{bytes} ) > 0;
+                    my $frame = ( $fd->{unwind} // {} )->{frame} // {};
+                    push @x64_pdata_entries,
+                        {
+                        rva    => 0x1000 + $entry_size + ( $func_offsets{ $fd->{name} } // 0 ),
+                        end    => 0x1000 + $entry_size + ( $func_offsets{ $fd->{name} } // 0 ) + length( $fd->{bytes} ),
+                        record => scalar @x64_unwind_records,
+                        };
+                    push @x64_unwind_records,
+                        $self->_build_x64_unwind( $frame, $frame->{prolog_end} // 0, $frame->{alloc_end} );
+                }
+            }
+            @x64_pdata_entries = sort { $a->{rva} <=> $b->{rva} } @x64_pdata_entries;
+            my $cursor = 0;
+            for my $record (@x64_unwind_records) {
+                push @x64_record_offsets, $cursor;
+                $cursor += length($record);
+            }
+            $xdata_bytes = join( '', @x64_unwind_records );
+            $has_pdata   = length( $xdata_bytes ) > 0 && @x64_pdata_entries > 0;
+            $has_xdata   = $has_pdata;
+        }
+
         # Layout sections
         my $has_brk_sym        = 1;
         my $has_brk_line       = 1;
@@ -620,6 +732,7 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             + ( $has_idata    ? 1 : 0 )
             + $has_reloc
             + $has_pdata
+            + $has_xdata
             + $num_debug_sections;
         sysopen my $fh, $output_file, O_WRONLY | O_CREAT | O_TRUNC or die "Cannot open $output_file for writing: $!";
         binmode $fh;
@@ -724,6 +837,15 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
         $sec_raw_ptr += $sec_raw_reloc_size;
         my $pdata_vaddr        = 0;
         my $sec_raw_pdata_size = 0;
+        my $xdata_vaddr        = 0;
+        my $sec_raw_xdata_size = 0;
+
+        if ( $platform->is_x64 && $has_pdata ) {
+            $xdata_rva_base = $sec_rva + ( ( 12 * @x64_pdata_entries + 4095 ) & ~4095 );
+            $pdata_bytes = join '', map {
+                pack( 'V V V', $_->{rva}, $_->{end}, $xdata_rva_base + ( $x64_record_offsets[ $_->{record} ] // 0 ) )
+            } @x64_pdata_entries;
+        }
 
         if ($has_pdata) {
             $pdata_vaddr        = $sec_rva;
@@ -732,6 +854,15 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
                 ".pdata\x00\x00", length($pdata_bytes), $sec_rva, $sec_raw_pdata_size, $sec_raw_ptr, 0, 0, 0, 0, 0x40000040 );
             $sec_rva     += ( length($pdata_bytes) + 4095 ) & ~4095;
             $sec_raw_ptr += $sec_raw_pdata_size;
+        }
+
+        if ($has_xdata) {
+            $xdata_vaddr        = $sec_rva;
+            $sec_raw_xdata_size = ( length($xdata_bytes) + 511 ) & ~511;
+            $section_table .= pack( 'a8 V2 V2 V2 v2 V',
+                ".xdata\x00\x00", length($xdata_bytes), $sec_rva, $sec_raw_xdata_size, $sec_raw_ptr, 0, 0, 0, 0, 0x40000040 );
+            $sec_rva     += ( length($xdata_bytes) + 4095 ) & ~4095;
+            $sec_raw_ptr += $sec_raw_xdata_size;
         }
 
         # Collect function names from code_data for COFF symbols
@@ -820,7 +951,8 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             + $sec_raw_brk_line_size
             + $sec_raw_rodata_size
             + $sec_raw_idata_size
-            + $sec_raw_pdata_size;
+            + $sec_raw_pdata_size
+            + $sec_raw_xdata_size;
         my $os_ver     = 6;
         my $dll_chars  = $self->debug_level >= 5 ? 0x8140 : 0x8160;          # Clear DYNAMIC_BASE at debug >= 5
         my $opt_header = pack( 'v C2 V3 V2 Q< V2 v4 v2 V V V V v2 Q<4 V2',
@@ -894,6 +1026,10 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
         if ($has_pdata) {
             print $fh $pdata_bytes;
             print $fh ( "\x00" x ( $sec_raw_pdata_size - length($pdata_bytes) ) );
+        }
+        if ($has_xdata) {
+            print $fh $xdata_bytes;
+            print $fh ( "\x00" x ( $sec_raw_xdata_size - length($xdata_bytes) ) );
         }
         if ($has_debug) {
             for my $name (@debug_sec_names) {

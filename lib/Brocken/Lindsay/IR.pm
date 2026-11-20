@@ -581,6 +581,11 @@ class Brocken::Lindsay::IR::Function v0.0.1{
     field $variadic : reader : param = 0;
     field $blocks   : reader = [];
 
+    # Static unwinding facts attached by Katsuro and consumed by the native codegen/linker. Each region records the
+    # IR block names that make up a protected body plus its landing block and the lexical actions it reaches. Keeping
+    # the names rather than byte offsets here lets codegen resolve labels after register allocation and encoding.
+    field $unwind_regions : reader : param = [];
+
     # Set by Module::add_function. Call instructions use this to tell an owned function (weak use edge) from a synthetic
     # extern declaration that nothing else owns (strong edge).
     field $module_owned : reader = 0;
@@ -588,6 +593,8 @@ class Brocken::Lindsay::IR::Function v0.0.1{
 
     method set_return_type($t) { $return_type = $t }
     method set_blocks($b)      { $blocks      = $b }
+    method set_unwind_regions($r) { $unwind_regions = $r }
+    method add_unwind_region($r)  { push $unwind_regions->@*, $r }
 
     method append_block($name) {
         my $bb = Brocken::Lindsay::IR::Block->new( name => $name, parent => $self );

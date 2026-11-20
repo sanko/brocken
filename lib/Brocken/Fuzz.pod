@@ -46,6 +46,13 @@ generator was in.
 The random seed. This is the root of reproducibility: given the same seed, the same case index, and the same C<max_ops>
 and C<max_vars>, the same program is generated in any process on any platform.
 
+=head2 C<profile( )>
+
+Constructor parameter, C<general> by default. C<eh> selects the exception-focused generator: nested C<try> regions,
+callee throws, string payloads, C<finally>, non-local C<last>/C<next> exits that must pop handlers, and uncaught
+C<die>. EH cases are generated only on a native, non-Wasm host; other hosts get a trivial program so a missing SJLJ
+back end is not reported as a compiler bug.
+
 =head2 C<bail_on_fail( )>
 
 Constructor parameter, off by default. When true, the first failure stops the run with a C<die> rather than being
@@ -95,6 +102,10 @@ C<decode_case_id> unpacks it. A failure message carries this string, which is th
 identifies the case completely without shipping the source along with it, and C<run_case> turns it back into a
 reproducible run.
 
+General-profile IDs keep the original ten-byte layout. A non-default profile appends one version byte, so an EH failure
+carries an eleven-byte ID that C<decode_case_id> maps back to its profile and C<run_case_id> replays without extra
+command-line flags. Old IDs therefore remain valid forever, and a new profile does not need to renumber existing cases.
+
 =head1 WHAT IT GENERATES
 
 C<generate_program> builds a program from a pool of typed variables and a set of statement generators, and the pool of
@@ -126,7 +137,13 @@ on a live program.
 =item * Division, including the zero case, with the expectation recorded that a division by zero must not produce
 the arithmetic answer.
 
+=item * Under the C<eh> profile, exception paths: nested protected regions, throws from callees, C<die> with string
+payloads, normal and caught C<finally> paths, C<last>/C<next> escaping an inner handler, and uncaught diagnostics.
+
 =back
+
+The C<eh> profile deliberately records today's SJLJ behavior for finalizers skipped by a non-local exit. That makes an
+intentional semantic change during the table-driven migration visible as a fuzz failure instead of an unnoticed drift.
 
 Every generated program is valid Brocken. The generator is careful about the language's actual limits, which means it
 never produces a case the parser would reject, so a C<compile_fail> status is a real finding rather than the generator
@@ -173,7 +190,8 @@ The program ran and did not match. This is the interesting one, and it is where 
 
 Cases are run with a ten second timeout, and the exit status is captured along with stdout and stderr on request. The
 expectation is a recorded value rather than a comparison against another compiler, so this is an oracle test: the
-generator knows what C<$a + $b> was supposed to be, and checks that the program agrees.
+generator knows what C<$a + $b> was supposed to be, and checks that the program agrees. A program hash may also carry
+C<expected_stdout> or C<expected_stderr>; either key forces capture of that stream and compares it exactly.
 
 A program that is meant to crash is checked for a crash, and a C<DIV_ZERO> hit is tracked separately from a genuine
 crash, because a division by zero is a defined outcome in this language rather than a fault. A case that divides by

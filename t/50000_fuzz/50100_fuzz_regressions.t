@@ -966,4 +966,120 @@ subtest 'binop-assign generator can emit an immediate RHS' => sub {
     }
     ok $found > 0, "immediate RHS seen in $found/200 generated assignments";
 };
+
+# Exception-path regressions. These are standalone programs from the EH fuzz profile: they are kept here rather than
+# only as generated cases so the metadata spine has fixed coverage while SJLJ is still the active dispatcher.
+subtest 'exception-path fuzz regressions' => sub {
+    my $fuzz = Brocken::Fuzz->new( seed => 1, profile => 'eh' );
+    skip 'EH profiles require a native, non-Wasm host', 10
+        unless $fuzz->host->is_native && !$fuzz->host->is_wasm;
+
+    my $test_eh = sub ( $name, $source, $expected, %opts ) {
+        my $result = $fuzz->test_program( { source => $source, expected => $expected, %opts } );
+        ok $result->{status} eq 'pass', $name
+            or diag "FAIL: $result->{reason}\nSource:\n$source";
+    };
+
+    $test_eh->( 'nested try/catch with finally', <<'PROG', 14 );
+my i64 $r = 5;
+try {
+    try {
+        if ($r == 5) { throw $r; }
+        $r = 1;
+    }
+    catch ($inner) {
+        $r = $inner + 2;
+    }
+    $r = $r + 3;
+}
+catch ($outer) {
+    $r = 90;
+}
+finally {
+    $r = $r + 4;
+}
+exit $r;
+PROG
+
+    $test_eh->( 'throw from a callee reaches the caller handler', <<'PROG', 13 );
+sub boom(i64 $n) :returns(i64) {
+    throw $n;
+    return 0;
+}
+my i64 $r = 0;
+try {
+    $r = boom(9);
+}
+catch ($e) {
+    $r = $e + 4;
+}
+exit $r;
+PROG
+
+    $test_eh->( 'string die payload is comparable in catch', <<'PROG', 42 );
+my i64 $r = 0;
+try {
+    die "boom";
+}
+catch ($e) {
+    if ($e eq "boom") { $r = 42; }
+}
+exit $r;
+PROG
+
+    $test_eh->( 'next pops the inner handler and a later throw reaches outer catch', <<'PROG', 8 );
+my i64 $r = 0;
+my i64 $i = 0;
+try {
+    while ($i < 5) {
+        $i = $i + 1;
+        try {
+            if ($i == 3) { next; }
+        }
+        catch ($inner) {
+            $r = 99;
+        }
+    }
+    throw 7;
+}
+catch ($outer) {
+    $r = $r + 8;
+}
+exit $r;
+PROG
+
+    # Document current SJLJ behavior: finally runs on normal exit and on a caught throw, but not on `last`. The
+    # table-driven dispatcher will have to preserve or deliberately change this; either way it should be an explicit
+    # decision rather than an accidental difference.
+    $test_eh->( 'finally is skipped by a non-local last', <<'PROG', 7 );
+my i64 $r = 0;
+my i64 $i = 0;
+while ($i < 2) {
+    $i = $i + 1;
+    try {
+        $r = 6;
+        last;
+    }
+    finally {
+        $r = 99;
+    }
+}
+exit $r + $i;
+PROG
+
+    $test_eh->( 'uncaught die reports its message on stderr', <<'PROG', 255, expected_stderr => "EH_UNWIND\n" );
+die "EH_UNWIND";
+exit 0;
+PROG
+
+    my $general_id = Brocken::Fuzz::encode_case_id( 1, 2, 20, 5 );
+    my $eh_id      = Brocken::Fuzz::encode_case_id( 1, 2, 20, 5, 'eh' );
+    is length($general_id), 20, 'general case id keeps the original 10-byte layout';
+    is length($eh_id),      22, 'EH case id appends one profile byte';
+    my ( undef, undef, undef, undef, $profile ) = Brocken::Fuzz::decode_case_id($eh_id);
+    is $profile, 'eh', 'profile survives a case-id round trip';
+    my $replay = Brocken::Fuzz::run_case_id($eh_id);
+    is $replay->{status}, 'pass', 'versioned case id replays its generated EH program'
+        or diag "FAIL: $replay->{reason}\nSource:\n$replay->{source}";
+};
 done_testing;

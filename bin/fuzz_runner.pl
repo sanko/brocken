@@ -15,6 +15,7 @@ my $max_ops  = 20;
 my $max_vars = 5;
 my $count;
 my $case_id;
+my $profile = 'general';
 my $help;
 GetOptions(
     'time-limit|t=i' => \$time_limit,
@@ -22,6 +23,7 @@ GetOptions(
     'max-ops|o=i'    => \$max_ops,
     'max-vars|v=i'   => \$max_vars,
     'count|c=i'      => \$count,
+    'profile|p=s'    => \$profile,
     'id|i=s'         => \$case_id,
     'help|h'         => \$help
     ) or
@@ -39,6 +41,7 @@ Options:
   -o, --max-ops N         Maximum operations per program (default: 20)
   -v, --max-vars N        Maximum variables per program (default: 5)
   -c, --count N           Run exactly N iterations (instead of time-limited)
+  -p, --profile NAME      Program profile: general or eh (default: general)
   -i, --id HEXID          Replay a specific fuzz case by its hex case_id
   -h, --help              Show this help
 USAGE
@@ -58,7 +61,7 @@ if ( defined $case_id ) {
         exit(1);
     }
 }
-my $fuzz = Brocken::Fuzz->new( defined $seed ? ( seed => $seed ) : (), bail_on_fail => 1, );
+my $fuzz = Brocken::Fuzz->new( defined $seed ? ( seed => $seed ) : (), profile => $profile, bail_on_fail => 1, );
 if ( defined $count ) {
     my $results = $fuzz->fuzz( $count, $max_ops, $max_vars );
     my $pass    = grep { $_->{status} eq 'pass' } $results->@*;

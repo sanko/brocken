@@ -14,6 +14,16 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
 
         # Flags: 1=alloc, 2=write, 4=execute
         $layout->add_section( '.text', $text_size, 5 );    # RX (Alloc + Execute)
+
+        # Runtime unwind tables have to live in a mapped read-only segment: PT_GNU_EH_FRAME exposes their virtual
+        # addresses to the unwinder, so placing them beside the non-alloc debug tables left that pointer unmapped.
+        # Single-blob callers pass raw bytes with no frame descriptors, so advertise the tables only when they exist.
+        my $dd = $self->debug_data;
+        if ( length( $dd->{'.eh_frame'} // '' ) ) {
+            $layout->add_section( '.eh_frame',     length( $dd->{'.eh_frame'} ),     2 );
+            $layout->add_section( '.eh_frame_hdr', length( $dd->{'.eh_frame_hdr'} ), 2 );
+        }
+
         $layout->add_section( '.init', 16,         5 ) if $os eq 'dragonflybsd';
         $layout->add_section( '.fini', 16,         5 ) if $os eq 'dragonflybsd';
         my $rodata_size = length( join( '', map { $self->rodata->{$_} } sort keys $self->rodata->%* ) );
@@ -39,12 +49,9 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         # Non-alloc symbol and string tables for static linking/debugging (nm)
         $layout->add_section( '.symtab',       4096, 0 );
         $layout->add_section( '.strtab',       4096, 0 );
-        $layout->add_section( '.eh_frame',     4096, 0 );
-        $layout->add_section( '.eh_frame_hdr', 4096, 0 );
         #
         # Dynamic debug section sizing: compute actual size from debug_data, with a 256-byte margin to accommodate minor
         # payload growth (alignment padding, etc.).
-        my $dd = $self->debug_data;
         if ( $dbg >= 1 ) { $layout->add_section( '.debug_line', ( length( $dd->{'.debug_line'} // '' ) + 256 ) || 16384, 0 ); }
         if ( $dbg >= 2 ) {
             $layout->add_section( '.debug_info',   ( length( $dd->{'.debug_info'}   // '' ) + 256 ) || 16384, 0 );
@@ -58,6 +65,46 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             $layout->add_section( '.debug_names', ( length( $dd->{'.debug_names'} // '' ) + 256 ) || 4096, 0 );
             $layout->add_section( '.debug_str',   ( length( $dd->{'.debug_str'}   // '' ) + 256 ) || 4096, 0 );
         }
+    }
+
+    # Emit .eh_frame from the frame descriptors attached to emitted code blobs. The same routine is called twice: once
+    # with a placeholder base so _setup_layout can reserve enough space, then again once the real section addresses
+    # are known so the pcrel FDE fields and the header's absolute pointers are correct.
+    method _generate_unwind_sections( $code_data, $func_offsets, $platform, $entry_stub_len, $text_base, $eh_frame_base ) {
+        # Only the x86-64 codegen currently emits the frame descriptors this builder consumes. Other targets would fall
+        # through to DWARF's legacy guessed CFI, which is worse than omitting the table during the metadata phase.
+        return unless $platform->is_x64;
+        return unless ref $code_data eq 'ARRAY' && @$code_data;
+        my @ranges;
+        for my $fd ( $code_data->@* ) {
+            my $len = length( $fd->{bytes} );
+            next unless $len;
+            push @ranges,
+                {
+                name   => $fd->{name},
+                start  => $entry_stub_len + ( $func_offsets->{ $fd->{name} } // 0 ),
+                end    => $entry_stub_len + ( $func_offsets->{ $fd->{name} } // 0 ) + $len,
+                unwind => $fd->{unwind} // {},
+                };
+        }
+        return unless @ranges;
+
+        require Brocken::Jenny::Linker::DWARF;
+        my $dwarf = Brocken::Jenny::Linker::DWARF->new(
+            source_locs   => [],
+            func_ranges   => \@ranges,
+            text_base     => $text_base,
+            eh_frame_base => $eh_frame_base || 1,
+            platform      => $platform,
+            arch          => $platform->arch,
+            debug         => 0,
+        );
+        my ( $eh_frame, $fde_offsets ) = $dwarf->build_eh_frame;
+        return unless length $eh_frame;
+        return {
+            '.eh_frame'     => $eh_frame,
+            '.eh_frame_hdr' => $dwarf->build_eh_frame_hdr($fde_offsets),
+        };
     }
 
     method _build_entry_stub( $platform, $func_offsets, $text_rva, $got_exit, $got_init_tls = undef, $got_rtld_call_init = undef ) {
@@ -385,6 +432,18 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             $self->set_anchor_offset(
                 exists $func_offsets{'Brocken::Runtime::_bt_anchor'} ? $entry_stub_len + $func_offsets{'Brocken::Runtime::_bt_anchor'} : 0 );
         }
+        my $is_pie = $platform->is_haiku && !$shared;
+        my $base   = $is_pie ? 0 : $self->image_base;
+
+        # Reserve .eh_frame space from a placeholder build before layout; its byte length does not depend on the base,
+        # only the pcrel values do. The real pointers are filled in once the section addresses are known below.
+        my $unwind_sections = $self->_generate_unwind_sections( $code_data, \%func_offsets, $platform, $entry_stub_len, 0, 1 );
+        if ($unwind_sections) {
+            my %debug_data = %{ $self->debug_data };
+            @debug_data{ keys $unwind_sections->%* } = values $unwind_sections->%*;
+            $self->set_debug_data( \%debug_data );
+        }
+
         if ( !defined $self->layout ) {
             my $extra_data = $platform->is_bsd ? 32 : ( $platform->is_haiku ? 8 : 0 );
             $self->pre_layout( length($code_bytes) + $entry_stub_len, $extra_data, $platform, $self->debug_level );
@@ -408,14 +467,25 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             $self->layout->calculate( $self->layout->section_align );
         }
         my $l          = $self->layout;
-        my $is_pie     = $platform->is_haiku && !$shared;
-        my $base       = $is_pie ? 0 : $self->image_base;
         my $elf_type   = $shared ? 3 : ( $is_pie ? 3 : 2 );    # ET_DYN (3) for PIE, ET_EXEC (2) for static
         my $text_rva   = $self->layout->get('.text')->{rva};
         my $got_rva    = $self->layout->get('.got')->{rva};
         my $page_align = $self->layout->section_align;
         my $text       = $code_bytes;
         my $entry_stub = '';
+
+        if ($unwind_sections) {
+            my $eh_sec = $l->get('.eh_frame');
+            my $real   = $self->_generate_unwind_sections(
+                $code_data, \%func_offsets, $platform, $entry_stub_len,
+                $base + $text_rva, $base + $eh_sec->{rva}
+            );
+            if ($real) {
+                my %debug_data = %{ $self->debug_data };
+                @debug_data{ keys $real->%* } = values $real->%*;
+                $self->set_debug_data( \%debug_data );
+            }
+        }
 
         if ( $self->type eq 'exe' ) {
             my $got_exit = $self->import_rva('exit');
@@ -1421,7 +1491,10 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 $flags      = 3;
                 $sh_entsize = 8;
             }
-            elsif ( $s->{name} =~ /^\.(debug|eh_frame)/ ) {
+            elsif ( $s->{name} =~ /^\.eh_frame/ ) {
+                $flags = 2;
+            }
+            elsif ( $s->{name} =~ /^\.debug/ ) {
                 $flags = 0;
             }
             push @shdrs,

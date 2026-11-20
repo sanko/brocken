@@ -395,6 +395,53 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
         return $out;
     }
 
+    # Emit the DW_CFA_advance_loc opcode for a byte delta, widening when the compact form cannot hold it.
+    method _advance_loc ($delta) {
+        return '' if $delta <= 0;
+        return pack( 'C', 0x40 | $delta )                            if $delta < 64;
+        return pack( 'CC', 0x02, $delta )                            if $delta < 256;
+        return pack( 'CS<', 0x03, $delta )                           if $delta < 65536;
+        return pack( 'CL<', 0x04, $delta );
+    }
+
+    # Turn a codegen unwind descriptor into CFI instructions. The descriptor records the frame state at each prologue
+    # transition, so the linker no longer has to guess a single CFA rule for the whole function.
+    method _frame_cfi ($fn) {
+        my $frame = $fn->{unwind}{frame};
+        return undef unless $frame && $frame->{cfa_rows} && $frame->{cfa_rows}->@*;
+        my @events;
+        for my $row ( $frame->{cfa_rows}->@* ) {
+            push @events,
+                {
+                offset => $row->{offset},
+                rank   => 0,
+                bytes  => "\x0C" . $self->_uleb( $self->dwarf_reg_num( $row->{reg} ) // 0 )
+                    . $self->_uleb( $row->{cfa_offset} ),
+                };
+        }
+        for my $reg ( $frame->{saved_regs}->@* ) {
+            my $reg_num = $self->dwarf_reg_num( $reg->{reg} );
+            next unless defined $reg_num;
+            my $factored = -$reg->{cfa_offset} / 8;
+            next unless $factored == int($factored) && $factored > 0;
+            push @events,
+                {
+                offset => $reg->{at} // 0,
+                rank   => 1,
+                bytes  => pack( 'C', 0x80 | $reg_num ) . $self->_uleb($factored),
+                };
+        }
+        @events = sort { $a->{offset} <=> $b->{offset} || $a->{rank} <=> $b->{rank} } @events;
+        my $out      = '';
+        my $position = 0;
+        for my $event (@events) {
+            $out .= $self->_advance_loc( $event->{offset} - $position ) if $event->{offset} > $position;
+            $out .= $event->{bytes};
+            $position = $event->{offset} if $event->{offset} > $position;
+        }
+        return $out;
+    }
+
     # Call Frame Information (CFI) for stack unwinding.
     method build_debug_frame () {
 
@@ -421,16 +468,18 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
         # FDE (Frame Description Entry) per function
         for my $fn (@$func_ranges) {
 
-            # DW_CFA_def_cfa FP, offset (context_size + 8)
-            my $instr           = "\x0C" . $self->_uleb($cie_fp) . $self->_uleb( $context_size + 8 );
-            my $offset_from_cfa = -16;
+            my $instr = $self->_frame_cfi($fn);
+            unless ( defined $instr ) {
 
-            # Register preservation mapping
-            for my $r (@$preserved_regs) {
-                my $reg_num      = $self->dwarf_reg_num($r) // 0;
-                my $factored_off = $offset_from_cfa / -8;
-                $instr .= pack( 'C', 0x80 | $reg_num ) . $self->_uleb($factored_off);
-                $offset_from_cfa -= 8;
+                # Legacy fallback for callers that supply only function ranges and a flat context size.
+                $instr              = "\x0C" . $self->_uleb($cie_fp) . $self->_uleb( $context_size + 8 );
+                my $offset_from_cfa = -16;
+                for my $r (@$preserved_regs) {
+                    my $reg_num      = $self->dwarf_reg_num($r) // 0;
+                    my $factored_off = $offset_from_cfa / -8;
+                    $instr .= pack( 'C', 0x80 | $reg_num ) . $self->_uleb($factored_off);
+                    $offset_from_cfa -= 8;
+                }
             }
             my $fde_body = pack( 'Q< Q<', $text_base + $fn->{start}, $fn->{end} - $fn->{start} ) . $instr;
             my $fde_pad  = ( 8 - ( ( length($fde_body) + 8 ) % 8 ) ) % 8;
@@ -466,22 +515,31 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
         for my $fn (@$func_ranges) {
             my $fn_start = $fn->{start};
             my $fn_len   = ( $fn->{end} // $fn->{start} + 1 ) - $fn->{start};
-            my $instr    = "\x0C" . $self->_uleb($fpr) . $self->_uleb( $context_size + 8 );
-            for my $r (@$preserved_regs) {
-                my $reg_num      = $self->dwarf_reg_num($r) // 0;
-                my $factored_off = -16 / -8;
-                $instr .= pack( 'C', 0x80 | $reg_num ) . $self->_uleb($factored_off);
+            my $instr    = $self->_frame_cfi($fn);
+            unless ( defined $instr ) {
+                $instr = "\x0C" . $self->_uleb($fpr) . $self->_uleb( $context_size + 8 );
+                for my $r (@$preserved_regs) {
+                    my $reg_num      = $self->dwarf_reg_num($r) // 0;
+                    my $factored_off = -16 / -8;
+                    $instr .= pack( 'C', 0x80 | $reg_num ) . $self->_uleb($factored_off);
+                }
             }
 
-            # pcrel initial_location: the file-relative offset to fn_start
-            my $fde_body = pack( 'L<', $fn_start ) . pack( 'L<', $fn_len ) . $instr;
-            my $fde_pad  = ( 4 - ( ( length($fde_body) + 4 ) % 4 ) ) % 4;
+            my $fde_offset = length($data);
+
+            # The CIE declares pcrel|sdata4 (0x1B), so initial_location is relative to the address of the field that
+            # holds it, not a raw file offset. CIE_pointer is a signed backwards displacement from its own address.
+            # With the z augmentation the FDE carries a zero-length augmentation field between the CIE pointer and
+            # the initial location: length(4) + CIE pointer(4) + augmentation length(1). Omitting it made every
+            # .eh_frame consumer read the low byte of the pcrel address as the augmentation length.
+            my $initial_loc_field = $eh_frame_base + $fde_offset + 9;
+            my $pcrel_start       = ( $text_base + $fn_start ) - $initial_loc_field;
+            my $fde_body          = $self->_uleb(0) . pack( 'l<', $pcrel_start ) . pack( 'L<', $fn_len ) . $instr;
+            my $fde_pad           = ( 4 - ( ( length($fde_body) + 4 ) % 4 ) ) % 4;
             $fde_body .= "\0" x $fde_pad;
 
-            # CIE_pointer = offset of CIE_pointer_field - CIE_offset
-            my $fde_offset = length($data);
             push @fde_offsets, $fde_offset;
-            $data .= pack( 'L<', length($fde_body) + 4 ) . pack( 'L<', $fde_offset + 4 ) . $fde_body;
+            $data .= pack( 'L<', length($fde_body) + 4 ) . pack( 'l<', -( $fde_offset + 4 ) ) . $fde_body;
         }
         return ( $data, \@fde_offsets );
     }
@@ -496,6 +554,9 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
             push @table, { initial_loc => $text_base + $fn->{start}, fde_addr => $eh_frame_base + $fde_offsets->[$i], };
         }
         @table = sort { $a->{initial_loc} <=> $b->{initial_loc} } @table;
+        # eh_frame_ptr and table entries are 64-bit absolute addresses; the count is a 32-bit udata, as its encoding
+        # byte declares. Mixing the old 0x03 count encoding with an eight-byte count made every consumer misread the
+        # first table entry.
         my $hdr = pack( 'C4', 1, 0x00, 0x03, 0x00 );
         $hdr .= pack( 'Q<',    $eh_frame_base );
         $hdr .= pack( 'L<',    scalar @table );

@@ -7,13 +7,25 @@ class Brocken::Fuzz v0.0.1 {
     use File::Copy;
 
     # Utility subroutines callable as Brocken::Fuzz::encode_case_id(...)
-    # without instantiating a Fuzz object.
-    sub encode_case_id ( $seed, $case_num, $max_ops, $max_vars ) {
-        return unpack 'H*', pack 'V V C C', $seed, $case_num, $max_ops, $max_vars;
+    # without instantiating a Fuzz object. General-profile IDs keep the original ten-byte layout; a non-default profile
+    # appends one profile byte so a reported ID always replays the program that produced the failure.
+    my %PROFILE_ID   = ( general => 0, eh => 1 );
+    my @PROFILE_NAME = qw[general eh];
+
+    sub encode_case_id ( $seed, $case_num, $max_ops, $max_vars, $profile = 'general' ) {
+        my $id = $PROFILE_ID{$profile} // die "Unknown fuzz profile '$profile'";
+        my $packed = pack 'V V C C', $seed, $case_num, $max_ops, $max_vars;
+        $packed .= pack 'C', $id if $id;
+        return unpack 'H*', $packed;
     }
 
     sub decode_case_id ($id) {
-        return unpack 'V V C C', pack 'H*', $id;
+        my $packed = pack 'H*', $id;
+        return ( unpack( 'V V C C', $packed ), 'general' ) if length($packed) == 10;
+        my ( $seed, $case_num, $max_ops, $max_vars, $profile_id ) = unpack 'V V C C C', $packed;
+        die "Unsupported fuzz case id length " . length($packed) unless length($packed) == 11;
+        my $profile = $PROFILE_NAME[$profile_id] // die "Unknown fuzz profile id $profile_id";
+        return ( $seed, $case_num, $max_ops, $max_vars, $profile );
     }
 
     # Quote a string for diagnostic display (non-printable chars as \xNN).
@@ -35,6 +47,7 @@ class Brocken::Fuzz v0.0.1 {
     # handles this uniformly: err_code=4 and the function returns 0.
     my $div_zero_hit = 0;
     field $seed         : param = undef;
+    field $profile      : param = 'general';
     field $bail_on_fail : param = 0;
     field $brocken      : reader;
     field $codegen      : reader;
@@ -44,6 +57,7 @@ class Brocken::Fuzz v0.0.1 {
     field $tmpdir       : reader;
     field $ext          : reader;
     ADJUST {
+        die "Unknown fuzz profile '$profile'" unless exists $PROFILE_ID{$profile};
         $seed //= int( rand(2147483647) );
         require Brocken;
         my $b = Brocken->new();
@@ -58,6 +72,7 @@ class Brocken::Fuzz v0.0.1 {
         srand($seed);
     }
     method seed() { return $seed }
+    method profile() { return $profile }
 
     # Encode a (seed, case_num, max_ops, max_vars) tuple into a compact reversible hex string for use as a
     # single-argument case identifier.
@@ -67,7 +82,7 @@ class Brocken::Fuzz v0.0.1 {
         for my $i ( 1 .. $count ) {
             my $program = $self->generate_program( $max_ops, $max_vars );
             my $result  = $self->test_program($program);
-            my $case_id = encode_case_id( $seed, $i, $max_ops, $max_vars );
+            my $case_id = encode_case_id( $seed, $i, $max_ops, $max_vars, $profile );
             $result->{case_num} = $i;
             $result->{max_ops}  = $max_ops;
             $result->{max_vars} = $max_vars;
@@ -105,7 +120,7 @@ class Brocken::Fuzz v0.0.1 {
             else {
                 $n_fail++;
                 my $host    = $result->{host} // '(unknown)';
-                my $case_id = encode_case_id( $seed, $i, $max_ops, $max_vars );
+                my $case_id = encode_case_id( $seed, $i, $max_ops, $max_vars, $profile );
                 my $msg = sprintf "Fuzz #%d FAILED (id=%s, seed=%d, case=%d, max_ops=%d, max_vars=%d, host=%s): %s\n  Source:\n%s\n", $i, $case_id,
                     $seed, $i, $max_ops, $max_vars, $host, $result->{reason}, $result->{source};
                 if ($bail_on_fail) {
@@ -140,7 +155,7 @@ class Brocken::Fuzz v0.0.1 {
         $result->{case_num} = $case_num;
         $result->{max_ops}  = $max_ops;
         $result->{max_vars} = $max_vars;
-        $result->{case_id}  = encode_case_id( $self->seed, $case_num, $max_ops, $max_vars );
+        $result->{case_id}  = encode_case_id( $self->seed, $case_num, $max_ops, $max_vars, $profile );
         return $result;
     }
 
@@ -154,6 +169,7 @@ class Brocken::Fuzz v0.0.1 {
     method generate_program( $max_ops = 15, $max_vars = 5 ) {
         $expect_crash = 0;
         $div_zero_hit = 0;
+        return $self->generate_eh_program( $max_ops, $max_vars ) if $profile eq 'eh';
         my $vars      = {};
         my $var_types = {};
         my @stmts;
@@ -278,6 +294,180 @@ class Brocken::Fuzz v0.0.1 {
         my $prog     = { source => $source, expected => $expected, vars => $vars, subs => \@subs_meta };
         $prog->{expected_stdout} = $expected_stdout if length $expected_stdout;
         return $prog;
+    }
+
+    # Exception-focused profile. These programs are deliberately small but exercise the paths the table-driven
+    # unwinder will take over from SJLJ: nested protected regions, callee throws, string payloads, finally blocks,
+    # non-local loop exits that must pop handlers, and uncaught die. Wasm has no SJLJ path, so
+    # unsupported hosts still get a valid (EH-free) program rather than a false compile failure.
+    method generate_eh_program( $max_ops = 20, $max_vars = 5 ) {
+        my $limit = 2 + $self->_rand_int( $max_ops > 8 ? 8 : $max_ops );
+        unless ( $self->host->is_native && !$self->host->is_wasm ) {
+            my $v = $self->_rand_int(200);
+            return { source => "exit $v;", expected => $v };
+        }
+
+        my $variant = $self->_rand_int(7);
+        if ( $variant == 0 ) {
+            my $a  = 10 + $self->_rand_int(40);
+            my $b  = $self->_rand_int(40);
+            my $c  = 1 + $self->_rand_int(50);
+            my $d  = 1 + $self->_rand_int(20);
+            my $src = <<"BROCKEN";
+my i64 \$r = $a;
+try {
+    if (\$r > $b) { throw \$r; }
+    \$r = $c;
+}
+catch (\$e) {
+    \$r = \$e + $d;
+}
+exit \$r;
+BROCKEN
+            my $expected = $a > $b ? $a + $d : $c;
+            return { source => $src, expected => $expected };
+        }
+        if ( $variant == 1 ) {
+            my $a = 5 + $self->_rand_int(30);
+            my $b = $self->_rand_int(30);
+            my $c = 1 + $self->_rand_int(30);
+            my $d = 1 + $self->_rand_int(20);
+            my $e = 1 + $self->_rand_int(20);
+            my $f = 40 + $self->_rand_int(40);
+            my $g = 1 + $self->_rand_int(20);
+            my $src = <<"BROCKEN";
+my i64 \$r = $a;
+try {
+    try {
+        if (\$r == $b) { throw \$r; }
+        \$r = $c;
+    }
+    catch (\$inner) {
+        \$r = \$inner + $d;
+    }
+    \$r = \$r + $e;
+}
+catch (\$outer) {
+    \$r = $f;
+}
+finally {
+    \$r = \$r + $g;
+}
+exit \$r;
+BROCKEN
+            my $expected = ( $a == $b ? $a + $d : $c ) + $e + $g;
+            return { source => $src, expected => $expected };
+        }
+        if ( $variant == 2 ) {
+            my $a = 1 + $self->_rand_int(60);
+            my $b = 1 + $self->_rand_int(30);
+            my $src = <<"BROCKEN";
+sub boom(i64 \$n) :returns(i64) {
+    throw \$n;
+    return 0;
+}
+my i64 \$r = 0;
+try {
+    \$r = boom($a);
+}
+catch (\$e) {
+    \$r = \$e + $b;
+}
+exit \$r;
+BROCKEN
+            return { source => $src, expected => $a + $b };
+        }
+        if ( $variant == 3 ) {
+            my @messages = qw[boom bang oops];
+            my $msg      = $messages[ $self->_rand_int($#messages) ];
+            my $hit      = 10 + $self->_rand_int(40);
+            my $miss     = 1 + $self->_rand_int(9);
+            my $src      = <<"BROCKEN";
+my i64 \$r = 0;
+try {
+    die "$msg";
+}
+catch (\$e) {
+    if (\$e eq "$msg") { \$r = $hit; }
+    else { \$r = $miss; }
+}
+exit \$r;
+BROCKEN
+            return { source => $src, expected => $hit };
+        }
+        if ( $variant == 4 ) {
+            my $k   = 1 + $self->_rand_int($limit - 1);
+            my $b   = 1 + $self->_rand_int(30);
+            my $src = <<"BROCKEN";
+my i64 \$r = 0;
+my i64 \$i = 0;
+try {
+    while (\$i < $limit) {
+        \$i = \$i + 1;
+        try {
+            if (\$i == $k) { last; }
+        }
+        catch (\$inner) {
+            \$r = 99;
+        }
+    }
+    throw 7;
+}
+catch (\$outer) {
+    \$r = \$r + $b;
+}
+exit \$r;
+BROCKEN
+            return { source => $src, expected => $b };
+        }
+        if ( $variant == 5 ) {
+            my $start = 1 + $self->_rand_int( $limit - 1 );
+            my $src   = <<"BROCKEN";
+my i64 \$r = 0;
+my i64 \$i = 0;
+while (\$i < $limit) {
+    \$i = \$i + 1;
+    try {
+        if (\$i == $start) { next; }
+        \$r = \$r + 1;
+    }
+    catch (\$inner) {
+        \$r = 99;
+    }
+}
+try { throw 3; }
+catch (\$outer) { \$r = \$r + 1; }
+exit \$r;
+BROCKEN
+            return { source => $src, expected => $limit };
+        }
+        if ( $variant == 6 ) {
+
+            # `finally` is currently skipped by `last`, `next`, and `return` under SJLJ. Keep asserting that behavior
+            # during the metadata migration so a future lowering change is deliberate rather than accidental.
+            my $a = 1 + $self->_rand_int(40);
+            my $b = 1 + $self->_rand_int(40);
+            my $src = <<"BROCKEN";
+my i64 \$r = 0;
+my i64 \$i = 0;
+while (\$i < 2) {
+    \$i = \$i + 1;
+    try {
+        \$r = $a;
+        last;
+    }
+    finally {
+        \$r = $b;
+    }
+}
+exit \$r + \$i;
+BROCKEN
+            return { source => $src, expected => $a + 1 };
+        }
+        my @messages = qw[boom bang oops];
+        my $msg      = $messages[ $self->_rand_int(2) ];
+        my $src  = qq{die "$msg";\nexit 0;\n};
+        return { source => $src, expected => 255, expected_stderr => "$msg\n" };
     }
 
     # Generate a single random statement (optionally including function calls,
@@ -1509,6 +1699,7 @@ class Brocken::Fuzz v0.0.1 {
     #   capture_stdout  - boolean, capture stdout into result (optional)
     #   capture_stderr  - boolean, capture stderr into result (optional)
     #   expected_stdout - expected stdout string for say() verification (optional)
+    #   expected_stderr - expected stderr string for warn/die verification (optional)
     method test_program($program) {
         my $result
             = { source => $program->{source}, status => 'pass', expected => $program->{expected}, host => $self->host_str, seed => $self->seed };
@@ -1549,11 +1740,12 @@ class Brocken::Fuzz v0.0.1 {
             return { %$result, status => 'link_fail', reason => "Link: $err" };
         }
         my $want_stdout = exists $program->{expected_stdout};
+        my $want_stderr = exists $program->{expected_stderr};
         my $exec_result = $self->_exec_program(
             $file,
             args           => $program->{args} // [],
             capture_stdout => ( $program->{capture_stdout} // 0 ) || $want_stdout,
-            capture_stderr => $program->{capture_stderr} // 0,
+            capture_stderr => ( $program->{capture_stderr} // 0 ) || $want_stderr,
             timeout        => 10
         );
         if ( $exec_result->{error} ) {
@@ -1597,6 +1789,19 @@ class Brocken::Fuzz v0.0.1 {
                     reason     => "Stdout mismatch: expected " . _dquot($exp) . ", got " . _dquot($got),
                     got_stdout => $got,
                     exp_stdout => $exp
+                };
+            }
+        }
+        if ($want_stderr) {
+            my $got = $exec_result->{stderr} // '';
+            my $exp = $program->{expected_stderr};
+            if ( $got ne $exp ) {
+                return {
+                    %$result,
+                    status     => 'fail',
+                    reason     => "Stderr mismatch: expected " . _dquot($exp) . ", got " . _dquot($got),
+                    got_stderr => $got,
+                    exp_stderr => $exp
                 };
             }
         }
@@ -1792,8 +1997,8 @@ class Brocken::Fuzz v0.0.1 {
     # Run a fuzz case by its compact hex case_id.
     # Equivalent to decode_case_id($id) -> new(seed=N)->run_case(...).
     sub run_case_id ($case_id) {
-        my ( $seed, $case_num, $max_ops, $max_vars ) = decode_case_id($case_id);
-        my $fuzz = Brocken::Fuzz->new( seed => $seed );
+        my ( $seed, $case_num, $max_ops, $max_vars, $profile ) = decode_case_id($case_id);
+        my $fuzz = Brocken::Fuzz->new( seed => $seed, profile => $profile );
         return $fuzz->run_case( $case_num, $max_ops, $max_vars );
     }
 };

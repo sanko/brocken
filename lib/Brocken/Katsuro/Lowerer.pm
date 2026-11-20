@@ -4474,9 +4474,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         # The handler is on the ICB stack for the whole body, so a `return`/`last`/`next` that leaves the body must pop
         # it (F4). The body's normal exit and the landing pad pop it themselves, so the depth is only raised here.
+        my $blocks_before_body = scalar $func->blocks->@*;
         $_try_handler_depth++;
         $self->lower_block_body( $ast->try_body );
         $_try_handler_depth--;
+        my @body_blocks = ( $try_body_block->name, map { $_->name } $func->blocks->[ $blocks_before_body .. $#{ $func->blocks } ] );
 
         # Normal exit: pop handler from ICB
         unless ( $current_block->terminator ) {
@@ -4586,6 +4588,20 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # --- merge block ---
         $builder->position_at_end($merge_block);
         $current_block = $merge_block;
+
+        # Static EH facts for the later table-driven path. The current SJLJ lowering still owns control flow, but codegen
+        # and the linker can now resolve each protected body and its landing block to machine-code offsets.
+        $func->add_unwind_region(
+            {
+            body_blocks => \@body_blocks,
+            landing     => $landing_block->name,
+            merge       => $merge_block->name,
+            has_catch   => $catch_block ? 1 : 0,
+            has_finally => $finally_block ? 1 : 0,
+            line        => $line,
+            col         => $col,
+            }
+        );
     }
 
     # throw lowering: evaluate the expression and hand it to `_emit_throw_dispatch`, which parks it in
