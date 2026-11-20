@@ -53,6 +53,14 @@ A reader, a hashref from label to the bytes of a string constant. Pass it to C<s
 The compiler front end does exactly this, so a caller that is not L<Brocken> has to remember both attachments. A module
 with the classes left off it will compile a class program to a back end that asks for C<total_size> and gets nothing.
 
+=head1 RUNTIME SNAPSHOTS
+
+C<core_snapshot($module)> captures the front-end state after lowering the runtime alone: the symbol tables, class
+metadata, rodata, naming counters and the shared IR functions. C<restore_core_snapshot($snapshot)> seeds a fresh lowerer
+-- constructed with a fresh module -- with that state, so a later C<lower_program> only has to walk the user's AST. The
+class-dispatch thunks are excluded because their bodies depend on the user's classes; every C<lower_program> regenerates
+them. C<set_uses_process_state($bool)> records a process-backed use discovered after a snapshot was restored.
+
 =head1 FIELDS
 
 =head2 C<platform( )>

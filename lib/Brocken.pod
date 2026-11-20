@@ -36,6 +36,11 @@ C<Brocken-E<gt>new> takes no arguments to get the host platform, and the other t
 wants an executable in a temporary directory rather than a named one uses the C<tmpdir> method, which is where C<$file>
 above comes from.
 
+The runtime source is lowered once per process for each lowering configuration and its front-end state is snapshotted.
+Every later C<compile> lowers only the caller's statements into a fresh lowerer seeded with that snapshot, so the
+runtime functions still travel with each module without repeating the expensive AST walk. The C<core_lowerings> reader
+reports how many runtime lowerings this process has performed.
+
 =head1 DESCRIPTION
 
 Brocken is a compiler that reads source written in Brocken and writes a native executable. The language is a statically

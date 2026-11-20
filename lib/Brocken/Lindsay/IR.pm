@@ -571,6 +571,12 @@ class Brocken::Lindsay::IR::Function v0.0.1{
 class Brocken::Lindsay::IR::Module v0.0.1 {
     field $name : reader : param = 'main';
     field $functions : reader = [];
+
+    # Leading functions can be shared with other modules (the lowered core is one per process). They stay alive for
+    # every module's lifetime, so release() must leave their blocks alone; only the module's own functions are torn
+    # down after code generation.
+    field $_retained = 0;
+    method retain_first($n) { $_retained = $n }
     field $_class_info = {};
     method class_info         { return $_class_info }
     method set_class_info($v) { $_class_info = $v }
@@ -592,7 +598,8 @@ class Brocken::Lindsay::IR::Module v0.0.1 {
     # test harness, the fuzzer) drops it through here once the module has been consumed, or each compiled program
     # leaks its whole graph. The module itself stays usable for its class info, rodata and package versions.
     method release() {
-        for my $func ( $functions->@* ) {
+        for my $i ( $_retained .. $#$functions ) {
+            my $func = $functions->[$i];
             next unless $func;
             for my $block ( $func->blocks->@* ) {
                 next unless $block;

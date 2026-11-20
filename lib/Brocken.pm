@@ -9,7 +9,10 @@ class Brocken v0.0.1 {
     #
     use Brocken::Katsuro;
     use Brocken::Lindsay;
+    use Brocken::Lindsay::IR;
     use Brocken::Jenny;
+    #
+    our $core_lowerings = 0;    # diagnostic: how many times the runtime AST was lowered in this process
     #
     our $default_fuel         = 1000000;    # initial fuel budget for entry function
     our $default_mem_limit    = 0;          # 0 = unlimited; max heap bytes per isolate
@@ -100,43 +103,80 @@ class Brocken v0.0.1 {
         return $parser->parse_program();
     }
 
-    # Parses and lowers $source for this instance's platform. The runtime is parsed and merged ahead of the caller's
-    # own statements, so the allocator, the collector, the fiber machinery, and the exception support travel with
-    # every program.
+    # The parts of a platform that change the IR the front end emits. Two instances describing the same target must
+    # share a snapshot, while a different ABI or a Wasm target must not; object addresses are deliberately ignored.
+    sub _platform_lowering_key($p) {
+        return 'none' unless $p;
+        my @facts = (
+            ref($p),
+            map { $p->can($_) ? ( $p->$_ // '' ) : '' } qw[os arch env abi_name],
+            $p->can('is_windows') && $p->is_windows ? 1 : 0,
+            $p->can('is_wasm')    && $p->is_wasm    ? 1 : 0,
+        );
+        return join ',', @facts;
+    }
+
+    # Parses and lowers $source for this instance's platform. The runtime is lowered once per process per lowering
+    # configuration and snapshotted; each compile then lowers only the caller's statements into a fresh lowerer seeded
+    # with that snapshot, so the allocator, collector, fiber machinery and exception support still travel with every
+    # program without paying for their AST walk again.
     #
     # The platform argument is deliberately not defaulted from $self->platform. The lowerer uses it to pick the
     # runtime's C symbol names, where puts is the portable spelling and _puts the one a Windows target needs, and to
     # resolve syscall_by_name.  Leaving it unset keeps the portable spelling and makes syscall_by_name report that it
     # needs a platform.
     method compile( $source, $filename = '(eval)', $platform = undef ) {
-        my @all_stmts;
-        state %core_ast_cache;
-        my $mtime = ( stat($runtime) )[9] // 0;
-        my $key   = "$runtime:$mtime";
-        if ( !exists $core_ast_cache{$key} ) {
+        state %core_snapshot_cache;
+        my $mtime          = ( stat($runtime) )[9] // 0;
+        my $target_is_wasm = ( $self->platform && $self->platform->can('is_wasm') && $self->platform->is_wasm ) ? 1 : 0;
+        my $key = join "\0",
+            $runtime, $mtime,
+            _platform_lowering_key($platform),
+            _platform_lowering_key( $self->platform ),
+            $target_is_wasm, $fuel, $mem_limit, $capabilities;
+
+        if ( !exists $core_snapshot_cache{$key} ) {
+            my $snapshot;
             my $core_source = $self->_read_core_brocken();
-            $core_ast_cache{$key} = $self->parse( $core_source, $runtime ) if length $core_source;
+            if ( length $core_source ) {
+                my $core_ast     = $self->parse( $core_source, $runtime );
+                my $core_program = Brocken::Katsuro::AST::Program->new( statements => [ $core_ast->statements->@* ] );
+                my $core_lowerer = Brocken::Katsuro::Lowerer->new(
+                    platform        => $platform,
+                    fuel            => $fuel,
+                    mem_limit       => $mem_limit,
+                    capabilities    => $capabilities,
+                    target_is_wasm  => $target_is_wasm,
+                    target_platform => $self->platform,
+                );
+                my $core_module = $core_lowerer->lower_program($core_program);
+                $snapshot = $core_lowerer->core_snapshot($core_module);
+                ++$core_lowerings;
+            }
+            $core_snapshot_cache{$key} = $snapshot;
         }
-        my $cached_ast = $core_ast_cache{$key};
-        push @all_stmts, $cached_ast->statements->@* if $cached_ast;
-        my $user_ast = $self->parse( $source, $filename );
-        push @all_stmts, $user_ast->statements->@*;
-        my $merged_ast = Brocken::Katsuro::AST::Program->new( statements => \@all_stmts );
+        my $snapshot = $core_snapshot_cache{$key};
+
+        my $lowerer = Brocken::Katsuro::Lowerer->new(
+            module              => Brocken::Lindsay::IR::Module->new( name => 'main' ),
+            platform            => $platform,
+            fuel                => $fuel,
+            mem_limit           => $mem_limit,
+            capabilities        => $capabilities,
+            target_is_wasm      => $target_is_wasm,
+            target_platform     => $self->platform,
+            uses_process_state  => $snapshot ? $snapshot->{uses_process_state} : 0,
+        );
+        $lowerer->restore_core_snapshot($snapshot) if $snapshot;
 
         # The entry prologue is lowered before the rest of the program, so a Windows capture helper there cannot wait for
         # a use site to set `uses_process_state`. A cheap source scan is enough: a false positive only costs an unused
         # msvcrt import or WASI imports, while a miss would leave raw process state uninitialized at the first read.
         my $uses_process_state = ( $source =~ /\@ARGV\b|\$ARGV\s*\[|\$ENV\s*\{|%ENV\b/ ) ? 1 : 0;
-        my $lowerer    = Brocken::Katsuro::Lowerer->new(
-            platform            => $platform,
-            fuel                => $fuel,
-            mem_limit           => $mem_limit,
-            capabilities        => $capabilities,
-            target_is_wasm      => ( $self->platform && $self->platform->can('is_wasm') && $self->platform->is_wasm ) ? 1 : 0,
-            target_platform     => $self->platform,
-            uses_process_state  => $uses_process_state
-        );
-        my $module = $lowerer->lower_program($merged_ast);
+        $lowerer->set_uses_process_state(1) if $uses_process_state;
+
+        my $user_ast = $self->parse( $source, $filename );
+        my $module = $lowerer->lower_program($user_ast);
         $module->set_class_info( $lowerer->classes );
         $module->set_rodata( $lowerer->rodata );
         $module->set_package_versions( $lowerer->package_versions );
@@ -144,6 +184,7 @@ class Brocken v0.0.1 {
         $linker->set_process_state_imports( $lowerer->uses_process_state ) if $linker;
         return $module;
     }
+    method core_lowerings() { $core_lowerings }
     #
     method os()   { $platform->os }
     method arch() { $platform->arch }

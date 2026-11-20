@@ -9,6 +9,8 @@ class Brocken::Lindsay::IR::Builder v0.0.1 {
     #
     method position_at_end($block) { $insert_block = $block }
     method _next_id()              { '%' . $id_counter++ }
+    method id_counter()            { $id_counter }
+    method set_id_counter($n)      { $id_counter = $n }
 
     # `$result_type` overrides the result width, which a narrowing `and` needs: the mask keeps the operand's own type
     # but the instruction must carry the type it narrows *to*, or the ABI classifies the result by the source width
