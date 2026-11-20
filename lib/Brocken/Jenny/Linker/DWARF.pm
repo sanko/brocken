@@ -12,6 +12,7 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
     field $class_info     : param : reader = {};
     field $debug          : param : reader = 0;
     field $eh_frame_base  : param : reader = 0;
+    field $eh_frame_hdr_base : param : reader = 0;
     field $arch           : param : reader = 'x64';
     field $preserved_regs : param : reader = [];
     field $platform       : param : reader = undef;    # Optional target Platform
@@ -528,24 +529,29 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
             my $fde_offset = length($data);
 
             # The CIE declares pcrel|sdata4 (0x1B), so initial_location is relative to the address of the field that
-            # holds it, not a raw file offset. CIE_pointer is a signed backwards displacement from its own address.
-            # With the z augmentation the FDE carries a zero-length augmentation field between the CIE pointer and
-            # the initial location: length(4) + CIE pointer(4) + augmentation length(1). Omitting it made every
-            # .eh_frame consumer read the low byte of the pcrel address as the augmentation length.
-            my $initial_loc_field = $eh_frame_base + $fde_offset + 9;
+            # holds it, not a raw file offset. For .eh_frame the CIE pointer is the positive distance from the CIE to
+            # this field (consumers subtract it from the field address); emitting a negative displacement made every
+            # FDE resolve outside the section, so readers decoded the augmentation and ranges from garbage.
+            # With the z augmentation the zero-length augmentation field follows the address range, not the CIE
+            # pointer. Placing it before initial_location shifted every pcrel read by one byte, so consumers decoded
+            # the low byte of the pcrel address as the augmentation length and produced bogus PC ranges.
+            # Layout after the length word: CIE pointer(4), pcrel start(4), range(4), augmentation length(1), CFI.
+            my $initial_loc_field = $eh_frame_base + $fde_offset + 8;
             my $pcrel_start       = ( $text_base + $fn_start ) - $initial_loc_field;
-            my $fde_body          = $self->_uleb(0) . pack( 'l<', $pcrel_start ) . pack( 'L<', $fn_len ) . $instr;
+            my $fde_body          = pack( 'l<', $pcrel_start ) . pack( 'L<', $fn_len ) . $self->_uleb(0) . $instr;
             my $fde_pad           = ( 4 - ( ( length($fde_body) + 4 ) % 4 ) ) % 4;
             $fde_body .= "\0" x $fde_pad;
 
             push @fde_offsets, $fde_offset;
-            $data .= pack( 'L<', length($fde_body) + 4 ) . pack( 'l<', -( $fde_offset + 4 ) ) . $fde_body;
+            $data .= pack( 'L<', length($fde_body) + 4 ) . pack( 'L<', $fde_offset + 4 ) . $fde_body;
         }
         return ( $data, \@fde_offsets );
     }
 
     # .eh_frame_hdr: binary search index for .eh_frame FDEs.
-    # Uses absolute-pointer encoding (DW_EH_PE_absptr) for all pointers.
+    # Uses the LSB-native encodings gcc emits so readelf and glibc's unwinder can decode it: pcrel|sdata4 for the
+    # .eh_frame pointer, udata4 for the count, and datarel|sdata4 for both columns of the search table. The previous
+    # absptr (0x00) encoding produced 64-bit pointers that binutils rejects with "unable to read eh_frame_ptr field".
     method build_eh_frame_hdr ($fde_offsets) {
         return '' unless $eh_frame_base;
         my @table;
@@ -554,13 +560,10 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
             push @table, { initial_loc => $text_base + $fn->{start}, fde_addr => $eh_frame_base + $fde_offsets->[$i], };
         }
         @table = sort { $a->{initial_loc} <=> $b->{initial_loc} } @table;
-        # eh_frame_ptr and table entries are 64-bit absolute addresses; the count is a 32-bit udata, as its encoding
-        # byte declares. Mixing the old 0x03 count encoding with an eight-byte count made every consumer misread the
-        # first table entry.
-        my $hdr = pack( 'C4', 1, 0x00, 0x03, 0x00 );
-        $hdr .= pack( 'Q<',    $eh_frame_base );
-        $hdr .= pack( 'L<',    scalar @table );
-        $hdr .= pack( 'Q< Q<', $_->{initial_loc}, $_->{fde_addr} ) for @table;
+        my $hdr = pack( 'C4', 1, 0x1B, 0x03, 0x3B );
+        $hdr .= pack( 'l<', $eh_frame_base - ( $eh_frame_hdr_base + 4 ) );
+        $hdr .= pack( 'L<', scalar @table );
+        $hdr .= pack( 'l< l<', $_->{initial_loc} - $eh_frame_hdr_base, $_->{fde_addr} - $eh_frame_hdr_base ) for @table;
         return $hdr;
     }
 };

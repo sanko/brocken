@@ -69,8 +69,9 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
 
     # Emit .eh_frame from the frame descriptors attached to emitted code blobs. The same routine is called twice: once
     # with a placeholder base so _setup_layout can reserve enough space, then again once the real section addresses
-    # are known so the pcrel FDE fields and the header's absolute pointers are correct.
-    method _generate_unwind_sections( $code_data, $func_offsets, $platform, $entry_stub_len, $text_base, $eh_frame_base ) {
+    # are known so the pcrel FDE fields and the header's pcrel/datarel pointers are correct.
+    method _generate_unwind_sections(
+        $code_data, $func_offsets, $platform, $entry_stub_len, $text_base, $eh_frame_base, $eh_frame_hdr_base = 0 ) {
         # Only the x86-64 codegen currently emits the frame descriptors this builder consumes. Other targets would fall
         # through to DWARF's legacy guessed CFI, which is worse than omitting the table during the metadata phase.
         return unless $platform->is_x64;
@@ -93,9 +94,10 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         my $dwarf = Brocken::Jenny::Linker::DWARF->new(
             source_locs   => [],
             func_ranges   => \@ranges,
-            text_base     => $text_base,
-            eh_frame_base => $eh_frame_base || 1,
-            platform      => $platform,
+            text_base        => $text_base,
+            eh_frame_base    => $eh_frame_base || 1,
+            eh_frame_hdr_base => $eh_frame_hdr_base,
+            platform         => $platform,
             arch          => $platform->arch,
             debug         => 0,
         );
@@ -197,8 +199,8 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         # runtime's NULL-terminated scan.
         $stub .= pack 'C4', 0x49, 0x8B, 0x04, 0x24;                             # mov rax, [r12]
         $stub .= pack 'C5', 0x49, 0x8D, 0x54, 0x24, 0x08;                       # lea rdx, [r12+8]
-        $stub .= pack 'C3 V', 0x49, 0x89, 0x87, Brocken::ICB::PROCESS_ARGC();  # mov [rdi+argc], rax
-        $stub .= pack 'C3 V', 0x49, 0x89, 0x97, Brocken::ICB::PROCESS_ARGV();  # mov [rdi+argv], rdx
+        $stub .= pack 'C3 V', 0x48, 0x89, 0x87, Brocken::ICB::PROCESS_ARGC();  # mov [rdi+argc], rax
+        $stub .= pack 'C3 V', 0x48, 0x89, 0x97, Brocken::ICB::PROCESS_ARGV();  # mov [rdi+argv], rdx
         $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVC(), 0;
         $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVP(), 0;
 
@@ -476,9 +478,10 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
 
         if ($unwind_sections) {
             my $eh_sec = $l->get('.eh_frame');
-            my $real   = $self->_generate_unwind_sections(
+            my $hdr_sec = $l->get('.eh_frame_hdr');
+            my $real    = $self->_generate_unwind_sections(
                 $code_data, \%func_offsets, $platform, $entry_stub_len,
-                $base + $text_rva, $base + $eh_sec->{rva}
+                $base + $text_rva, $base + $eh_sec->{rva}, $base + $hdr_sec->{rva}
             );
             if ($real) {
                 my %debug_data = %{ $self->debug_data };

@@ -98,23 +98,26 @@ BROCKEN
 
         my $off = $hdr->{offset};
         my @enc = unpack 'C4', substr( $raw, $off, 4 );
-        is \@enc, [ 1, 0, 3, 0 ], 'header uses absptr pointers and a udata4 count';
-        my $eh_base = unpack 'Q<', substr( $raw, $off + 4, 8 );
-        is $eh_base, $eh->{addr}, 'eh_frame_ptr is the .eh_frame virtual address';
-        my $count = unpack 'V', substr( $raw, $off + 12, 4 );
+        is \@enc, [ 1, 0x1B, 0x03, 0x3B ], 'header uses pcrel/datarel sdata4 pointers and a udata4 count';
+        my $eh_base_pcrel = unpack 'l<', substr( $raw, $off + 4, 4 );
+        is $eh_base_pcrel, $eh->{addr} - ( $hdr->{addr} + 4 ), 'eh_frame_ptr is pcrel to its own field';
+        my $count = unpack 'V', substr( $raw, $off + 8, 4 );
         cmp_ok $count, '>', 0, 'header indexes at least one FDE';
-        my @table = map { [ unpack 'Q<2', substr( $raw, $off + 16 + $_ * 16, 16 ) ] } 0 .. $count - 1;
-        cmp_ok $table[0][1], '>=', $eh->{addr}, 'first FDE address lies inside .eh_frame';
-        cmp_ok $table[0][1], '<', $eh->{addr} + $eh->{size}, 'first FDE address stays inside .eh_frame';
+        my @table = map { [ unpack 'l<2', substr( $raw, $off + 12 + $_ * 8, 8 ) ] } 0 .. $count - 1;
+        my @locs  = map { $table[$_][0] + $hdr->{addr} } 0 .. $#table;
+        my @fdes  = map { $table[$_][1] + $hdr->{addr} } 0 .. $#table;
+        cmp_ok $fdes[0], '>=', $eh->{addr}, 'first FDE address lies inside .eh_frame';
+        cmp_ok $fdes[0], '<', $eh->{addr} + $eh->{size}, 'first FDE address stays inside .eh_frame';
 
         my $eh_off   = $eh->{offset};
+        my $eh_base  = $eh->{addr};
         my $cie_len  = unpack 'L<', substr( $raw, $eh_off, 4 );
         my $fde_off  = $cie_len + 4;
-        my $cie_ptr  = unpack 'l<', substr( $raw, $eh_off + $fde_off + 4, 4 );
-        is $cie_ptr, -( $fde_off + 4 ), 'FDE CIE pointer is relative to its own field';
-        is ord( substr( $raw, $eh_off + $fde_off + 8, 1 ) ), 0, 'FDE carries a zero-length augmentation';
-        my $pcrel = unpack 'l<', substr( $raw, $eh_off + $fde_off + 9, 4 );
-        is $pcrel, $table[0][0] - ( $eh_base + $fde_off + 9 ), 'FDE initial location is pcrel to its own field';
+        my $cie_ptr  = unpack 'L<', substr( $raw, $eh_off + $fde_off + 4, 4 );
+        is $cie_ptr, $fde_off + 4, 'FDE CIE pointer is the distance from its field back to the CIE';
+        my $pcrel = unpack 'l<', substr( $raw, $eh_off + $fde_off + 8, 4 );
+        is $pcrel, $locs[0] - ( $eh_base + $fde_off + 8 ), 'FDE initial location is pcrel to its own field';
+        is ord( substr( $raw, $eh_off + $fde_off + 16, 1 ) ), 0, 'FDE carries a zero-length augmentation after the range';
 
         unlink $output;
     };
