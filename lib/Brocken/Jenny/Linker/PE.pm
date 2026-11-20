@@ -351,8 +351,12 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             my $idir      = '';
             my $dll_data  = '';
             my @iat_blobs;
+            my @dll_payloads;
 
-            # Pass 1: build DLL payload (ILT + names + hint/name entries) and IAT blobs
+            # Pass 1: build DLL payload (ILT + names + hint/name entries) and IAT blobs. The descriptors cannot be built
+            # yet: FirstThunk points into the IAT, which sits after every DLL's payload, so its RVA is only known once all
+            # payloads have been laid out. Computing it here made a second DLL's IAT overlap the first DLL's hint/name
+            # table, which the Windows loader then corrupted while binding imports.
             for my $dll ( [ kernel32 => \@k32_list, "kernel32.dll\0\0" ], [ msvcrt => \@mscrt_list, "msvcrt.dll\0\0" ] ) {
                 my ( $tag, $list, $dll_name ) = @$dll;
                 next unless @$list;
@@ -375,23 +379,33 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
                 $ilt_bytes .= pack( 'Q<', 0 );
                 $iat_bytes .= pack( 'Q<', 0 );
 
-                # Descriptor for this DLL (appended to idir)
-                my $iat_off = 0;
-                $iat_off += length($_) for @iat_blobs;
-                my $iat_rva = $payload_base + length($dll_data) + $iat_off;
-                my $desc    = pack( 'V', $payload_base + $ilt_off ) .         # OriginalFirstThunk (ILT)
-                    pack( 'V', 0 ) .                                          # TimeDateStamp
-                    pack( 'V', 0 ) .                                          # ForwarderChain
-                    pack( 'V', $payload_base + $dll_name_off ) .              # Name
-                    pack( 'V', $iat_rva );                                    # FirstThunk (IAT)
-                $idir     .= $desc;
-                $dll_data .= $ilt_bytes . $dll_name . $hnt_bytes;
-                push @iat_blobs, $iat_bytes;
+                my $payload = $ilt_bytes . $dll_name . $hnt_bytes;
+                push @dll_payloads,
+                    {
+                    list       => $list,
+                    ilt_off    => $ilt_off,
+                    name_off   => $dll_name_off,
+                    payload    => $payload,
+                    iat_bytes  => $iat_bytes,
+                    payload_rva => $payload_base,
+                    };
+                $dll_data .= $payload;
+            }
 
-                # Record IAT base RVA for each function
-                for my $i ( 0 .. $#{$list} ) {
-                    $iat_base{ $list->[$i] } = $iat_rva + $i * 8;
+            # Pass 2: the IAT starts after all DLL payloads; each DLL gets its own contiguous slice of it.
+            my $iat_rva = $idata_rva + $idir_size + length($dll_data);
+            for my $payload (@dll_payloads) {
+                my $desc = pack( 'V', $payload->{payload_rva} + $payload->{ilt_off} ) .    # OriginalFirstThunk (ILT)
+                    pack( 'V', 0 ) .                                                       # TimeDateStamp
+                    pack( 'V', 0 ) .                                                       # ForwarderChain
+                    pack( 'V', $payload->{payload_rva} + $payload->{name_off} ) .           # Name
+                    pack( 'V', $iat_rva );                                                 # FirstThunk (IAT)
+                $idir .= $desc;
+                push @iat_blobs, $payload->{iat_bytes};
+                for my $i ( 0 .. $#{ $payload->{list} } ) {
+                    $iat_base{ $payload->{list}[$i] } = $iat_rva + $i * 8;
                 }
+                $iat_rva += length( $payload->{iat_bytes} );
             }
             $idir .= "\x00" x $desc_size;    # null terminator
             $idata_bytes = $idir . $dll_data . join( '', @iat_blobs );

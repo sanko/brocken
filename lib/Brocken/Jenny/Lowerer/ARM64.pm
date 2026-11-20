@@ -5,6 +5,7 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
     use Brocken::Jenny::MIR;
     use Brocken::Jenny::StackGuard;
     use Brocken::Jenny::IsolateHeap;
+    use Brocken::Jenny::Channel;
     use Brocken::Jenny::FCB qw[fcb_layout];
     use Brocken::ICB;
     field $platform : param;
@@ -5223,56 +5224,47 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                         Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'lea_func', operands => [ $dst, $func ], comment => "func_addr" ) );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanCreate') ) {
-                    my $i64 = Brocken::Lindsay::IR::Type::i64();
                     my $ptr = Brocken::Lindsay::IR::Type::ptr();
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $ptr );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'mov',
-                            operands => [ $dst, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0, type => $i64 ) ],
-                            comment  => 'chan_create stub (null ptr)'
-                        )
+                    Brocken::Jenny::Channel::emit_call(
+                        $mbb, $platform, 'Brocken::Runtime::chan_create',
+                        [ $self->_lower_opnd( $inst->operands->[0] ) ], $dst, 1
                     );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanSend') ) {
-
-                    # stub -- no-op
+                    Brocken::Jenny::Channel::emit_call(
+                        $mbb, $platform, 'Brocken::Runtime::chan_send',
+                        [ map { $self->_lower_opnd($_) } $inst->operands->@* ], undef
+                    );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanRecv') ) {
                     my $i64 = Brocken::Lindsay::IR::Type::i64();
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $i64 );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'mov',
-                            operands => [ $dst, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0, type => $i64 ) ],
-                            comment  => 'chan_recv stub (0)'
-                        )
+                    Brocken::Jenny::Channel::emit_call(
+                        $mbb, $platform, 'Brocken::Runtime::chan_recv',
+                        [ $self->_lower_opnd( $inst->operands->[0] ) ], $dst, 1
                     );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanClose') ) {
-
-                    # stub -- no-op
+                    Brocken::Jenny::Channel::emit_call(
+                        $mbb, $platform, 'Brocken::Runtime::chan_close',
+                        [ $self->_lower_opnd( $inst->operands->[0] ) ], undef
+                    );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanTrySend') ) {
                     my $i1  = Brocken::Lindsay::IR::Type::i1();
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $i1 );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'mov',
-                            operands => [ $dst, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0, type => $i1 ) ],
-                            comment  => 'chan_try_send stub (false)'
-                        )
+                    Brocken::Jenny::Channel::emit_call(
+                        $mbb, $platform, 'Brocken::Runtime::chan_try_send',
+                        [ map { $self->_lower_opnd($_) } $inst->operands->@* ], $dst
                     );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanTryRecv') ) {
                     my $i64 = Brocken::Lindsay::IR::Type::i64();
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $i64 );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'mov',
-                            operands => [ $dst, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0, type => $i64 ) ],
-                            comment  => 'chan_try_recv stub (0)'
-                        )
+                    Brocken::Jenny::Channel::emit_call(
+                        $mbb, $platform, 'Brocken::Runtime::chan_try_recv',
+                        [ $self->_lower_opnd( $inst->operands->[0] ) ], $dst, 1
                     );
                 }
                 my $after_mir = scalar $mbb->instructions->@*;

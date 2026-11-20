@@ -4264,4 +4264,330 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         }
         return;
     }
+
+    # === Bounded CSP channels ============================================================
+    #
+    # A Channel Control Block is one process-wide malloc'd record, so isolates can exchange messages without either side
+    # owning the other's heap. The layout reserves generous slots for the opaque synchronisation objects: a glibc
+    # pthread_mutex_t is 40 bytes and a pthread_cond_t 48, macOS uses 64 for both, while an SRWLOCK and a Windows
+    # CONDITION_VARIABLE are only pointer-sized. Zeroing the block before init leaves every representation valid.
+    #
+    #   +0   128   mutex / SRWLOCK
+    #   +128 128   cond: space available (not empty)
+    #   +256 128   cond: space to write  (not full)
+    #   +384   8   capacity
+    #   +392   8   head
+    #   +400   8   tail
+    #   +408   8   count
+    #   +416   8   closed flag
+    #   +424   .   ring[capacity]: 8 bytes per slot
+    #
+    # Messages are `Any` values. A receiver deep-copies a boxed aggregate into its own heap before handing it out, which
+    # is what keeps an isolate's private arena from leaking across the boundary. The queue itself only ever holds the
+    # sender's raw pointer; the copy happens after the lock is released.
+
+    sub chan_size( i64 $capacity ) : returns(i64) {
+        if ( $capacity < 1 ) { $capacity = 1; }
+        if ( $capacity > 1048576 ) { $capacity = 1048576; }
+        return 424 + $capacity * 8;
+    }
+
+    # bump_alloc hands back uninitialised memory, so force an aligned size before any object copy.
+    sub chan_alloc( ptr $hb, i64 $size ) : returns(ptr) {
+        my i64 $aligned = Brocken::band( Brocken::i64_add( $size, 15 ), -16 );
+        return bump_alloc( $hb, $aligned );
+    }
+
+    sub chan_zero( ptr $p, i64 $size ) {
+        my i64 $i = 0;
+        while ( $i < $size ) {
+            Brocken::store_i8( Brocken::ptr_add( $p, $i ), 0 );
+            $i = $i + 1;
+        }
+        return;
+    }
+
+    sub chan_copy_cstr( ptr $s, ptr $hb ) : returns(ptr) {
+        if ( Brocken::ptr_cmp_eq( $s, 0 ) ) { return 0; }
+        my i64 $len = str_len($s);
+        my ptr $dst = chan_alloc( $hb, $len + 1 );
+        if ( Brocken::ptr_cmp_eq( $dst, 0 ) ) { return 0; }
+        my i64 $i = 0;
+        while ( $i <= $len ) {
+            Brocken::store_i8( Brocken::ptr_add( $dst, $i ), Brocken::load_i8( Brocken::ptr_add( $s, $i ) ) );
+            $i = $i + 1;
+        }
+        return $dst;
+    }
+
+    sub chan_create( ptr $hb, i64 $capacity ) : returns(ptr) {
+        if ( $capacity < 1 ) { $capacity = 1; }
+        if ( $capacity > 1048576 ) { $capacity = 1048576; }
+        my i64 $size = chan_size($capacity);
+        my ptr $ccb  = Brocken::libc('malloc', $size);
+
+        # Wasm's libc shim has no allocator; its single linear heap is shared by every "thread" anyway.
+        if ( Brocken::ptr_cmp_eq( $ccb, 0 ) ) { $ccb = chan_alloc( $hb, $size ); }
+        if ( Brocken::ptr_cmp_eq( $ccb, 0 ) ) { return 0; }
+
+        chan_zero( $ccb, $size );
+        Brocken::mutex_init($ccb);
+        Brocken::cond_init( Brocken::ptr_add( $ccb, 128 ) );
+        Brocken::cond_init( Brocken::ptr_add( $ccb, 256 ) );
+        Brocken::store_i64( Brocken::ptr_add( $ccb, 384 ), $capacity );
+        Brocken::store_i64( Brocken::ptr_add( $ccb, 392 ), 0 );
+        Brocken::store_i64( Brocken::ptr_add( $ccb, 400 ), 0 );
+        Brocken::store_i64( Brocken::ptr_add( $ccb, 408 ), 0 );
+        Brocken::store_i64( Brocken::ptr_add( $ccb, 416 ), 0 );
+        return $ccb;
+    }
+
+    sub chan_close( ptr $ccb ) {
+        if ( Brocken::ptr_cmp_eq( $ccb, 0 ) ) { return; }
+        Brocken::mutex_lock($ccb);
+        Brocken::store_i64( Brocken::ptr_add( $ccb, 416 ), 1 );
+        Brocken::cond_broadcast( Brocken::ptr_add( $ccb, 128 ) );
+        Brocken::cond_broadcast( Brocken::ptr_add( $ccb, 256 ) );
+        Brocken::mutex_unlock($ccb);
+        return;
+    }
+
+    # A send has no result: use chan_try_send when the caller needs to observe a full or closed channel. A send on a closed
+    # channel simply drops the value after waking any waiters.
+    sub chan_send( ptr $ccb, i64 $value ) {
+        if ( Brocken::ptr_cmp_eq( $ccb, 0 ) ) { return; }
+        my ptr $cap_p    = Brocken::ptr_add( $ccb, 384 );
+        my ptr $tail_p   = Brocken::ptr_add( $ccb, 400 );
+        my ptr $cnt_p    = Brocken::ptr_add( $ccb, 408 );
+        my ptr $closed_p = Brocken::ptr_add( $ccb, 416 );
+        my ptr $not_full = Brocken::ptr_add( $ccb, 256 );
+        my ptr $not_empty = Brocken::ptr_add( $ccb, 128 );
+        Brocken::mutex_lock($ccb);
+        while ( Brocken::load_i64($cnt_p) >= Brocken::load_i64($cap_p) && Brocken::load_i64($closed_p) == 0 ) {
+            Brocken::cond_wait( $not_full, $ccb );
+        }
+        if ( Brocken::load_i64($closed_p) != 0 ) {
+            Brocken::mutex_unlock($ccb);
+            return;
+        }
+        my i64 $tail = Brocken::load_i64($tail_p);
+        Brocken::store_i64( Brocken::ptr_add( $ccb, 424 + $tail * 8 ), $value );
+        Brocken::store_i64( $tail_p, ($tail + 1) % Brocken::load_i64($cap_p) );
+        Brocken::store_i64( $cnt_p, Brocken::i64_add( Brocken::load_i64($cnt_p), 1 ) );
+        Brocken::cond_signal($not_empty);
+        Brocken::mutex_unlock($ccb);
+        return;
+    }
+
+    sub chan_try_send( ptr $ccb, i64 $value ) : returns(i32) {
+        if ( Brocken::ptr_cmp_eq( $ccb, 0 ) ) { return 0; }
+        my ptr $cap_p  = Brocken::ptr_add( $ccb, 384 );
+        my ptr $tail_p = Brocken::ptr_add( $ccb, 400 );
+        my ptr $cnt_p  = Brocken::ptr_add( $ccb, 408 );
+        my ptr $closed_p = Brocken::ptr_add( $ccb, 416 );
+        my i64 $ok = 0;
+        Brocken::mutex_lock($ccb);
+        if ( Brocken::load_i64($closed_p) == 0 && Brocken::load_i64($cnt_p) < Brocken::load_i64($cap_p) ) {
+            my i64 $tail = Brocken::load_i64($tail_p);
+            Brocken::store_i64( Brocken::ptr_add( $ccb, 424 + $tail * 8 ), $value );
+            Brocken::store_i64( $tail_p, ($tail + 1) % Brocken::load_i64($cap_p) );
+            Brocken::store_i64( $cnt_p, Brocken::i64_add( Brocken::load_i64($cnt_p), 1 ) );
+            Brocken::cond_signal( Brocken::ptr_add( $ccb, 128 ) );
+            $ok = 1;
+        }
+        Brocken::mutex_unlock($ccb);
+        return $ok;
+    }
+
+    # A receive hands back the dequeued `Any` value. Aggregates are copied into the receiving heap first; a closed,
+    # drained channel returns 0 (undef).
+    sub chan_recv( ptr $hb, ptr $ccb ) : returns(i64) {
+        if ( Brocken::ptr_cmp_eq( $ccb, 0 ) ) { return 0; }
+        my ptr $cap_p    = Brocken::ptr_add( $ccb, 384 );
+        my ptr $head_p   = Brocken::ptr_add( $ccb, 392 );
+        my ptr $cnt_p    = Brocken::ptr_add( $ccb, 408 );
+        my ptr $closed_p = Brocken::ptr_add( $ccb, 416 );
+        my ptr $not_empty = Brocken::ptr_add( $ccb, 128 );
+        my ptr $not_full = Brocken::ptr_add( $ccb, 256 );
+        Brocken::mutex_lock($ccb);
+        while ( Brocken::load_i64($cnt_p) == 0 && Brocken::load_i64($closed_p) == 0 ) {
+            Brocken::cond_wait( $not_empty, $ccb );
+        }
+        if ( Brocken::load_i64($cnt_p) == 0 ) {
+            Brocken::mutex_unlock($ccb);
+            return 0;
+        }
+        my i64 $head  = Brocken::load_i64($head_p);
+        my i64 $value = Brocken::load_i64( Brocken::ptr_add( $ccb, 424 + $head * 8 ) );
+        Brocken::store_i64( $head_p, ($head + 1) % Brocken::load_i64($cap_p) );
+        Brocken::store_i64( $cnt_p, Brocken::i64_sub( Brocken::load_i64($cnt_p), 1 ) );
+        Brocken::cond_signal($not_full);
+        Brocken::mutex_unlock($ccb);
+
+        my ptr $map  = chan_map_new($hb);
+        if ( Brocken::ptr_cmp_eq( $map, 0 ) ) { return $value; }
+        return chan_deep_copy( $value, $hb, $map );
+    }
+
+    sub chan_try_recv( ptr $hb, ptr $ccb ) : returns(i64) {
+        if ( Brocken::ptr_cmp_eq( $ccb, 0 ) ) { return 0; }
+        my ptr $cap_p  = Brocken::ptr_add( $ccb, 384 );
+        my ptr $head_p = Brocken::ptr_add( $ccb, 392 );
+        my ptr $cnt_p  = Brocken::ptr_add( $ccb, 408 );
+        my i64 $value  = 0;
+        Brocken::mutex_lock($ccb);
+        if ( Brocken::load_i64($cnt_p) > 0 ) {
+            my i64 $head = Brocken::load_i64($head_p);
+            $value = Brocken::load_i64( Brocken::ptr_add( $ccb, 424 + $head * 8 ) );
+            Brocken::store_i64( $head_p, ($head + 1) % Brocken::load_i64($cap_p) );
+            Brocken::store_i64( $cnt_p, Brocken::i64_sub( Brocken::load_i64($cnt_p), 1 ) );
+            Brocken::cond_signal( Brocken::ptr_add( $ccb, 256 ) );
+        }
+        Brocken::mutex_unlock($ccb);
+        if ( $value == 0 ) { return 0; }
+        my ptr $map = chan_map_new($hb);
+        if ( Brocken::ptr_cmp_eq( $map, 0 ) ) { return $value; }
+        return chan_deep_copy( $value, $hb, $map );
+    }
+
+    # Identity map: 8-byte entry count followed by 512 (source, copy) pairs. It lives in the receiving heap and needs no
+    # release -- the heap owns it. A cyclic graph revisits its source, gets the already-made copy back, and terminates.
+    sub chan_map_new( ptr $hb ) : returns(ptr) {
+        my ptr $map = chan_alloc( $hb, 8200 );
+        if ( Brocken::ptr_cmp_eq( $map, 0 ) ) { return 0; }
+        Brocken::store_i64( $map, 0 );
+        return $map;
+    }
+
+    sub chan_map_get( ptr $map, ptr $src ) : returns(ptr) {
+        my i64 $n = Brocken::load_i64($map);
+        my i64 $i = 0;
+        while ( $i < $n ) {
+            my ptr $entry = Brocken::ptr_add( $map, 8 + $i * 16 );
+            if ( Brocken::ptr_cmp_eq( Brocken::load_i64($entry), $src ) ) {
+                return Brocken::load_i64( Brocken::ptr_add( $entry, 8 ) );
+            }
+            $i = $i + 1;
+        }
+        return 0;
+    }
+
+    sub chan_map_put( ptr $map, ptr $src, ptr $dst ) {
+        my i64 $n = Brocken::load_i64($map);
+        if ( $n >= 512 ) { return; }
+        my ptr $entry = Brocken::ptr_add( $map, 8 + $n * 16 );
+        Brocken::store_i64( $entry, $src );
+        Brocken::store_i64( Brocken::ptr_add( $entry, 8 ), $dst );
+        Brocken::store_i64( $map, Brocken::i64_add( $n, 1 ) );
+        return;
+    }
+
+    sub chan_map_full( ptr $map ) : returns(i64) {
+        return Brocken::load_i64($map) >= 512 ? 1 : 0;
+    }
+
+    # Copy one boxed value into $hb. Immediates and raw pointers that cannot be identified as boxes pass through; every
+    # recognised tag gets its own object with a fresh refcount of one, and the map is consulted before descending so a
+    # cycle terminates. Once the identity map is full, an unseen source is shared instead of copied; that also bounds a
+    # cycle that is discovered only after the last slot is used. Class instances are shared rather than copied: their
+    # field graph needs class metadata that the collector reads from rodata, and a truncated body copy would be worse
+    # than an honest shared reference.
+    sub chan_deep_copy( i64 $value, ptr $hb, ptr $map ) : returns(i64) {
+        # Immediates are small tagged scalars; boxes are 16-byte-aligned allocations from a heap that starts at 1024 on
+        # Wasm and far higher on native targets. The 32-bit threshold is below the Wasm arena's first possible box, so a
+        # boxed value in linear memory is still copied instead of being mistaken for an immediate.
+        my i64 $min_box = Brocken::process_ptr_size() == 4 ? 1024 : 65536;
+        if ( $value <= $min_box || Brocken::band( $value, 7 ) != 0 ) { return $value; }
+        my ptr $src = $value;
+        my ptr $seen = chan_map_get( $map, $src );
+        if ( Brocken::ptr_cmp_eq( $seen, 0 ) == 0 ) { return $seen; }
+        if ( chan_map_full($map) ) { return $value; }
+        my i64 $header     = Brocken::load_i64($src);
+        my i64 $tag        = Brocken::band( Brocken::shr( $header, 24 ), 255 );
+        my i64 $class_id   = Brocken::shr( $header, 32 );
+        my i64 $new_header = Brocken::bor( Brocken::band( $header, -65536 ), 1 );
+        my i64 $i          = 0;
+
+        if ( $tag == 1 || $tag == 2 || $tag == 3 ) {
+            my ptr $dst = chan_alloc( $hb, 16 );
+            if ( Brocken::ptr_cmp_eq( $dst, 0 ) ) { return $value; }
+            chan_map_put( $map, $src, $dst );
+            Brocken::store_i64( $dst, $new_header );
+            Brocken::store_i64( Brocken::ptr_add( $dst, 8 ), Brocken::load_i64( Brocken::ptr_add( $src, 8 ) ) );
+            return $dst;
+        }
+        if ( $tag == 6 ) {
+            my ptr $dst = chan_alloc( $hb, 24 );
+            if ( Brocken::ptr_cmp_eq( $dst, 0 ) ) { return $value; }
+            chan_map_put( $map, $src, $dst );
+            Brocken::store_i64( $dst, $new_header );
+            while ( $i < 16 ) {
+                Brocken::store_i8( Brocken::ptr_add( $dst, $i + 8 ), Brocken::load_i8( Brocken::ptr_add( $src, $i + 8 ) ) );
+                $i = $i + 1;
+            }
+            return $dst;
+        }
+        if ( $tag == 4 && $class_id == 0 ) {
+            my ptr $bytes = chan_copy_cstr( Brocken::load_i64( Brocken::ptr_add( $src, 8 ) ), $hb );
+            if ( Brocken::ptr_cmp_eq( $bytes, 0 ) ) { return $value; }
+            my ptr $dst   = chan_alloc( $hb, 16 );
+            if ( Brocken::ptr_cmp_eq( $dst, 0 ) ) { return $value; }
+            chan_map_put( $map, $src, $dst );
+            Brocken::store_i64( $dst, $new_header );
+            Brocken::store_i64( Brocken::ptr_add( $dst, 8 ), $bytes );
+            return $dst;
+        }
+        if ( $tag == 7 ) {
+            my i64 $count = Brocken::load_i64( Brocken::ptr_add( $src, 8 ) );
+            my ptr $dst   = chan_alloc( $hb, 16 + $count * 8 );
+            if ( Brocken::ptr_cmp_eq( $dst, 0 ) ) { return $value; }
+            chan_map_put( $map, $src, $dst );    # record before recursing, or a self-reference loops forever
+            Brocken::store_i64( $dst, $new_header );
+            Brocken::store_i64( Brocken::ptr_add( $dst, 8 ), $count );
+            while ( $i < $count ) {
+                my i64 $elem = chan_deep_copy( Brocken::load_i64( Brocken::ptr_add( $src, 16 + $i * 8 ) ), $hb, $map );
+                Brocken::store_i64( Brocken::ptr_add( $dst, 16 + $i * 8 ), $elem );
+                $i = $i + 1;
+            }
+            return $dst;
+        }
+        if ( $tag == 8 ) {
+            my i64 $cap = hash_capacity($src);
+            my ptr $dst = chan_alloc( $hb, 56 + $cap * 32 );
+            if ( Brocken::ptr_cmp_eq( $dst, 0 ) ) { return $value; }
+            chan_map_put( $map, $src, $dst );
+            while ( $i < 56 ) {
+                Brocken::store_i8( Brocken::ptr_add( $dst, $i ), Brocken::load_i8( Brocken::ptr_add( $src, $i ) ) );
+                $i = $i + 1;
+            }
+            Brocken::store_i64( $dst, $new_header );
+            $i = 0;
+            while ( $i < $cap ) {
+                my ptr $sb = hash_bucket( $src, $i );
+                my ptr $db = hash_bucket( $dst, $i );
+                Brocken::store_i64( $db, chan_copy_cstr( Brocken::load_i64($sb), $hb ) );
+                Brocken::store_i64( Brocken::ptr_add( $db, 8 ),
+                    chan_deep_copy( Brocken::load_i64( Brocken::ptr_add( $sb, 8 ) ), $hb, $map ) );
+                $i = $i + 1;
+            }
+            return $dst;
+        }
+        if ( $tag == 9 ) {
+            my i64 $count = Brocken::load_i64( Brocken::ptr_add( $src, 8 ) );
+            my i64 $bytes = Brocken::load_i64( Brocken::ptr_add( $src, 16 ) );
+            my ptr $dst   = chan_alloc( $hb, 24 + $bytes );
+            if ( Brocken::ptr_cmp_eq( $dst, 0 ) ) { return $value; }
+            chan_map_put( $map, $src, $dst );
+            Brocken::store_i64( $dst, $new_header );
+            Brocken::store_i64( Brocken::ptr_add( $dst, 8 ), $count );
+            Brocken::store_i64( Brocken::ptr_add( $dst, 16 ), $bytes );
+            $i = 0;
+            while ( $i < $bytes ) {
+                Brocken::store_i8( Brocken::ptr_add( $dst, $i + 24 ), Brocken::load_i8( Brocken::ptr_add( $src, $i + 24 ) ) );
+                $i = $i + 1;
+            }
+            return $dst;
+        }
+        return $value;
+    }
 }

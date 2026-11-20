@@ -185,7 +185,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # The `Brocken::*` intrinsics that yield no value -- the stores write through a pointer and hand back nothing.
     # They are what a bare expression statement in `core.brocken` most often is (`sub set_x { Brocken::store_i64(...) }`),
     # so the implicit-return analysis has to know they are void or a setter would be inferred to return a value.
-    my %VOID_INTRINSICS = map { $_ => 1 } qw[store_i64 store_i8 store_u8 store_i32 store_u32 store_f64 store_u16];
+    my %VOID_INTRINSICS = map { $_ => 1 } qw[
+        store_i64 store_i8 store_u8 store_i32 store_u32 store_f64 store_u16
+        mutex_init mutex_lock mutex_unlock cond_init cond_wait cond_signal cond_broadcast
+        chan_send chan_close
+    ];
 
     method _loc($ast) {
         my $f = $ast->file // '';
@@ -649,7 +653,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $expr->name !~ /^builtin::/ ) {
             my $name = $expr->name;
             return 'f64' if $name eq 'load_f64';
-            return 'ptr' if $name eq 'ptr_add' || $name eq 'ptr_sub' || $name eq 'heap_base' || $name eq 'frame_addr';
+            return 'ptr' if $name eq 'ptr_add' || $name eq 'ptr_sub' || $name eq 'heap_base' || $name eq 'frame_addr'
+                || $name eq 'chan_create';
             return 'i64';
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Const') ) {
@@ -7410,6 +7415,72 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 ) if $target_is_wasm;
             return Brocken::Lindsay::IR::RodataRef->new( label => $sym_ast->value, bytes => '', type => Brocken::Lindsay::IR::Type::ptr() );
         }
+        # Synchronisation primitives backing the runtime's bounded channels. These are runtime plumbing rather than
+        # user-facing FFI, so they deliberately skip the capability gate. The same source runs on three very different
+        # platforms: pthread mutexes/condvars on POSIX, SRWLOCK/CONDITION_VARIABLE on Windows, and no-ops on Wasm
+        # (single-threaded). The selectors resolve here, at compile time, so no platform branch survives into the binary.
+        if ( $name =~ /^(mutex_init|mutex_lock|mutex_unlock|cond_init|cond_wait|cond_signal|cond_broadcast)$/ ) {
+            my $op = $1;
+            my $i64 = Brocken::Lindsay::IR::Type::i64();
+            return Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ) if $target_is_wasm;
+            my @call_args = @args;
+            my $fname;
+            if ( $target_platform && $target_platform->is_windows ) {
+                $fname = {
+                    mutex_init     => undef,    # an SRWLOCK needs no constructor; the zeroed CCB is already valid
+                    mutex_lock     => 'AcquireSRWLockExclusive',
+                    mutex_unlock   => 'ReleaseSRWLockExclusive',
+                    cond_init      => 'InitializeConditionVariable',
+                    cond_wait      => 'SleepConditionVariableSRW',
+                    cond_signal    => 'WakeConditionVariable',
+                    cond_broadcast => 'WakeAllConditionVariable',
+                }->{$op};
+                if ( $op eq 'cond_wait' ) {
+                    push @call_args, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0xFFFFFFFF );    # INFINITE
+                    push @call_args, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 );             # exclusive
+                }
+            }
+            else {
+                $fname = {
+                    mutex_init     => 'pthread_mutex_init',
+                    mutex_lock     => 'pthread_mutex_lock',
+                    mutex_unlock   => 'pthread_mutex_unlock',
+                    cond_init      => 'pthread_cond_init',
+                    cond_wait      => 'pthread_cond_wait',
+                    cond_signal    => 'pthread_cond_signal',
+                    cond_broadcast => 'pthread_cond_broadcast',
+                }->{$op};
+                push @call_args, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 )
+                    if $op eq 'mutex_init' || $op eq 'cond_init';
+            }
+            return Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ) unless defined $fname;
+            my $extern_fn = Brocken::Lindsay::IR::Function->new( name => $fname, return_type => $i64, params => [] );
+            return $builder->build_call( $extern_fn, \@call_args, undef, $line, $col );
+        }
+
+        # Bounded channels. The value-taking forms return void so a bare `Brocken::chan_send(...)` statement cannot be
+        # mistaken for an owned return value by the reference-count pass.
+        if ( $name eq 'chan_create' ) {
+            return $builder->build_chan_create( $args[0], undef, $line, $col );
+        }
+        if ( $name eq 'chan_send' ) {
+            $builder->build_chan_send( $args[0], $args[1], $line, $col );
+            return undef;
+        }
+        if ( $name eq 'chan_recv' ) {
+            return $builder->build_chan_recv( $args[0], undef, $line, $col );
+        }
+        if ( $name eq 'chan_close' ) {
+            $builder->build_chan_close( $args[0], $line, $col );
+            return undef;
+        }
+        if ( $name eq 'chan_try_send' ) {
+            return $builder->build_chan_try_send( $args[0], $args[1], undef, $line, $col );
+        }
+        if ( $name eq 'chan_try_recv' ) {
+            return $builder->build_chan_try_recv( $args[0], undef, $line, $col );
+        }
+
         Carp::croak( "Unknown intrinsic '$name' at " . $self->_loc($ast) );
     }
 

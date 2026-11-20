@@ -14,7 +14,7 @@ my $i64  = Brocken::Lindsay::IR::Type::i64();
 my $ptr  = Brocken::Lindsay::IR::Type::ptr();
 my $void = Brocken::Lindsay::IR::Type::void();
 
-# Helper: build a function with all 6 channel ops, lower it, return opcode count
+# Helper: build a function with all 6 channel ops, lower it, and collect the runtime callees.
 sub build_and_lower {
     my ( $lowerer, $platform_str ) = @_;
     my $b    = Brocken::Lindsay::IR::Builder->new();
@@ -37,41 +37,32 @@ sub build_and_lower {
         $l = $lowerer->new( platform => $plat );
     }
     my $mf = $l->lower($main);
-    my %opcodes;
+    my @calls;
     for my $mbb ( $mf->blocks->@* ) {
         for my $inst ( $mbb->instructions->@* ) {
-            $opcodes{ $inst->opcode }++;
+            push @calls, $inst->operands->[0]->value
+                if $inst->opcode eq 'call_func'
+                && $inst->operands->[0]
+                && $inst->operands->[0]->kind eq 'func';
         }
     }
-    return \%opcodes;
+    return \@calls;
 }
 
-# X86_64 lowering
-{
-    my $op = build_and_lower( 'Brocken::Jenny::Lowerer::X86_64', 'x86_64-unknown-linux-gnu' );
-    ok $op->{mov}, 'X86_64: chan stubs produce mov (imm)';
-    note "X86_64 opcodes: " . join( ', ', sort keys %$op );
-}
+my @expected = map { "Brocken::Runtime::$_" } qw[
+    chan_create chan_send chan_recv chan_close chan_try_send chan_try_recv
+];
 
-# ARM64 lowering
-{
-    my $op = build_and_lower( 'Brocken::Jenny::Lowerer::ARM64', 'aarch64-unknown-linux-gnu' );
-    ok $op->{mov}, 'ARM64: chan stubs produce mov (imm)';
-    note "ARM64 opcodes: " . join( ', ', sort keys %$op );
-}
-
-# RISCV64 lowering
-{
-    my $op = build_and_lower( 'Brocken::Jenny::Lowerer::RISCV64', 'riscv64-unknown-linux-gnu' );
-    ok $op->{mov}, 'RISCV64: chan stubs produce mov (imm)';
-    note "RISCV64 opcodes: " . join( ', ', sort keys %$op );
-}
-
-# Wasm lowering
-{
-    my $op = build_and_lower( 'Brocken::Jenny::Lowerer::Wasm', 'wasm32-unknown-unknown' );
-    ok $op->{i64_const}, 'Wasm: chan stubs produce i64_const';
-    ok $op->{local_set}, 'Wasm: chan stubs produce local_set';
-    note "Wasm opcodes: " . join( ', ', sort keys %$op );
+for my $case (
+    [ X86_64 => 'Brocken::Jenny::Lowerer::X86_64', 'x86_64-unknown-linux-gnu' ],
+    [ ARM64  => 'Brocken::Jenny::Lowerer::ARM64',  'aarch64-unknown-linux-gnu' ],
+    [ RISCV64 => 'Brocken::Jenny::Lowerer::RISCV64', 'riscv64-unknown-linux-gnu' ],
+    [ Wasm   => 'Brocken::Jenny::Lowerer::Wasm',   'wasm32-unknown-unknown' ],
+    ) {
+    my ( $label, $lowerer, $platform ) = @$case;
+    my $calls = build_and_lower( $lowerer, $platform );
+    for my $fn (@expected) {
+        ok( grep( $_ eq $fn, @$calls ), "$label: lowers to $fn" );
+    }
 }
 done_testing;
