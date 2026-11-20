@@ -3,6 +3,7 @@ use Test2::V0;
 use blib;
 use Brocken;
 use Brocken::Lindsay::IR;
+use Scalar::Util qw[weaken];
 use Test2::Tools::Brocken qw[answers];
 
 sub find_function {
@@ -26,13 +27,17 @@ subtest 'the runtime AST is lowered once and reused by later compiles' => sub {
     ok( find_function( $second, 'Brocken::Runtime::bump_alloc' ), 'runtime allocator is in the second module' );
 };
 
-subtest 'releasing one module leaves the shared core IR intact' => sub {
+subtest 'dropping one module leaves the shared core IR intact' => sub {
     my $c     = Brocken->new;
     my $first = $c->compile("say(\"first\"); exit 0;\n");
-    $first->release;
+    my $weak_entry = find_function( $first, '_BROCKEN_ENTRY' );
+    weaken($weak_entry);
+    undef $first;
+    ok( !defined $weak_entry, 'the dropped module entry is collected without a release call' );
+
     my $second  = $c->compile("say(\"second\"); exit 0;\n");
     my $allocator = find_function( $second, 'Brocken::Runtime::bump_alloc' );
-    ok( $allocator && $allocator->blocks->@*, 'shared core function still has its blocks after release' );
+    ok( $allocator && $allocator->blocks->@*, 'shared core function still has its blocks' );
     my $own = find_function( $second, '_BROCKEN_ENTRY' );
     ok( $own && $own->blocks->@*, 'the new module still has its own freshly lowered entry' );
 };

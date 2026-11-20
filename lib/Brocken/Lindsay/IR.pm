@@ -3,6 +3,28 @@ use feature qw[class];
 no warnings qw[experimental::class];
 use Scalar::Util qw[weaken];
 
+# A defining instruction is owned by the block that holds it. When another instruction names it as an SSA operand, that
+# edge is a use, not ownership: keeping it strong would make ordinary loops (a phi whose incoming value is the add that
+# consumes the phi) into a reference cycle that Perl's refcounting cannot collect. Literal values such as constants and
+# rodata references have no defining instruction, so the using instruction remains their owner and those stay strong.
+sub Brocken::Lindsay::IR::_weaken_ir_use {
+    my ( $values, $i ) = @_;
+    my $value = $values->[$i];
+    weaken( $values->[$i] ) if ref $value && $value->isa('Brocken::Lindsay::IR::Instruction');
+    return;
+}
+
+# A call to a module-owned function is a use: the module already owns the function, and a strong edge would let mutually
+# recursive functions keep each other alive. Synthetic extern declarations are not in any module, though, so the call
+# that names one is its only owner and that edge must stay strong.
+sub Brocken::Lindsay::IR::_weaken_function_use {
+    my ($slot) = @_;
+    my $function = $$slot;
+    return unless ref $function && $function->isa('Brocken::Lindsay::IR::Function');
+    weaken($$slot) if $function->module_owned;
+    return;
+}
+
 # Types
 class Brocken::Lindsay::IR::Type v0.0.1 {
     field $kind           : reader : param;            # 'int', 'float', 'ptr', 'void', 'dynamic', 'struct'
@@ -108,11 +130,13 @@ class Brocken::Lindsay::IR::Instruction v0.0.1: isa(Brocken::Lindsay::IR::Value)
     field $line     : reader : param = 0;
     field $col      : reader : param = 0;
 
-    # `parent` points back at the block that owns this instruction, but the block already keeps the instruction alive
-    # through its instruction list. A strong reference here would close a cycle and keep the whole IR graph alive
-    # after the module is dropped, so every compile would leak the runtime it built. Weaken it to keep ownership
-    # one-way: the block owns the instruction.
-    ADJUST { weaken($parent) if defined $parent }
+    # `parent` points back at the block that owns this instruction, so it is weak. SSA operands are uses of other
+    # instructions rather than ownership of them, so instruction-valued operands are weak too; literal operands stay
+    # strong because this instruction is their only owner. Both rules keep the graph acyclic by construction.
+    ADJUST {
+        weaken($parent) if defined $parent;
+        Brocken::Lindsay::IR::_weaken_ir_use( $operands, $_ ) for 0 .. $#$operands;
+    }
 
     method render() {
         my $res = $self->type->kind eq 'void' ? '' : ( $self->name // '%<anon>' ) . ' = ';
@@ -172,6 +196,10 @@ class Brocken::Lindsay::IR::Instruction::Ret v0.0.1: isa(Brocken::Lindsay::IR::I
 class Brocken::Lindsay::IR::Instruction::Call v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
     field $callee : reader : param;    # Brocken::Lindsay::IR::Function
 
+    # A module-owned callee is only used here; a strong edge would let mutually recursive functions keep each other
+    # alive. An extern declaration has no module, so this call remains its owner.
+    ADJUST { Brocken::Lindsay::IR::_weaken_function_use(\$callee) }
+
     method render() {
         my $args = join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
         my $res  = $self->type->kind eq 'void' ? '' : ( $self->name // '%<anon>' ) . ' = ';
@@ -184,6 +212,11 @@ class Brocken::Lindsay::IR::Instruction::Call v0.0.1: isa(Brocken::Lindsay::IR::
 # arity and parameter typing (the closure pre-pass records them).
 class Brocken::Lindsay::IR::Instruction::CallIndirect v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
     field $callee : reader : param;    # Brocken::Lindsay::IR::Value holding the function address
+
+    # An instruction-valued address is defined by some other block, which owns it; literal addresses stay strong.
+    ADJUST {
+        weaken($callee) if defined $callee && ref $callee && $callee->isa('Brocken::Lindsay::IR::Instruction');
+    }
 
     method render() {
         my $args = join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
@@ -274,6 +307,8 @@ class Brocken::Lindsay::IR::Instruction::Decref v0.0.1: isa(Brocken::Lindsay::IR
 class Brocken::Lindsay::IR::Instruction::FiberCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
     field $callee : reader : param;    # Brocken::Lindsay::IR::Function
 
+    ADJUST { Brocken::Lindsay::IR::_weaken_function_use(\$callee) }
+
     method render() {
         my $args = join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
         return sprintf '  %s = fiber_create @%s(%s)', ( $self->name // '%<anon>' ), $callee->name, $args;
@@ -282,6 +317,8 @@ class Brocken::Lindsay::IR::Instruction::FiberCreate v0.0.1: isa(Brocken::Lindsa
 
 class Brocken::Lindsay::IR::Instruction::IsolateCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
     field $callee : reader : param;    # Brocken::Lindsay::IR::Function
+
+    ADJUST { Brocken::Lindsay::IR::_weaken_function_use(\$callee) }
 
     method render() {
         my $args = join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
@@ -397,6 +434,7 @@ class Brocken::Lindsay::IR::Instruction::Phi v0.0.1: isa(Brocken::Lindsay::IR::I
     ADJUST {
         if ($incoming) {
             for my $i ( 0 .. $#{$incoming} ) {
+                Brocken::Lindsay::IR::_weaken_ir_use( $incoming->[$i], 0 );
                 weaken($incoming->[$i][1]) if defined $incoming->[$i][1];
             }
         }
@@ -408,8 +446,10 @@ class Brocken::Lindsay::IR::Instruction::Phi v0.0.1: isa(Brocken::Lindsay::IR::I
     }
 
     method add_incoming( $val, $block ) {
-        weaken($block) if defined $block;
-        push $incoming->@*, [ $val, $block ];
+        my $pair = [ $val, $block ];
+        Brocken::Lindsay::IR::_weaken_ir_use( $pair, 0 );
+        weaken($pair->[1]) if defined $pair->[1];
+        push $incoming->@*, $pair;
     }
 };
 
@@ -540,6 +580,12 @@ class Brocken::Lindsay::IR::Function v0.0.1{
     # `params`, so the flag is what tells the x86-64 lowering to set `al`.
     field $variadic : reader : param = 0;
     field $blocks   : reader = [];
+
+    # Set by Module::add_function. Call instructions use this to tell an owned function (weak use edge) from a synthetic
+    # extern declaration that nothing else owns (strong edge).
+    field $module_owned : reader = 0;
+    method mark_module_owned() { $module_owned = 1 }
+
     method set_return_type($t) { $return_type = $t }
     method set_blocks($b)      { $blocks      = $b }
 
@@ -572,9 +618,9 @@ class Brocken::Lindsay::IR::Module v0.0.1 {
     field $name : reader : param = 'main';
     field $functions : reader = [];
 
-    # Leading functions can be shared with other modules (the lowered core is one per process). They stay alive for
-    # every module's lifetime, so release() must leave their blocks alone; only the module's own functions are torn
-    # down after code generation.
+    # A leading prefix of functions can be shared with other modules (the lowered core is one per process). Passes such
+    # as Perceus use this boundary to leave snapshot runtime IR untouched. It is no longer a teardown contract: the
+    # graph is acyclic, so ordinary refcounting decides the lifetime of every function.
     field $_retained = 0;
     method retained()        { return $_retained }
     method retain_first($n)  { $_retained = $n }
@@ -596,41 +642,15 @@ class Brocken::Lindsay::IR::Module v0.0.1 {
     method set_package_versions($v) { $_package_versions = $v }
 
     method add_function($func) {
+        $func->mark_module_owned;
         push $functions->@*, $func;
         return $func;
     }
 
-    # Release the IR graph so Perl can reclaim it. Blocks point back at their function and instructions at their
-    # block, and a branch, call or phi instruction references other blocks and functions, so a finished module is a
-    # web of reference cycles that refcounting alone cannot collect. Every caller that builds a module in a loop (the
-    # test harness, the fuzzer) drops it through here once the module has been consumed, or each compiled program
-    # leaks its whole graph. The module itself stays usable for its class info, rodata and package versions.
-    method release() {
-        for my $i ( $_retained .. $#$functions ) {
-            my $func = $functions->[$i];
-            next unless $func;
-            for my $block ( $func->blocks->@* ) {
-                next unless $block;
-                my $insts = $block->instructions;
-                @$insts = ();
-            }
-            $func->set_blocks( [] );
-        }
-        return;
-    }
-
-    # A caller that keeps the module alive is unaffected, but one that only holds it for the duration of a compile --
-    # a test that inspects a single subtest and drops it, or any other short-lived use -- frees the graph here instead
-    # of leaking it. `release` is idempotent, so an explicit `release` before the drop is harmless.
-    #
-    # A module still referenced at program exit is torn down during global destruction, where the objects it points at
-    # may already be gone; traversing the graph then only warns, and the memory is about to be reclaimed regardless, so
-    # leave it alone there and only clean up on an ordinary scope exit.
-    method DESTROY() {
-        return if ${^GLOBAL_PHASE} eq 'DESTRUCT';
-        $self->release;
-        return;
-    }
+    # The graph is acyclic by construction: modules own functions, functions own blocks, and blocks own instructions,
+    # while every edge back into that tree (parents, branch targets, SSA uses, call targets and phi incoming blocks) is
+    # weak. Calls to unowned extern declarations stay strong because those declarations are not in the ownership tree.
+    # Perl therefore reclaims a finished module through ordinary refcounting; callers do not need to tear it down.
 
     method as_string() {
         my $out = "; ModuleID = '$name'\n\n";

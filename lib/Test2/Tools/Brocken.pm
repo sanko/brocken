@@ -261,12 +261,9 @@ JS
             # and read a dangling address.
             $brocken->linker->set_rodata( $module->rodata ) if $module->rodata && keys %{ $module->rodata };
 
-            # The IR graph is cyclic (blocks back to their function, branch/call/phi edges across blocks), so a module
-            # that is simply dropped leaks its whole graph. `answers` builds one per target per call, so without this
-            # release a file with a few hundred snippets holds hundreds of megabytes. The module is done after codegen
-            # produced `$funcs` and rodata is read, so the graph can be dropped now.
+            # The module is done after codegen produced `$funcs` and rodata was read. Its IR graph is acyclic, so
+            # ordinary scope exit reclaims it; no explicit teardown is needed.
             my $rodata = $module->rodata;
-            $module->release;
             if ( $platform && $platform->arch =~ /^wasm/ ) {
                 my $file   = temp_path($basename) . '.wasm';
                 my $linker = Brocken::Jenny::Linker::Wasm->new;
@@ -313,7 +310,6 @@ JS
         my $rodata = $module->rodata;
         $linker->set_rodata($rodata) if $rodata && keys %$rodata;
         $linker->write_executable( $file, $brocken->codegen->emit_functions( $module->functions ), $platform );
-        $module->release;    # see `answers`: the IR graph must be broken or it leaks
     SKIP: {
             skip 'no Wasm runner is available', 1 unless wasm_runner();
             my $status = wasm_validates($file);

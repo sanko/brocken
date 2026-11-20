@@ -1568,7 +1568,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my %functions      = %$functions;
         delete @functions{ grep { $_ =~ $is_dispatch } keys %functions };
 
-        # Keep the template module alive for the process, and stop its destructor from clearing the shared blocks.
+        # Keep the template module alive for the process and mark the whole prefix as shared. Perceus and later passes
+        # use that boundary to leave snapshot runtime IR untouched; lifetime is handled by ordinary refcounting.
         $core_module->retain_first( scalar $core_module->functions->@* );
 
         return {
@@ -1608,8 +1609,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
 
     # Seed this lowerer with the runtime state captured above. The caller supplies a fresh module through the
-    # constructor; the runtime functions are added first so their positions (and the retained prefix) match the
-    # function order a single merged compile used to produce.
+    # constructor; the runtime functions are added first so their positions (and the shared prefix) match the function
+    # order a single merged compile used to produce.
     method restore_core_snapshot($snap) {
         $functions                 = { %{ $snap->{functions} } };
         $classes                   = { %{ $snap->{classes} } };

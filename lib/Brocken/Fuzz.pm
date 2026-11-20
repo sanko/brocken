@@ -1404,12 +1404,6 @@ class Brocken::Fuzz v0.0.1 {
         return int( rand(100) );
     }
 
-    # Break reference cycles in an IR Module to allow Perl GC to free it.
-    method _release_module($module) {
-        return unless $module;
-        $module->release;
-    }
-
     # Break reference cycles in codegen output.
     method _release_funcs($funcs) {
         return unless $funcs && ref($funcs) eq 'ARRAY';
@@ -1535,7 +1529,6 @@ class Brocken::Fuzz v0.0.1 {
             $rodata = $module->rodata;
             $funcs  = $self->codegen->emit_functions( $module->functions );
         };
-        $self->_release_module($module);
         undef $module;
         if ( my $err = $@ ) {
             return { %$result, status => 'codegen_fail', reason => "Codegen: $err" };
