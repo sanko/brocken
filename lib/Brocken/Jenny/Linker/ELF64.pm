@@ -100,7 +100,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             my $lui     = ( 256 << 12 ) | ( 5 << 7 ) | 0x37;
             my $sub     = 0x40510133;
             my $heap    = ( 2 << 15 ) | ( 13 << 7 ) | 0x13;                   # addi a3, sp, 0
-            my $argc    = ( 3 << 12 ) | ( 8 << 7 ) | 0x03;                    # ld t0, 0(s0)
+            my $argc    = ( 8 << 15 ) | ( 3 << 12 ) | ( 5 << 7 ) | 0x03;      # ld t0, 0(s0)
             my $argv    = ( 8 << 20 ) | ( 8 << 15 ) | ( 6 << 7 ) | 0x13;      # addi t1, s0, 8
             my $st_argc = $sd->( 5, 13, Brocken::ICB::PROCESS_ARGC() );
             my $st_argv = $sd->( 6, 13, Brocken::ICB::PROCESS_ARGV() );
