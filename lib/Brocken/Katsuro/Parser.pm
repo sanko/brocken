@@ -13,6 +13,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     field $current_package = undef;    # namespace from a `package NAME` declaration; stamped onto following nodes
     field $class_type_names;           # cache: { ClassName => 1 } for every `class NAME` in the token stream
     field $_sub_names;                 # cache: { subname => 1 } for every `sub NAME` in the token stream
+    field $state_counter = 0;           # stable slot index for each `state` declaration in this parse
 
     # Precedence constants
     use constant {
@@ -248,6 +249,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             return undef;
         }
         return $self->parse_var_decl()     if $self->check( 'KEYWORD', 'my' );
+        return $self->parse_var_decl('state') if $self->check( 'KEYWORD', 'state' );
         return $self->parse_if()           if $self->check( 'KEYWORD', 'if' );
         return $self->parse_while()        if $self->check( 'KEYWORD', 'while' );
         return $self->parse_for()          if $self->check( 'KEYWORD', 'for' ) || $self->check( 'KEYWORD', 'foreach' );
@@ -316,42 +318,40 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $stmt;
     }
 
-    method parse_var_decl() {
+    method parse_var_decl($keyword = 'my') {
         $self->advance();
-        if ( $self->check('[') ) {
-            return $self->parse_array_decl();
-        }
-
-        # my ($a, $b) = expr -- list destructuring
-        if ( $self->check('(') ) {
-            return $self->parse_list_var_decl();
+        if ( $self->check('[') || $self->check('(') ) {
+            Carp::croak("'$keyword' arrays and list declarations are not supported; use a scalar 'state \$x'")
+                if $keyword eq 'state';
+            return $self->check('[') ? $self->parse_array_decl() : $self->parse_list_var_decl();
         }
         my $type = 'Any';
         if ( $self->is_type( $self->peek() ) ) {
             $type = $self->advance()->{value};
         }
-        my $var_token = $self->consume( 'VAR', undef, "Expected variable name after 'my'" );
+        my $var_token = $self->consume( 'VAR', undef, "Expected variable name after '$keyword'" );
         my $sigil     = substr( $var_token->{value}, 0, 1 );
         my $name      = substr( $var_token->{value}, 1 );
-        my $attrs     = $self->parse_attrs();
-        my $init      = undef;
+        Carp::croak("'$keyword' currently supports scalar variables only at " . $self->_loc())
+            if $keyword eq 'state' && $sigil ne '$';
+        my $attrs   = $self->parse_attrs();
+        my $init    = undef;
+        my $init_op = '=';
         if ( $self->check( 'OP', '=' ) || $self->check( 'OP', '//=' ) || $self->check( 'OP', '||=' ) ) {
-
-            # A declaration has no previous value, so its initializer is always taken: `my $x //= 5` and `my $x ||= 5`
-            # both set the fresh, undefined variable to 5, exactly as `my $x = 5` would. The distinct operators are
-            # accepted here only so the Perl spelling parses; see the `state` work in TODO 3 for the form where the
-            # condition is observable across calls.
-            $self->advance();
-            $init = $self->parse_expression(0);
+            $init_op = $self->advance()->{value};
+            $init    = $self->parse_expression(0);
         }
         $self->_semicolon("Expected ';' after variable declaration");
         return Brocken::Katsuro::AST::Stmt::VarDecl->new(
             $self->_pos_token($var_token),
-            sigil => $sigil,
-            name  => $name,
-            type  => $type,
-            attrs => $attrs,
-            init  => $init
+            sigil      => $sigil,
+            name       => $name,
+            type       => $type,
+            attrs      => $attrs,
+            init       => $init,
+            init_op    => $init_op,
+            storage    => $keyword,
+            state_slot => $keyword eq 'state' ? $state_counter++ : undef
         );
     }
 

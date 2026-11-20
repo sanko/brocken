@@ -79,6 +79,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $captured_cell     = {};     # var_name -> 1 (in the function being lowered: names that live in an immortal heap cell)
     field $anon_counter      = 0;      # monotonic counter naming synthesized hidden closure functions
     field $closure_arity     = {};     # var_name -> N (user-parameter count of the closure currently bound to a variable)
+    field $state_decls      = {};     # slot -> { ast, type } for every `state` declaration in the program
+    field $state_slot_count = 0;      # number of persistent-state cells this program needs
+    field $state_var        = {};     # var_name -> 1 for state variables visible in the function being lowered
+    field $state_table_slot;          # per-function alloca caching the isolate's state-table pointer
 
     #
     method unique_block_name($prefix) { $prefix . '_' . $block_id++ }
@@ -1370,12 +1374,41 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return @new_decls;
     }
 
+    # Collect every `state` declaration in the program and index each one by the stable slot the parser stamped on it.
+    # This runs before closure hoisting duplicates anonymous-sub bodies, so one source declaration keeps exactly one
+    # slot even when its function is lowered more than once. The declaration site allocates and zeroes the table lazily.
+    method _collect_state_decls($roots) {
+        $state_decls      = {};
+        $state_slot_count = 0;
+        my @queue = @$roots;
+        while (@queue) {
+            my $node = shift @queue;
+            next unless defined $node && ref $node;
+            if ( $node->isa('Brocken::Katsuro::AST::Stmt::VarDecl') && ( $node->storage // 'my' ) eq 'state' ) {
+                my $slot = $node->state_slot;
+                Carp::croak( "A state declaration has no slot at " . $self->_loc($node) ) unless defined $slot;
+                if ( $state_decls->{$slot} ) {
+                    Carp::croak( "Two state declarations share slot $slot at " . $self->_loc($node) );
+                }
+                $state_decls->{$slot} = { ast => $node, type => $node->type // 'Any' };
+                $state_slot_count = $slot + 1 if $slot + 1 > $state_slot_count;
+            }
+            push @queue, $self->_closure_children($node);
+        }
+        return;
+    }
+
     # Main entry point
     method lower_program($ast) {
         my @decls;
         my @top_stmts;
         $self->collect_decls( $ast->statements, \@decls, \@top_stmts );
-        if (@top_stmts) {
+
+        # `state` slots are program-wide, so every declaration must be known before any body (including the synthesized
+        # entry) is lowered. Walking the original AST -- before closure hoisting duplicates anonymous-sub bodies -- keeps
+        # one slot per source declaration.
+        $self->_collect_state_decls( [ @decls, @top_stmts ] );
+        if (@top_stmts || $state_slot_count) {
             my $main_body = Brocken::Katsuro::AST::Stmt::Block->new( statements => \@top_stmts );
             my $main_sub
                 = Brocken::Katsuro::AST::Stmt::SubDecl->new( name => '_BROCKEN_ENTRY', return_type => 'i64', params => [], body => $main_body );
@@ -1595,6 +1628,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $named_params              = { %{ $snap->{named_params} } };
         $closure_cells             = { %{ $snap->{closure_cells} } };
         $var_class                 = { %{ $snap->{var_class} } };
+        $state_decls               = {};
+        $state_slot_count          = 0;
+        $state_var                 = {};
+        $state_table_slot          = undef;
         $array_elem_types          = { %{ $snap->{array_elem_types} } };
         $array_counts              = { %{ $snap->{array_counts} } };
         $block_id                  = $snap->{block_id};
@@ -2314,6 +2351,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $hash_var         = {};
         $hash_value_type  = {};
         $ref_info         = {};
+        $state_var        = {};
+        $state_table_slot = undef;
         $self->_seed_param_ref_info( $name, $ast->params );
 
         # Names the closure pre-pass found captured by a nested anonymous sub. They are stored in heap cells rather
@@ -2471,6 +2510,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $symbols->{'__heap_base'} = $symbols->{ $p0->{name} };
             }
         }
+        # The isolate's state table is shared across calls, but a function caches its address in a stack slot for the
+        # duration of one call so the lazy allocation check only has to be emitted once per declaration site. The slot
+        # starts null on every call; a non-null ICB field makes the next call take the ready path immediately.
+        if ($state_slot_count) {
+            $state_table_slot = $builder->build_alloca( Brocken::Lindsay::IR::Type::ptr(), '%__state_table.addr' );
+            $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 ),
+                $state_table_slot );
+        }
         my $body_block = $current_func->append_block( $self->unique_block_name('entry_body') );
         if ($has_hidden_heap_base) {
             if ( $current_func->name ne '_BROCKEN_ENTRY' ) {
@@ -2602,6 +2649,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # it here would drop a reference the closure still needs, so every release path is suppressed. The cell's own
         # reference is deliberately never dropped -- the cell may outlive the frame, and a leak is safer than a dangle.
         return if $captured_cell->{$name};
+
+        # A `state` slot is owned for the life of the isolate, not the life of this frame. It is tracked in `needs_rc`
+        # only so ordinary assignment code uses owned stores; every scope-exit/return release path is suppressed here.
+        return if $state_var->{$name};
         my $addr = $symbols->{$name} or return;
 
         # A heap array of owned (`Any`) boxes releases each element before the block: array_release walks the count and
@@ -2796,9 +2847,176 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return Brocken::Lindsay::IR::Type::dynamic();
     }
 
+    # Load the isolate's state table from ICB.state_table, allocating and zeroing it on first use. The check lives at
+    # each declaration instead of the entry prologue so an isolate worker (which never runs _BROCKEN_ENTRY) still gets
+    # its own table: every isolate has its own ICB, and its freshly mapped memory starts with a null state_table field.
+    #
+    # The address is cached in a per-call stack slot rather than an SSA phi: the back ends have no phi lowering, and a
+    # fresh load from the same slot on every path keeps the join trivial. Paths that find or create the table store its
+    # address into the slot before branching to the shared ready block.
+    method _emit_state_table_ptr( $line, $col ) {
+        Carp::croak( "No state slots are declared at " . ( $line ? "line $line, col $col" : '' ) ) unless $state_slot_count;
+        Carp::croak( "No state-table cache slot at " . ( $line ? "line $line, col $col" : '' ) ) unless $state_table_slot;
+        my $ptr_t = Brocken::Lindsay::IR::Type::ptr();
+        my $i64_t = Brocken::Lindsay::IR::Type::i64();
+        my $hb    = $self->_hash_heap_base( $line, $col );
+        my $off   = Brocken::Lindsay::IR::Constant->new( type => $i64_t, value => Brocken::ICB::STATE_TABLE );
+        my $table_addr = $builder->build_add( $hb, $off, undef, $line, $col );
+        my $null       = Brocken::Lindsay::IR::Constant->new( type => $ptr_t, value => 0 );
+
+        # A non-null cache means an earlier declaration in this very call already resolved the table.
+        my $cached  = $builder->build_load( $ptr_t, $state_table_slot, undef, $line, $col );
+        my $unseen  = $builder->build_icmp( 'eq', $cached, $null, undef, $line, $col );
+        my $lookup_b = $current_func->append_block( $self->unique_block_name('state_table_lookup') );
+        my $ready_b  = $current_func->append_block( $self->unique_block_name('state_table_ready') );
+        $builder->build_cond_br( $unseen, $lookup_b, $ready_b, $line, $col );
+
+        $builder->position_at_end($lookup_b);
+        $current_block = $lookup_b;
+        my $existing = $builder->build_load( $ptr_t, $table_addr, undef, $line, $col );
+        my $missing  = $builder->build_icmp( 'eq', $existing, $null, undef, $line, $col );
+        my $found_b  = $current_func->append_block( $self->unique_block_name('state_table_found') );
+        my $alloc_b  = $current_func->append_block( $self->unique_block_name('state_table_alloc') );
+        $builder->build_cond_br( $missing, $alloc_b, $found_b, $line, $col );
+
+        $builder->position_at_end($found_b);
+        $current_block = $found_b;
+        $builder->build_store( $existing, $state_table_slot, $line, $col );
+        $builder->build_br( $ready_b, $line, $col );
+
+        $builder->position_at_end($alloc_b);
+        $current_block = $alloc_b;
+        my $bump = $functions->{'Brocken::Runtime::bump_alloc'}
+            or Carp::croak("Runtime function bump_alloc not found while allocating state storage at line $line, col $col");
+        my $size  = $self->_const_i64( 16 * $state_slot_count );
+        my $table = $builder->build_call( $bump, [ $hb, $size ], undef, $line, $col );
+        for my $slot ( sort { $a <=> $b } keys %$state_decls ) {
+            my $guard = $builder->build_add( $table, $self->_const_i64( 16 * $slot ), undef, $line, $col );
+            $builder->build_store( $self->_const_i64(0), $guard, $line, $col );
+            my $value = $builder->build_add( $table, $self->_const_i64( 16 * $slot + 8 ), undef, $line, $col );
+            my $type  = $self->type_from_name( $state_decls->{$slot}{type} );
+            $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => $type, value => 0 ), $value, $line, $col );
+        }
+        $builder->build_store( $table, $table_addr, $line, $col );
+        $builder->build_store( $table, $state_table_slot, $line, $col );
+        $builder->build_br( $ready_b, $line, $col );
+
+        $builder->position_at_end($ready_b);
+        $current_block = $ready_b;
+        return $builder->build_load( $ptr_t, $state_table_slot, undef, $line, $col );
+    }
+
+    # Evaluate a state declaration's initializer and store it into its persistent value cell. Plain `=` arrives here
+    # only on the first execution, when the cell is guaranteed to hold zero; `//=`/`||=` arrive here whenever the value
+    # is absent/false, so a dynamic slot uses the owned-store path that releases the displaced box.
+    method _emit_state_initial_value( $ast, $ir_type, $value, $op, $line, $col ) {
+        if ( defined $ast->init ) {
+            if ( defined $ast->type && $ast->type ne 'Any' && $self->is_class_type_name( $ast->type ) ) {
+                $var_class->{ $ast->name } = $self->_resolve_class_ident( $ast->type );
+            }
+            if ( $ast->init->isa('Brocken::Katsuro::AST::Expr::MethodCall') &&
+                $ast->init->method eq 'new' &&
+                $ast->init->obj->isa('Brocken::Katsuro::AST::Expr::Ident') ) {
+                $var_class->{ $ast->name } = $self->_resolve_class_ident( $ast->init->obj->name );
+            }
+            elsif ( my $owned_class = $self->_owned_class_call( $ast->init ) ) {
+                $var_class->{ $ast->name } = $owned_class;
+            }
+            my $raw = $self->lower_expression( $ast->init );
+            my $val = $self->maybe_convert_type( $raw, $ir_type, $line, $col, 1 );
+            if ( $ir_type->kind ne 'dynamic' && $raw->type->kind eq 'dynamic' ) {
+                $self->_emit_native_store_guard( $raw, $ir_type->kind, $ast->name, $ast->type, $line, $col );
+            }
+            if ( $op eq '=' ) {
+                if ( $ir_type->kind eq 'dynamic' && $needs_rc->{ $ast->name } && !$self->_owned_call_result($val) ) {
+                    $builder->build_incref( $val, $line, $col );
+                }
+                $builder->build_store( $val, $value, $line, $col );
+            }
+            elsif ( $ir_type->kind eq 'dynamic' && $needs_rc->{ $ast->name } ) {
+                $self->_emit_owned_store( $val, $value, $ir_type, $line, $col );
+            }
+            else {
+                $builder->build_store( $val, $value, $line, $col );
+            }
+            $self->_release_owned_call_temp( $raw, $line, $col ) if $ir_type->kind ne 'dynamic';
+        }
+        else {
+            $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => $ir_type, value => 0 ), $value, $line, $col );
+        }
+        return;
+    }
+
+    # Lower `state TYPE $x [op EXPR]`. Each declaration owns one 16-byte cell in the isolate's state table: an i64
+    # "initialized" guard at offset 0 and the typed value at offset 8. The value slot is a CellRef so ordinary loads,
+    # stores, field access and owned `Any` assignment all use the same paths as a local.
+    #
+    # A plain `=` initializer runs exactly once per isolate, even inside loops and recursive calls. The `//=` and `||=`
+    # spellings keep the condition observable on every execution: the initializer is evaluated and stored only when the
+    # persistent value is absent/false, so a later call can refill a state variable that was reset to zero.
+    method lower_state_decl($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my $slot = $ast->state_slot;
+        Carp::croak( "A state declaration has no slot at " . $self->_loc($ast) ) unless defined $slot;
+        Carp::croak( "Unknown state slot $slot at " . $self->_loc($ast) ) unless $state_decls->{$slot};
+        for my $a ( $ast->attrs->@* ) {
+            Carp::croak( "Unknown variable attribute ':" . $a->{name} . "' at " . $self->_loc($ast) ) unless $a->{name} eq 'weak';
+        }
+        my $is_weak = $self->has_attr( $ast->attrs, 'weak' ) ? 1 : 0;
+        $weak_var->{ $ast->name } = 1 if $is_weak;
+        my $op = $ast->init_op // '=';
+        my $promoted = $promote_any->{ $ast->name } ? 1 : 0;
+        if ($promoted) {
+            warn sprintf( "Brocken: '%s' is declared '%s' but is assigned a value that type cannot hold; promoting it to Any at %s\n",
+                $ast->name, $ast->type, $self->_loc($ast) );
+        }
+        my $ir_type = $promoted ? Brocken::Lindsay::IR::Type::dynamic() : $self->type_from_name( $ast->type );
+
+        # A state variable captured by a closure is read and written through the same CellRef the closure receives in
+        # its environment, so its payload must match a captured local's: native scalars are boxed, pointers stay raw.
+        if ( $ast->sigil eq '$' && $captured_cell->{ $ast->name } ) {
+            $ir_type = $self->_cell_payload_type( $ast->type );
+        }
+        my $table = $self->_emit_state_table_ptr( $line, $col );
+        my $guard   = $builder->build_add( $table, $self->_const_i64( 16 * $slot ), undef, $line, $col );
+        my $value   = $builder->build_add( $table, $self->_const_i64( 16 * $slot + 8 ), undef, $line, $col );
+        $symbols->{ $ast->name } = Brocken::Lindsay::IR::CellRef->new(
+            type           => Brocken::Lindsay::IR::Type::ptr(),
+            name           => $value->name,
+            allocated_type => $ir_type
+        );
+        $state_var->{ $ast->name } = 1;
+        $self->_note_rc( $ast->name ) if $ir_type->kind eq 'dynamic' && !$is_weak;
+
+        my $init_b  = $current_func->append_block( $self->unique_block_name('state_init') );
+        my $ready_b = $current_func->append_block( $self->unique_block_name('state_ready') );
+        if ( $op eq '=' ) {
+            my $guard_val = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $guard, undef, $line, $col );
+            my $is_init   = $builder->build_icmp( 'ne', $guard_val, $self->_const_i64(0), undef, $line, $col );
+            $builder->build_cond_br( $is_init, $ready_b, $init_b, $line, $col );
+        }
+        else {
+            my $existing = $builder->build_load( $ir_type, $value, undef, $line, $col );
+            my $should   = $self->_orassign_should_store( $existing, $ir_type, $op, $line, $col );
+            $builder->build_cond_br( $should, $init_b, $ready_b, $line, $col );
+        }
+
+        $builder->position_at_end($init_b);
+        $current_block = $init_b;
+        $self->_emit_state_initial_value( $ast, $ir_type, $value, $op, $line, $col );
+        $builder->position_at_end($current_block) if $builder->insert_block != $current_block;
+        $builder->build_br( $ready_b, $line, $col );
+
+        $builder->position_at_end($ready_b);
+        $current_block = $ready_b;
+        $builder->build_store( $self->_const_i64(1), $guard, $line, $col );
+        return;
+    }
+
     method lower_var_decl($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         return $self->_lower_hash_decl($ast) if $ast->sigil eq '%';
+        return $self->lower_state_decl($ast) if ( $ast->storage // 'my' ) eq 'state';
 
         # A native variable the promotion scan found to be handed a value its kind cannot hold is stored as a boxed
         # `Any` instead, so the value survives the assignment (see `_scan_promotions`). The warning names the

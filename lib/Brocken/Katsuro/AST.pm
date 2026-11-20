@@ -19,6 +19,9 @@ class Brocken::Katsuro::AST::Stmt::VarDecl v0.0.1 : isa(Brocken::Katsuro::AST::N
     field $type  : param : reader = 'Any';
     field $attrs : param : reader = [];         # [{name,arg}, ...] e.g. :weak
     field $init  : param : reader = undef;      # Initial expression Node
+    field $init_op : param : reader = '=';      # '=', '//=', or '||=' (observable for `state`)
+    field $storage : param : reader = 'my';     # 'my' or 'state'
+    field $state_slot : param : reader = undef; # stable index into the persistent-state table
 };
 class Brocken::Katsuro::AST::Stmt::ArrayDecl v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $name      : param : reader;            # "arr" (without sigil)

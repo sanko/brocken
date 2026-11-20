@@ -15,7 +15,7 @@ Brocken::ICB - Isolate Control Block layout constants
 
 =head1 DESCRIPTION
 
-An isolate's control block is the 144-byte structure at the base of its heap, holding everything the runtime needs to
+An isolate's control block is the 240-byte structure at the base of its heap, holding everything the runtime needs to
 keep running: where the allocator is, how much fuel is left, what went wrong, and where exceptions are going. This
 module is the layout of that structure, as constants.
 
@@ -33,9 +33,8 @@ at the point of use.
 
 =head1 THE LAYOUT
 
-All 17 fields are pointers or C<i64>s, both eight bytes on every target, so the block is 136 bytes of fields rounded up
-to 144. Offsets fall out of that uniform size, and a struct of nothing but pointers and 64-bit integers has no internal
-padding at all.
+All 30 fields are pointers or C<i64>s, both eight bytes on every target, so the block is 240 bytes of fields with no
+internal padding. Offsets fall out of that uniform size.
 
 The heap and collector state comes first, then the interpreter limits, then error and exception state:
 
@@ -120,9 +119,18 @@ header, so an integer throw unboxes to its number and a C<die> message reads bac
 is the one writer that parks a raw integer (C<ERR_STACK>) instead of a box; the catch landing pad normalizes it through
 C<coerce_thrown_box> before binding.
 
-=item 144 - C<SIZE>
+=item 224 - C<PROCESS_ENV_VALUE>
 
-The size of the whole block, 144. This is what to reserve for an isolate.
+The lazily built C<%ENV> table, cached here after the first read.
+
+=item 232 - C<STATE_TABLE>
+
+The isolate's persistent lexical storage table. The compiler allocates it on first use and stores one 16-byte guard/value
+cell per C<state> declaration.
+
+=item 240 - C<SIZE>
+
+The size of the whole block, 240. This is what to reserve for an isolate.
 
 =back
 
@@ -158,7 +166,7 @@ exported by default:
 
 C<HEAP_CURSOR>, C<CURRENT_FCB>, C<FIBER_HEAD>, C<IMMIX_CURSOR>, C<IMMIX_LIMIT>, C<FREE_BLOCKS>, C<FREE16_HEAD>,
 C<SUSPECT_BUFFER_HEAD>, C<FUEL>, C<ERR_CODE>, C<CURRENT_BLOCK>, C<MEMORY_LIMIT>, C<MEMORY_USED>, C<CAPABILITIES>,
-C<GATE_TABLE>, C<HOST_ICB>, C<EXCEPTION_HANDLER_STACK>, C<THROWN_VALUE>, and C<SIZE>.
+C<GATE_TABLE>, C<HOST_ICB>, C<EXCEPTION_HANDLER_STACK>, C<THROWN_VALUE>, C<STATE_TABLE>, and C<SIZE>.
 
 =head2 Error constants
 
@@ -166,8 +174,8 @@ C<ERR_OK>, C<ERR_OOM>, C<ERR_NO_FUEL>, C<ERR_SECURITY>, C<ERR_DIV_ZERO>, and C<E
 
 =head1 STATUS
 
-The field list is in the order the runtime initializes them, which is the order F<src/runtime/core.brocken> writes them
-in C<init_isolate>, and it stops at C<THROWN_VALUE>. Several things the project wants on an isolate are not here yet:
+The field list is in the order the runtime initializes them, with the compiler-managed state table appended after the
+process fields. Several things the project wants on an isolate are not here yet:
 an isolated-thread count, a root set beyond the fiber list, and the fields a fiber needs beyond a bare pointer. Those
 are ahead of this.
 

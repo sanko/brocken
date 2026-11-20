@@ -34,15 +34,15 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
             my $mbb = Brocken::Jenny::MIR::MachineBasicBlock->new( name => $block->name );
             if ( $heap_base_param && $is_entry && $ir_func->blocks->[0] == $block ) {
 
-                # Seed at the arena base, not at %__heap_base itself. The ICB that %__heap_base points at is 144 bytes
-                # of runtime state and the Immix block header starts right after it, so handing out frames from the base
-                # itself made the first few allocas land on
+                # Seed at the arena base, not at %__heap_base itself. The ICB that %__heap_base points at is
+                # ICB::SIZE bytes of runtime state and the Immix block header starts right after it, so handing out
+                # frames from the base itself made the first few allocas land on
                 # top of it: the block metadata at base+ICB::SIZE, and -- the visible one -- the fuel counter at base+64,
                 # which every function reads to decide whether to keep recursing. That is why fib(8) returned 21 and
                 # fib(9) returned 0: eight frames of 24 bytes each just reached the end of the header, and the ninth
                 # overwrote the fuel the next call was about to read.
                 #
-                # The frame region cannot share the arena. An Immix block runs from base+144 for HEAP_SIZE bytes, and
+                # The frame region cannot share the arena. An Immix block runs from base+ICB::SIZE for HEAP_SIZE bytes, and
                 # `bump_alloc` hands out boxed values and lists from it. Seeding the frames at the same base then made
                 # the first `bump_alloc` return the address the frame was already using, so a box overwrote
                 # `%__heap_base.addr` with its own header (tag << 24). A later `decref` read that header back as the

@@ -57,7 +57,7 @@ The declaration sigil is fixed: `my @arr` and `my %map` always name an array and
 Variables are lexically scoped:
 - `my` - Lexical variable declaration.
 - `our` - Package-scoped global variable.
-- `state` - Persistent lexical variable (reserved, planned).
+- `state` - Persistent lexical variable. Each declaration has one cell in a lazily allocated table on its isolate's control block; a plain `=` initializer runs once per isolate, while `//=` and `||=` re-check the persistent value on every execution.
 - `const` - Compile-time constant (emitted into `.rodata`).
 
 **Compile-Time Pseudo-Constants:**
@@ -681,8 +681,15 @@ The Isolate Control Block is pinned to a hardware register (`r14` on x86_64, `x2
 | 160 | `suspect_count` | `i64` | Number of live entries in suspect buffer (-1 = drain active) |
 | 168 | `arena_size` | `i64` | Total bytes allocated for the isolate arena |
 | 176 | `los_head` | `ptr` | Top-of-arena downward bump cursor for Large Object Space (LOS) |
+| 184 | `process_argc` | `i64` | Cached process argument count |
+| 192 | `process_argv` | `ptr` | Cached process argument pointer table |
+| 200 | `process_envc` | `i64` | Cached environment entry count |
+| 208 | `process_envp` | `ptr` | Cached environment pointer table |
+| 216 | `process_argv_value` | `ptr` | Lazily materialised `@ARGV` table |
+| 224 | `process_env_value` | `ptr` | Lazily materialised `%ENV` table |
+| 232 | `state_table` | `ptr` | Persistent lexical state table |
 
-**Total ICB Size:** **184 bytes**.
+**Total ICB Size:** **240 bytes**.
 
 ### 15.2 Sandboxing Flags
 
@@ -712,7 +719,7 @@ The Isolate Control Block is pinned to a hardware register (`r14` on x86_64, `x2
 |---|---|
 | **Isolate**[^isolate] | A share-nothing OS thread with independent heap and pinned ICB. |
 | **Fiber**[^ctxswitch] | Cooperative green thread inside an isolate scheduled by `ctx_swap`. |
-| **ICB**[^isolate] | Isolate Control Block (184-byte struct pinned to hardware register). |
+| **ICB**[^isolate] | Isolate Control Block (240-byte struct pinned to hardware register). |
 | **FCB**[^ctxswitch] | Fiber Control Block: spilled registers, saved SP, and resume PC. |
 | **Fat Scalar**[^fatscalar] | 16-byte `Any` tagged dynamic value. |
 | **Immix**[^immix] | 32 KiB block, 256-byte line mark-region bump allocator. |
