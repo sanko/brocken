@@ -4,6 +4,7 @@ no warnings qw[portable experimental::class];
 class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
     use Brocken::Jenny::MIR;
     use Brocken::Jenny::StackGuard;
+    use Brocken::Jenny::IsolateHeap;
     use Brocken::Jenny::FCB qw[fcb_layout];
     use Brocken::ICB;
     field $platform : param;
@@ -4281,7 +4282,6 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate') ) {
                     my $callee   = $inst->callee;
                     my $stack_sz = 64 * 1024;
-                    my $icb_sz   = Brocken::ICB::SIZE;
                     my $i64      = Brocken::Lindsay::IR::Type::i64();
                     my $ptr      = Brocken::Lindsay::IR::Type::ptr();
                     my $stack    = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name . '.stk', type => $ptr );
@@ -4404,27 +4404,7 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                         )
                     );
                     my $icb = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name . '.icb', type => $ptr );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'alloca',
-                            operands => [ $icb, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $icb_sz, type => $i64 ) ],
-                            comment  => 'isolate ICB'
-                        )
-                    );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'store_imm',
-                            operands => [
-                                Brocken::Jenny::MIR::MachineOperand->new(
-                                    kind  => 'mem',
-                                    value => { base => $inst->name . '.icb', disp => 0 },
-                                    type  => $i64
-                                ),
-                                Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0, type => $i64 )
-                            ],
-                            comment => 'ICB.heap_cursor = NULL'
-                        )
-                    );
+                    Brocken::Jenny::IsolateHeap::emit_create( $mbb, $platform, $icb, $inst->name );
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
                             opcode   => 'store',
@@ -4474,17 +4454,19 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                             comment => 'ICB.stack_limit = stack + 16 KiB'
                         )
                     );
-                    my $max_args = 6;
+                    # The trampoline loads arg0..arg5 from offsets 16+. Slot 0 now carries the isolate's ICB, matching the
+                    # hidden %__heap_base parameter of a compiled Brocken function, so user operands start at slot 1.
+                    my $max_args = 5;
                     my @ir_args  = $inst->operands->@*;
                     my $num_args = scalar @ir_args;
                     $num_args = $max_args if $num_args > $max_args;
-                    my $arg_size = 16 + 8 * $num_args;
+                    my $arg_size = 24 + 8 * $num_args;
                     my $arg      = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name . '.arg', type => $ptr );
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
                             opcode   => 'alloca',
                             operands => [ $arg, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $arg_size, type => $i64 ) ],
-                            comment  => "isolate arg {FCB,ICB,$num_args args}"
+                            comment  => "isolate arg {FCB,ICB,ICB,$num_args args}"
                         )
                     );
                     $mbb->add_instruction(
@@ -4515,12 +4497,26 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                             comment => 'arg.icb'
                         )
                     );
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'store',
+                            operands => [
+                                Brocken::Jenny::MIR::MachineOperand->new(
+                                    kind  => 'mem',
+                                    value => { base => $inst->name . '.arg', disp => 16 },
+                                    type  => $ptr
+                                ),
+                                $icb
+                            ],
+                            comment => 'arg.heap_base (worker %__heap_base)'
+                        )
+                    );
 
                     for my $ai ( 0 .. $num_args - 1 ) {
                         my $av = $self->_lower_opnd( $ir_args[$ai] );
                         my $am = Brocken::Jenny::MIR::MachineOperand->new(
                             kind  => 'mem',
-                            value => { base => $inst->name . '.arg', disp => 16 + 8 * $ai },
+                            value => { base => $inst->name . '.arg', disp => 24 + 8 * $ai },
                             type  => $ptr
                         );
                         my $op = $av->kind eq 'imm' ? 'store_imm' : 'store';
@@ -4535,12 +4531,27 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                             comment  => 'load trampoline addr'
                         )
                     );
+                    # { thread, heap base }: join receives the record pointer and needs the base to release the mapping.
                     my $handle = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name . '.handle', type => $ptr );
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
                             opcode   => 'alloca',
-                            operands => [ $handle, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 8, type => $i64 ) ],
-                            comment  => 'pthread_t storage'
+                            operands => [ $handle, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 16, type => $i64 ) ],
+                            comment  => 'handle {thread,heap} storage'
+                        )
+                    );
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'store',
+                            operands => [
+                                Brocken::Jenny::MIR::MachineOperand->new(
+                                    kind  => 'mem',
+                                    value => { base => $inst->name . '.handle', disp => 8 },
+                                    type  => $ptr
+                                ),
+                                $icb
+                            ],
+                            comment => 'handle.heap = isolate ICB'
                         )
                     );
                     $mbb->add_instruction(
@@ -4584,16 +4595,9 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'load',
-                            operands => [
-                                $dst,
-                                Brocken::Jenny::MIR::MachineOperand->new(
-                                    kind  => 'mem',
-                                    value => { base => $inst->name . '.handle', disp => 0 },
-                                    type  => $i64
-                                )
-                            ],
-                            comment => 'isolate_create result = pthread_t'
+                            opcode   => 'mov',
+                            operands => [ $dst, $handle ],
+                            comment  => 'isolate_create result = handle record'
                         )
                     );
                 }
@@ -4603,6 +4607,39 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                     my $isolate   = $inst->operands->[0];
                     my $reg       = $self->_lower_opnd($isolate);
                     my $tag       = $inst->name // 'anon' . int($inst);
+
+                    # $reg is the handle record from isolate_create: { thread, heap base }. Load both halves now; the
+                    # base is only released once the OS thread has been reaped.
+                    my $thr = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $tag . '.thr', type => $ptr );
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'load',
+                            operands => [
+                                $thr,
+                                Brocken::Jenny::MIR::MachineOperand->new(
+                                    kind  => 'mem',
+                                    value => { base => $reg->value, disp => 0 },
+                                    type  => $ptr
+                                )
+                            ],
+                            comment => 'handle.thread'
+                        )
+                    );
+                    my $heap = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $tag . '.heap', type => $ptr );
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'load',
+                            operands => [
+                                $heap,
+                                Brocken::Jenny::MIR::MachineOperand->new(
+                                    kind  => 'mem',
+                                    value => { base => $reg->value, disp => 8 },
+                                    type  => $ptr
+                                )
+                            ],
+                            comment => 'handle.heap'
+                        )
+                    );
                     my $retv_slot = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $tag . '.rv', type => $ptr );
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
@@ -4614,7 +4651,7 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
                             opcode   => 'mov',
-                            operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => 'a0' ), $reg ],
+                            operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => 'a0' ), $thr ],
                             comment  => 'arg1: thread handle'
                         )
                     );
@@ -4632,6 +4669,7 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                             comment  => 'pthread_join'
                         )
                     );
+                    Brocken::Jenny::IsolateHeap::emit_reclaim( $mbb, $platform, $heap, $tag );
 
                     if ( defined $inst->name ) {
                         my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );

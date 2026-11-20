@@ -156,7 +156,7 @@ class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
         if ($has_ffi) {
             my %known = map { $_ => 1 } qw[dlopen dlsym pthread_create pthread_join
                 pthread_mutex_lock pthread_mutex_unlock pthread_cond_wait
-                pthread_cond_signal pthread_cond_broadcast];
+                pthread_cond_signal pthread_cond_broadcast mmap munmap];
             for my $k ( keys %known ) { $extern_names{$k} = 1; }
             @extern_names = sort keys %extern_names;
         }

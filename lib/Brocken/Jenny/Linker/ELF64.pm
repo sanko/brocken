@@ -797,6 +797,10 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         push @imports, 'sched_setaffinity' if $platform->needs_sched_setaffinity;
         push @imports, '_init_tls', '_rtld_call_init' if $platform->is_dragonflybsd;
 
+        # mmap/munmap are deliberately not in the fixed set above: only isolate code calls them, so they travel through
+        # the dynamic-extern merge below. Declaring them unconditionally made every ELF link resolve an import its
+        # fixups never referenced, which broke the linker unit tests that build images without isolate ops.
+
         # Merge dynamically discovered extern functions into @imports
         for my $name ( sort keys %$_extern_got_offsets ) {
             next if grep { $_ eq $name } @imports;
