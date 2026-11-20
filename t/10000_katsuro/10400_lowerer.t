@@ -14,6 +14,20 @@ sub find_function {
     }
     return undef;
 }
+sub find_struct_type {
+    my ( $mod, $name ) = @_;
+    for my $f ( $mod->functions->@* ) {
+        for my $b ( $f->blocks->@* ) {
+            for my $i ( $b->instructions->@* ) {
+                next unless $i->isa('Brocken::Lindsay::IR::Instruction::GetElementPtr');
+                my $bt = $i->base_type;
+                next unless $bt->kind eq 'struct' && $bt->struct_name eq $name;
+                return $bt;
+            }
+        }
+    }
+    return undef;
+}
 subtest 'Empty program produces empty module' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile('');
@@ -982,6 +996,75 @@ BROCKEN
     my $text = $f->as_string();
     like( $text, qr/alloca dynamic/, 'a promoted bool is stored in a dynamic slot' );
     ok( scalar( grep {/promoting it to Any/} @warnings ), 'the promotion is reported to the user' ) or diag "warnings: @warnings";
+};
+subtest 'Role members flatten into the consuming class' => sub {
+    my $mod = Brocken->new->compile(<<'BROCKEN');
+role Counter {
+    field i64 $start :param :reader;
+    method base_value() :returns(i64) { return $start; }
+}
+class Widget {
+    field i64 $own :param :reader;
+    adjoin Counter;
+    method total() :returns(i64) { return $own + $start; }
+}
+BROCKEN
+    ok( find_function( $mod, 'Widget::base_value' ), 'the role method is now a class method' );
+    ok( find_function( $mod, 'Widget::total' ),      'the class method is still present' );
+    ok( find_function( $mod, 'Widget::start' ),      'the role field generated its reader on the class' );
+    ok( !( grep { $_->name =~ /^Counter::/ } $mod->functions->@* ), 'no Role::method symbol is emitted' );
+
+    my $st = find_struct_type( $mod, 'Widget' );
+    ok( $st, 'found the flattened Widget struct' );
+    is( [$st->field_names->@*], [qw[own start]], 'class field comes before role field' );
+    is( $st->field_offset(0), 8,  'class field starts after the header' );
+    is( $st->field_offset(1), 16, 'role field follows it' );
+    ok( !find_struct_type( $mod, 'Counter' ), 'a role has no struct layout' );
+};
+subtest 'One role can flatten into several classes' => sub {
+    my $mod = Brocken->new->compile(<<'BROCKEN');
+role Shared {
+    method ping() :returns(i64) { return 1; }
+}
+class A { adjoin Shared; }
+class B { adjoin Shared; }
+BROCKEN
+    ok( find_function( $mod, 'A::ping' ), 'A got the role method' );
+    ok( find_function( $mod, 'B::ping' ), 'B got the same role method' );
+    ok( !( grep { $_->name =~ /^Shared::/ } $mod->functions->@* ), 'the role still has no symbol of its own' );
+};
+subtest 'Requirements accept generated and inherited methods' => sub {
+    my $gen = Brocken->new->compile(<<'BROCKEN');
+role Named {
+    requires label() :returns(i64);
+}
+class Tagged {
+    adjoin Named;
+    field i64 $label :reader = 9;
+}
+BROCKEN
+    ok( find_function( $gen, 'Tagged::label' ), 'the generated reader satisfies the requirement' );
+
+    my $inherited = Brocken->new->compile(<<'BROCKEN');
+role Named {
+    requires label() :returns(i64);
+}
+class Base {
+    method label() :returns(i64) { return 5; }
+}
+class Derived :isa(Base) {
+    adjoin Named;
+}
+BROCKEN
+    ok( find_function( $inherited, 'Base::label' ), 'the inherited method remains on the parent' );
+};
+subtest 'A forward role does not clobber its definition' => sub {
+    my $mod = Brocken->new->compile(<<'BROCKEN');
+role Later;
+role Later { method here() :returns(i64) { return 1; } }
+class C { adjoin Later; }
+BROCKEN
+    ok( find_function( $mod, 'C::here' ), 'the definition after the forward declaration is flattened' );
 };
 subtest 'A forward class declaration does not clobber a definition' => sub {
     my $c   = Brocken->new;

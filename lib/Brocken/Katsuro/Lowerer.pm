@@ -35,6 +35,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $functions                 = {};    # "name" -> Brocken::Lindsay::IR::Function
     field $classes : reader          = {};    # "ClassName" -> { fields => [...], total_size => N, methods => [...], struct_type => T }
     field $known_class_names         = {};    # "ClassName" -> 1 (every class name in the program, scanned before registration)
+    field $roles                     = {};    # "RoleName" -> RoleDecl (compile-time fragments only; never classes)
+    field $class_roles               = {};    # "ClassName" -> [role names], for validation and class metadata
+    field $class_requirements        = {};    # "ClassName" -> [ [role name, RequiresDecl], ... ]
     field $package_versions : reader = {};    # "Package::Name" -> declared version, from `package NAME VERSION`
     field $block_id                  = 0;
     field $value_id                  = 0;     # monotonic counter making local SSA storage names unique
@@ -1402,7 +1405,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method lower_program($ast) {
         my @decls;
         my @top_stmts;
-        $self->collect_decls( $ast->statements, \@decls, \@top_stmts );
+        my @role_decls;
+        $self->collect_decls( $ast->statements, \@decls, \@top_stmts, \@role_decls );
+
+        # Roles are compile-time fragments. Register and flatten them before any other pass reads a class body, so
+        # role fields participate in layout and constructor generation and role methods take part in closure hoisting
+        # and return-type inference exactly like methods written directly in the class.
+        $self->register_roles( \@role_decls );
+        $self->flatten_roles($_) for grep { $_->isa('Brocken::Katsuro::AST::Stmt::ClassDecl') } @decls;
 
         # `state` slots are program-wide, so every declaration must be known before any body (including the synthesized
         # entry) is lowered. Walking the original AST -- before closure hoisting duplicates anonymous-sub bodies -- keeps
@@ -1479,6 +1489,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # Pass 1.5: Resolve `:isa` and lay out each class's field block over its ancestor chain. Both wait until
         # every class is registered so a parent may be declared after its child.
         $self->resolve_inheritance;
+        $self->validate_role_field_layout;
         $self->_layout_class($_) for keys %$classes;
 
         # Pass 1.55: A dense class id per class, assigned by sorted name so it does not depend on declaration
@@ -1538,6 +1549,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         for my $stmt (@class_decls) {
             $self->generate_class_runtime($stmt);
         }
+        $self->validate_role_requirements;
 
         # Pass 2.5: Emit the id -> class layout dispatch the runtime's cycle collector calls. The runtime cannot see a
         # class's field layout, so `gc_scan_obj`/`gc_restore_refs` hand a class instance here and this selects the
@@ -1578,6 +1590,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             functions                 => \%functions,
             classes                   => { %$classes },
             known_class_names         => { %$known_class_names },
+            roles                     => {},
+            class_roles               => {},
+            class_requirements        => {},
             package_versions          => { %$package_versions },
             rodata                    => { %$rodata },
             writer_map                => { %$writer_map },
@@ -1615,6 +1630,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $functions                 = { %{ $snap->{functions} } };
         $classes                   = { %{ $snap->{classes} } };
         $known_class_names         = { %{ $snap->{known_class_names} } };
+        $roles                     = {};
+        $class_roles               = {};
+        $class_requirements        = {};
         $package_versions          = { %{ $snap->{package_versions} } };
         $rodata                    = { %{ $snap->{rodata} } };
         $writer_map                = { %{ $snap->{writer_map} } };
@@ -1650,11 +1668,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Flatten the program's top-level statements. A `package NAME { ... }` block is a container, not a runtime
     # statement: its declarations join the program's declaration list and its loose statements join the entry, in
     # source order. The parser already stamped the package onto each node, so this only has to descend.
-    method collect_decls( $stmts, $decls, $top_stmts ) {
+    method collect_decls( $stmts, $decls, $top_stmts, $role_decls ) {
         for my $stmt ( $stmts->@* ) {
             if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::PackageDecl') ) {
-                $package_versions->{ $stmt->name } = $stmt->version                 if defined $stmt->version;
-                $self->collect_decls( $stmt->body->statements, $decls, $top_stmts ) if $stmt->body;
+                $package_versions->{ $stmt->name } = $stmt->version                                    if defined $stmt->version;
+                $self->collect_decls( $stmt->body->statements, $decls, $top_stmts, $role_decls ) if $stmt->body;
+            }
+            elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::RoleDecl') ) {
+                push @$role_decls, $stmt;
             }
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::ClassDecl') || $stmt->isa('Brocken::Katsuro::AST::Stmt::SubDecl') ) {
                 push @$decls, $stmt;
@@ -1663,6 +1684,230 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 push @$top_stmts, $stmt;
             }
         }
+    }
+
+    # === Compile-time role flattening ====================================================
+    #
+    # Roles are parsed as declaration fragments and registered here, but they never enter `$classes`: no class id,
+    # no struct layout, no GC dispatch, and no `Role::method` symbol. Flattening appends their fields and methods to
+    # each consuming class before every other pass, so the existing class pipeline does the real work.
+    method register_roles($role_decls) {
+        for my $r ( $role_decls->@* ) {
+            my $full     = $self->_qualify( $r->name, $r->package );
+            my $existing = $roles->{$full};
+
+            # A bare `role NAME;` is a forward declaration. It neither replaces a definition nor emits anything.
+            if ( $existing && !$self->_role_has_members($r) ) { next }
+            if ( $existing && !$self->_role_has_members($existing) ) { $roles->{$full} = $r; next }
+            Carp::croak( "Duplicate role '$full' at " . $self->_loc($r) ) if $existing;
+
+            $self->_validate_role($r);
+            $roles->{$full} = $r;
+        }
+    }
+
+    method _role_has_members($r) {
+        return $r->adjoins->@* || $r->fields->@* || $r->methods->@* || $r->requires->@*;
+    }
+
+    # A role body may be shared by several classes, so nothing in it may be mutated by closure hoisting or state-slot
+    # collection. Anonymous subs and persistent lexicals both rewrite their AST nodes, and are rejected with a direct
+    # message rather than silently binding to the first class that happens to adjoin the role.
+    method _validate_role_ast($node) {
+        return unless defined $node && ref $node;
+        if ( $node->isa('Brocken::Katsuro::AST::Expr::AnonSub') ) {
+            Carp::croak( 'Anonymous subs are not supported in role bodies at ' . $self->_loc($node) );
+        }
+        if ( $node->isa('Brocken::Katsuro::AST::Stmt::VarDecl') && ( $node->storage // 'my' ) eq 'state' ) {
+            Carp::croak( 'Persistent state is not supported in role bodies at ' . $self->_loc($node) );
+        }
+        $self->_validate_role_ast($_) for $self->_closure_children($node);
+        return;
+    }
+
+    method _validate_role($r) {
+        for my $f ( $r->fields->@* ) {
+            $self->_validate_role_ast( $f->default )   if defined $f->default;
+            $self->_validate_role_ast( $f->size_expr ) if defined $f->size_expr;
+        }
+        $self->_validate_role_ast( $_->body ) for $r->methods->@*;
+        return;
+    }
+
+    method _resolve_role_ident( $name, $package ) {
+        return $name if $roles->{$name};
+        if ( defined $package && length $package && index( $name, '::' ) < 0 ) {
+            my $qualified = $package . '::' . $name;
+            return $qualified if $roles->{$qualified};
+        }
+        return undef;
+    }
+
+    # Role members keep the package stamp they were parsed with, and a role AST is shared by every consumer. Re-stamping
+    # it per consumer would make the last class win, so cross-package composition is rejected until members can be
+    # cloned. A bare role and a bare class in the same package, or both at file scope, work normally.
+    method _check_role_package( $role_name, $role_pkg, $consumer, $consumer_pkg ) {
+        my $from = $role_pkg     // '';
+        my $to   = $consumer_pkg // '';
+        Carp::croak(
+            "Role '$role_name' is declared in package '$from' and cannot be adjoined by '$consumer' in package '$to'"
+        ) if $from ne $to;
+        return;
+    }
+
+    # Append one role's members (and the members of roles it adjoins) into the consuming class's lists. `$active`
+    # detects cycles; `$visited` makes a diamond composition include a shared base role exactly once.
+    method _collect_role_members( $role_name, $active, $visited, $fields, $methods, $requires, $consumer ) {
+        Carp::croak("Cyclic role composition involving '$role_name'") if $active->{$role_name};
+        return if $visited->{ $role_name }++;
+        local $active->{$role_name} = 1;
+        my $role = $roles->{$role_name}
+            or Carp::croak("Unknown role '$role_name' adjoined by '$consumer'");
+        $self->_check_role_package( $role_name, $role->package, $consumer, $role->package );
+
+        push @$fields,  $role->fields->@*;
+        push @$methods, $role->methods->@*;
+        push @$requires, map { [ $role_name, $_ ] } $role->requires->@*;
+
+        for my $adj ( $role->adjoins->@* ) {
+            my $nested = $self->_resolve_role_ident( $adj->name, $role->package // $adj->package );
+            Carp::croak( "Unknown role '" . $adj->name . "' adjoined by role '$role_name' at " . $self->_loc($adj) )
+                unless $nested;
+            $self->_collect_role_members( $nested, $active, $visited, $fields, $methods, $requires, $role_name );
+        }
+        return;
+    }
+
+    method flatten_roles($class_ast) {
+        my $class = $self->_qualify( $class_ast->name, $class_ast->package );
+        return unless $class_ast->adjoins->@*;
+
+        my @fields   = $class_ast->fields->@*;
+        my @methods  = $class_ast->methods->@*;
+        my @requires;
+        my @applied;
+        my %active;
+        my %visited;
+        my %direct_roles;
+
+        for my $adj ( $class_ast->adjoins->@* ) {
+            my $role = $self->_resolve_role_ident( $adj->name, $class_ast->package // $adj->package );
+            Carp::croak( "Unknown role '" . $adj->name . "' adjoined by class '$class' at " . $self->_loc($adj) )
+                unless $role;
+            Carp::croak( "Class '$class' adjoins role '$role' more than once at " . $self->_loc($adj) )
+                if $direct_roles{$role}++;
+            $self->_check_role_package( $role, $roles->{$role}->package, $class, $class_ast->package );
+            push @applied, $role;
+            $self->_collect_role_members( $role, \%active, \%visited, \@fields, \@methods, \@requires, $class );
+        }
+
+        $class_roles->{$class}        = \@applied;
+        $class_requirements->{$class} = \@requires;
+        $self->_validate_flattened_members( $class, $class_ast, \@fields, \@methods );
+
+        # ClassDecl exposes setters because the field/method arrays are otherwise reader-only; replacing them keeps
+        # every later pass (state collection, closure hoisting, layout, runtime generation) on the same AST objects.
+        $class_ast->set_fields( \@fields );
+        $class_ast->set_methods( \@methods );
+        return;
+    }
+
+    method _validate_flattened_members( $class, $ast, $fields, $methods ) {
+        my %field_names;
+        for my $f ( $fields->@* ) {
+            Carp::croak( "Role flattening into class '$class' produced duplicate field '" . $f->name . "' at " . $self->_loc($f) )
+                if $field_names{ $f->name }++;
+        }
+
+        my %method_names = map { $_->name => 1 } $methods->@*;
+        for my $m ( $methods->@* ) {
+            Carp::croak( "Role flattening into class '$class' produced duplicate method '" . $m->name . "' at " . $self->_loc($m) )
+                if $method_names{ $m->name }++ > 1;
+        }
+
+        # Generated readers and writers are real Class::method symbols, so they take part in the same conflict check.
+        for my $f ( $fields->@* ) {
+            my @generated;
+            if ( $self->has_attr( $f->attrs, 'reader' ) || $self->has_attr( $f->attrs, 'accessor' ) ) {
+                push @generated, $self->attr_arg( $f->attrs, 'reader' ) //
+                    $self->attr_arg( $f->attrs, 'accessor' ) // $self->strip_underscore( $f->name );
+            }
+            if ( $self->has_attr( $f->attrs, 'writer' ) || $self->has_attr( $f->attrs, 'accessor' ) ) {
+                my $base = $self->attr_arg( $f->attrs, 'accessor' ) // $self->strip_underscore( $f->name );
+                push @generated, $self->attr_arg( $f->attrs, 'writer' ) // 'set_' . $base;
+            }
+            for my $name (@generated) {
+                Carp::croak(
+                    "Role flattening into class '$class' produced conflicting method '$name' at " . $self->_loc($f)
+                ) if $method_names{$name}++;
+            }
+        }
+        return;
+    }
+
+    # A role field shadowing an inherited field would make constructor named arguments and lexical field access
+    # ambiguous. Normal inheritance already reserves those names, so only classes that adjoint roles are checked.
+    method validate_role_field_layout() {
+        for my $class ( sort keys %$class_roles ) {
+            my $cd = $classes->{$class};
+            next unless $cd;
+            my %inherited;
+            for my $ancestor ( $self->_ancestors($class) ) {
+                next if $ancestor eq $class;
+                my $acd = $classes->{$ancestor};
+                next unless $acd;
+                $inherited{ $_->{name} } = 1 for $acd->{fields}->@*;
+            }
+            for my $f ( $cd->{own_fields}->@* ) {
+                Carp::croak( "Role field '$f->{name}' conflicts with an inherited field of class '$class'" )
+                    if $inherited{ $f->{name} };
+            }
+        }
+        return;
+    }
+
+    # Requirements are checked only after class runtimes are generated, so a requirement may be satisfied by an
+    # explicit method, an inherited method, or a generated reader/writer. No runtime vtable is involved.
+    method validate_role_requirements() {
+        for my $class ( sort keys %$class_requirements ) {
+            for my $entry ( $class_requirements->{$class}->@* ) {
+                my ( $role, $req ) = @$entry;
+                my $full = $self->_resolve_method( $class, $req->name );
+                my $fn   = $full ? $functions->{$full} : undef;
+                Carp::croak(
+                    "Class '$class' does not satisfy role '$role': required method '" . $req->name . "' is missing at " . $self->_loc($req)
+                ) unless $fn;
+                next unless $req->has_signature;
+
+                # A variadic implementation accepts any argument list, so it satisfies a signature requirement. Tuple
+                # result slots are appended after the user parameters and are not arguments either.
+                next if $variadic_functions->{$full};
+                my $tuple_slots = scalar @{ $function_tuple_returns->{$full} // [] };
+                my $want_args   = scalar $req->params->@*;
+                my $got_args    = scalar $fn->params->@* - 3 - $tuple_slots;
+                Carp::croak(
+                    "Class '$class' does not satisfy role '$role': required method '" . $req->name . "' expects $want_args argument(s), got $got_args at "
+                        . $self->_loc($req)
+                ) if $want_args != $got_args;
+
+                for my $i ( 0 .. $want_args - 1 ) {
+                    my $want = $self->type_from_name( $req->params->[$i]{type} );
+                    my $got  = $fn->params->[ $i + 3 ]->type;
+                    Carp::croak(
+                        "Class '$class' does not satisfy role '$role': argument " . ( $i + 1 ) . " of '" . $req->name
+                            . "' has the wrong type at " . $self->_loc($req)
+                    ) unless $got == $want;
+                }
+                if ( defined $req->return_type ) {
+                    my $want = $self->type_from_name( $req->return_type );
+                    Carp::croak(
+                        "Class '$class' does not satisfy role '$role': required method '" . $req->name
+                            . "' has the wrong return type at " . $self->_loc($req)
+                    ) unless $fn->return_type == $want;
+                }
+            }
+        }
+        return;
     }
 
     method generate_class_runtime($ast) {
@@ -1873,7 +2118,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # A body-less `class NAME;` is a forward declaration. It never clobbers a definition that already
         # registered (a definition may be written first); it only supplies metadata the earlier one lacked.
         my $existing = $classes->{$full_name};
-        if ( $existing && !$ast->fields->@* && !$ast->methods->@* && !$ast->adjusts->@* && !$ast->destroys->@* ) {
+        if ( $existing && !$ast->adjoins->@* && !$ast->fields->@* && !$ast->methods->@* && !$ast->adjusts->@* && !$ast->destroys->@* ) {
             $existing->{version} //= $ast->version;
             push $existing->{attrs}->@*, $ast->attrs->@*;
             return;
@@ -1957,6 +2202,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             package    => $ast->package,
             version    => $ast->version,
             attrs      => [ $ast->attrs->@* ],
+            roles      => $class_roles->{$full_name} // [],
             parent     => undef,                 # set by resolve_inheritance
         };
     }

@@ -98,10 +98,37 @@ class Brocken::Katsuro::AST::Stmt::ClassDecl v0.0.1 : isa(Brocken::Katsuro::AST:
     field $name     : param : reader;
     field $version  : param : reader = undef;       # from `class NAME VERSION`
     field $attrs    : param : reader = [];          # Class attributes: [{name, arg}], e.g. :isa(Base)
+    field $adjoins  : param : reader = [];          # Array of AST::Stmt::Adjoin, flattened by the lowerer
     field $fields   : param : reader = [];          # Array of AST::Stmt::FieldDecl
     field $methods  : param : reader = [];          # Array of AST::Stmt::MethodDecl
     field $adjusts  : param : reader = [];          # Array of AST::Stmt::Adjust (run in declaration order)
     field $destroys : param : reader = [];          # Array of AST::Stmt::Adjust wrapping DESTROY blocks
+    method set_fields($list)  { $fields  = $list; }
+    method set_methods($list) { $methods = $list; }
+};
+
+# A role is a compile-time fragment: its fields, methods, and requirements are copied into every class that adjoins
+# it. It is never registered as a class, never gets a class id, and never emits a Role::method symbol.
+class Brocken::Katsuro::AST::Stmt::RoleDecl v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $name     : param : reader;
+    field $version  : param : reader = undef;
+    field $attrs    : param : reader = [];
+    field $adjoins  : param : reader = [];          # roles may adjoin other roles
+    field $fields   : param : reader = [];          # Array of AST::Stmt::FieldDecl
+    field $methods  : param : reader = [];          # Array of AST::Stmt::MethodDecl
+    field $requires : param : reader = [];          # Array of AST::Stmt::RequiresDecl
+};
+
+# `requires name;` asserts that the consuming class supplies a method of that name. A signature may be written after
+# the name (`requires compare(Any $other) :returns(i64);`) to check arity, parameter types, and return type too.
+class Brocken::Katsuro::AST::Stmt::RequiresDecl v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $name           : param : reader;
+    field $params         : param : reader = [];
+    field $return_type    : param : reader = undef;
+    field $has_signature  : param : reader = 0;
+};
+class Brocken::Katsuro::AST::Stmt::Adjoin v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $name : param : reader;
 };
 
 # `package NAME;` prefixes the declarations that follow until the end of the enclosing scope; `package NAME { ... }`

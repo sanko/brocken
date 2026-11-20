@@ -188,6 +188,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
 
     method parse_decl_or_stmt() {
         return $self->parse_class_decl()   if $self->check( 'KEYWORD', 'class' );
+        return $self->parse_role_decl()    if $self->check( 'KEYWORD', 'role' );
         return $self->parse_sub_decl()     if $self->check( 'KEYWORD', 'sub' );
         return $self->parse_package_decl() if $self->check( 'KEYWORD', 'package' );
         return $self->parse_statement();
@@ -952,6 +953,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             );
         }
         $self->consume('{');
+        my @adjoins;
         my @fields;
         my @methods;
         my @adjusts;
@@ -962,6 +964,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
             }
             elsif ( $self->check( 'KEYWORD', 'method' ) ) {
                 push @methods, $self->parse_method_decl();
+            }
+            elsif ( $self->check( 'KEYWORD', 'adjoin' ) ) {
+                push @adjoins, $self->parse_adjoin();
             }
             elsif ( $self->check( 'KEYWORD', 'ADJUST' ) ) {
                 my $adjust_tok = $self->advance();
@@ -974,7 +979,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             else {
                 my $t = $self->peek();
                 Carp::croak(
-                    "Expected 'field', 'method', 'ADJUST', or 'DESTROY' in class body, got $t->{type} '$t->{value}' at line $t->{line}, col $t->{col}"
+                    "Expected 'field', 'method', 'adjoin', 'ADJUST', or 'DESTROY' in class body, got $t->{type} '$t->{value}' at line $t->{line}, col $t->{col}"
                 );
             }
         }
@@ -984,11 +989,107 @@ class Brocken::Katsuro::Parser v0.0.1 {
             name     => $name_token->{value},
             version  => $version,
             attrs    => $attrs,
+            adjoins  => \@adjoins,
             fields   => \@fields,
             methods  => \@methods,
             adjusts  => \@adjusts,
             destroys => \@destroys,
             package  => $current_package
+        );
+    }
+
+    # A role is a fragment of fields, methods, and method requirements. The lowerer copies those members into each
+    # class that writes `adjoin RoleName;`, so no role symbol, class id, or vtable entry is ever emitted. A bare
+    # `role NAME;` is a forward declaration, matching the class statement form.
+    method parse_role_decl() {
+        my $role_token = $self->advance();
+        my $name_token = $self->consume( 'IDENT', undef, "Expected role name after 'role'" );
+
+        my $version;
+        if ( $self->check('VERSION') || $self->check('FLOAT') || $self->check('NUM') ) {
+            $version = $self->advance()->{value};
+        }
+        my $attrs = $self->parse_attrs();
+
+        if ( $self->check(';') ) {
+            $self->advance();
+            return Brocken::Katsuro::AST::Stmt::RoleDecl->new(
+                $self->_pos_token($role_token),
+                name    => $name_token->{value},
+                version => $version,
+                attrs   => $attrs,
+                package => $current_package
+            );
+        }
+
+        $self->consume('{');
+        my @adjoins;
+        my @fields;
+        my @methods;
+        my @requires;
+        until ( $self->check('}') || $self->check('EOF') ) {
+            if ( $self->check( 'KEYWORD', 'field' ) ) {
+                push @fields, $self->parse_field_decl();
+            }
+            elsif ( $self->check( 'KEYWORD', 'method' ) ) {
+                push @methods, $self->parse_method_decl();
+            }
+            elsif ( $self->check( 'KEYWORD', 'requires' ) ) {
+                push @requires, $self->parse_requires_decl();
+            }
+            elsif ( $self->check( 'KEYWORD', 'adjoin' ) ) {
+                push @adjoins, $self->parse_adjoin();
+            }
+            else {
+                my $t = $self->peek();
+                Carp::croak(
+                    "Expected 'field', 'method', 'requires', or 'adjoin' in role body, got $t->{type} '$t->{value}' at line $t->{line}, col $t->{col}"
+                );
+            }
+        }
+        $self->consume('}');
+
+        # A role member keeps the package it was written in. The lowerer flattens role members into a consuming class
+        # only when both declarations share that package, so the stamp identifies the namespace its bodies resolve in.
+        $_->set_package($current_package) for @adjoins, @fields, @methods, @requires;
+
+        return Brocken::Katsuro::AST::Stmt::RoleDecl->new(
+            $self->_pos_token($role_token),
+            name     => $name_token->{value},
+            version  => $version,
+            attrs    => $attrs,
+            adjoins  => \@adjoins,
+            fields   => \@fields,
+            methods  => \@methods,
+            requires => \@requires,
+            package  => $current_package
+        );
+    }
+
+    method parse_requires_decl() {
+        my $req_token = $self->advance();    # consume 'requires'
+        my $name_token = $self->consume( 'IDENT', undef, "Expected method name after 'requires'" );
+        my ( $params, $has_parens ) = $self->_parse_params();
+        my $return_type = $self->parse_return_annotation();
+        Carp::croak( 'A role requirement cannot have a tuple return at ' . $self->_loc($req_token) ) if ref $return_type;
+        $self->_semicolon("Expected ';' after 'requires $name_token->{value}'");
+        return Brocken::Katsuro::AST::Stmt::RequiresDecl->new(
+            $self->_pos_token($req_token),
+            name          => $name_token->{value},
+            params        => $params,
+            return_type   => $return_type,
+            has_signature => ( $has_parens || defined($return_type) ) ? 1 : 0
+        );
+    }
+
+    method parse_adjoin() {
+        my $adjoin_tok = $self->advance();    # consume 'adjoin'
+        my $name_token = $self->consume( 'IDENT', undef, "Expected role name after 'adjoin'" );
+        $self->_semicolon("Expected ';' after 'adjoin $name_token->{value}'");
+        return Brocken::Katsuro::AST::Stmt::Adjoin->new(
+            $self->_pos_token($adjoin_tok),
+            name    => $name_token->{value},
+            package => $current_package
         );
     }
 

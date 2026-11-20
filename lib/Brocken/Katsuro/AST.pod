@@ -107,10 +107,22 @@ as a block.
 
 =head2 C<ClassDecl>
 
-A class declaration: C<name>, C<fields>, C<methods>, and C<adjusts>. The parser collects C<field>, C<method>, and
-C<ADJUST> declarations from the body; C<adjusts> is a list because a class may declare several C<ADJUST> blocks, which
-the lowerer runs in declaration order. C<Brocken::Katsuro::Lowerer> turns them into a struct layout, a constructor, and
-the accessors.
+A class declaration: C<name>, C<adjoins>, C<fields>, C<methods>, and C<adjusts>. The parser collects C<adjoin>,
+C<field>, C<method>, and C<ADJUST> declarations from the body; C<adjusts> is a list because a class may declare several
+C<ADJUST> blocks, which the lowerer runs in declaration order. C<Brocken::Katsuro::Lowerer> flattens the C<adjoins>
+roles into C<fields> and C<methods> before it turns them into a struct layout, a constructor, and the accessors.
+
+=head2 C<RoleDecl>
+
+A role declaration: C<name>, optional C<adjoins> of other roles, C<fields>, C<methods>, and C<requires> records. It is
+a compile-time fragment, not a class: the lowerer never gives it a class id or emits C<Role::method> symbols. A
+bare C<role NAME;> is a forward declaration.
+
+=head2 C<RequiresDecl> and C<Adjoin>
+
+C<RequiresDecl> records a required method C<name> with an optional signature: C<params>, C<return_type>, and
+C<has_signature> say whether arity and types must be checked too. C<Adjoin> is the class- or role-body statement that
+names a role to flatten.
 
 =head2 C<FieldDecl>
 

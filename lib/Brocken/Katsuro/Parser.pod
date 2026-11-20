@@ -262,9 +262,13 @@ mistakes is fixed one mistake at a time.
 
 Expect breakage. The keyword table in the lexer is much larger than the set of things parsed here, and the gap is the
 most important thing to know about this module: C<for>, C<foreach>, C<unless>, C<until>, C<redo>, C<our>, C<state>,
-C<role>, C<has>, C<fiber>, C<yield>, C<transfer>, C<defer>, and C<exit> all lex as keywords and have no case in
+C<has>, C<fiber>, C<yield>, C<transfer>, C<defer>, and C<exit> all lex as keywords and have no case in
 C<parse_statement>, so a program using one gets an error about the following token rather than about the unimplemented
 construct.
+
+Roles are parsed at declaration level, not as statements: C<role Name { ... }> carries fields, methods, C<requires>
+declarations, and nested C<adjoin> declarations. C<adjoin RoleName;> is also a class-body member. The grammar mirrors
+class members so the lowerer can flatten the role's members into the consuming class without a vtable.
 
 The type table is the opposite case and worth knowing too: C<String>, C<Int>, C<Any>, and C<Bool> are all accepted as
 declared types and all compile, even though the values they describe are opaque pointers rather than something the

@@ -746,4 +746,53 @@ subtest 'Default filename is (eval)' => sub {
     my $prog = $c->parse('my i64 $x = 42;');
     is( $prog->statements->[0]->file, '(eval)', 'default file is (eval)' );
 };
+subtest 'Role declaration' => sub {
+    my $prog = Brocken->new->parse(<<'BROCKEN');
+role Printable {
+    field i64 $width :param :reader;
+    requires describe() :returns(i64);
+    requires compare(Any $other) :returns(i64);
+    method render() :returns(i64) { return $self->describe() + $width; }
+}
+class Report {
+    adjoin Printable;
+    method describe() :returns(i64) { return 40; }
+    method compare(Any $other) :returns(i64) { return 1; }
+}
+BROCKEN
+    is( $prog->statements->@*, 2, 'one role and one class' );
+    my $role = $prog->statements->[0];
+    isa_ok( $role, ['Brocken::Katsuro::AST::Stmt::RoleDecl'] );
+    is( $role->name,          'Printable' );
+    is( $role->fields->@*,    1, 'one role field' );
+    is( $role->methods->@*,   1, 'one role method' );
+    is( $role->requires->@*,  2, 'two requirements' );
+    is( $role->requires->[0]->name,        'describe' );
+    ok( $role->requires->[0]->has_signature, 'a return annotation is a signature' );
+    is( $role->requires->[1]->params->@*,  1, 'the second requirement has a parameter' );
+    is( $role->requires->[1]->params->[0]{type}, 'Any' );
+    is( $role->requires->[1]->return_type, 'i64' );
+
+    my $class = $prog->statements->[1];
+    isa_ok( $class, ['Brocken::Katsuro::AST::Stmt::ClassDecl'] );
+    is( $class->adjoins->@*, 1, 'one adjoin in the class body' );
+    is( $class->adjoins->[0]->name, 'Printable' );
+};
+subtest 'Forward role and nested role adjoin' => sub {
+    my $prog = Brocken->new->parse(<<'BROCKEN');
+role Base;
+role Outer {
+    adjoin Base;
+}
+class User {
+    adjoin Outer;
+}
+BROCKEN
+    my ( $forward, $outer, $class ) = $prog->statements->@*;
+    isa_ok( $forward, ['Brocken::Katsuro::AST::Stmt::RoleDecl'] );
+    is( $forward->fields->@*, 0, 'a forward role carries no members' );
+    is( $outer->adjoins->@*, 1, 'a role may adjoin another role' );
+    is( $outer->adjoins->[0]->name, 'Base' );
+    is( $class->adjoins->[0]->name, 'Outer' );
+};
 done_testing;

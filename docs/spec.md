@@ -529,6 +529,41 @@ class DatabaseConnection {
 2. **Object Resurrection:** Inside `DESTROY`, storing `$self` increments its refcount. If `RC > 0` after `DESTROY`, teardown is aborted and the object survives.
 3. **LIFO Field Teardown:** If `RC == 0`, fields are decref'd in **LIFO** (reverse declaration) order before the memory slab is recycled via `free_obj`.
 
+### 8.2 Roles (Compile-Time Flattening)
+
+A role is a reusable fragment of fields, methods, and method requirements. It is declared like a class but is not a
+type and cannot be instantiated. A class composes one or more roles with `adjoin RoleName;`; roles may also adjoin
+other roles.
+
+```perl
+role Printable {
+    field i64 $width :param :reader;
+    requires describe() :returns(ptr);
+
+    method render() :returns(ptr) {
+        return $self->describe();
+    }
+}
+
+class Report {
+    adjoin Printable;
+    method describe() :returns(ptr) { return "report"; }
+}
+```
+
+Before layout or code generation, the lowerer appends each role's fields and methods to the consuming class in
+deterministic order: class-local members first, then each adjoined role's own members, then that role's adjoined
+roles. A shared base role is copied once. No `Role::` functions, class IDs, struct layouts, or GC dispatch entries
+are emitted, so dispatch stays zero-cost and static.
+
+`requires NAME;` asserts that the class supplies a method of that name. An optional signature, as in
+`requires compare(Any $other) :returns(i64);`, also checks arity, parameter types, and return type. Requirements may
+be satisfied by explicit methods, inherited methods, or generated readers and writers. Duplicate field names,
+duplicate method names, conflicting generated accessor names, a role field shadowing an inherited field, an unknown
+role, or a role cycle are compile-time errors. Role bodies may not contain anonymous subs or `state` declarations,
+because a role's AST is shared between every class that adjoins it. For the same reason, a role and its consuming
+class (or parent role) must be declared in the same package.
+
 ---
 
 ## 9. Control Flow & Error Handling

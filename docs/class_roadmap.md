@@ -203,7 +203,7 @@ dispatch, RC/Immix). Decisions are recommendations for sign-off.
 
 | Feature | `Object::Pad` semantics | Brocken plan |
 |---|---|---|
-| `role` + `:does` / `apply` / `requires` (+ role `:does`) | Compile-time composition; a role provides methods, fields, and required-method declarations; applied at compile time | **Flatten at compile time.** A role is a fragment of methods + fields + `requires`. On `apply`/`:does`, copy the role's members into the applying class, dedup, run `requires` checks, and error on conflicting definitions. Field indices are assigned at the point of application in a deterministic order. Role methods are not directly invokable (no `:compat`). This mirrors what `Object::Pad` does conceptually while staying vtable-free. |
+| `role` + `adjoin` / `requires` (+ role `adjoin`) | Compile-time composition; a role provides methods, fields, and required-method declarations; applied at compile time | **Done: flatten at compile time.** A role is a fragment of methods + fields + `requires`. `adjoin` copies the role's members into the consuming class, dedups shared roles, runs `requires` checks, and errors on conflicting definitions. Field indices are assigned at the point of application in a deterministic order. Role methods have no standalone symbol (no `:compat`). This mirrors `Object::Pad` conceptually while staying vtable-free. |
 | `BUILDARGS` | A class method that munges the constructor arg list before fields are assigned | **Adopt, typed.** Let a declared class method `BUILDARGS` receive the raw typed argument list and return the `:param` values. Since Brocken arguments are typed, the "arbitrary bag" nature is bounded. Lower it as an ordinary static method returning a known shape. |
 | `BUILD` | Per-component phaser receiving the raw constructor args after fields are assigned | **Defer or adapt.** `BUILD`'s ability to inspect an arbitrary arg bag conflicts with typed constructors. If adopted, restrict `BUILD` to params declared by ADJUST `:params`, so its signature is statically known. Recommend deferring until ADJUST `:params` and roles exist. |
 | Method `:common` | A method that is not selected when resolving bareword function-call names (so a class method `new` can coexist with the constructor) | **Adopt as a naming-namespace rule.** Brocken already distinguishes `Class::method` from a bare function; encode `:common` to suppress the bareword alias if/when one is introduced. |
@@ -239,7 +239,7 @@ Ordered by dependency.
 4. **Constructor chaining.** Emit a real `Class::new` function instead of inlining the constructor at every call site (today it is inlined, which duplicates field initializers and has no class context). `new` walks root => derived initializers and ADJUST blocks over the merged `param_map`; `:strict(params)` checks leftovers; ADJUST `:params` consumes named args.
 5. **Static ancestor resolution + `SUPER::`.** Extend `resolve_class_name`/`lower_method_call` to walk the chain; add an AST node for `SUPER::m`.
 6. **`DESTROY` chaining + cascading teardown.**
-7. **Role flattening.** Compose members at class-registration time; run `requires`/`:abstract` checks after all declarations are known.
+7. **Role flattening.** Done for `role`/`adjoin`/`requires`: roles are compile-time fragments, members are appended to each consuming class before layout and code generation, and `requires` (with optional signature) is checked after class runtime generation. `:abstract` is still open.
 8. **Anonymous/lexical methods.** Private naming; code-pointer lowering for non-capturing bodies.
 
 ---
