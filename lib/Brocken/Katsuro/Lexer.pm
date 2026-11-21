@@ -22,7 +22,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         keys values each
         push pop shift unshift splice
         grep sort
-        use require
+        use no require
     ];
 
     method lex() {

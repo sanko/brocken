@@ -120,18 +120,21 @@ which is a slightly confusing message to read the first time and is why the file
 
 =head1 STATUS
 
-Expect breakage. The keyword table is much longer than the parser, and that gap is visible from here: C<for>,
-C<foreach>, C<unless>, C<until>, C<redo>, C<map>, C<our>, C<has>, C<fiber>, C<yield>, C<transfer>, C<defer>, and
-C<use> all lex as C<KEYWORD> and then have no case in the parser, so using one gives a parse error rather than anything
-resembling a feature. C<role>, C<requires>, and C<adjoin> are keywords too; they form the compile-time role-flattening
-syntax parsed by C<parse_role_decl>.
+Expect breakage. The keyword table is longer than the parser, and that gap is visible from here: C<until>, C<redo>,
+C<our>, C<has>, C<fiber>, C<yield>, C<transfer>, and C<defer> lex as C<KEYWORD> and then have no case in the parser,
+so using one gives a parse error rather than anything resembling a feature. C<for>, C<foreach>, C<unless>, and C<map>
+are implemented by C<parse_for>, C<parse_if>, and the expression parser. C<use> accepts C<feature>, C<VERSION>,
+C<strict>, and C<warnings>; C<no> accepts the matching C<feature>, C<strict>, and C<warnings> forms. C<role>,
+C<requires>, and C<adjoin> are keywords too; they form the compile-time role-flattening syntax parsed by
+C<parse_role_decl>.
 
-The same is true of several of the type names: C<i128> and C<u128> are keywords here, which is why their rejection is a
-parser-level message rather than a lexer one.
+The same is true of several of the type names: C<i128> and C<u128> are keywords here, but the parser treats them as
+types only after C<use feature 'brocken_native_types';>, so using one without the feature is a parser-level message
+rather than a lexer one.
 
-There is no string interpolation, and no escape processing, as noted above. There is no C<__END__> or C<__DATA__>
-handling, so a program cannot embed a data section. Comments run only to end of line, and there is no C<Pod> or
-C<__END__> block to document a program in its own source.
+There is no string interpolation, although backslash escapes are decoded for both quote styles as noted above. There is
+no C<__END__> or C<__DATA__> handling, so a program cannot embed a data section. Comments run only to end of line, and
+there is no C<Pod> or C<__END__> block to document a program in its own source.
 
 The single-character operator match is C<[+\-*\/%=<>!&|^~?:.]> and does not include C<@> or C<$> or C<#>, because those
 are reached by the identifier and whitespace passes first. A C<$> in a position where a sigil is not expected is

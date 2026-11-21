@@ -69,6 +69,19 @@ subtest 'FLOAT token for float literals' => sub {
     is $floats[1]->{value}, 3.0,  'second FLOAT value is 3.0';
     is scalar @nums,        0,    'no NUM tokens from float literals';
 };
+subtest 'no is a keyword for compatibility pragmas' => sub {
+    my $lexer  = Brocken::Katsuro::Lexer->new( source => 'no strict; no warnings;' );
+    my $tokens = $lexer->lex();
+    my @keywords = grep { $_->{type} eq 'KEYWORD' } @$tokens;
+    is( [ map { $_->{value} } @keywords ], [qw[no no]], 'both no tokens are KEYWORD' );
+};
+subtest 'version literals for use VERSION' => sub {
+    my $lexer  = Brocken::Katsuro::Lexer->new( source => 'use v5.42; use 5.004;' );
+    my $tokens = $lexer->lex();
+    my @versions = grep { $_->{type} eq 'VERSION' || $_->{type} eq 'FLOAT' } @$tokens;
+    is( [ map { $_->{type} } @versions ], [qw[VERSION FLOAT]], 'v-string and decimal version token kinds' );
+    is( [ map { $_->{value} } @versions ], [ 'v5.42', 5.004 ], 'version values are preserved' );
+};
 subtest 'FLOAT/NUM disambiguation: integer after float' => sub {
     my $lexer  = Brocken::Katsuro::Lexer->new( source => '3.14 99' );
     my $tokens = $lexer->lex();

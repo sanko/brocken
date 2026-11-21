@@ -14,11 +14,11 @@
 
 Brocken is a systems programming language with the ergonomics and expressiveness of modern Perl. The Brocken compiler parses this Perl-like syntax and compiles it Ahead-Of-Time (AOT) directly into standalone native machine code (Linux ELF, Windows PE, macOS Mach-O, and WebAssembly) for x86_64, ARM64, and RISC-V architectures.
 
-**Brocken relies on no external C runtime (libc), no GCC, and no LLVM.** Everything from the instruction encoders to the linker is written from scratch in Perl 5.
+**Brocken's compiler and self-hosted runtime are written in Perl 5 and Brocken rather than C; it uses no GCC and no LLVM.** Everything from the instruction encoders to the linker is written from scratch. Native images may still use linker-resolved OS imports and, on x86-64 ELF, libgcc for unwinding; a freestanding no-libc mode remains a milestone.
 
 ### 1.2 Core Pillars
 
-- **Zero-Dependency AOT Execution:** Output binaries are 100% standalone. I/O and threading are implemented via direct kernel system calls or linker-resolved OS-level dynamic imports.
+- **Zero-Dependency AOT Execution:** Output binaries need no Brocken runtime interpreter. I/O and threading are implemented via direct kernel system calls or linker-resolved OS-level dynamic imports; a fully freestanding no-libc configuration is still outstanding.
 - **Self-Hosted Runtime (`core.brocken`):** The garbage collector, memory allocator, fiber scheduler, and channels are not written in C. They are written in Brocken using the Unsafe Native Subset (`use feature 'brocken_native_types';` and `Brocken::*` intrinsics).
 - **Share-Nothing Concurrency:** Concurrency relies on independent OS threads (Isolates) with strict thread-local heaps. Because heaps are isolated, **reference counting requires zero atomic locks**.[^rcgc]
 - **Deterministic Memory:** Memory is managed by Immediate Reference Counting utilizing an Immix Bump-Allocator[^immix] and segregated free lists (`free16_head` and `free_big_head`). Circular references are handled by Bacon & Rajan trial deletion.[^trialdeletion]
@@ -26,13 +26,13 @@ Brocken is a systems programming language with the ergonomics and expressiveness
 
 ### 1.3 Known Incomplete
 
-This is the design of record, written ahead of certain upcoming milestones:
+This is the design of record. Several items originally listed as future work have shipped; [`TODO.md`](../TODO.md) remains the authoritative tracker for what is still outstanding.
 
 - **Perceus (10.1):** Borrow annotations, RC-pair elision, and terminal affine moves are inferred in the middle end; general reuse analysis is still future work, and the Caller-Borrows contract remains enforced by the lowering conventions.
 - **Concurrency (11):** Isolates, the fiber scheduler, thread-local heaps, bounded channels, and inlined mutex/condvar synchronization are shipped. Channel aggregates are deep-copied across heap boundaries.
-- **Exceptions (9.2):** `try`/`catch`/`finally` lower via `setjmp`/`longjmp` landing pads on the ICB; zero-cost DWARF `.eh_frame` unwinding is planned for v0.0.2.
-- **Language Surface:** Invariant postderef tokens (`->$*`, `->@*`, `->%*`) (5), anonymous closures (7.3), Perl punctuation variables (2.3), and versioned packages are specified or partially implemented.
-- **Backends:** x86_64 is the reference backend; ARM64 and RISC-V are fully supported. WebAssembly currently lacks full data-segment support for static literal addresses.
+- **Exceptions (9.2):** `try`/`catch`/`finally` use zero-cost unwinding on x86-64 ELF (DWARF `.eh_frame` through libgcc) and x86-64 PE (Windows SEH). Other native targets and WebAssembly retain the ICB SJLJ dispatcher. `finally` runs for `last`, `next`, and `return`.
+- **Language Surface:** Invariant postderef tokens (`->$*`, `->@*`, `->%*`) (5), anonymous closures (7.3), role flattening, and versioned packages are shipped. The special-variable registry covers the supported punctuation variables; other spellings are reserved with explicit diagnostics. String interpolation, `our`, `const`, and postfix modifiers on declarations remain specified but unimplemented.
+- **Backends:** x86_64 is the reference backend; ARM64 and RISC-V are fully supported. WebAssembly rodata and data segments are implemented and validated in CI. Native images still depend on OS imports, and a freestanding no-libc configuration remains open.
 
 [`TODO.md`](../TODO.md) is the authoritative tracker for work in progress.
 
@@ -575,7 +575,7 @@ class (or parent role) must be declared in the same package.
 - `last`, `next`
 - Postfix modifiers: `return $x if $cond;`
 
-Simple statements end with `;`. As in Perl, the `;` is optional on the **last** statement of a block: a statement whose next token is a closing `}` (or the end of the file) may drop its terminator. A statement in the middle of a block still needs it, because without the `;` the parser cannot tell where one statement ends and the next begins (`my $x = 1 return $x` is an error). This applies to every simple-statement form — a `return`, `my`, assignment, `say`/`print`, `last`/`next`, postfix modifier, or class field — while compound statements never required a `;`.
+Simple statements end with `;`. As in Perl, the `;` is optional on the **last** statement of a block: a statement whose next token is a closing `}` (or the end of the file) may drop its terminator. A statement in the middle of a block still needs it, because without the `;` the parser cannot tell where one statement ends and the next begins (`my $x = 1 return $x` is an error). This applies to `return`, assignment, `say`/`print`, `last`/`next`, and postfix modifiers; compound statements never required a `;`. `my` and `state` declarations currently require a terminator, and accepting postfix modifiers on declarations is tracked in [`TODO.md`](../TODO.md).
 
 ```perl
 sub render() { return 'blah' }   # no `;` before the closing brace
@@ -583,7 +583,7 @@ sub render() { return 'blah' }   # no `;` before the closing brace
 
 ### 9.2 Exceptions (`try / catch / finally`)
 
-Exceptions use landing pads backed by an SJLJ (`setjmp`/`longjmp`) handler chain on the ICB (`ICB::EXCEPTION_HANDLER_STACK`):
+On x86-64 ELF and PE, exceptions use zero-cost table-driven unwinding; other native targets and WebAssembly use landing pads backed by an SJLJ (`setjmp`/`longjmp`) handler chain on the ICB (`ICB::EXCEPTION_HANDLER_STACK`):
 
 ```perl
 try {

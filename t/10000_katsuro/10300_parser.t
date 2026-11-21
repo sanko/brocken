@@ -632,6 +632,43 @@ BROCKEN
     isa_ok( $prog->statements->[0], ['Brocken::Katsuro::AST::Stmt::VarDecl'] );
     is( $prog->statements->[0]->type, 'i128', 'i128 type enabled by feature' );
 };
+subtest 'Perl compatibility pragmas are consumed' => sub {
+    my $c    = Brocken->new;
+    my $prog = $c->parse(<<'BROCKEN');
+use v5.42;
+use 5.004;
+use strict;
+use warnings;
+no strict;
+no warnings;
+my i64 $x = 42;
+exit $x;
+BROCKEN
+    is( $prog->statements->@*, 2, 'only the real statements remain' );
+    isa_ok( $prog->statements->[0], ['Brocken::Katsuro::AST::Stmt::VarDecl'] );
+    isa_ok( $prog->statements->[1], ['Brocken::Katsuro::AST::Stmt::Exit'] );
+
+    my $ok = eval { $c->parse("use POSIX;\nmy i64 \$x = 1;"); 1 };
+    ok( !$ok, 'unsupported use form is rejected' );
+    like( $@, qr/Unsupported use form/, 'diagnostic names the unsupported form' );
+
+    $ok = eval { $c->parse("no magic;\nmy i64 \$x = 1;"); 1 };
+    ok( !$ok, 'unsupported no form is rejected' );
+    like( $@, qr/Unsupported no form/, 'diagnostic names the unsupported form' );
+};
+subtest 'no feature turns a Brocken feature back off' => sub {
+    my $c  = Brocken->new;
+    my $ok = eval {
+        $c->parse(<<'BROCKEN');
+use feature 'brocken_native_types';
+no feature 'brocken_native_types';
+my i128 $x = 1;
+BROCKEN
+        1;
+    };
+    ok( !$ok, 'i128 is no longer a type after no feature' );
+    like( $@, qr/Expected variable name after 'my'/, 'parse fails at the declaration' );
+};
 subtest 'int type keyword' => sub {
     my $c    = Brocken->new;
     my $prog = $c->parse('my int $x = 42;');

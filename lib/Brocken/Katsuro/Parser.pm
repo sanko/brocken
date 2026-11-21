@@ -10,6 +10,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     field $filename : param = '';
     field $pos      : param = 0;
     field $features        = {};
+    field $pragmas         = {};       # compatibility pragmas (`use strict`, `use VERSION`, and friends)
     field $current_package = undef;    # namespace from a `package NAME` declaration; stamped onto following nodes
     field $class_type_names;           # cache: { ClassName => 1 } for every `class NAME` in the token stream
     field $_sub_names;                 # cache: { subname => 1 } for every `sub NAME` in the token stream
@@ -36,6 +37,10 @@ class Brocken::Katsuro::Parser v0.0.1 {
     };
     my %TYPE_KEYWORDS = map { $_ => 1 } qw[Int String Any Bool ptr int bool i1 i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64];
     my %FEATURE_TYPES = ( i128 => 'brocken_native_types', u128 => 'brocken_native_types' );
+
+    # Perl pragmas that historical source expects to see, but which have no effect on Brocken's strict lexical model.
+    # They are recorded in $pragmas so a future feature gate can inspect them without re-parsing the header.
+    my %NOOP_PRAGMAS = map { $_ => 1 } qw[strict warnings];
 
     # Assignment operators. `=` and the short-circuit forms keep their own lowering; the arithmetic/bitwise/string
     # compound forms (`$x += 1`) parse as `$x = $x OP 1`, so they reuse the ordinary `=` lowering and its reference
@@ -240,15 +245,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
     }
 
     method _parse_statement() {
-        if ( $self->check( 'KEYWORD', 'use' ) ) {
-            $self->advance();
-            my $feat = $self->consume( 'IDENT', undef, "Expected 'feature' after 'use'" );
-            Carp::croak("Expected 'feature', got '$feat->{value}'") unless $feat->{value} eq 'feature';
-            my $name_tok = $self->consume( 'STRING', undef, "Expected feature name string after 'use feature'" );
-            $self->_semicolon("Expected ';' after use feature");
-            $features->{ $name_tok->{value} } = 1;
-            return undef;
-        }
+        return $self->_parse_use() if $self->check( 'KEYWORD', 'use' );
+        return $self->_parse_no()  if $self->check( 'KEYWORD', 'no' );
         return $self->parse_var_decl()     if $self->check( 'KEYWORD', 'my' );
         return $self->parse_var_decl('state') if $self->check( 'KEYWORD', 'state' );
         return $self->parse_if()           if $self->check( 'KEYWORD', 'if' );
@@ -283,6 +281,68 @@ class Brocken::Katsuro::Parser v0.0.1 {
             return $self->_end_statement( $assign, "Expected ';' after assignment" );
         }
         return $self->_end_statement( $expr, q[Expected ';' after expression] );
+    }
+
+    # Perl compatibility headers. Historical source starts with `use 5.004;`, `use strict;`, or `use warnings;`, none
+    # of which affect Brocken's lexical model. They are consumed and recorded instead of being rejected, so an old
+    # header does not block compilation. `use feature '...'` keeps its existing feature-gating behaviour.
+    method _parse_use() {
+        my $use_tok = $self->advance();
+        my $next    = $self->peek();
+
+        if ( $next && ( $next->{type} eq 'VERSION' || $next->{type} eq 'NUM' || $next->{type} eq 'FLOAT' ) ) {
+            my $version = $self->advance();
+            $pragmas->{version} = $version->{value};
+            $self->_semicolon("Expected ';' after use VERSION");
+            return undef;
+        }
+
+        if ( $next && $next->{type} eq 'IDENT' && $next->{value} eq 'feature' ) {
+            $self->advance();
+            my $name_tok = $self->consume( 'STRING', undef, "Expected feature name string after 'use feature'" );
+            $self->_semicolon("Expected ';' after use feature");
+            $features->{ $name_tok->{value} } = 1;
+            return undef;
+        }
+
+        if ( $next && $next->{type} eq 'IDENT' && $NOOP_PRAGMAS{ $next->{value} } ) {
+            my $pragma = $self->advance()->{value};
+            $pragmas->{$pragma} = 1;
+            $self->_semicolon("Expected ';' after use $pragma");
+            return undef;
+        }
+
+        my $got = $next ? "$next->{type} '$next->{value}'" : 'EOF';
+        Carp::croak(
+            "Unsupported use form: expected VERSION, 'feature', 'strict', or 'warnings', got $got at " . $self->_loc($next)
+        );
+    }
+
+    # The matching `no` forms are also no-ops, except `no feature '...'` which can turn a previously enabled Brocken
+    # feature back off. This mirrors Perl's pragma scope without introducing dynamic lexical hints.
+    method _parse_no() {
+        my $no_tok = $self->advance();
+        my $next   = $self->peek();
+
+        if ( $next && $next->{type} eq 'IDENT' && $next->{value} eq 'feature' ) {
+            $self->advance();
+            my $name_tok = $self->consume( 'STRING', undef, "Expected feature name string after 'no feature'" );
+            $self->_semicolon("Expected ';' after no feature");
+            delete $features->{ $name_tok->{value} };
+            return undef;
+        }
+
+        if ( $next && $next->{type} eq 'IDENT' && $NOOP_PRAGMAS{ $next->{value} } ) {
+            my $pragma = $self->advance()->{value};
+            $pragmas->{$pragma} = 0;
+            $self->_semicolon("Expected ';' after no $pragma");
+            return undef;
+        }
+
+        my $got = $next ? "$next->{type} '$next->{value}'" : 'EOF';
+        Carp::croak(
+            "Unsupported no form: expected 'feature', 'strict', or 'warnings', got $got at " . $self->_loc($next)
+        );
     }
 
     # Consume the `;` that ends a simple statement. Perl makes it optional on the last statement of a block, so its
