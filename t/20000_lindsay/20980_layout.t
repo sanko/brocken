@@ -131,7 +131,7 @@ subtest 'desc not present when omitted' => sub {
 # ICB field list produces expected layout
 subtest 'ICB layout matches committed offsets' => sub {
     require Brocken::ICB;
-    is Brocken::ICB::SIZE(), 240, 'ICB size=240';
+    is Brocken::ICB::SIZE(), 288, 'ICB size=288';
     my @expected = (
         [ 'HEAP_CURSOR',             0 ],
         [ 'CURRENT_FCB',             8 ],
@@ -162,7 +162,13 @@ subtest 'ICB layout matches committed offsets' => sub {
         [ 'PROCESS_ENVP',            208 ],
         [ 'PROCESS_ARGV_VALUE',      216 ],
         [ 'PROCESS_ENV_VALUE',       224 ],
-        [ 'STATE_TABLE',             232 ]
+        [ 'STATE_TABLE',             232 ],
+        [ 'UNWIND_IP',               240 ],
+        [ 'UNWIND_FP',               248 ],
+        [ 'UNWIND_LANDING',          256 ],
+        [ 'UNWIND_FRAME_SIZE',       264 ],
+        [ 'UNWIND_ACTION',           272 ],
+        [ 'UNWIND_EXCEPTION',        280 ]
     );
     for my $e (@expected) {
         my ( $name, $offset ) = @$e;

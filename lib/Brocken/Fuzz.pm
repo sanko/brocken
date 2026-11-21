@@ -443,8 +443,7 @@ BROCKEN
         }
         if ( $variant == 6 ) {
 
-            # `finally` is currently skipped by `last`, `next`, and `return` under SJLJ. Keep asserting that behavior
-            # during the metadata migration so a future lowering change is deliberate rather than accidental.
+            # A non-local `last` out of a try now runs its `finally`, so the finalizer's value is what exits the loop.
             my $a = 1 + $self->_rand_int(40);
             my $b = 1 + $self->_rand_int(40);
             my $src = <<"BROCKEN";
@@ -462,7 +461,7 @@ while (\$i < 2) {
 }
 exit \$r + \$i;
 BROCKEN
-            return { source => $src, expected => $a + 1 };
+            return { source => $src, expected => $b + 1 };
         }
         my @messages = qw[boom bang oops];
         my $msg      = $messages[ $self->_rand_int(2) ];

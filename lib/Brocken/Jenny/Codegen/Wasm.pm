@@ -4,6 +4,7 @@ no warnings qw[portable experimental::class];
 #
 class Brocken::Jenny::Codegen::Wasm v0.0.1 {
     use Brocken::Katsuro::Platform;
+    use Brocken::Jenny::Codegen ();
     use Brocken::Jenny::Lowerer::Wasm;
     use Brocken::Jenny::RegAlloc;
     use Brocken::Jenny::MIR;
@@ -115,6 +116,8 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
         my @core_ir;
         my @user_ir;
         for my $ir_func ( $ir_funcs->@* ) {
+            next if !Brocken::Jenny::Codegen::_native_eh_active($platform)
+                && Brocken::Jenny::Codegen::_is_native_eh_helper($ir_func);
             if ( _is_core_runtime_func($ir_func) ) {
                 push @core_ir, $ir_func;
             }

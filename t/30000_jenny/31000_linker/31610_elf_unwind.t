@@ -48,9 +48,25 @@ sub _elf_info ($raw) {
     return { sections => \%sections, phdrs => \@phdrs };
 }
 
+sub _needed_libs ($raw, $elf) {
+    my $dyn = $elf->{sections}{'.dynamic'} or return;
+    my $str = $elf->{sections}{'.dynstr'}  or return;
+    my @libs;
+    for ( my $off = $dyn->{offset}; $off + 16 <= $dyn->{offset} + $dyn->{size}; $off += 16 ) {
+        my ( $tag, $val ) = unpack 'Q<2', substr( $raw, $off, 16 );
+        last if $tag == 0;
+        next unless $tag == 1;    # DT_NEEDED
+        my $start = $str->{offset} + $val;
+        my $end   = index( $raw, "\0", $start );
+        next if $end < 0;
+        push @libs, substr( $raw, $start, $end - $start );
+    }
+    return @libs;
+}
+
 my $host = Brocken->new->platform;
 SKIP: {
-    skip 'production .eh_frame is wired to the x86_64 frame descriptors', 1 unless $host->is_native && $host->is_x64;
+    skip 'production .eh_frame is wired to the x86_64 frame descriptors', 2 unless $host->is_native && $host->is_x64;
 
     subtest 'normal ELF links emit mapped .eh_frame and PT_GNU_EH_FRAME' => sub {
         my $source = <<'BROCKEN';
@@ -66,10 +82,10 @@ sub f(i64 $n) :returns(i64) {
 }
 exit f(41);
 BROCKEN
-        my $brocken  = Brocken->new;
+        my $platform = Brocken::Katsuro::Platform::parse('x86_64-pc-linux-gnu');
+        my $brocken  = Brocken->new( platform => $platform );
         my $module   = $brocken->compile($source);
         my $funcs    = $brocken->codegen->emit_functions( $module->functions );
-        my $platform = Brocken::Katsuro::Platform::parse('x86_64-pc-linux-gnu');
         my $linker   = Brocken::Jenny::Linker::ELF64->new;
         my $output   = $brocken->tmpdir . '/eh_frame_elf';
         $linker->write_executable( $output, $funcs, $platform );
@@ -113,11 +129,63 @@ BROCKEN
         my $eh_base  = $eh->{addr};
         my $cie_len  = unpack 'L<', substr( $raw, $eh_off, 4 );
         my $fde_off  = $cie_len + 4;
+        is ord( substr( $raw, $eh_off + 8, 1 ) ), 1, 'CIE version is 1';
+        is substr( $raw, $eh_off + 9, 4 ), 'zPLR', 'native CIE declares the personality and LSDA augmentations';
+        is ord( substr( $raw, $eh_off + 17, 1 ) ), 7, 'CIE augmentation data is seven bytes';
+        is ord( substr( $raw, $eh_off + 18, 1 ) ), 0x1B, 'personality pointer uses pcrel|sdata4 encoding';
+        is ord( substr( $raw, $eh_off + 23, 1 ) ), 0x1B, 'LSDA pointer uses pcrel|sdata4 encoding';
+        is ord( substr( $raw, $eh_off + 24, 1 ) ), 0x1B, 'FDE initial location uses pcrel|sdata4 encoding';
+
         my $cie_ptr  = unpack 'L<', substr( $raw, $eh_off + $fde_off + 4, 4 );
         is $cie_ptr, $fde_off + 4, 'FDE CIE pointer is the distance from its field back to the CIE';
         my $pcrel = unpack 'l<', substr( $raw, $eh_off + $fde_off + 8, 4 );
         is $pcrel, $locs[0] - ( $eh_base + $fde_off + 8 ), 'FDE initial location is pcrel to its own field';
-        is ord( substr( $raw, $eh_off + $fde_off + 16, 1 ) ), 0, 'FDE carries a zero-length augmentation after the range';
+        is $fdes[0], $eh_base + $fde_off, 'header FDE address points at the FDE length field';
+        is ord( substr( $raw, $eh_off + $fde_off + 16, 1 ) ), 4, 'FDE carries a 4-byte LSDA augmentation after the range';
+
+        my $lsda = $elf->{sections}{'.gcc_except_table'};
+        ok $lsda, 'private .gcc_except_table is present';
+        is unpack( 'V', substr( $raw, $lsda->{offset}, 4 ) ), 0x424B4C53, 'LSDA starts with the Brocken magic';
+
+        my @lsda_addrs;
+        my $walk = $eh_off + $fde_off;
+        while ( $walk + 8 <= $eh_off + $eh->{size} ) {
+            my $len = unpack 'L<', substr( $raw, $walk, 4 );
+            last if $len == 0;
+            my $body     = $walk + 4;
+            my $aug_len  = ord substr( $raw, $body + 12, 1 );
+            last unless $aug_len == 4;
+            my $field    = $body + 13;
+            my $lsda_rel = unpack 'l<', substr( $raw, $field, 4 );
+            push @lsda_addrs, $eh_base + ( $field - $eh_off ) + $lsda_rel;
+            $walk = $body + $len;
+        }
+        ok @lsda_addrs, 'every FDE in the walk has an LSDA pointer';
+        cmp_ok scalar( grep { $_ } @lsda_addrs ), '>', 0, 'at least one FDE points at a handler table';
+        for my $addr ( grep { $_ } @lsda_addrs ) {
+            cmp_ok $addr, '>=', $lsda->{addr}, 'LSDA pointer lies at or after .gcc_except_table';
+            cmp_ok $addr, '<', $lsda->{addr} + $lsda->{size}, 'LSDA pointer stays inside .gcc_except_table';
+        }
+
+        unlink $output;
+    };
+
+    subtest 'native EH helpers link libgcc without a landing-pad table' => sub {
+        my $platform = Brocken::Katsuro::Platform::parse('x86_64-pc-linux-gnu');
+        my $brocken  = Brocken->new( platform => $platform );
+        my $module   = $brocken->compile('exit 0;');
+        my $funcs    = $brocken->codegen->emit_functions( $module->functions );
+        my $linker   = Brocken::Jenny::Linker::ELF64->new;
+        my $output   = $brocken->tmpdir . '/no_landing_pad_elf';
+        $linker->write_executable( $output, $funcs, $platform );
+
+        my $raw = _raw_file($output);
+        ok defined $raw && length($raw) > 0, 'ELF without try/catch was written';
+        my $elf = _elf_info($raw);
+        ok !$elf->{sections}{'.gcc_except_table'}, 'no .gcc_except_table when there are no landing pads';
+        my @needed = _needed_libs( $raw, $elf );
+        ok scalar(@needed) > 0, 'ELF has DT_NEEDED entries';
+        ok grep { $_ eq 'libgcc_s.so.1' } @needed, 'native EH helpers pull in libgcc_s.so.1';
 
         unlink $output;
     };

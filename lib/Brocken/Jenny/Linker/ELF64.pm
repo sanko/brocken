@@ -22,6 +22,9 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         if ( length( $dd->{'.eh_frame'} // '' ) ) {
             $layout->add_section( '.eh_frame',     length( $dd->{'.eh_frame'} ),     2 );
             $layout->add_section( '.eh_frame_hdr', length( $dd->{'.eh_frame_hdr'} ), 2 );
+            if ( length( $dd->{'.gcc_except_table'} // '' ) ) {
+                $layout->add_section( '.gcc_except_table', length( $dd->{'.gcc_except_table'} ), 2 );
+            }
         }
 
         $layout->add_section( '.init', 16,         5 ) if $os eq 'dragonflybsd';
@@ -71,7 +74,8 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
     # with a placeholder base so _setup_layout can reserve enough space, then again once the real section addresses
     # are known so the pcrel FDE fields and the header's pcrel/datarel pointers are correct.
     method _generate_unwind_sections(
-        $code_data, $func_offsets, $platform, $entry_stub_len, $text_base, $eh_frame_base, $eh_frame_hdr_base = 0 ) {
+        $code_data, $func_offsets, $platform, $entry_stub_len, $text_base, $eh_frame_base, $eh_frame_hdr_base = 0,
+        $gcc_except_table_base = 0 ) {
         # Only the x86-64 codegen currently emits the frame descriptors this builder consumes. Other targets would fall
         # through to DWARF's legacy guessed CFI, which is worse than omitting the table during the metadata phase.
         return unless $platform->is_x64;
@@ -91,22 +95,29 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         return unless @ranges;
 
         require Brocken::Jenny::Linker::DWARF;
+        my $personality_addr = exists $func_offsets->{'Brocken::Runtime::__eh_personality'}
+            ? $text_base + $entry_stub_len + $func_offsets->{'Brocken::Runtime::__eh_personality'} : 0;
         my $dwarf = Brocken::Jenny::Linker::DWARF->new(
-            source_locs   => [],
-            func_ranges   => \@ranges,
-            text_base        => $text_base,
-            eh_frame_base    => $eh_frame_base || 1,
-            eh_frame_hdr_base => $eh_frame_hdr_base,
-            platform         => $platform,
-            arch          => $platform->arch,
-            debug         => 0,
+            source_locs           => [],
+            func_ranges           => \@ranges,
+            text_base             => $text_base,
+            eh_frame_base         => $eh_frame_base || 1,
+            eh_frame_hdr_base     => $eh_frame_hdr_base,
+            gcc_except_table_base => $gcc_except_table_base || 1,
+            personality_addr      => $personality_addr,
+            platform              => $platform,
+            arch                  => $platform->arch,
+            debug                 => 0,
         );
-        my ( $eh_frame, $fde_offsets ) = $dwarf->build_eh_frame;
+        my ( $lsda, $lsda_offsets ) = $dwarf->build_gcc_except_table;
+        my ( $eh_frame, $fde_offsets ) = $dwarf->build_eh_frame($lsda_offsets);
         return unless length $eh_frame;
-        return {
+        my %sections = (
             '.eh_frame'     => $eh_frame,
             '.eh_frame_hdr' => $dwarf->build_eh_frame_hdr($fde_offsets),
-        };
+        );
+        $sections{'.gcc_except_table'} = $lsda if length $lsda;
+        return \%sections;
     }
 
     method _build_entry_stub( $platform, $func_offsets, $text_rva, $got_exit, $got_init_tls = undef, $got_rtld_call_init = undef ) {
@@ -439,7 +450,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
 
         # Reserve .eh_frame space from a placeholder build before layout; its byte length does not depend on the base,
         # only the pcrel values do. The real pointers are filled in once the section addresses are known below.
-        my $unwind_sections = $self->_generate_unwind_sections( $code_data, \%func_offsets, $platform, $entry_stub_len, 0, 1 );
+        my $unwind_sections = $self->_generate_unwind_sections( $code_data, \%func_offsets, $platform, $entry_stub_len, 0, 1, 0, 1 );
         if ($unwind_sections) {
             my %debug_data = %{ $self->debug_data };
             @debug_data{ keys $unwind_sections->%* } = values $unwind_sections->%*;
@@ -477,11 +488,13 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         my $entry_stub = '';
 
         if ($unwind_sections) {
-            my $eh_sec = $l->get('.eh_frame');
-            my $hdr_sec = $l->get('.eh_frame_hdr');
-            my $real    = $self->_generate_unwind_sections(
+            my $eh_sec   = $l->get('.eh_frame');
+            my $hdr_sec  = $l->get('.eh_frame_hdr');
+            my $lsda_sec = $l->get('.gcc_except_table');
+            my $real     = $self->_generate_unwind_sections(
                 $code_data, \%func_offsets, $platform, $entry_stub_len,
-                $base + $text_rva, $base + $eh_sec->{rva}, $base + $hdr_sec->{rva}
+                $base + $text_rva, $base + $eh_sec->{rva}, $base + $hdr_sec->{rva},
+                $lsda_sec ? $base + $lsda_sec->{rva} : 0
             );
             if ($real) {
                 my %debug_data = %{ $self->debug_data };
@@ -962,6 +975,13 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             push @libs, $libpthread;
         }
         push @libs, $libc;
+
+        # Native EH links libgcc even for programs with no landing pads: the runtime helpers that call _Unwind_* are
+        # emitted with every native-EH image, so an otherwise valid program without .gcc_except_table still needs the
+        # unwind library at load time.
+        if ( length( $self->debug_data->{'.gcc_except_table'} // '' ) || grep { /^_Unwind_/ } @imports ) {
+            push @libs, 'libgcc_s.so.1' unless grep { $_ eq 'libgcc_s.so.1' } @libs;
+        }
         my $dynstr = "\0";
         my %str_off;
         for my $s ( @libs, @imports, @exports ) {
@@ -1314,6 +1334,26 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         $self->layout->get('.dynamic')->{size} = length($dynamic);
         $self->layout->calculate($page_align);
 
+        # Building the dynamic table can grow .dynstr/.dynsym and move .eh_frame after the earlier metadata pass. The
+        # unwind pcrel fields must be baked against the final section addresses, so regenerate them once more now; their
+        # byte lengths are base-independent and layout no longer changes after this point.
+        if ($unwind_sections) {
+            my $final_text  = $self->layout->get('.text');
+            my $final_eh    = $self->layout->get('.eh_frame');
+            my $final_hdr   = $self->layout->get('.eh_frame_hdr');
+            my $final_lsda  = $self->layout->get('.gcc_except_table');
+            my $final_unwind = $self->_generate_unwind_sections(
+                $code_data, \%func_offsets, $platform, $entry_stub_len,
+                $base + $final_text->{rva}, $base + $final_eh->{rva}, $base + $final_hdr->{rva},
+                $final_lsda ? $base + $final_lsda->{rva} : 0
+            );
+            if ($final_unwind) {
+                my %debug_data = %{ $self->debug_data };
+                @debug_data{ keys $final_unwind->%* } = values $final_unwind->%*;
+                $self->set_debug_data( \%debug_data );
+            }
+        }
+
         # The layout is final now, so the data symbols that carry a `.data` address can be given their real values. The
         # `.data` payload itself is written from the same final RVA further down, so the symbol and the pointer it holds
         # agree.
@@ -1395,7 +1435,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                     $payload = pack( 'L< L<', 4, 0 );
                 }
             }
-            elsif ( $s->{name} =~ /^\.(debug|eh_frame)/ ) {
+            elsif ( $s->{name} =~ /^\.(debug|eh_frame|gcc_except_table)/ ) {
                 $payload = $self->debug_section( $s->{name} ) || "\0";
             }
             if ( length($payload) > $s->{size} ) {
@@ -1405,7 +1445,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             $payload .= ( "\0" x ( $s->{size} - length($payload) ) ) if length($payload) < $s->{size};
             seek( $fh, $s->{off}, 0 );
             print $fh $payload;
-            $s->{size} = $actual_len if $s->{name} =~ /^\.(debug|eh_frame)/;
+            $s->{size} = $actual_len if $s->{name} =~ /^\.(debug|eh_frame|gcc_except_table)/;
         }
         my $shstrtab_off = tell($fh);
         print $fh $shstrtab;
@@ -1494,7 +1534,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 $flags      = 3;
                 $sh_entsize = 8;
             }
-            elsif ( $s->{name} =~ /^\.eh_frame/ ) {
+            elsif ( $s->{name} =~ /^\.eh_frame/ || $s->{name} eq '.gcc_except_table' ) {
                 $flags = 2;
             }
             elsif ( $s->{name} =~ /^\.debug/ ) {

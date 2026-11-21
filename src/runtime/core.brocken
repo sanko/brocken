@@ -113,6 +113,14 @@ package Brocken::Runtime {
     sub get_stack_limit( ptr $hb ) : returns(ptr)             { return Brocken::load_i64( Brocken::ptr_add( $hb, 152 ) ); }
     sub set_stack_limit( ptr $hb, ptr $val )                  { Brocken::store_i64( Brocken::ptr_add( $hb, 152 ), $val ); }
 
+    # Zero-cost unwind scratch space. The personality routine has no ICB parameter (its ABI is fixed by _Unwind), so it
+    # recovers the heap base from the exception object and publishes the selected landing state here. The landing block
+    # reads these slots after the unwinder transfers control, when caller-saved registers are no longer trustworthy.
+    sub get_unwind_action( ptr $hb ) : returns(i64)            { return Brocken::load_i64( Brocken::ptr_add( $hb, Brocken::icb_unwind_action() ) ); }
+    sub set_unwind_action( ptr $hb, i64 $val )                 { Brocken::store_i64( Brocken::ptr_add( $hb, Brocken::icb_unwind_action() ), $val ); }
+    sub get_unwind_exception( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( Brocken::ptr_add( $hb, Brocken::icb_unwind_exception() ) ); }
+    sub set_unwind_exception( ptr $hb, ptr $val )              { Brocken::store_i64( Brocken::ptr_add( $hb, Brocken::icb_unwind_exception() ), $val ); }
+
     # Immix block geometry
     # A block is block_size() bytes. Every block begins on a block_size grid anchored at the arena base, i.e. the first block
     # immediately after the ICB. These helpers resolve to Brocken::ICB::BLOCK_* through compiler intrinsics, so the runtime
@@ -279,6 +287,186 @@ package Brocken::Runtime {
         }
         Brocken::libc( "longjmp", Brocken::load_i64( Brocken::ptr_add( $handler, 8 ) ), 1 );
         return;
+    }
+
+    # ==============================================================================
+    # x86-64 ELF zero-cost exceptions
+    # ==============================================================================
+    # The linker emits a private .gcc_except_table beside .eh_frame. Its CIE carries a Brocken personality and each FDE
+    # that owns a try body carries a pcrel pointer to one of these records:
+    #
+    #   u32 magic, u32 site_count, then 32-byte sites:
+    #     u64 protected_start, u64 protected_end, u64 landing, u32 action, u32 padding
+    #
+    # Action 1 means "catch" (the landing block binds the payload and continues in this frame). Action 2 means
+    # "finally/cleanup" (the landing block runs the finalizer and calls _Unwind_Resume). Addresses are final virtual
+    # addresses, so the linker resolves them on its second metadata pass.
+    #
+    # The libgcc exception header is the first 32 bytes of a 64-byte libc allocation. Its private words at +16 and +24
+    # must stay zero: libgcc owns them. Bytes 32..63 are Brocken's own: ICB pointer, phase-one landing, phase-one action
+    # (high bit marks the selected handler frame), and the last cleanup landing (to avoid reinstalling the same cleanup
+    # when _Unwind_Resume re-enters this frame).
+
+    sub eh_class()    : returns(i64) { return 0x444E49574E554B42; }    # "BKUNWIND"
+    sub eh_search()   : returns(i64) { return 1; }
+    sub eh_handler()  : returns(i64) { return 4; }
+    sub eh_found()    : returns(i64) { return 6; }
+    sub eh_install()  : returns(i64) { return 7; }
+    sub eh_continue() : returns(i64) { return 8; }
+    sub eh_handler_flag() : returns(i64) { return 0x80000000; }
+
+    sub __eh_cleanup( i64 $reason, ptr $exc ) {
+        Brocken::libc( "free", $exc );
+        return;
+    }
+
+    # Pick the innermost protected range containing $pc. Overlapping ranges are legal for nested try statements, so the
+    # candidate with the greatest start address wins.
+    sub __eh_find_site( ptr $lsda, i64 $pc ) : returns(ptr) {
+        if ( Brocken::load_u32($lsda) != 0x424B4C53 ) { return 0; }
+        my i64 $count = Brocken::load_u32( Brocken::ptr_add( $lsda, 4 ) );
+        my ptr $best  = 0;
+        my i64 $best_start = -1;
+        my i64 $i = 0;
+        while ( $i < $count ) {
+            my ptr $site  = Brocken::ptr_add( $lsda, Brocken::i64_add( 8, $i * 32 ) );
+            my i64 $start = Brocken::load_i64($site);
+            my i64 $end   = Brocken::load_i64( Brocken::ptr_add( $site, 8 ) );
+            # When nested try bodies begin at the same instruction, the linker emits the inner site first. Keep that
+            # first match on ties: a later site from the enclosing try would otherwise win and skip the inner catch.
+            if ( $pc >= $start && $pc < $end && $start > $best_start ) {
+                $best       = $site;
+                $best_start = $start;
+            }
+            $i = Brocken::i64_add( $i, 1 );
+        }
+        return $best;
+    }
+
+    # Phase one must consider every site that covers the throw point, not just the innermost one. A `finally`-only
+    # inner site can wrap a catch in the same frame; selecting only the innermost site would skip that catch. As above,
+    # the first matching catch wins when nested sites share a start address because the linker emits the inner site
+    # first.
+    sub __eh_find_catch_site( ptr $lsda, i64 $pc ) : returns(ptr) {
+        if ( Brocken::load_u32($lsda) != 0x424B4C53 ) { return 0; }
+        my i64 $count = Brocken::load_u32( Brocken::ptr_add( $lsda, 4 ) );
+        my ptr $best  = 0;
+        my i64 $best_start = -1;
+        my i64 $i = 0;
+        while ( $i < $count ) {
+            my ptr $site  = Brocken::ptr_add( $lsda, Brocken::i64_add( 8, $i * 32 ) );
+            my i64 $start = Brocken::load_i64($site);
+            my i64 $end   = Brocken::load_i64( Brocken::ptr_add( $site, 8 ) );
+            if ( $pc >= $start && $pc < $end && $start > $best_start ) {
+                my i64 $action = Brocken::load_u32( Brocken::ptr_add( $site, 24 ) );
+                if ( ( $action & 1 ) != 0 ) {
+                    $best       = $site;
+                    $best_start = $start;
+                }
+            }
+            $i = Brocken::i64_add( $i, 1 );
+        }
+        return $best;
+    }
+
+    # Publish the chosen landing state where the generated landing block can read it after the register-file transfer.
+    sub __eh_install( ptr $hb, ptr $exc, i64 $action, i64 $landing ) {
+        set_unwind_action( $hb, $action );
+        set_unwind_exception( $hb, $exc );
+        return;
+    }
+
+    sub __eh_personality( i64 $version, i64 $actions, i64 $class, ptr $exc, ptr $ctx ) : returns(i64) {
+        if ( Brocken::native_eh() == 0 ) { return eh_continue(); }
+        my ptr $hb = Brocken::load_i64( Brocken::ptr_add( $exc, 32 ) );
+        if ( Brocken::ptr_cmp_eq( $hb, 0 ) ) { return eh_continue(); }
+        my ptr $lsda = Brocken::libc( "_Unwind_GetLanguageSpecificData", $ctx );
+        if ( Brocken::ptr_cmp_eq( $lsda, 0 ) ) { return eh_continue(); }
+
+        # A return address points just past the call; subtract one so a protected range ending at the call still matches.
+        my i64 $ip = Brocken::i64_sub( Brocken::libc( "_Unwind_GetIP", $ctx ), 1 );
+
+        if ( ( $actions & eh_search() ) != 0 ) {
+            # A catch in this frame wins even when a nested `finally`-only site is the innermost match. Its landing is
+            # remembered here; phase two runs any intervening cleanups before handing control to that landing.
+            my ptr $catch_site = __eh_find_catch_site( $lsda, $ip );
+            if ( Brocken::ptr_cmp_eq( $catch_site, 0 ) ) { return eh_continue(); }
+            my i64 $landing = Brocken::load_i64( Brocken::ptr_add( $catch_site, 16 ) );
+            my i64 $action  = Brocken::load_u32( Brocken::ptr_add( $catch_site, 24 ) );
+            Brocken::store_i64( Brocken::ptr_add( $exc, 40 ), $landing );
+            Brocken::store_i64( Brocken::ptr_add( $exc, 48 ), $action | eh_handler_flag() );
+            __eh_install( $hb, $exc, $action, $landing );
+            return eh_found();
+        }
+
+        # Phase two: run the innermost still-pending cleanup first. This matters when phase one found an enclosing catch
+        # in the same frame: its landing must not run until nested finalizers have completed. +56 records the cleanup
+        # landing already installed so a resumed unwind cannot reinstall the same finalizer.
+        my ptr $site    = __eh_find_site( $lsda, $ip );
+        my i64 $landing = 0;
+        my i64 $action  = 0;
+        if ( !Brocken::ptr_cmp_eq( $site, 0 ) ) {
+            $landing = Brocken::load_i64( Brocken::ptr_add( $site, 16 ) );
+            $action  = Brocken::load_u32( Brocken::ptr_add( $site, 24 ) );
+        }
+        if ( !Brocken::ptr_cmp_eq( $site, 0 ) && ( $action & 2 ) != 0
+            && Brocken::load_i64( Brocken::ptr_add( $exc, 56 ) ) != $landing ) {
+            Brocken::store_i64( Brocken::ptr_add( $exc, 56 ), $landing );
+            __eh_install( $hb, $exc, $action, $landing );
+            Brocken::libc( "_Unwind_SetIP", $ctx, $landing );
+            return eh_install();
+        }
+
+        # With no pending cleanup, install the landing recorded by phase one. Non-handler frames fall through and let
+        # libgcc keep unwinding.
+        my i64 $selected = Brocken::load_i64( Brocken::ptr_add( $exc, 48 ) );
+        if ( ( $actions & eh_handler() ) != 0 && ( $selected & eh_handler_flag() ) != 0 ) {
+            $landing = Brocken::load_i64( Brocken::ptr_add( $exc, 40 ) );
+            $action  = $selected - eh_handler_flag();
+            Brocken::store_i64( Brocken::ptr_add( $exc, 48 ), $action );
+            __eh_install( $hb, $exc, $action, $landing );
+            Brocken::libc( "_Unwind_SetIP", $ctx, $landing );
+            return eh_install();
+        }
+        return eh_continue();
+    }
+
+    # Park the payload and raise a native exception. Returns 0 only when a landing pad was selected (the unwinder never
+    # actually comes back), or 1 when no handler exists so the caller can keep the SJLJ-era fall-through semantics.
+    sub __eh_raise( ptr $hb ) : returns(i64) {
+        if ( Brocken::native_eh() == 0 ) { return 1; }
+        my ptr $exc = Brocken::libc( "malloc", 64 );
+        if ( Brocken::ptr_cmp_eq( $exc, 0 ) ) { return 1; }
+        Brocken::store_i64( $exc, eh_class() );
+        Brocken::store_i64( Brocken::ptr_add( $exc, 8 ), Brocken::func_addr("Brocken::Runtime::__eh_cleanup") );
+        # +16/+24 are libgcc's private_1/private_2 and must remain zero.
+        Brocken::store_i64( Brocken::ptr_add( $exc, 16 ), 0 );
+        Brocken::store_i64( Brocken::ptr_add( $exc, 24 ), 0 );
+        Brocken::store_i64( Brocken::ptr_add( $exc, 32 ), $hb );
+        Brocken::store_i64( Brocken::ptr_add( $exc, 40 ), 0 );
+        Brocken::store_i64( Brocken::ptr_add( $exc, 48 ), 0 );
+        Brocken::store_i64( Brocken::ptr_add( $exc, 56 ), 0 );
+        my i64 $reason = Brocken::libc( "_Unwind_RaiseException", $exc );
+        Brocken::libc( "_Unwind_DeleteException", $exc );
+        return 1;
+    }
+
+    sub __eh_resume( ptr $exc ) : returns(i64) {
+        if ( Brocken::native_eh() == 0 ) { return 0; }
+        Brocken::store_i64( Brocken::ptr_add( $exc, 56 ), 0 );
+        Brocken::libc( "_Unwind_Resume", $exc );
+        return 0;
+    }
+
+    # Native counterpart to rt_throw. The payload is already parked in ICB.thrown_value by the throw site.
+    sub rt_native_throw( ptr $hb, i64 $val ) : returns(i64) {
+        _release_thrown($hb);
+        set_thrown_value( $hb, $val );
+        my i64 $status = __eh_raise($hb);
+        if ( $status != 0 ) {
+            set_err_code( $hb, 5 );
+        }
+        return $status;
     }
 
     # Allocate $size bytes from the Immix-managed heap at $heap_base, or OS for LOS.

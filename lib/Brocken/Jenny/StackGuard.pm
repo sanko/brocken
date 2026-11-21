@@ -144,6 +144,26 @@ package Brocken::Jenny::StackGuard v0.0.1 {
         $fail->add_instruction( _mi( 'mov', [ $err, _imm(Brocken::ICB::ERR_STACK) ], 'stk: ERR_STACK' ) );
         $fail->add_instruction( _mi( 'store', [ _mem( $hb_vreg, Brocken::ICB::ERR_CODE, $i64 ), $err ], 'stk: err_code = ERR_STACK' ) );
 
+        # On x86-64 ELF the zero-cost unwinder owns dispatch, so there is no jmp_buf to jump to. Park the raw ERR_STACK
+        # sentinel (the landing pad's coerce_thrown_box normalizes it) and raise a native exception. If no landing frame
+        # exists, _Unwind_RaiseException returns and the helper falls through to the graceful return below.
+        if ( $platform->is_x64 && $platform->format eq 'elf' ) {
+            my ($arg0) = $platform->abi->argument_locations( ['int'] )->@*;
+            $fail->add_instruction(
+                _mi( 'store', [ _mem( $hb_vreg, Brocken::ICB::THROWN_VALUE, $i64 ), $err ], 'stk: thrown_value = ERR_STACK' ) );
+            $fail->add_instruction( _mi( 'mov', [ _phys($arg0), _vreg( '%__heap_base', $ptr ) ], 'stk: raise arg0 = heap base' ) );
+            $fail->add_instruction(
+                _mi( 'call_func', [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'func', value => 'Brocken::Runtime::__eh_raise' ) ],
+                    'stk: native raise' ) );
+            $fail->add_instruction( _mi( 'jmp', [ _label('%stk.graceful') ], 'stk: raise returns only when unhandled' ) );
+            my $grace = Brocken::Jenny::MIR::MachineBasicBlock->new( name => '%stk.graceful' );
+            $grace->add_instruction( _mi( 'label', [ _label('%stk.graceful') ],                      'stk: graceful' ) );
+            $grace->add_instruction( _mi( 'mov',   [ _phys( $platform->return_register ), _imm(0) ], 'stk: return 0' ) );
+            $grace->add_instruction( _mi( 'ret',   [],                                               'stk: ret' ) );
+            $mbb->add_instruction( _mi( 'bne', [ $over, _label('%stk.fail') ], 'stk: trap on overflow' ) );
+            return ( $fail, $grace );
+        }
+
         # A live try/catch handler (ICB.exception_handler_stack != 0) wins: unwind to it like `throw` does. The record
         # of the error is already in err_code and goes into thrown_value so the catch binding can inspect it.
         my $has  = _vreg( '%stk.has',  $ptr );

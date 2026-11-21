@@ -6,6 +6,19 @@ package Brocken::Jenny::Codegen v0.0.1 {
     #~ use Brocken::Jenny::Codegen::ARM64;
     #~ use Brocken::Jenny::Codegen::RISCV64;
     #~ use Brocken::Jenny::Codegen::Wasm;
+
+    # The zero-cost dispatcher is x86-64 ELF only. Every other target keeps SJLJ/inert EH, so its core runtime must not
+    # emit helpers that call libgcc's _Unwind_* API. Shared here because each architecture has its own emit_functions.
+    sub _native_eh_active($platform) {
+        return $platform && $platform->can('is_x64') && $platform->is_x64
+            && $platform->can('format') && $platform->format eq 'elf' ? 1 : 0;
+    }
+
+    sub _is_native_eh_helper($func) {
+        my $name = ref($func) ? $func->name : $func;
+        return $name =~ /^Brocken::Runtime::(?:__eh_|rt_native_throw$|(?:get|set)_unwind_(?:action|exception)$)/ ? 1 : 0;
+    }
+
     sub _collect_line_locs( $ir_fn, $blob ) {
         my $source_map = $blob->{source_map} // {};
         my $is_rt      = $ir_fn->name =~ /^Brocken::Runtime::/;

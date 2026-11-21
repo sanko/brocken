@@ -73,7 +73,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $_loop_body_scopes         = [];    # stack of dynamic-stack scopes opened for each in-progress loop body
     field $_loop_handler_depths
         = [];    # stack of $_try_handler_depth at each loop's entry, so `last`/`next` pop what a `try` inside the loop body pushed
+    field $_loop_cleanup_depths
+        = [];    # stack of $_try_cleanup_stack sizes at each loop's entry, for non-local `finally` execution
     field $_try_handler_depth = 0;     # number of try-body exception handlers pushed and not yet popped, so `return` can pop them
+    field $_try_cleanup_stack = [];    # active try bodies/catches with a finally block, innermost last
     field $_dyn_scope_stack   = [];    # stack of scope records for each in-progress block/loop (RC ownership)
     field $fuel_exit_block;            # set in lower_function, used by call-site fuel checks
     field $_want_override = undef;     # i64 mask forced on a call while lowering a list-consuming position (a `for` iterable or an argument list)
@@ -3735,6 +3738,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # and exceptional exits. `__heap_base` is in scope whenever a handler is on the stack, because only `try/catch`
     # increments `$_try_handler_depth` and it requires `__heap_base`.
     method _emit_handler_pops( $count, $line, $col ) {
+        return if $self->_native_eh_active;    # zero-cost frames never push a jmp_buf handler
         return unless $count && $count > 0;
         my $hb_alloca = $symbols->{'__heap_base'} or return;
         my $rt_pop    = $self->_reflect_runtime('rt_pop_handler');
@@ -3742,6 +3746,51 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $hb = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
             $builder->build_call( $rt_pop, [$hb], undef, $line, $col );
         }
+    }
+
+    # Lower a finally body into an already-created block, with an explicit continuation. The normal exit uses the try's
+    # merge block; an EH cleanup uses a resume block; a non-local exit uses the next finalizer (or the real exit).
+    method _lower_finally_into( $finally_ast, $block, $cont_block, $line, $col ) {
+        $builder->position_at_end($block);
+        $current_block = $block;
+        $self->lower_block_body($finally_ast);
+        $builder->build_br( $cont_block, $line, $col ) unless $current_block->terminator;
+    }
+
+    # Run active finalizers on `return`/`last`/`next` out of a try. Entries are stored innermost-last, so reverse the
+    # requested suffix and chain each lowered body to the next. The final callback emits the original ret/branch from
+    # whatever block the chain ends on.
+    method _emit_cleanup_chain( $count, $line, $col, $final_cb, $handler_depth = 0 ) {
+        my @entries              = $count > 0 ? reverse( @{$_try_cleanup_stack}[ -$count .. -1 ] ) : ();
+        my @saved_stack          = @$_try_cleanup_stack;
+        my $active_count         = scalar @saved_stack;
+        my $handler_depth_before = $_try_handler_depth;
+        my $next;
+        $next = sub {
+            my $entry = shift @entries;
+            unless ($entry && $entry->{finally}) {
+                $final_cb->();
+                return;
+            }
+            my $block = $current_func->append_block( $self->unique_block_name('nonlocal_finally') );
+            $builder->build_br( $block, $line, $col ) unless $current_block->terminator;
+            $builder->position_at_end($block);
+            $current_block = $block;
+
+            # The scope being finalized is already being left. Expose only the still-active outer scopes while lowering
+            # its body: a `return`/`last`/`next` inside the finalizer must run those, not this one again, or the compiler
+            # recurses through the same entry forever. Restore the real stack afterwards so the enclosing try lowering
+            # still performs its own bookkeeping pop.
+            $active_count--;
+            my @stack_before = @$_try_cleanup_stack;
+            @$_try_cleanup_stack = @saved_stack[ 0 .. $active_count - 1 ];
+            $_try_handler_depth = $handler_depth;
+            $self->lower_block_body( $entry->{finally} );
+            $_try_handler_depth = $handler_depth_before;
+            @$_try_cleanup_stack = @stack_before;
+            $next->() unless $current_block->terminator;
+        };
+        $next->();
     }
 
     method lower_return($ast) {
@@ -3778,12 +3827,27 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 my $hb = $symbols->{'__heap_base'} ? $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'} ) : undef;
                 $self->_emit_rc_release( $_, $hb ) for @rc_names;
             }
+
+            # A finalizer called on the way out may clobber registers, so park each tuple element in a frame slot first.
+            my @slots;
+            for my $i ( 0 .. $count - 1 ) {
+                my $slot = $builder->build_alloca( $vals[$i]->type, $self->unique_value_name('%ret.tuple.' . $i), undef, $line, $col );
+                $builder->build_store( $vals[$i], $slot, $line, $col );
+                push @slots, $slot;
+            }
             $self->_emit_handler_pops( $_try_handler_depth, $line, $col );
             my $slot_base = $current_func->params->@* - $count;
-            for my $i ( 0 .. $count - 1 ) {
-                $builder->build_store( $vals[$i], $current_func->params->[ $slot_base + $i ], $line, $col );
-            }
-            $builder->build_ret( undef, $line, $col );
+            $self->_emit_cleanup_chain(
+                scalar @$_try_cleanup_stack, $line, $col,
+                sub {
+                    for my $i ( 0 .. $count - 1 ) {
+                        my $v = $builder->build_load( $vals[$i]->type, $slots[$i], undef, $line, $col );
+                        $builder->build_store( $v, $current_func->params->[ $slot_base + $i ], $line, $col );
+                    }
+                    $builder->build_ret( undef, $line, $col );
+                },
+                0
+            );
             return;
         }
 
@@ -3825,7 +3889,35 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 }
             }
             $self->_emit_handler_pops( $_try_handler_depth, $line, $col );
-            $builder->build_ret( $val, $line, $col );
+            if ($val) {
+                my $cleanup_count = scalar @$_try_cleanup_stack;
+                if ($cleanup_count) {
+                    # Park the return value before any finalizer runs; the cleanup chain may end in a new block whose
+                    # incoming registers are not the ones holding $val.
+                    my $ret_slot = $builder->build_alloca( $val->type, $self->unique_value_name('%ret.value'), undef, $line, $col );
+                    $builder->build_store( $val, $ret_slot, $line, $col );
+                    $self->_emit_cleanup_chain(
+                        $cleanup_count, $line, $col,
+                        sub {
+                            my $out = $builder->build_load( $val->type, $ret_slot, undef, $line, $col );
+                            $builder->build_ret( $out, $line, $col );
+                        },
+                        0
+                    );
+                }
+                else {
+                    # No finalizer can split the return into another block, so keep the original direct-ret shape that
+                    # the RC optimizer and several IR assertions rely on.
+                    $builder->build_ret( $val, $line, $col );
+                }
+            }
+            else {
+                $self->_emit_cleanup_chain(
+                    scalar @$_try_cleanup_stack, $line, $col,
+                    sub { $builder->build_ret( undef, $line, $col ) },
+                    0
+                );
+            }
         }
         else {
             my @rc_names = sort keys %$needs_rc;
@@ -3837,14 +3929,20 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 }
             }
             $self->_emit_handler_pops( $_try_handler_depth, $line, $col );
-            if ( $current_func->return_type && $current_func->return_type->kind ne 'void' ) {
-                my $ret_type = $current_func->return_type;
-                my $zero     = Brocken::Lindsay::IR::Constant->new( type => $ret_type, value => $ret_type->kind eq 'float' ? 0.0 : 0 );
-                $builder->build_ret( $zero, $line, $col );
-            }
-            else {
-                $builder->build_ret( undef, $line, $col );
-            }
+            $self->_emit_cleanup_chain(
+                scalar @$_try_cleanup_stack, $line, $col,
+                sub {
+                    if ( $current_func->return_type && $current_func->return_type->kind ne 'void' ) {
+                        my $ret_type = $current_func->return_type;
+                        my $zero     = Brocken::Lindsay::IR::Constant->new( type => $ret_type, value => $ret_type->kind eq 'float' ? 0.0 : 0 );
+                        $builder->build_ret( $zero, $line, $col );
+                    }
+                    else {
+                        $builder->build_ret( undef, $line, $col );
+                    }
+                },
+                0
+            );
         }
     }
 
@@ -3954,6 +4052,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         push $_loop_check_blocks->@*,   $check;
         push $_loop_exit_blocks->@*,    $exit;
         push $_loop_handler_depths->@*, $_try_handler_depth;    # `last`/`next` pop only what a `try` inside this body pushed
+        push $_loop_cleanup_depths->@*, scalar @$_try_cleanup_stack;
         $builder->build_br( $header, $line, $col );
         $builder->position_at_end($header);
         $current_block = $header;
@@ -3998,6 +4097,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         pop $_loop_check_blocks->@*;
         pop $_loop_exit_blocks->@*;
         pop $_loop_handler_depths->@*;
+        pop $_loop_cleanup_depths->@*;
 
         # The loop body's RC vars are scoped to the loop: every iteration path freed them (back edge, break, next).
         # Drop any still tracked for this loop so a later block/function exit does not decref a dead slot again.
@@ -4067,6 +4167,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         push $_loop_check_blocks->@*,   $check;
         push $_loop_exit_blocks->@*,    $exit;
         push $_loop_handler_depths->@*, $_try_handler_depth;    # `last`/`next` pop only what a `try` inside this body pushed
+        push $_loop_cleanup_depths->@*, scalar @$_try_cleanup_stack;
         my $k_slot = $builder->build_alloca( $i64_type, $self->unique_value_name('%for.k'), undef, $line, $col );
         my $zero   = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 );
         $builder->build_store( $zero, $k_slot, $line, $col );
@@ -4146,6 +4247,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         pop $_loop_check_blocks->@*;
         pop $_loop_exit_blocks->@*;
         pop $_loop_handler_depths->@*;
+        pop $_loop_cleanup_depths->@*;
         $self->_forget_rc($_) for grep { defined $rc_owner->{$_} && $rc_owner->{$_} == $loop_scope } keys %$needs_rc;
         $builder->position_at_end($exit);
         $current_block = $exit;
@@ -4191,6 +4293,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         push $_loop_check_blocks->@*,   $check;
         push $_loop_exit_blocks->@*,    $exit;
         push $_loop_handler_depths->@*, $_try_handler_depth;
+        push $_loop_cleanup_depths->@*, scalar @$_try_cleanup_stack;
 
         # The pair pointer is stashed so the body can read it after the test. The hash pointer is reloaded from its slot
         # every pass rather than cached, so a table a grow moved is picked up (the cursor may then be stale, which is the
@@ -4257,6 +4360,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         pop $_loop_check_blocks->@*;
         pop $_loop_exit_blocks->@*;
         pop $_loop_handler_depths->@*;
+        pop $_loop_cleanup_depths->@*;
         $self->_forget_rc($_) for grep { defined $rc_owner->{$_} && $rc_owner->{$_} == $loop_scope } keys %$needs_rc;
         $builder->position_at_end($exit);
         $current_block = $exit;
@@ -4297,6 +4401,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         push $_loop_check_blocks->@*,   $check;
         push $_loop_exit_blocks->@*,    $exit;
         push $_loop_handler_depths->@*, $_try_handler_depth;    # `last`/`next` pop only what a `try` inside this body pushed
+        push $_loop_cleanup_depths->@*, scalar @$_try_cleanup_stack;
         $builder->build_br( $cond, $line, $col );
         $builder->position_at_end($cond);
         $current_block = $cond;
@@ -4344,6 +4449,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         pop $_loop_check_blocks->@*;
         pop $_loop_exit_blocks->@*;
         pop $_loop_handler_depths->@*;
+        pop $_loop_cleanup_depths->@*;
         $self->_forget_rc($_) for grep { defined $rc_owner->{$_} && $rc_owner->{$_} == $loop_scope } keys %$needs_rc;
         $builder->position_at_end($exit);
         $current_block = $exit;
@@ -4426,6 +4532,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $functions->{'setjmp'} = $setjmp_fn;
     }
 
+    # The zero-cost dispatcher is currently x86-64 ELF only. PE x64 SEH, Wasm and the 32-bit/other-arch native targets
+    # keep the SJLJ lowering so their existing exception semantics are untouched by this slice.
+    method _native_eh_active () {
+        my $p = $target_platform // $platform;
+        return 0 unless $p && $p->can('is_x64') && $p->is_x64 && $p->can('format') && $p->format eq 'elf';
+        return 1;
+    }
+
     # try/catch/finally lowering
     # CFG structure:
     #   try_setup -> setjmp call, branch on return value
@@ -4438,7 +4552,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $hb_alloca = $symbols->{'__heap_base'} or Carp::croak( "try/catch requires __heap_base at " . $self->_loc($ast) );
         my $hb        = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
-        $self->_ensure_setjmp();
+        my $native    = $self->_native_eh_active;
+        my $exception_slot;
+        $self->_ensure_setjmp() unless $native;
         my $try_body_block   = $func->append_block( $self->unique_block_name('try_body') );
         my $landing_block    = $func->append_block( $self->unique_block_name('landing') );
         my $merge_block      = $func->append_block( $self->unique_block_name('try_merge') );
@@ -4447,38 +4563,54 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $normal_exit      = $finally_block // $merge_block;
         my $catch_or_finally = $catch_block   // $finally_block // $merge_block;
 
-        # --- try_setup block ---
-        my $setup_block = $func->append_block( $self->unique_block_name('try_setup') );
-        $builder->build_br( $setup_block, $line, $col );
-        $builder->position_at_end($setup_block);
-        $current_block = $setup_block;
+        # --- setup block ---
+        if ($native) {
+            # The personality owns dispatch. There is no handler stack and no setjmp in this frame, so enter the body
+            # directly. The linker's LSDA maps the body's code range to $landing_block.
+            $builder->build_br( $try_body_block, $line, $col );
+        }
+        else {
+            my $setup_block = $func->append_block( $self->unique_block_name('try_setup') );
+            $builder->build_br( $setup_block, $line, $col );
+            $builder->position_at_end($setup_block);
+            $current_block = $setup_block;
 
-        # Push a fresh handler and get the jmp_buf to `setjmp` into. The node/jmp_buf layout and the stack linking are
-        # the runtime's `rt_push_handler`; `setjmp` stays here because a `longjmp` can only return to the frame that
-        # called it.
-        my $rt_push = $self->_reflect_runtime( 'rt_push_handler', $ast, $line, $col );
-        my $jmp_buf = $builder->build_call( $rt_push, [$hb], undef, $line, $col );
+            # Push a fresh handler and get the jmp_buf to `setjmp` into. The node/jmp_buf layout and the stack linking are
+            # the runtime's `rt_push_handler`; `setjmp` stays here because a `longjmp` can only return to the frame that
+            # called it.
+            my $rt_push = $self->_reflect_runtime( 'rt_push_handler', $ast, $line, $col );
+            my $jmp_buf = $builder->build_call( $rt_push, [$hb], undef, $line, $col );
 
-        # Call setjmp(jmp_buf) -> returns 0 on first call, nonzero after longjmp
-        my $setjmp_fn = $functions->{'setjmp'};
-        my $sj_ret    = $builder->build_call( $setjmp_fn, [$jmp_buf], undef, $line, $col );
+            # Call setjmp(jmp_buf) -> returns 0 on first call, nonzero after longjmp
+            my $setjmp_fn = $functions->{'setjmp'};
+            my $sj_ret    = $builder->build_call( $setjmp_fn, [$jmp_buf], undef, $line, $col );
 
-        # Branch: 0 -> try body, nonzero -> landing pad
-        my $zero   = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
-        my $is_exc = $builder->build_icmp( 'ne', $sj_ret, $zero, undef, $line, $col );
-        $builder->build_cond_br( $is_exc, $landing_block, $try_body_block, $line, $col );
+            # Branch: 0 -> try body, nonzero -> landing pad
+            my $zero   = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
+            my $is_exc = $builder->build_icmp( 'ne', $sj_ret, $zero, undef, $line, $col );
+            $builder->build_cond_br( $is_exc, $landing_block, $try_body_block, $line, $col );
+        }
 
         # --- try body block ---
         $builder->position_at_end($try_body_block);
         $current_block = $try_body_block;
 
-        # The handler is on the ICB stack for the whole body, so a `return`/`last`/`next` that leaves the body must pop
-        # it (F4). The body's normal exit and the landing pad pop it themselves, so the depth is only raised here.
-        my $blocks_before_body = scalar $func->blocks->@*;
-        $_try_handler_depth++;
+        # The handler is on the ICB stack for the whole body under SJLJ, so a `return`/`last`/`next` that leaves the body
+        # must pop it (F4). The zero-cost dispatcher has no handler stack. A finalizer is active for non-local exits in
+        # both modes, so record it while lowering the body.
+        my %blocks_before_body = map { $_->name => 1 } $func->blocks->@*;
+        $_try_handler_depth++ unless $native;
+        push $_try_cleanup_stack->@*, { finally => $ast->finally_body } if $finally_block;
         $self->lower_block_body( $ast->try_body );
-        $_try_handler_depth--;
-        my @body_blocks = ( $try_body_block->name, map { $_->name } $func->blocks->[ $blocks_before_body .. $#{ $func->blocks } ] );
+        $_try_handler_depth-- unless $native;
+        pop $_try_cleanup_stack->@* if $finally_block && !$catch_block;
+
+        # Capture the blocks created by the body by identity, not by index: lowering can insert helper blocks ahead of
+        # the body, which invalidates any slice based on the pre-body block count.
+        my @body_blocks = ( $try_body_block->name );
+        for my $bb ( $func->blocks->@* ) {
+            push @body_blocks, $bb->name unless $blocks_before_body{ $bb->name };
+        }
 
         # Normal exit: pop handler from ICB
         unless ( $current_block->terminator ) {
@@ -4489,8 +4621,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # has been handled.
             my $rt_clear = $self->_reflect_runtime( 'rt_clear_thrown', $ast, $line, $col );
             $builder->build_call( $rt_clear, [$hb], undef, $line, $col );
-            my $rt_pop = $self->_reflect_runtime( 'rt_pop_handler', $ast, $line, $col );
-            $builder->build_call( $rt_pop, [$hb], undef, $line, $col );
+            unless ($native) {
+                my $rt_pop = $self->_reflect_runtime( 'rt_pop_handler', $ast, $line, $col );
+                $builder->build_call( $rt_pop, [$hb], undef, $line, $col );
+            }
             $builder->build_br( $normal_exit, $line, $col );
         }
 
@@ -4498,15 +4632,85 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $builder->position_at_end($landing_block);
         $current_block = $landing_block;
 
-        # setjmp/longjmp only restores callee-saved registers on the exceptional
-        # return; any heap-base copy held in a caller-saved register before the
-        # jump is garbage here.  Reload from the alloca slot (frame memory is
-        # stable across longjmp because rsp returns to its body value).
+        # Both dispatchers can clobber caller-saved registers, so reload the heap base from its frame slot. Under SJLJ
+        # this is the canonical `longjmp` rule; under zero-cost EH the unwinder restores the register file from CFI,
+        # which has the same effect for a value spilled to an alloca.
         $hb = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
+
+        my ( $catch_name, $saved_catch_sym );
+        if ($native) {
+            # The personality publishes the chosen action and exception object in the ICB before _Unwind_SetIP hands
+            # control here. Park the exception pointer in a frame slot because the finalizer may call anything.
+            my $i64_ty  = Brocken::Lindsay::IR::Type::i64();
+            my $action  = $builder->build_load(
+                $i64_ty,
+                $builder->build_add( $hb,
+                    Brocken::Lindsay::IR::Constant->new( type => $i64_ty, value => Brocken::ICB::UNWIND_ACTION ),
+                    undef, $line, $col ),
+                undef, $line, $col
+            );
+            my $exc_ptr = $builder->build_load(
+                Brocken::Lindsay::IR::Type::ptr(),
+                $builder->build_add( $hb,
+                    Brocken::Lindsay::IR::Constant->new( type => $i64_ty, value => Brocken::ICB::UNWIND_EXCEPTION ),
+                    undef, $line, $col ),
+                undef, $line, $col
+            );
+            $exception_slot = $builder->build_alloca( Brocken::Lindsay::IR::Type::ptr(), $self->unique_value_name('%eh.exc'), undef, $line, $col );
+            $builder->build_store( $exc_ptr, $exception_slot, $line, $col );
+
+            # A catch-capable try has a cleanup path only defensively: its LSDA advertises action 1, so phase one
+            # selects the catch. A finally-only try advertises action 2 and goes straight to cleanup.
+            my $catch_entry = $catch_block ? $func->append_block( $self->unique_block_name('eh_catch_entry') ) : undef;
+            if ($finally_block) {
+                my $cleanup_block = $func->append_block( $self->unique_block_name('eh_cleanup') );
+                if ($catch_entry) {
+                    my $one  = Brocken::Lindsay::IR::Constant->new( type => $i64_ty, value => 1 );
+                    my $want = $builder->build_icmp( 'eq', $action, $one, undef, $line, $col );
+                    $builder->build_cond_br( $want, $catch_entry, $cleanup_block, $line, $col );
+                }
+                else {
+                    $builder->build_br( $cleanup_block, $line, $col );
+                }
+
+                $builder->position_at_end($cleanup_block);
+                $current_block = $cleanup_block;
+                $self->lower_block_body( $ast->finally_body );
+                my $exc    = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $exception_slot, undef, $line, $col );
+                my $resume = $self->_reflect_runtime( '__eh_resume', $ast, $line, $col );
+                my $cont   = $func->append_block( $self->unique_block_name('eh_resume_cont') );
+                $builder->build_call( $resume, [$exc], undef, $line, $col ) unless $current_block->terminator;
+                $builder->build_br( $cont, $line, $col ) unless $current_block->terminator;
+                $builder->position_at_end($cont);
+                $current_block = $cont;
+                $builder->build_br( $merge_block, $line, $col );
+            }
+            elsif ($catch_entry) {
+                $builder->build_br( $catch_entry, $line, $col );
+            }
+            else {
+                $builder->build_br( $merge_block, $line, $col );
+            }
+
+            # The common catch-binding code below runs in this block on the zero-cost path. Cleanup-only paths have
+            # already branched onward here, so the wrapper is deleted only in a real catch entry.
+            if ($catch_entry) {
+                $builder->position_at_end($catch_entry);
+                $current_block = $catch_entry;
+
+                # _Unwind_RaiseException does not return on the success path, so __eh_raise has no chance to delete the
+                # wrapper. The ICB's thrown_value box is independent of it, so free it here before binding $e.
+                my $exc = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $exception_slot, undef, $line, $col );
+                my $cleanup = $self->_reflect_runtime( '__eh_cleanup', $ast, $line, $col );
+                my $zero = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
+                $builder->build_call( $cleanup, [$zero, $exc], undef, $line, $col );
+            }
+        }
 
         # Load thrown value. The ICB slot normally holds a boxed `Any` (the throw site boxes it), but the native stack
         # guard parks the raw ERR_STACK integer from a runtime-free cold block, so the runtime's `coerce_thrown_box`
         # boxes that one sentinel first. Either way the result is a box pointer, reinterpreted as a dynamic value.
+        # On the zero-cost path this code sits in the catch entry block reached above; on SJLJ it is the landing block.
         my $thrown_box = $builder->build_call( $self->_reflect_runtime( 'coerce_thrown_box', $ast, $line, $col ), [$hb], undef, $line, $col );
         my $thrown_val = $self->_reinterpret_dynamic( $thrown_box, $line, $col );
 
@@ -4519,7 +4723,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # `die`/`throw "..."` string reads back through tag 4 as its characters. The thrown box is owned by the ICB
         # slot; the binding takes its own reference (balanced by the catch block's scope-exit release) so a loop that
         # throws and catches recycles the box through the runtime free list instead of growing the heap.
-        my ( $catch_name, $saved_catch_sym );
         if ( $catch_block && defined $ast->catch_var ) {
             $catch_name = $ast->catch_var;
             $catch_name =~ s/^[\$@%]//;
@@ -4534,9 +4737,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $builder->build_store( $thrown_val, $alloca, $line, $col );
         }
 
-        # Pop handler from ICB (re-load from memory since longjmp clobbered registers)
-        my $rt_pop = $self->_reflect_runtime( 'rt_pop_handler', $ast, $line, $col );
-        $builder->build_call( $rt_pop, [$hb], undef, $line, $col );
+        unless ($native) {
+            # Pop handler from ICB (re-load from memory since longjmp clobbered registers)
+            my $rt_pop = $self->_reflect_runtime( 'rt_pop_handler', $ast, $line, $col );
+            $builder->build_call( $rt_pop, [$hb], undef, $line, $col );
+        }
 
         # Branch to catch or finally
         $builder->build_br( $catch_or_finally, $line, $col );
@@ -4563,6 +4768,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $self->_forget_rc($catch_name);
             }
             pop $_dyn_scope_stack->@*;
+            pop $_try_cleanup_stack->@* if $finally_block;
 
             # Restore (or clear) the catch variable binding, so a nested same-named catch does not clobber an outer
             # one and an outer binding survives the inner block.
@@ -4631,7 +4837,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _emit_throw_dispatch ( $val, $line, $col, $die_unhandled ) {
         my $hb_alloca = $symbols->{'__heap_base'} or Carp::croak("throw requires __heap_base at line $line, col $col");
         my $hb        = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
-        my $rt_throw  = $self->_reflect_runtime( 'rt_throw', undef, $line, $col );
+        my $native    = $self->_native_eh_active;
+        my $rt_throw  = $self->_reflect_runtime( $native ? 'rt_native_throw' : 'rt_throw', undef, $line, $col );
         my $boxed     = $self->maybe_convert_type( $val, Brocken::Lindsay::IR::Type::dynamic(), $line, $col );
 
         # `throw`, or `die` with a handler in scope: one call does the parking and the unwind. With no handler `throw`
@@ -4642,28 +4849,42 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return;
         }
 
-        # `die` has to separate "unwind" from "report and exit" before calling `rt_throw`, because the no-handler
-        # fall-through would let the process keep running.
-        my $eh_stack_addr
-            = $builder->build_add( $hb,
-            Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::EXCEPTION_HANDLER_STACK ),
-            undef, $line, $col );
-        my $handler         = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $eh_stack_addr, undef, $line, $col );
-        my $zero            = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
-        my $has_handler     = $builder->build_icmp( 'ne', $handler, $zero, undef, $line, $col );
+        # `die` has to separate "unwind" from "report and exit", because the no-handler fall-through would let the
+        # process keep running. SJLJ tests the handler stack directly; the zero-cost dispatcher tests the raise status,
+        # which reports that _Unwind_RaiseException found no landing frame.
         my $do_throw_block  = $current_func->append_block( $self->unique_block_name('do_throw') );
         my $unhandled_block = $current_func->append_block( $self->unique_block_name('unhandled_throw') );
         my $cont_block      = $current_func->append_block( $self->unique_block_name('throw_cont') );
-        $builder->build_cond_br( $has_handler, $do_throw_block, $unhandled_block, $line, $col );
+        my $raise_status;
+        if ($native) {
+            $builder->build_incref( $boxed, $line, $col );
+            $raise_status = $builder->build_call( $rt_throw, [ $hb, $boxed ], undef, $line, $col );
+            my $zero = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
+            my $unhandled = $builder->build_icmp( 'ne', $raise_status, $zero, undef, $line, $col );
+            $builder->build_cond_br( $unhandled, $unhandled_block, $cont_block, $line, $col );
+            $builder->position_at_end($do_throw_block);
+            $current_block = $do_throw_block;
+            $builder->build_br( $cont_block, $line, $col );
+        }
+        else {
+            my $eh_stack_addr
+                = $builder->build_add( $hb,
+                Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::EXCEPTION_HANDLER_STACK ),
+                undef, $line, $col );
+            my $handler     = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $eh_stack_addr, undef, $line, $col );
+            my $zero        = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
+            my $has_handler = $builder->build_icmp( 'ne', $handler, $zero, undef, $line, $col );
+            $builder->build_cond_br( $has_handler, $do_throw_block, $unhandled_block, $line, $col );
 
-        # --- do_throw: unwind through the handler ---
-        $builder->position_at_end($do_throw_block);
-        $current_block = $do_throw_block;
-        $builder->build_incref( $boxed, $line, $col );
-        $builder->build_call( $rt_throw, [ $hb, $boxed ], undef, $line, $col );
+            # --- do_throw: unwind through the handler ---
+            $builder->position_at_end($do_throw_block);
+            $current_block = $do_throw_block;
+            $builder->build_incref( $boxed, $line, $col );
+            $builder->build_call( $rt_throw, [ $hb, $boxed ], undef, $line, $col );
 
-        # `rt_throw` longjmps away when a handler is present; the branch only keeps the CFG valid.
-        $builder->build_br( $cont_block, $line, $col );
+            # `rt_throw` longjmps away when a handler is present; the branch only keeps the CFG valid.
+            $builder->build_br( $cont_block, $line, $col );
+        }
 
         # --- unhandled: report and exit 255 ---
         $builder->position_at_end($unhandled_block);
@@ -4877,20 +5098,37 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $exit = $_loop_exit_blocks->[-1] or Carp::croak( "'last' outside loop at " . $self->_loc($ast) );
         my ( $line, $col ) = ( $ast->line, $ast->col );
 
-        # A `try` between this loop's entry and here is left behind by the branch, so pop the handlers it pushed (F4).
-        $self->_emit_handler_pops( $_try_handler_depth - ( $_loop_handler_depths->[-1] // 0 ), $line, $col );
-        $self->_emit_loop_cleanup();
-        $builder->build_br( $exit, $line, $col );
+        # A `try` between this loop's entry and here is left behind by the branch. Pop SJLJ handlers and run the
+        # finalizers of any try bodies being left before taking the branch (F4 and the non-local cleanup contract).
+        my $handler_count = $_try_handler_depth - ( $_loop_handler_depths->[-1] // 0 );
+        my $cleanup_count = scalar(@$_try_cleanup_stack) - ( $_loop_cleanup_depths->[-1] // 0 );
+        $self->_emit_handler_pops( $handler_count, $line, $col );
+        $self->_emit_cleanup_chain(
+            $cleanup_count, $line, $col,
+            sub {
+                $self->_emit_loop_cleanup();
+                $builder->build_br( $exit, $line, $col );
+            },
+            $_loop_handler_depths->[-1] // 0
+        );
     }
 
     method lower_continue($ast) {
         my $header = $_loop_header_blocks->[-1] or Carp::croak( "'next' outside loop at " . $self->_loc($ast) );
         my ( $line, $col ) = ( $ast->line, $ast->col );
 
-        # As with `last`, pop any handler a `try` opened inside this loop body before jumping to the header (F4).
-        $self->_emit_handler_pops( $_try_handler_depth - ( $_loop_handler_depths->[-1] // 0 ), $line, $col );
-        $self->_emit_loop_cleanup();
-        $builder->build_br( $header, $line, $col );
+        # As with `last`, leave any `try` opened inside this loop body cleanly before jumping to the header.
+        my $handler_count = $_try_handler_depth - ( $_loop_handler_depths->[-1] // 0 );
+        my $cleanup_count = scalar(@$_try_cleanup_stack) - ( $_loop_cleanup_depths->[-1] // 0 );
+        $self->_emit_handler_pops( $handler_count, $line, $col );
+        $self->_emit_cleanup_chain(
+            $cleanup_count, $line, $col,
+            sub {
+                $self->_emit_loop_cleanup();
+                $builder->build_br( $header, $line, $col );
+            },
+            $_loop_handler_depths->[-1] // 0
+        );
     }
 
     # Decref the RC-tracked values a loop body introduced this iteration and drop them from scope, mirroring
@@ -7871,6 +8109,24 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $name eq 'icb_process_env_value' ) {
             return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::PROCESS_ENV_VALUE() );
         }
+        if ( $name eq 'icb_unwind_ip' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::UNWIND_IP() );
+        }
+        if ( $name eq 'icb_unwind_fp' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::UNWIND_FP() );
+        }
+        if ( $name eq 'icb_unwind_landing' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::UNWIND_LANDING() );
+        }
+        if ( $name eq 'icb_unwind_frame_size' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::UNWIND_FRAME_SIZE() );
+        }
+        if ( $name eq 'icb_unwind_action' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::UNWIND_ACTION() );
+        }
+        if ( $name eq 'icb_unwind_exception' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::UNWIND_EXCEPTION() );
+        }
         if ( $name eq 'block_size' ) {
             return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::BLOCK_SIZE() );
         }
@@ -7897,6 +8153,32 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 unless $sym_ast && $sym_ast->isa('Brocken::Katsuro::AST::Expr::Const') && $sym_ast->type eq 'String';
             return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 ) if $target_is_wasm;
             return Brocken::Lindsay::IR::RodataRef->new( label => $sym_ast->value, bytes => '', type => Brocken::Lindsay::IR::Type::ptr() );
+        }
+
+        # The table-driven unwinder is enabled only for x86-64 ELF. The same runtime source is lowered for every target,
+        # so these selectors resolve at compile time; non-ELF targets keep the SJLJ helpers and never declare the stubs.
+        my $i64 = Brocken::Lindsay::IR::Type::i64();
+        my $ptr = Brocken::Lindsay::IR::Type::ptr();
+        if ( $name eq 'native_eh' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => $i64, value => $self->_native_eh_active ? 1 : 0 );
+        }
+        if ( $name eq 'unwind_raise' || $name eq 'unwind_resume' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ) unless $self->_native_eh_active;
+            my $rname = $name eq 'unwind_raise' ? '__eh_raise' : '__eh_resume';
+            my $fn    = $self->_reflect_runtime( $rname, $ast, $line, $col );
+            return $builder->build_call( $fn, [ $args[0] ], undef, $line, $col );
+        }
+        if ( $name eq 'sjlj_longjmp' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ) if $self->_native_eh_active;
+            my $fn = $self->_ensure_extern( 'longjmp', $i64, [ $ptr, $i64 ] );
+            return $builder->build_call( $fn, [ $args[0], $args[1] ], undef, $line, $col );
+        }
+        if ( $name eq 'unwind_resume_frame' ) {
+            # _Unwind_Resume keeps the saved exception object as the unwind cursor, so no separate IP/FP/frame-size
+            # handoff is needed. The extra arguments are accepted for source compatibility but unused on this backend.
+            return Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ) unless $self->_native_eh_active;
+            my $fn = $self->_reflect_runtime( '__eh_resume', $ast, $line, $col );
+            return $builder->build_call( $fn, [ $args[3] ], undef, $line, $col );
         }
         # Synchronisation primitives backing the runtime's bounded channels. These are runtime plumbing rather than
         # user-facing FFI, so they deliberately skip the capability gate. The same source runs on three very different

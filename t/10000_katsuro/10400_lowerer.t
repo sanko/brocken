@@ -486,8 +486,8 @@ sub helper() :returns(i64) {
 }
 exit helper();
 BROCKEN
-    is( $mod->functions->@*, 257,
-        '257 functions (255 Brocken::Runtime helpers -- including GC/RC/alloc, 18 array, 3 list, 21 hash, 25 string, 10 sprintf, 11 caller/backtrace, 6 SJLJ exception helpers, 3 closure helpers, 12 process-state helpers and 15 channel helpers -- + helper + _BROCKEN_ENTRY)'
+    is( $mod->functions->@*, 276,
+        '276 functions (274 Brocken::Runtime helpers -- including GC/RC/alloc, 18 array, 3 list, 21 hash, 25 string, 10 sprintf, 11 caller/backtrace, 6 SJLJ exception helpers, 19 native unwind helpers, 3 closure helpers, 12 process-state helpers and 15 channel helpers -- + helper + _BROCKEN_ENTRY)'
     );
     my $text = $mod->as_string();
     like( $text, qr/call\s+i64\s+\@helper/, 'call to helper' );

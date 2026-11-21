@@ -13,6 +13,8 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
     field $debug          : param : reader = 0;
     field $eh_frame_base  : param : reader = 0;
     field $eh_frame_hdr_base : param : reader = 0;
+    field $gcc_except_table_base : param : reader = 0;
+    field $personality_addr : param : reader = 0;
     field $arch           : param : reader = 'x64';
     field $preserved_regs : param : reader = [];
     field $platform       : param : reader = undef;    # Optional target Platform
@@ -44,9 +46,11 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
             $sections->{'.debug_frame'}   = $self->build_debug_frame;
             $sections->{'.debug_aranges'} = $self->build_debug_aranges;
             if ( $self->eh_frame_base ) {
-                my ( $eh_frame, $fde_offsets ) = $self->build_eh_frame;
-                $sections->{'.eh_frame'}     = $eh_frame;
-                $sections->{'.eh_frame_hdr'} = $self->build_eh_frame_hdr($fde_offsets);
+                my ( $lsda, $lsda_offsets ) = $self->build_gcc_except_table;
+                my ( $eh_frame, $fde_offsets ) = $self->build_eh_frame($lsda_offsets);
+                $sections->{'.eh_frame'}         = $eh_frame;
+                $sections->{'.eh_frame_hdr'}     = $self->build_eh_frame_hdr($fde_offsets);
+                $sections->{'.gcc_except_table'} = $lsda if length $lsda;
             }
         }
         if ( $self->debug >= 4 ) {
@@ -490,21 +494,66 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
         return $data;
     }
 
-    # Exception Handling frame (LSDA compatible).
-    # Similar to .debug_frame but used at runtime for stack walking.
+    # Private LSDA consumed by Brocken::__eh_personality. This is deliberately not GCC's action-prefix encoding: the
+    # personality is generated from Brocken source and reads these fixed records directly. All addresses are final
+    # virtual addresses; the linker builds this table twice so the second pass can patch the real section base.
+    # Returns ($data, \%offsets_by_function), with offsets relative to .gcc_except_table.
+    method build_gcc_except_table () {
+        return ( '', {} ) unless $gcc_except_table_base && $personality_addr;
+        my $data    = '';
+        my %offsets;
+        for my $fn (@$func_ranges) {
+            my $regions = $fn->{unwind}{regions} // [];
+            next unless @$regions;
+            my $off    = length($data);
+            my $sites  = '';
+            my $fn_start = $fn->{start} // 0;
+            for my $region (@$regions) {
+                for my $range ( $region->{ranges}->@* ) {
+                    my $action = $region->{has_catch} ? 1 : ( $region->{has_finally} ? 2 : 0 );
+                    next unless $action;
+                    # Codegen records these as offsets inside the function blob; expand them to virtual addresses here.
+                    $sites .= pack( 'Q< Q< Q< L< L<',
+                        $text_base + $fn_start + $range->{start}, $text_base + $fn_start + $range->{end},
+                        $text_base + $fn_start + ( $region->{landing} // 0 ), $action, 0 );
+                }
+            }
+            next unless length $sites;
+            my $count = length($sites) / 32;
+            $data .= pack( 'L< L<', 0x424B4C53, $count ) . $sites;
+            $data .= "\0" x ( ( 8 - ( length($data) % 8 ) ) % 8 );
+            $offsets{ $fn->{name} } = $off;
+        }
+        return ( $data, \%offsets );
+    }
+
+    # Exception Handling frame used by libgcc's unwinder.
     # Returns ($data, \@fde_offsets) where fde_offsets are byte offsets within .eh_frame.
-    method build_eh_frame () {
+    method build_eh_frame ($lsda_offsets = {}) {
         return ( '', [] ) unless $eh_frame_base;
         my $reg = $arch =~ /aarch64|arm64/i ? 30 : ( $arch eq 'riscv64' ? 1 : 16 );
         my $cfa = $arch =~ /aarch64|arm64/i ? 31 : ( $arch eq 'riscv64' ? 2 : 7 );
         my $fpr = $arch =~ /aarch64|arm64/i ? 29 : ( $arch eq 'riscv64' ? 8 : 6 );
+        my $has_personality = $personality_addr ? 1 : 0;
 
-        # CIE with 'zR' augmentation for pcrel FDE encoding
-        my $cie_body = pack( 'C', 1 ) . "zR\0" . $self->_uleb(1) . $self->_sleb(-8);
-        $cie_body .= pack( 'C', $reg );
-
-        # Augmentation data length + FDE encoding (pcrel|sdata4 = 0x1B)
-        $cie_body .= $self->_uleb(1) . "\x1B";
+        # CIE. Without a generated personality this stays 'zR' for the synthetic DWARF tests and the metadata-only
+        # phase. The native dispatcher uses 'zPLR': P describes the pcrel personality pointer, L the LSDA encoding,
+        # and R the pcrel FDE/initial-location encoding.
+        my $cie_body;
+        if ($has_personality) {
+            # Augmentation data is the pcrel personality pointer followed by the LSDA pointer encoding. `R` needs no
+            # data byte: it only tells the unwinder how the FDE's initial location is encoded. The personality uses the
+            # direct pcrel form (0x1B), not the GOT-indirect form, so libgcc calls the function at the resolved address.
+            my $prefix = pack( 'C', 1 ) . "zPLR\0" . $self->_uleb(1) . $self->_sleb(-8)
+                . pack( 'C', $reg ) . $self->_uleb(7);
+            my $pers_field = $eh_frame_base + 8 + length($prefix) + 1;
+            $cie_body = $prefix . "\x1B" . pack( 'l<', $personality_addr - $pers_field ) . "\x1B\x1B";
+        }
+        else {
+            $cie_body = pack( 'C', 1 ) . "zR\0" . $self->_uleb(1) . $self->_sleb(-8);
+            $cie_body .= pack( 'C', $reg );
+            $cie_body .= $self->_uleb(1) . "\x1B";
+        }
 
         # Initial instructions: def_cfa SP+8, offset ra at cfa-8
         $cie_body .= "\x0C" . $self->_uleb($cfa) . $self->_uleb(8);
@@ -530,16 +579,26 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
 
             # The CIE declares pcrel|sdata4 (0x1B), so initial_location is relative to the address of the field that
             # holds it, not a raw file offset. For .eh_frame the CIE pointer is the positive distance from the CIE to
-            # this field (consumers subtract it from the field address); emitting a negative displacement made every
-            # FDE resolve outside the section, so readers decoded the augmentation and ranges from garbage.
-            # With the z augmentation the zero-length augmentation field follows the address range, not the CIE
-            # pointer. Placing it before initial_location shifted every pcrel read by one byte, so consumers decoded
-            # the low byte of the pcrel address as the augmentation length and produced bogus PC ranges.
-            # Layout after the length word: CIE pointer(4), pcrel start(4), range(4), augmentation length(1), CFI.
+            # this field. With the z augmentation the augmentation field follows the address range.
+            # Layout after the length word: CIE pointer(4), pcrel start(4), range(4), augmentation length(1),
+            # optional pcrel LSDA pointer(4), CFI.
             my $initial_loc_field = $eh_frame_base + $fde_offset + 8;
             my $pcrel_start       = ( $text_base + $fn_start ) - $initial_loc_field;
-            my $fde_body          = pack( 'l<', $pcrel_start ) . pack( 'L<', $fn_len ) . $self->_uleb(0) . $instr;
-            my $fde_pad           = ( 4 - ( ( length($fde_body) + 4 ) % 4 ) ) % 4;
+            # A CIE that declares L makes libgcc read a pcrel LSDA word from every FDE, even when the frame has no
+            # handler table. Encode a null LSDA for those frames; omitting the word makes libgcc decode the first CFI
+            # bytes as the LSDA pointer and hand the personality garbage. Without a personality the CIE stays zR and
+            # the augmentation is empty, as it was before the native dispatcher was introduced.
+            my $augmentation = "\0";
+            if ($has_personality) {
+                my $aug_field = $eh_frame_base + $fde_offset + 17;
+                my $lsda_addr = 0;
+                if ( exists $lsda_offsets->{ $fn->{name} } ) {
+                    $lsda_addr = $gcc_except_table_base + $lsda_offsets->{ $fn->{name} };
+                }
+                $augmentation = $self->_uleb(4) . pack( 'l<', $lsda_addr - $aug_field );
+            }
+            my $fde_body = pack( 'l<', $pcrel_start ) . pack( 'L<', $fn_len ) . $augmentation . $instr;
+            my $fde_pad  = ( 4 - ( ( length($fde_body) + 4 ) % 4 ) ) % 4;
             $fde_body .= "\0" x $fde_pad;
 
             push @fde_offsets, $fde_offset;
@@ -557,7 +616,9 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
         my @table;
         for my $i ( 0 .. $#$func_ranges ) {
             my $fn = $func_ranges->[$i];
-            push @table, { initial_loc => $text_base + $fn->{start}, fde_addr => $eh_frame_base + $fde_offsets->[$i], };
+            # The search table's FDE address points at the FDE's length field, matching GCC/libgcc. Pointing at the CIE
+            # word four bytes later makes libgcc read the CIE pointer as the FDE length and walk corrupted CFI.
+            push @table, { initial_loc => $text_base + $fn->{start}, fde_addr => $eh_frame_base + $fde_offsets->[$i] };
         }
         @table = sort { $a->{initial_loc} <=> $b->{initial_loc} } @table;
         my $hdr = pack( 'C4', 1, 0x1B, 0x03, 0x3B );

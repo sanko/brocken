@@ -4,6 +4,7 @@ no warnings qw[experimental::class portable];
 class Brocken::Jenny::Codegen::RISCV64 v0.0.1 {
     use List::Util ();
     use Brocken::Katsuro::Platform;
+    use Brocken::Jenny::Codegen ();
     use Brocken::Jenny::Lowerer::RISCV64;
     use Brocken::Jenny::RegAlloc;
     use Brocken::Jenny::MIR;
@@ -58,6 +59,8 @@ class Brocken::Jenny::Codegen::RISCV64 v0.0.1 {
         for my $i ( 0 .. $#$ir_funcs ) {
             my $func = $ir_funcs->[$i];
             next unless $func->blocks->@*;    # skip external declarations
+            next if !Brocken::Jenny::Codegen::_native_eh_active($platform)
+                && Brocken::Jenny::Codegen::_is_native_eh_helper($func);
             if ( _is_core_runtime_func($func) ) {
                 push @core_ir, $func;
             }

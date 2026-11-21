@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken::Fuzz;
+use Brocken::Jenny::Codegen ();
 no warnings qw[experimental::class];
 
 # Regression tests for bugs found by the fuzzer.
@@ -971,7 +972,7 @@ subtest 'binop-assign generator can emit an immediate RHS' => sub {
 # only as generated cases so the metadata spine has fixed coverage while SJLJ is still the active dispatcher.
 subtest 'exception-path fuzz regressions' => sub {
     my $fuzz = Brocken::Fuzz->new( seed => 1, profile => 'eh' );
-    skip 'EH profiles require a native, non-Wasm host', 10
+    skip 'EH profiles require a native, non-Wasm host', 13
         unless $fuzz->host->is_native && !$fuzz->host->is_wasm;
 
     my $test_eh = sub ( $name, $source, $expected, %opts ) {
@@ -999,6 +1000,47 @@ finally {
     $r = $r + 4;
 }
 exit $r;
+PROG
+
+    # Phase-one handler selection must not stop at an inner cleanup-only site. The inner finalizer still runs first,
+    # then the enclosing catch in the same frame handles the exception.
+    # The zero-cost personality selects an enclosing catch even when an inner cleanup-only site is innermost. SJLJ
+    # keeps its existing dispatch semantics, where this program leaves $r at 1.
+    my $nested_expected = Brocken::Jenny::Codegen::_native_eh_active( $fuzz->host ) ? 11 : 1;
+    $test_eh->( 'inner finally runs before an enclosing catch', <<'PROG', $nested_expected );
+my i64 $r = 0;
+try {
+    try { throw 13; } finally { $r = $r + 1; }
+}
+catch ($e) { $r = $r + 10; }
+exit $r;
+PROG
+
+    # A non-local exit raised while an inline finalizer is already being lowered must not rebuild the same cleanup
+    # chain, and must not pop the SJLJ handlers that the original exit already popped.
+    $test_eh->( 'return inside finally terminates through outer finalizers', <<'PROG', 2 );
+sub f() :returns(i64) {
+    try {
+        try { return 1; }
+        finally { return 2; }
+    }
+    finally { }
+    return 3;
+}
+exit f();
+PROG
+
+    $test_eh->( 'return inside catch terminates through outer finalizers', <<'PROG', 2 );
+sub f() :returns(i64) {
+    try {
+        try { throw 1; }
+        catch ($e) { return 2; }
+        finally { }
+    }
+    finally { }
+    return 3;
+}
+exit f();
 PROG
 
     $test_eh->( 'throw from a callee reaches the caller handler', <<'PROG', 13 );
@@ -1048,10 +1090,9 @@ catch ($outer) {
 exit $r;
 PROG
 
-    # Document current SJLJ behavior: finally runs on normal exit and on a caught throw, but not on `last`. The
-    # table-driven dispatcher will have to preserve or deliberately change this; either way it should be an explicit
-    # decision rather than an accidental difference.
-    $test_eh->( 'finally is skipped by a non-local last', <<'PROG', 7 );
+    # `last` is a non-local exit from the try body, but the lowerer still runs the active `finally` before leaving the
+    # loop. The finalizer overwrites the value assigned in the try body.
+    $test_eh->( 'finally runs on a non-local last', <<'PROG', 100 );
 my i64 $r = 0;
 my i64 $i = 0;
 while ($i < 2) {

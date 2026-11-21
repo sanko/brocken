@@ -15,9 +15,10 @@ Brocken::ICB - Isolate Control Block layout constants
 
 =head1 DESCRIPTION
 
-An isolate's control block is the 240-byte structure at the base of its heap, holding everything the runtime needs to
-keep running: where the allocator is, how much fuel is left, what went wrong, and where exceptions are going. This
-module is the layout of that structure, as constants.
+An isolate's control block is the 288-byte structure at the base of its heap, holding everything the runtime needs to
+keep running: where the allocator is, how much fuel is left, what went wrong, where exceptions are going, and the scratch
+space the zero-cost unwinder needs while transferring control to a landing pad. This module is the layout of that
+structure, as constants.
 
 It exists because two things have to agree on those offsets. The runtime, written in Brocken, reaches its own fields
 with accessor functions, and the linker and the debug machinery in Perl need the same offsets as plain integers. Rather
@@ -33,7 +34,7 @@ at the point of use.
 
 =head1 THE LAYOUT
 
-All 30 fields are pointers or C<i64>s, both eight bytes on every target, so the block is 240 bytes of fields with no
+All 36 fields are pointers or C<i64>s, both eight bytes on every target, so the block is 288 bytes of fields with no
 internal padding. Offsets fall out of that uniform size.
 
 The heap and collector state comes first, then the interpreter limits, then error and exception state:
@@ -128,9 +129,33 @@ The lazily built C<%ENV> table, cached here after the first read.
 The isolate's persistent lexical storage table. The compiler allocates it on first use and stores one 16-byte guard/value
 cell per C<state> declaration.
 
-=item 240 - C<SIZE>
+=item 240 - C<UNWIND_IP>
 
-The size of the whole block, 240. This is what to reserve for an isolate.
+Scratch slot for the instruction pointer of the frame being unwound.
+
+=item 248 - C<UNWIND_FP>
+
+Scratch slot for that frame's base pointer, used to restore registers before the landing pad runs.
+
+=item 256 - C<UNWIND_LANDING>
+
+Scratch slot for the landing-pad address selected by the personality routine.
+
+=item 264 - C<UNWIND_FRAME_SIZE>
+
+Scratch slot for the frame size needed to find the caller-saved register spill slots.
+
+=item 272 - C<UNWIND_ACTION>
+
+Scratch slot for the selected LSDA action, including the handler flag used by phase one.
+
+=item 280 - C<UNWIND_EXCEPTION>
+
+Scratch slot for the in-flight exception wrapper, so landing code can recover it after the register-file transfer.
+
+=item 288 - C<SIZE>
+
+The size of the whole block, 288. This is what to reserve for an isolate.
 
 =back
 
@@ -166,7 +191,8 @@ exported by default:
 
 C<HEAP_CURSOR>, C<CURRENT_FCB>, C<FIBER_HEAD>, C<IMMIX_CURSOR>, C<IMMIX_LIMIT>, C<FREE_BLOCKS>, C<FREE16_HEAD>,
 C<SUSPECT_BUFFER_HEAD>, C<FUEL>, C<ERR_CODE>, C<CURRENT_BLOCK>, C<MEMORY_LIMIT>, C<MEMORY_USED>, C<CAPABILITIES>,
-C<GATE_TABLE>, C<HOST_ICB>, C<EXCEPTION_HANDLER_STACK>, C<THROWN_VALUE>, C<STATE_TABLE>, and C<SIZE>.
+C<GATE_TABLE>, C<HOST_ICB>, C<EXCEPTION_HANDLER_STACK>, C<THROWN_VALUE>, C<STATE_TABLE>, C<UNWIND_IP>, C<UNWIND_FP>,
+C<UNWIND_LANDING>, C<UNWIND_FRAME_SIZE>, C<UNWIND_ACTION>, C<UNWIND_EXCEPTION>, and C<SIZE>.
 
 =head2 Error constants
 
@@ -175,7 +201,8 @@ C<ERR_OK>, C<ERR_OOM>, C<ERR_NO_FUEL>, C<ERR_SECURITY>, C<ERR_DIV_ZERO>, and C<E
 =head1 STATUS
 
 The field list is in the order the runtime initializes them, with the compiler-managed state table appended after the
-process fields. Several things the project wants on an isolate are not here yet:
+process fields and the native-unwind scratch slots appended after that. Several things the project wants on an isolate
+are not here yet:
 an isolated-thread count, a root set beyond the fiber list, and the fields a fiber needs beyond a bare pointer. Those
 are ahead of this.
 
