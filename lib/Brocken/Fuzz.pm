@@ -39,6 +39,136 @@ class Brocken::Fuzz v0.0.1 {
         return qq{"$s"};
     }
 
+    # -------------------------------------------------------------------------
+    # Failure signatures and source minimization helpers.
+    #
+    # A fuzz case is "the same bug" after rewriting when its status, the stable shape of its reason, and its observed
+    # result fields are unchanged. The unstable parts of the reason -- constants, quoted strings, source variable
+    # names, source locations, and paths -- are erased. The observed `got`, `got_stdout`, and `got_stderr` fields are
+    # kept exactly: without them, an empty program that exits 0 would be accepted as a reduction of any wrong-exit-code
+    # mismatch. The status is never erased, so a compile failure cannot be silently accepted as an exec failure.
+    sub _failure_signature ($result, $source = undef) {
+        my $status = $result->{status} // 'unknown';
+        my $reason = $result->{reason} // '';
+
+        $reason =~ s/\s+/ /g;
+        # Compiler/runtime locations carry line numbers and machine-specific paths; neither is part of the bug.
+        $reason =~ s/ at \S+ line \d+(?:, col \d+)?\.?//g;
+        # Quoted payloads vary with generated literals and string constants.
+        $reason =~ s/"(?:\\.|[^"\\])*"/"S"/g;
+        $reason =~ s/'(?:\\.|[^'\\])*'/'S'/g;
+        # Generated variable names encode the random case, not the failure class.
+        $reason =~ s/\$\w+/\$V/g;
+        $reason =~ s/\@\w+/\@A/g;
+        $reason =~ s/%\w+/%H/g;
+        # Constants are deliberately collapsed last so normalized line numbers above do not interfere.
+        $reason =~ s/0[xX][0-9A-Fa-f]+/N/g;
+        $reason =~ s/-?\b\d+(?:\.\d+)?\b/N/g;
+        $reason =~ s/\A\s+|\s+\z//g;
+
+        my $signature = "$status|$reason";
+        for my $field (qw[got got_stdout got_stderr]) {
+            next unless defined $result->{$field};
+            my $value = $result->{$field};
+            $value =~ s/\s+/ /g unless ref $value;
+            $signature .= '|' . $field . '=' . _dquot($value);
+        }
+        $signature .= '|anchor=' . _source_anchor($source) if defined $source;
+        return $signature;
+    }
+
+    # Observable statements that a minimized program must keep. Matching only the keyword (not the expression) lets an
+    # `exit $complicated_expr;` shrink to `exit 0;` while preventing the reducer from deleting the exit entirely when
+    # the observed code happens to be 0. The same rule protects stdout/stderr producers.
+    sub _source_anchor ($source) {
+        my @observable;
+        for my $line ( $source =~ /[^\n]*\n|[^\n]+\z/g ) {
+            push @observable, $1
+                if $line =~ /\A\s*\b(exit|return|say|print|die|warn|throw)\b/;
+        }
+        return join ',', @observable;
+    }
+
+    # Split source into removable chunks. Simple statements are one chunk each. A line that opens a brace starts a
+    # chunk that continues until the brace balance returns to zero, so a whole sub/try/if body is removed atomically.
+    # String literals are stripped before counting braces so braces inside strings do not confuse the balance.
+    sub _source_chunks ($source) {
+        my @lines = $source =~ /[^\n]*\n|[^\n]+\z/g;
+        my @chunks;
+        my $buffer = '';
+        my $depth  = 0;
+
+        for my $line (@lines) {
+            ( my $code = $line ) =~ s/'(?:\\.|[^'\\])*'//g;
+            $code =~ s/"(?:\\.|[^"\\])*"//g;
+            my $open  = () = $code =~ /\{/g;
+            my $close = () = $code =~ /\}/g;
+            $depth += $open - $close;
+            $buffer .= $line;
+            if ( $depth <= 0 ) {
+                push @chunks, $buffer;
+                $buffer = '';
+                $depth  = 0;
+            }
+        }
+        push @chunks, $buffer if length $buffer;
+        return @chunks;
+    }
+
+    # Candidate rewrites that replace one assignment's right-hand side with 0. This is deliberately syntactic: the
+    # fuzz generator emits simple `lhs = expr;` statements, and a failed candidate is simply rejected by the acceptor.
+    # The negative lookarounds keep `==`, `+=`, `<=`, and friends from being mistaken for plain assignment.
+    sub _assignment_variants ($source) {
+        my @lines = $source =~ /[^\n]*\n|[^\n]+\z/g;
+        my @candidates;
+        # Match a plain assignment whose left side ends in a scalar/array/hash lvalue. The lookarounds reject `==`,
+        # `+=`, `<=`, and similar operators without needing to know the full declaration grammar.
+        my $pattern = qr/\A(.*[\$\@\%]\w+(?:\[[^\]]*\]|\{[^}]*\})?\s*)(?<![<>=!+*\/%&|^])=(?!=)\s*([^;]*)(;.*\z)/s;
+
+        for my $i ( 0 .. $#lines ) {
+            next unless $lines[$i] =~ $pattern;
+            my ( $head, $rhs, $tail ) = ( $1, $2, $3 );
+            next if $rhs =~ /\A\s*\z/;
+            my @copy     = @lines;
+            $copy[$i]    = $head . '= 0' . $tail;
+            push @candidates, join '', @copy;
+            last if @candidates >= 100;
+        }
+        return @candidates;
+    }
+
+    # Candidate rewrites that replace one numeric or string literal with the smallest useful value. Numeric literals
+    # become 0 and then 1; string literals become the empty string of the same quote style. Identifiers are skipped by
+    # requiring that a numeric literal not be adjacent to word characters or `$`.
+    sub _literal_variants ($source) {
+        my @lines = $source =~ /[^\n]*\n|[^\n]+\z/g;
+        my @candidates;
+
+        for my $i ( 0 .. $#lines ) {
+            my @matches;
+            while ( $lines[$i] =~ /(?<![\w\$])(-?\d+(?:\.\d+)?)(?![\w])/g ) {
+                push @matches, [ $-[1], $+[1] - $-[1], 'num' ];
+            }
+            while ( $lines[$i] =~ /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g ) {
+                push @matches, [ $-[1], $+[1] - $-[1], 'str', substr( $1, 0, 1 ) ];
+            }
+            @matches = sort { $a->[0] <=> $b->[0] } @matches;
+
+            for my $m (@matches) {
+                my @replacements = $m->[2] eq 'num' ? ( '0', '1' ) : ( $m->[3] eq '"' ? '""' : "''" );
+                for my $replacement (@replacements) {
+                    my @copy = @lines;
+                    substr( $copy[$i], $m->[0], $m->[1], $replacement );
+                    push @candidates, join '', @copy;
+                    last if @candidates >= 200;
+                }
+                last if @candidates >= 200;
+            }
+            last if @candidates >= 200;
+        }
+        return @candidates;
+    }
+
     # Flag set when simulation encounters a fatal error (div-by-zero) that would crash the real program.  Checked in
     # generate_program to set expected=255 for programs that will crash.
     my $expect_crash = 0;
@@ -157,6 +287,122 @@ class Brocken::Fuzz v0.0.1 {
         $result->{max_vars} = $max_vars;
         $result->{case_id}  = encode_case_id( $self->seed, $case_num, $max_ops, $max_vars, $profile );
         return $result;
+    }
+
+    # Delta-debugging engine. This method knows nothing about Brocken programs: $accept is a predicate that receives a
+    # candidate source string and returns true when the candidate still reproduces the bug. Keeping the engine generic
+    # makes the reduction passes easy to unit-test without compiling anything.
+    #
+    # Each round runs three passes, restarting a pass whenever a rewrite succeeds:
+    #   1. delete syntactic chunks (statements and whole brace-delimited bodies),
+    #   2. replace one assignment RHS with 0,
+    #   3. replace one literal with 0/1/empty string.
+    # A round is repeated while any pass made progress. The seen-set and test cap make the search deterministic and
+    # bounded; fuzz programs are small, so this greedy strategy is enough and avoids the quadratic partition dumps of
+    # textbook ddmin.
+    method _minimize_source ( $source, $accept, %opts ) {
+        my $max_tests  = $opts{max_tests}  // 500;
+        my $max_rounds = $opts{max_rounds} // 20;
+        my $current    = $source;
+        my $tests      = 0;
+        my $rounds     = 0;
+        my %seen       = ( $source => 1 );
+
+        my $try = sub ($candidate) {
+            return 0 if $candidate eq $current;
+            return 0 if $seen{$candidate}++;
+            return 0 if $tests >= $max_tests;
+            $tests++;
+            return 0 unless $accept->($candidate);
+            $current = $candidate;
+            return 1;
+        };
+
+        while ( $rounds < $max_rounds ) {
+            $rounds++;
+            my $changed = 0;
+
+            CHUNK: while (1) {
+                my @chunks = _source_chunks($current);
+                my $deleted = 0;
+                for my $i ( 0 .. $#chunks ) {
+                    my @remaining = @chunks;
+                    splice @remaining, $i, 1;
+                    if ( $try->( join '', @remaining ) ) {
+                        $deleted = 1;
+                        last;
+                    }
+                }
+                last CHUNK unless $deleted;
+                $changed = 1;
+            }
+
+            for my $candidate ( _assignment_variants($current) ) {
+                if ( $try->($candidate) ) { $changed = 1; last }
+            }
+
+            for my $candidate ( _literal_variants($current) ) {
+                if ( $try->($candidate) ) { $changed = 1; last }
+            }
+
+            last unless $changed;
+        }
+
+        return { source => $current, tests => $tests, rounds => $rounds };
+    }
+
+    # Public entry point for minimizing one failing program. The original expected value and all other program options
+    # are reused for every candidate, so only the source changes. A candidate is accepted only when it still fails and
+    # its failure signature matches the baseline; passing cases and different failure classes are rejected.
+    method minimize ( $program, %opts ) {
+        my $source = $program->{source} // die "minimize() requires a source program\n";
+        my %original = %$program;
+        my $baseline = $self->test_program(\%original);
+
+        # A passing program is already minimal for our purposes. Returning a no-op result keeps the CLI contract from
+        # docs/fuzzing.md (passing case exits 0) without forcing callers to catch an exception.
+        if ( $baseline->{status} eq 'pass' ) {
+            return {
+                source    => $source,
+                case_id   => $program->{case_id},
+                signature => _failure_signature( $baseline, $source ),
+                tests     => 0,
+                rounds    => 0,
+                baseline  => $baseline,
+                result    => $baseline,
+            };
+        }
+
+        my $anchor    = _source_anchor($source);
+        my $signature = $opts{signature} // _failure_signature( $baseline, $source );
+        my $last      = $baseline;
+        my $accept    = sub ($candidate_source) {
+            # A candidate must keep the same observable statements. Without this, a wrong-exit-code case whose observed
+            # code is 0 reduces to an empty program, which exits 0 for an unrelated reason.
+            return 0 unless _source_anchor($candidate_source) eq $anchor;
+            my %candidate = ( %original, source => $candidate_source );
+            my $result    = $self->test_program(\%candidate);
+            return 0 if $result->{status} eq 'pass';
+            return 0 unless _failure_signature( $result, $candidate_source ) eq $signature;
+            $last = $result;
+            return 1;
+        };
+
+        my $reduced = $self->_minimize_source(
+            $source, $accept,
+            max_tests  => $opts{max_tests}  // 500,
+            max_rounds => $opts{max_rounds} // 20,
+        );
+
+        return {
+            source    => $reduced->{source},
+            case_id   => $program->{case_id},
+            signature => $signature,
+            tests     => $reduced->{tests},
+            rounds    => $reduced->{rounds},
+            baseline  => $baseline,
+            result    => $last,
+        };
     }
 
     method log_progress( $i, $count, $result ) {
@@ -2000,6 +2246,115 @@ BROCKEN
         my $fuzz = Brocken::Fuzz->new( seed => $seed, profile => $profile );
         return $fuzz->run_case( $case_num, $max_ops, $max_vars );
     }
+
+    # Minimize a case id. Regeneration repeats the exact same seeded draw sequence as run_case_id(), but stops before
+    # testing so minimize() can own the baseline test and every candidate test. The returned hash has the same shape as
+    # minimize(), with case_id filled in from the caller.
+    sub minimize_case_id ($case_id, %opts) {
+        my ( $seed, $case_num, $max_ops, $max_vars, $profile ) = decode_case_id($case_id);
+        my $fuzz = Brocken::Fuzz->new( seed => $seed, profile => $profile );
+        srand($seed);
+        my $program;
+        for my $i ( 1 .. $case_num ) {
+            $program = $fuzz->generate_program( $max_ops, $max_vars );
+        }
+        die "case id '$case_id' did not produce a program\n" unless $program;
+        $program->{case_num} = $case_num;
+        $program->{case_id}  = $case_id;
+        return $fuzz->minimize( $program, %opts );
+    }
 };
 #
 1;
+
+=head1 NAME
+
+Brocken::Fuzz - deterministic Brocken program generator and failure minimizer
+
+=head1 FUZZ MINIMIZATION
+
+=head2 Synopsis
+
+    use Brocken::Fuzz;
+
+    # Minimize a program you already have.
+    my $fuzz   = Brocken::Fuzz->new( seed => 1 );
+    my $result = $fuzz->minimize( {
+        source   => $source,
+        expected => 3,
+    } );
+
+    # Regenerate and minimize a reported case id.
+    my $from_id = Brocken::Fuzz::minimize_case_id($case_id, max_tests => 300);
+
+    say $result->{source};
+    say $result->{signature};
+
+=head2 C<minimize( $program, %opts )>
+
+Runs C<test_program> on C<$program>, then repeatedly rewrites only its C<source> while preserving the failure. Every
+other key in C<$program> (including C<expected>, stdout/stderr expectations, and command-line arguments) is passed
+through unchanged.
+
+C<%opts> accepts C<max_tests> (default 500) and C<max_rounds> (default 20). An explicit C<signature> may be supplied
+to override the computed baseline signature.
+
+If the baseline passes, no reduction is attempted: the returned hash has C<tests =E<gt> 0>, C<rounds =E<gt> 0>, and
+C<result> equal to C<baseline>. If the baseline fails, each candidate is compiled and run. A candidate is kept only
+when it still fails, has the same failure signature, and keeps the same sequence of observable statements
+(C<exit>, C<return>, C<say>, C<print>, C<die>, C<warn>, C<throw>).
+
+The returned hash contains C<source>, C<case_id> (when supplied), C<signature>, C<tests>, C<rounds>, C<baseline>, and
+C<result>.
+
+=head2 C<minimize_case_id( $case_id, %opts )>
+
+Decodes the case ID, regenerates the exact program with the recorded seed/profile, and calls C<minimize>. C<%opts> is
+passed through. The returned hash is the same shape as C<minimize>, with C<case_id> filled in.
+
+=head2 Failure signatures
+
+A signature is C<status|normalized reason>, followed by exact C<got>, C<got_stdout>, and C<got_stderr> fields when
+present, followed by C<anchor=E<lt>observable statementsE<gt>> when a source is supplied. The normalized reason erases
+constants, quoted strings, generated variable names, and source locations, but never erases the status. This prevents
+a reducer from drifting from a wrong exit code into a compile failure, or into an unrelated program that merely
+happens to return the same observed value.
+
+The internal helper C<_failure_signature( $result, $source = undef )> implements this rule. Passing C<$source> adds the
+source anchor.
+
+=head2 Reduction passes
+
+C<_minimize_source( $source, $accept, %opts )> is a generic, host-independent delta debugger. Each round runs three
+passes, restarting a pass whenever it succeeds:
+
+=over 4
+
+=item 1. Chunk deletion
+
+Remove one statement, or one whole brace-delimited body, at a time.
+
+=item 2. Assignment simplification
+
+Replace one assignment right-hand side with C<0>.
+
+=item 3. Literal simplification
+
+Replace one numeric literal with C<0> and then C<1>, or one string literal with the empty string.
+
+=back
+
+Rounds repeat while any pass makes progress. A seen-set, C<max_tests>, and C<max_rounds> keep the search deterministic
+and bounded. The result is a valid reproducer, not necessarily a global minimum.
+
+=head2 Command line
+
+    perl bin/fuzz_runner.pl --minimize 0102030405060708090a
+    perl bin/fuzz_runner.pl -m 0102030405060708090a --max-tests 200 --max-rounds 10
+
+C<--minimize> and C<--id> are mutually exclusive. C<--minimize> prints the baseline failure, signature, test count,
+round count, and minimized source. It exits 0 for a passing case and 1 for a failing case.
+
+See L<docs/fuzzing.md> for the case-ID format, triage workflow, examples, and full caveats.
+
+=cut

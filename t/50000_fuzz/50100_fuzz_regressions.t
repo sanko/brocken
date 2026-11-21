@@ -1123,4 +1123,64 @@ PROG
     is $replay->{status}, 'pass', 'versioned case id replays its generated EH program'
         or diag "FAIL: $replay->{reason}\nSource:\n$replay->{source}";
 };
+
+subtest 'fuzz case minimizer' => sub {
+    my $fuzz = Brocken::Fuzz->new( seed => 11 );
+
+    my $sig_one = Brocken::Fuzz::_failure_signature(
+        { status => 'fail', reason => 'Expected 3 (masked 3), got 234', got => 234 } );
+    my $sig_two = Brocken::Fuzz::_failure_signature(
+        { status => 'fail', reason => 'Expected 9 (masked 9), got 234', got => 234 } );
+    is $sig_one, $sig_two, 'failure signature ignores changing constants';
+    isnt $sig_one,
+        Brocken::Fuzz::_failure_signature( { status => 'fail', reason => 'Expected 9 (masked 9), got 17', got => 17 } ),
+        'failure signature keeps the observed result';
+    isnt $sig_one,
+        Brocken::Fuzz::_failure_signature(
+            { status => 'compile_fail', reason => 'Expected 3 (masked 3), got 234', got => 234 } ),
+        'failure signature keeps the status';
+
+    # The generic engine is tested with a predicate so reduction is independent of the host compiler.
+    my $source = <<'SRC';
+use feature 'brocken_native_types';
+my i64 $a = 12345;
+my i64 $b = 67890;
+exit $a + $b + 999;
+SRC
+    my $kept = $fuzz->_minimize_source(
+        $source,
+        sub ($candidate) { $candidate =~ /\bexit\b/ && $candidate =~ /\$b/ }
+    );
+    like $kept->{source}, qr/\bexit\b/, 'reducer kept the required exit';
+    like $kept->{source}, qr/\$b/,      'reducer kept the required variable';
+    unlike $kept->{source}, qr/12345|67890/, 'reducer simplified numeric literals';
+    cmp_ok $kept->{tests}, '>', 0, 'reducer ran acceptance tests';
+
+    # End-to-end: redundant constants can shrink as long as the observed wrong exit code stays the same.
+    my $result = $fuzz->minimize( {
+        source   => "my i64 \$x = 0 + 1000000 - 1000000;\nexit \$x + 999;\n",
+        expected => 3,
+        case_id  => 'minimizer-test',
+    } );
+    is $result->{baseline}{status}, 'fail', 'integration baseline fails';
+    is $result->{result}{status},   'fail', 'minimized source still fails';
+    is $result->{result}{got},      $result->{baseline}{got}, 'observed exit code is unchanged';
+    is $result->{signature}, Brocken::Fuzz::_failure_signature( $result->{baseline}, $result->{baseline}{source} ),
+        'signature preserved';
+    like $result->{signature}, qr/anchor=exit/, 'signature records the observable exit';
+    cmp_ok length( $result->{source} ), '<', length( $result->{baseline}{source} ), 'minimized source is shorter';
+    like $result->{source}, qr/\bexit\b/, 'minimized source still reaches exit';
+
+    # A passing baseline is a documented no-op rather than an exception.
+    my $pass = $fuzz->minimize( {
+        source   => "my i64 \$x = 1;\nexit \$x;\n",
+        expected => 1,
+    } );
+    is $pass->{baseline}{status}, 'pass', 'passing baseline is reported';
+    is $pass->{result}{status},   'pass', 'passing result is returned unchanged';
+    is $pass->{tests},   0, 'passing baseline runs no candidate tests';
+    is $pass->{rounds},  0, 'passing baseline runs no reduction rounds';
+    is $pass->{source}, "my i64 \$x = 1;\nexit \$x;\n", 'passing baseline source is unchanged';
+};
+
 done_testing;

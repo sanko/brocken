@@ -334,6 +334,12 @@ my $brocken = Brocken->new(
 The result is a real executable for the other architecture, written by the same linker call. It is not run by the
 compiler, and running it needs an emulator of the sort [Test2::Tools::Brocken](https://metacpan.org/pod/Test2%3A%3ATools%3A%3ABrocken) knows about.
 
+# FUZZING & MINIMIZATION
+
+`bin/fuzz_runner.pl` drives `Brocken::Fuzz`. It can run seeded batches, replay a case ID, and reduce a failing case to a
+small reproducer while preserving its failure signature. See [docs/fuzzing.md](docs/fuzzing.md) for the case-ID format,
+reduction passes, CLI options, API, and triage workflow.
+
 # STATUS
 
 Expect breakage.
