@@ -250,7 +250,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $self->parse_var_decl()     if $self->check( 'KEYWORD', 'my' );
         return $self->parse_var_decl('state') if $self->check( 'KEYWORD', 'state' );
         return $self->parse_if()           if $self->check( 'KEYWORD', 'if' );
+        return $self->parse_unless()       if $self->check( 'KEYWORD', 'unless' );
         return $self->parse_while()        if $self->check( 'KEYWORD', 'while' );
+        return $self->parse_until()        if $self->check( 'KEYWORD', 'until' );
         return $self->parse_for()          if $self->check( 'KEYWORD', 'for' ) || $self->check( 'KEYWORD', 'foreach' );
         return $self->parse_return()       if $self->check( 'KEYWORD', 'return' );
         return $self->parse_throw()        if $self->check( 'KEYWORD', 'throw' );
@@ -474,11 +476,14 @@ class Brocken::Katsuro::Parser v0.0.1 {
         );
     }
 
-    method parse_if() {
+    # `unless` is `if` with a negated condition. Keeping one parser for both means `elsif`/`else` clauses keep their
+    # normal meaning and the inversion is visible in the AST as an ordinary `!` expression for the lowerer.
+    method parse_if($unless = 0) {
         my $if_token = $self->advance();
         $self->consume('(');
         my $cond = $self->parse_expression(0);
         $self->consume(')');
+        $cond = Brocken::Katsuro::AST::Expr::UnOp->new( $self->_pos_token($if_token), op => '!', expr => $cond ) if $unless;
         my $then = $self->parse_block();
         my @elsif;
         my $else = undef;
@@ -497,13 +502,24 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return Brocken::Katsuro::AST::Stmt::If->new( $self->_pos_token($if_token), cond => $cond, then => $then, elsif => \@elsif, else => $else );
     }
 
-    method parse_while() {
+    method parse_unless() {
+        return $self->parse_if(1);
+    }
+
+    # `until` is likewise `while` with a negated condition. The lexer already reserves the word; this closes the gap
+    # between the keyword table and the statement parser for another common Perl v5.4x control-flow form.
+    method parse_while($until = 0) {
         my $while_token = $self->advance();
         $self->consume('(');
         my $cond = $self->parse_expression(0);
         $self->consume(')');
+        $cond = Brocken::Katsuro::AST::Expr::UnOp->new( $self->_pos_token($while_token), op => '!', expr => $cond ) if $until;
         my $body = $self->parse_block();
         return Brocken::Katsuro::AST::Stmt::While->new( $self->_pos_token($while_token), cond => $cond, body => $body );
+    }
+
+    method parse_until() {
+        return $self->parse_while(1);
     }
 
     # Perl-style list iteration:

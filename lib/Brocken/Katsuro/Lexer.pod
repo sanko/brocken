@@ -120,13 +120,13 @@ which is a slightly confusing message to read the first time and is why the file
 
 =head1 STATUS
 
-Expect breakage. The keyword table is longer than the parser, and that gap is visible from here: C<until>, C<redo>,
-C<our>, C<has>, C<fiber>, C<yield>, C<transfer>, and C<defer> lex as C<KEYWORD> and then have no case in the parser,
-so using one gives a parse error rather than anything resembling a feature. C<for>, C<foreach>, C<unless>, and C<map>
-are implemented by C<parse_for>, C<parse_if>, and the expression parser. C<use> accepts C<feature>, C<VERSION>,
-C<strict>, and C<warnings>; C<no> accepts the matching C<feature>, C<strict>, and C<warnings> forms. C<role>,
-C<requires>, and C<adjoin> are keywords too; they form the compile-time role-flattening syntax parsed by
-C<parse_role_decl>.
+Expect breakage. The keyword table is longer than the parser, and that gap is visible from here: C<redo>, C<our>,
+C<has>, C<fiber>, C<yield>, C<transfer>, and C<defer> lex as C<KEYWORD> and then have no case in the parser, so using
+one gives a parse error rather than anything resembling a feature. C<for>, C<foreach>, C<map>, C<unless>, and C<until>
+are implemented by C<parse_for>, C<parse_if>, C<parse_unless>, C<parse_while>, C<parse_until>, and the expression
+parser. C<use> accepts C<feature>, C<VERSION>, C<strict>, and C<warnings>; C<no> accepts the matching C<feature>,
+C<strict>, and C<warnings> forms. C<role>, C<requires>, and C<adjoin> are keywords too; they form the compile-time
+role-flattening syntax parsed by C<parse_role_decl>.
 
 The same is true of several of the type names: C<i128> and C<u128> are keywords here, but the parser treats them as
 types only after C<use feature 'brocken_native_types';>, so using one without the feature is a parser-level message

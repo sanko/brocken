@@ -118,6 +118,34 @@ subtest 'While loop' => sub {
     is( $s->cond->value, 1, 'true is 1' );
     isa_ok( $s->body, ['Brocken::Katsuro::AST::Stmt::Block'] );
 };
+subtest 'Prefix unless negates its condition' => sub {
+    my $c    = Brocken->new;
+    my $prog = $c->parse(<<'BROCKEN');
+unless (1) { my i64 $a; } elsif (2) { my i64 $b; } else { my i64 $c; }
+BROCKEN
+    is( $prog->statements->@*, 1, 'one statement' );
+    my $s = $prog->statements->[0];
+    isa_ok( $s, ['Brocken::Katsuro::AST::Stmt::If'] );
+    isa_ok( $s->cond, ['Brocken::Katsuro::AST::Expr::UnOp'] );
+    is( $s->cond->op, '!', 'condition is inverted' );
+    isa_ok( $s->cond->expr, ['Brocken::Katsuro::AST::Expr::Const'] );
+    is( $s->cond->expr->value, 1, 'original condition is preserved under !' );
+    isa_ok( $s->then, ['Brocken::Katsuro::AST::Stmt::Block'] );
+    is( $s->elsif->@*, 1, 'elsif branch is preserved' );
+    isa_ok( $s->else, ['Brocken::Katsuro::AST::Stmt::Block'] );
+};
+subtest 'Prefix until negates its condition' => sub {
+    my $c    = Brocken->new;
+    my $prog = $c->parse('until (false) { my i64 $x; }');
+    is( $prog->statements->@*, 1, 'one statement' );
+    my $s = $prog->statements->[0];
+    isa_ok( $s, ['Brocken::Katsuro::AST::Stmt::While'] );
+    isa_ok( $s->cond, ['Brocken::Katsuro::AST::Expr::UnOp'] );
+    is( $s->cond->op, '!', 'condition is inverted' );
+    isa_ok( $s->cond->expr, ['Brocken::Katsuro::AST::Expr::Const'] );
+    is( $s->cond->expr->value, 0, 'false is 0' );
+    isa_ok( $s->body, ['Brocken::Katsuro::AST::Stmt::Block'] );
+};
 subtest 'Return statement' => sub {
     my $c    = Brocken->new;
     my $prog = $c->parse('sub f() :returns(i64) { return 42; return; }');
