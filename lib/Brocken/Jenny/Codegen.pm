@@ -7,16 +7,33 @@ package Brocken::Jenny::Codegen v0.0.1 {
     #~ use Brocken::Jenny::Codegen::RISCV64;
     #~ use Brocken::Jenny::Codegen::Wasm;
 
-    # The zero-cost dispatcher is x86-64 ELF only. Every other target keeps SJLJ/inert EH, so its core runtime must not
-    # emit helpers that call libgcc's _Unwind_* API. Shared here because each architecture has its own emit_functions.
-    sub _native_eh_active($platform) {
-        return $platform && $platform->can('is_x64') && $platform->is_x64
-            && $platform->can('format') && $platform->format eq 'elf' ? 1 : 0;
+    # Native EH has two x86-64 dispatchers: libgcc's _Unwind_* API on ELF and Windows SEH on PE. Every other target keeps
+    # SJLJ/inert EH, so its core runtime must not emit any native helper. Shared here because each architecture has its
+    # own emit_functions and all four backends need the same decision.
+    sub _native_eh_kind($platform) {
+        return undef unless $platform && $platform->can('is_x64') && $platform->is_x64 && $platform->can('format');
+        return 'libgcc' if $platform->format eq 'elf';
+        return 'seh'    if $platform->format eq 'pe';
+        return undef;
     }
 
-    sub _is_native_eh_helper($func) {
+    sub _native_eh_active($platform) {
+        return _native_eh_kind($platform) ? 1 : 0;
+    }
+
+    # Return true when a core-runtime helper belongs to a dispatcher this target cannot use, so the backend skips it.
+    # The ICB scratch accessors and rt_native_throw are shared; each helper family is private to one x86-64 format.
+    sub _is_native_eh_helper($func, $platform = undef) {
         my $name = ref($func) ? $func->name : $func;
-        return $name =~ /^Brocken::Runtime::(?:__eh_|rt_native_throw$|(?:get|set)_unwind_(?:action|exception)$)/ ? 1 : 0;
+        return 0 unless $name =~ /^Brocken::Runtime::/;
+        my $short = $name;
+        $short =~ s/^Brocken::Runtime:://;
+        return 0 unless $short =~ /^(?:__eh_|__seh_|rt_native_throw$|(?:get|set)_unwind_(?:action|exception)$)/;
+
+        my $kind = defined $platform ? _native_eh_kind($platform) : undef;
+        return 1 unless $kind;
+        return 0 if $short eq 'rt_native_throw' || $short =~ /^(?:get|set)_unwind_(?:action|exception)$/;
+        return $kind eq 'libgcc' ? ( $short =~ /^__seh_/ ? 1 : 0 ) : ( $short =~ /^__eh_/ ? 1 : 0 );
     }
 
     sub _collect_line_locs( $ir_fn, $blob ) {

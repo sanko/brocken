@@ -22,14 +22,18 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         return 1;
     }
 
-    # libgcc's unwind API is only available to the x86-64 ELF path. Other x86-64 targets keep the SJLJ dispatcher, so
-    # their core runtime must not emit unresolved _Unwind_* imports or a personality CIE.
-    method _native_eh_active () {
-        return Brocken::Jenny::Codegen::_native_eh_active($platform);
+    # ELF uses libgcc's personality; PE uses Windows SEH. Other x86-64 targets keep the SJLJ dispatcher, so their core
+    # runtime must not emit either family of native helpers.
+    method _native_eh_kind () {
+        return Brocken::Jenny::Codegen::_native_eh_kind($platform);
     }
 
-    sub _is_native_eh_helper($func) {
-        return Brocken::Jenny::Codegen::_is_native_eh_helper($func);
+    method _native_eh_active () {
+        return $self->_native_eh_kind ? 1 : 0;
+    }
+
+    method _is_native_eh_helper ($func) {
+        return Brocken::Jenny::Codegen::_is_native_eh_helper( $func, $platform );
     }
 
     sub _clone_x86_blob($blob) {
@@ -61,12 +65,28 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         };
     }
 
+    # Win64's language handler must restore caller-saved registers itself: UNWIND_INFO cannot describe them, yet a
+    # landing block can still hold one in a physical register across the throwing call. The same spill layout that ELF
+    # publishes as CFA saves is encoded into each PE scope site so the SEH helper can reload it.
+    # rax is the return register and is never spilled, so the allocator's saved list starts at rcx. The mask indices
+    # must match that list exactly or every restored register comes from its neighbour's slot.
+    my %X64_CALLER_REG_BIT = (
+        rcx => 1, rdx => 2, r8 => 4, r9 => 8, r10 => 16, r11 => 32,
+    );
+
     # Resolve Katsuro's block-name EH facts to machine-code offsets once encoding is complete. Keeping this separate
     # from lowering matters because nested bodies can append blocks after the landing pad was allocated.
     method _attach_unwind_regions($blob, $ir_func) {
         my $regions = $ir_func->unwind_regions // [];
         return unless @$regions;
         my $labels = $blob->{label_map} // {};
+        my $cs     = $blob->{unwind}{caller_save} // {};
+        my $cs_base  = $cs->{base} // 0;
+        my $cs_shift = $blob->{unwind}{frame}{caller_stack_shift} // 0;
+        my $cs_mask  = 0;
+        for my $reg ( ( $cs->{regs} // [] )->@* ) {
+            $cs_mask |= $X64_CALLER_REG_BIT{$reg} // 0;
+        }
         my @offsets = sort { $a <=> $b } values $labels->%*;
         my @resolved;
         for my $region (@$regions) {
@@ -86,6 +106,10 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 merge       => $labels->{ $region->{merge} },
                 has_catch   => $region->{has_catch},
                 has_finally => $region->{has_finally},
+                frame_size  => $blob->{unwind}{frame}{frame_size} // 0,
+                cs_base     => $cs_base,
+                cs_shift    => $cs_shift,
+                cs_mask     => $cs_mask,
                 line        => $region->{line},
                 col         => $region->{col},
                 };
@@ -158,7 +182,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         for my $i ( 0 .. $#$ir_funcs ) {
             my $func = $ir_funcs->[$i];
             next unless $func->blocks->@*;
-            next if !$self->_native_eh_active && _is_native_eh_helper($func);
+            next if $self->_is_native_eh_helper($func);
             if ( _is_core_runtime_func($func) ) {
                 push @core_ir, $func;
             }
@@ -808,7 +832,8 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         my $total_frame = ( $callee_size + $spill_frame + $call_arg_frame + $total_alloca + 15 ) & ~15;
         my $needs_frame = $total_frame > 0 || $used_callee->@* > 0 || $total_alloca > 0 || $uses_fp;
         $unwind_meta->{frame} = {
-            frame_size => $total_frame,
+            frame_size        => $total_frame,
+            caller_stack_shift => $total_alloca + $call_arg_frame,
             prolog_end => 0,
             alloc_end  => undef,
             cfa_rows   => [ { offset => 0, reg => $platform->stack_reg, cfa_offset => 8 } ],
@@ -874,9 +899,10 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
             $unwind_meta->{frame}{prolog_end} = length($bytes);
         }
 
-        # The native unwinder restores only registers described by CFI. Caller-saved values live in fixed frame slots
-        # around every call, so expose those slots as CFA-relative saves on x86-64 ELF. This is what lets an unwind
-        # landing block recover the frame base register instead of reading a clobbered r10.
+        # The native unwinder restores only registers described by its frame format. Caller-saved values live in fixed
+        # frame slots around every call, so expose those slots as CFA-relative saves on x86-64 ELF. This is what lets an
+        # unwind landing block recover the frame base register instead of reading a clobbered r10. Win64 unwind codes
+        # describe only nonvolatile registers, so PE keeps its original frame shape here.
         if ( $platform->format eq 'elf' && $platform->is_x64 && $total_frame > 0 && $unwind_meta->{caller_save} ) {
             my $cs         = $unwind_meta->{caller_save};
             my $base       = $cs->{base} // 0;
@@ -1020,13 +1046,18 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 }
                 my $frame_base_reg = $frame_base_vreg ? $assignment->{$frame_base_vreg} : undef;
                 if ( $frame_base_reg && !$restored{$frame_base_reg} ) {
+                    # The first alloca is placed just above the outgoing-argument/shadow area, so its address is
+                    # RSP + call_arg_frame. RSP at the throw site is rbp - frame_size; rsp-relative spill slots are
+                    # shifted past the whole alloca area, but the frame-base alloca itself is not. ELF has no shadow
+                    # space and its first alloca starts at RSP.
+                    my $landing_base_disp = -$total_frame + ( $platform->format eq 'pe' ? $call_arg_frame : 0 );
                     push @restore, Brocken::Jenny::MIR::MachineInstruction->new(
                         opcode   => 'lea',
                         operands => [
                             Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $frame_base_reg, type => $i64_ty ),
                             Brocken::Jenny::MIR::MachineOperand->new(
                                 kind  => 'mem',
-                                value => { base => 'rbp', disp => -$total_frame, raw => 'entry' },
+                                value => { base => 'rbp', disp => $landing_base_disp, raw => 'entry' },
                                 type  => $i64_ty
                             ),
                         ],

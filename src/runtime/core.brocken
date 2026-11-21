@@ -458,11 +458,270 @@ package Brocken::Runtime {
         return 0;
     }
 
+    # ==============================================================================
+    # x86-64 PE Windows SEH exceptions
+    # ==============================================================================
+    # PE functions with protected regions get UNW_FLAG_EHANDLER|UNW_FLAG_UHANDLER and a language-specific handler. The
+    # handler data is a private BKSH table of 32-byte sites using image-relative RVAs, so it survives ASLR:
+    #
+    #   u32 magic, u32 site_count, then:
+    #     u32 begin_rva, u32 end_rva, u32 landing_rva, u32 action,
+    #     u32 frame_size, u32 caller_save_base, u32 caller_stack_shift, u32 caller_save_mask
+    #
+    # The entry stub carries a BKTR record as a last resort. When no Brocken scope claimed the exception, it resumes at
+    # the RaiseException call so the raise helper returns and the source-level unhandled path can report/exit itself.
+    #
+    # SEH state is a malloc block that never uses libgcc layout. Cleanup funclets re-raise the same state; the handler
+    # records each (establisher frame, landing) pair it has already installed so nested finalizers in one frame are not
+    # run twice.
+
+    sub seh_exc_code() : returns(i64)    { return 0x424B4558; }    # "BKEX"
+    sub seh_scope_magic() : returns(i64) { return 0x424B5348; }    # "BKSH"
+    sub seh_top_magic() : returns(i64)   { return 0x424B5452; }    # "BKTR"
+
+    sub __seh_cleanup( i64 $reason, ptr $exc ) {
+        if ( Brocken::ptr_cmp_eq( $exc, 0 ) == 0 ) {
+            Brocken::libc( "free", Brocken::load_i64( Brocken::ptr_add( $exc, 40 ) ) );
+            Brocken::libc( "free", $exc );
+        }
+        return;
+    }
+
+    sub __seh_install( ptr $hb, ptr $exc, i64 $action, i64 $landing ) {
+        set_unwind_action( $hb, $action );
+        set_unwind_exception( $hb, $exc );
+        return;
+    }
+
+    # Return whether this frame's cleanup at $landing has already been installed for this exception.
+    sub __seh_cleanup_done( ptr $state, i64 $frame, i64 $landing ) : returns(i64) {
+        my i64 $count = Brocken::load_i64( Brocken::ptr_add( $state, 32 ) );
+        my i64 $i     = 0;
+        while ( $i < $count ) {
+            my ptr $slot = Brocken::ptr_add( $state, Brocken::i64_add( 64, $i * 16 ) );
+            if ( Brocken::load_i64($slot) == $frame && Brocken::load_i64( Brocken::ptr_add( $slot, 8 ) ) == $landing ) {
+                return 1;
+            }
+            $i = Brocken::i64_add( $i, 1 );
+        }
+        return 0;
+    }
+
+    sub __seh_mark_cleanup( ptr $state, i64 $frame, i64 $landing ) {
+        my i64 $count = Brocken::load_i64( Brocken::ptr_add( $state, 32 ) );
+        my i64 $i     = 0;
+        while ( $i < $count ) {
+            my ptr $slot = Brocken::ptr_add( $state, Brocken::i64_add( 64, $i * 16 ) );
+            if ( Brocken::load_i64($slot) == $frame ) {
+                Brocken::store_i64( Brocken::ptr_add( $slot, 8 ), $landing );
+                return;
+            }
+            $i = Brocken::i64_add( $i, 1 );
+        }
+        if ( $count < 32 ) {
+            my ptr $slot = Brocken::ptr_add( $state, Brocken::i64_add( 64, $count * 16 ) );
+            Brocken::store_i64( $slot, $frame );
+            Brocken::store_i64( Brocken::ptr_add( $slot, 8 ), $landing );
+            Brocken::store_i64( Brocken::ptr_add( $state, 32 ), Brocken::i64_add( $count, 1 ) );
+        }
+        return;
+    }
+
+    # First site wins when nested protected ranges share a start address, matching the linker's inner-first order.
+    sub __seh_find_site( ptr $lsda, i64 $pc ) : returns(ptr) {
+        if ( Brocken::load_u32($lsda) != seh_scope_magic() ) { return 0; }
+        my i64 $count = Brocken::load_u32( Brocken::ptr_add( $lsda, 4 ) );
+        my ptr $best  = 0;
+        my i64 $best_start = -1;
+        my i64 $i = 0;
+        while ( $i < $count ) {
+            my ptr $site  = Brocken::ptr_add( $lsda, Brocken::i64_add( 8, $i * 32 ) );
+            my i64 $start = Brocken::load_u32($site);
+            my i64 $end   = Brocken::load_u32( Brocken::ptr_add( $site, 4 ) );
+            if ( $pc >= $start && $pc < $end && ( $start > $best_start || ( $start == $best_start && $best_start < 0 ) ) ) {
+                $best       = $site;
+                $best_start = $start;
+            }
+            $i = Brocken::i64_add( $i, 1 );
+        }
+        return $best;
+    }
+
+    # The search pass claims the innermost action site that has not already run. A finally landing re-raises the
+    # exception from its own block, so a later search sees only the enclosing sites and naturally walks outwards.
+    sub __seh_find_target_site( ptr $lsda, i64 $pc, ptr $state, i64 $frame ) : returns(ptr) {
+        if ( Brocken::load_u32($lsda) != seh_scope_magic() ) { return 0; }
+        my i64 $count = Brocken::load_u32( Brocken::ptr_add( $lsda, 4 ) );
+        my ptr $best  = 0;
+        my i64 $best_start = -1;
+        my i64 $i = 0;
+        while ( $i < $count ) {
+            my ptr $site  = Brocken::ptr_add( $lsda, Brocken::i64_add( 8, $i * 32 ) );
+            my i64 $start = Brocken::load_u32($site);
+            my i64 $end   = Brocken::load_u32( Brocken::ptr_add( $site, 4 ) );
+            if ( $pc >= $start && $pc < $end && ( $start > $best_start || ( $start == $best_start && $best_start < 0 ) ) ) {
+                my i64 $action  = Brocken::load_u32( Brocken::ptr_add( $site, 12 ) );
+                my i64 $landing = Brocken::load_u32( Brocken::ptr_add( $site, 8 ) );
+                if ( ( $action & 3 ) != 0
+                    && ( ( $action & 1 ) != 0 || __seh_cleanup_done( $state, $frame, $landing ) == 0 ) ) {
+                    $best       = $site;
+                    $best_start = $start;
+                }
+            }
+            $i = Brocken::i64_add( $i, 1 );
+        }
+        return $best;
+    }
+
+    # Copy one caller-saved GP register back from the frame slot the register allocator reserved around every call.
+    # Win64 UNWIND_INFO cannot describe volatile registers, but a landing block can still expect one to survive.
+    sub __seh_restore_caller_slot( ptr $ctx, i64 $frame, i64 $base, i64 $shift, i64 $idx, i64 $ctx_off ) {
+        my ptr $slot = Brocken::ptr_add( $frame, Brocken::i64_add( ( $base + $idx ) * 8, $shift ) );
+        Brocken::store_i64( Brocken::ptr_add( $ctx, $ctx_off ), Brocken::load_i64($slot) );
+        return;
+    }
+
+    # SEH transfers to a landing block after the frame has been virtually unwound, so CONTEXT holds the caller's RSP/RBP.
+    # Rebuild the target frame's registers from the establisher frame and the site descriptor. The generated landing
+    # code expects the same RBP-anchored frame it had at the throw site, including the saved RBP at frame top.
+    sub __seh_restore_landing_context( ptr $ctx, i64 $frame, ptr $site, i64 $rip ) {
+        # Windows reports EstablisherFrame as the function's RSP at the throwing call site (after the prologue's
+        # `sub rsp, frame_size`). The prologue set RBP = RSP + frame_size, so rebuild both registers from that anchor.
+        # The landing block's epilogue pops RBP and returns through [RBP+8].
+        my i64 $frame_size = Brocken::load_u32( Brocken::ptr_add( $site, 16 ) );
+        my i64 $rbp = Brocken::i64_add( $frame, $frame_size );
+        Brocken::store_i64( Brocken::ptr_add( $ctx, 152 ), $frame );                               # CONTEXT.Rsp
+        Brocken::store_i64( Brocken::ptr_add( $ctx, 160 ), $rbp );                                 # CONTEXT.Rbp
+        Brocken::store_i64( Brocken::ptr_add( $ctx, 248 ), $rip );                                 # CONTEXT.Rip
+
+        my i64 $base = Brocken::load_u32( Brocken::ptr_add( $site, 20 ) );
+        my i64 $shift = Brocken::load_u32( Brocken::ptr_add( $site, 24 ) );
+        my i64 $mask = Brocken::load_u32( Brocken::ptr_add( $site, 28 ) );
+        if ( ( $mask & 1 ) != 0 )  { __seh_restore_caller_slot( $ctx, $frame, $base, $shift, 0, 128 ) } # rcx
+        if ( ( $mask & 2 ) != 0 )  { __seh_restore_caller_slot( $ctx, $frame, $base, $shift, 1, 136 ) } # rdx
+        if ( ( $mask & 4 ) != 0 )  { __seh_restore_caller_slot( $ctx, $frame, $base, $shift, 2, 184 ) } # r8
+        if ( ( $mask & 8 ) != 0 )  { __seh_restore_caller_slot( $ctx, $frame, $base, $shift, 3, 192 ) } # r9
+        if ( ( $mask & 16 ) != 0 ) { __seh_restore_caller_slot( $ctx, $frame, $base, $shift, 4, 200 ) } # r10
+        if ( ( $mask & 32 ) != 0 ) { __seh_restore_caller_slot( $ctx, $frame, $base, $shift, 5, 208 ) } # r11
+        return;
+    }
+
+    # Windows x64 language-specific handler. Arguments arrive in RCX/RDX/R8/R9; the return value is EXCEPTION_DISPOSITION
+    # (0 = ContinueExecution, 1 = ContinueSearch). CONTEXT.Rip is at +248 and DISPATCHER_CONTEXT fields are documented
+    # offsets: ControlPc +0, ImageBase +8, TargetIp +32, ContextRecord +40, HandlerData +56.
+    #
+    # The search pass claims the innermost Brocken action site and starts RtlUnwindEx to that frame. The unwind pass
+    # only rebuilds the target frame's RBP/RSP for the generated landing block; it never claims the exception itself.
+    # Returning ContinueSearch there is mandatory: Windows raises STATUS_INVALID_DISPOSITION for ContinueExecution
+    # during a UHANDLER walk.
+    sub __seh_handler( ptr $record, i64 $frame, ptr $ctx, ptr $dispatch ) : returns(i64) {
+        if ( Brocken::load_u32($record) != seh_exc_code() ) { return 1; }
+        # A cleanup re-raise can reuse an exception record that still carries EXCEPTION_UNWINDING, so DispatcherContext
+        # is the only reliable phase marker: TargetIp is nonzero only inside RtlUnwindEx's UHANDLER walk.
+        my i64 $unwinding = Brocken::load_i64( Brocken::ptr_add( $dispatch, 32 ) ) != 0 ? 1 : 0;
+        my ptr $state = Brocken::load_i64( Brocken::ptr_add( $record, 32 ) );
+        if ( Brocken::ptr_cmp_eq( $state, 0 ) ) { return 1; }
+        my ptr $data = Brocken::load_i64( Brocken::ptr_add( $dispatch, 56 ) );
+        if ( Brocken::ptr_cmp_eq( $data, 0 ) ) { return 1; }
+        my i64 $image_base = Brocken::load_i64( Brocken::ptr_add( $dispatch, 8 ) );
+        my i64 $magic = Brocken::load_u32($data);
+
+        if ( $magic == seh_top_magic() ) {
+            # The last-resort frame is outermost, so it is reached only when no Brocken scope claimed the search.
+            # ContinueExecution here makes RaiseException return to __seh_raise/__seh_resume. That preserves the SJLJ
+            # contract: an unhandled `throw` records ERR_THROW and falls through, a stack-guard raise returns 0 from the
+            # guarded frame, and an unhandled `die` reports its message and exits 255 in its own cold block. CONTEXT.Rip
+            # already points just after the RaiseException call, so no explicit target IP is needed.
+            if ( $unwinding != 0 ) {
+                # Defensive: RtlUnwindEx should stop at the inner target before this frame, but if it ever reaches the
+                # entry stub, return ContinueSearch rather than the invalid ContinueExecution disposition.
+                my i64 $entry_frame = Brocken::load_u32( Brocken::ptr_add( $data, 8 ) );
+                Brocken::store_i64( Brocken::ptr_add( $ctx, 152 ), Brocken::i64_add( $frame, $entry_frame ) );
+                return 1;
+            }
+            return 0;
+        }
+        if ( $magic != seh_scope_magic() ) { return 1; }
+        my ptr $hb = Brocken::load_i64( Brocken::ptr_add( $state, 8 ) );
+        if ( Brocken::ptr_cmp_eq( $hb, 0 ) ) { return 1; }
+
+        # ControlPc is the return address after the throwing call, so subtract one like the ELF personality does.
+        my i64 $ip = Brocken::i64_sub( Brocken::ptr_sub( Brocken::load_i64($dispatch), $image_base ), 1 );
+        my i64 $selected = Brocken::load_i64( Brocken::ptr_add( $state, 24 ) );
+
+        if ( $unwinding == 0 ) {
+            my ptr $site = __seh_find_target_site( $data, $ip, $state, $frame );
+            if ( Brocken::ptr_cmp_eq( $site, 0 ) ) { return 1; }
+            my i64 $landing    = Brocken::load_u32( Brocken::ptr_add( $site, 8 ) );
+            my i64 $action     = Brocken::load_u32( Brocken::ptr_add( $site, 12 ) );
+            my i64 $frame_size = Brocken::load_u32( Brocken::ptr_add( $site, 16 ) );
+            if ( ( $action & 2 ) != 0 ) {
+                __seh_mark_cleanup( $state, $frame, $landing );
+            }
+            Brocken::store_i64( Brocken::ptr_add( $state, 16 ), $landing );
+            Brocken::store_i64( Brocken::ptr_add( $state, 48 ), $frame_size );
+            Brocken::store_i64( Brocken::ptr_add( $state, 24 ), Brocken::i64_add( $action, eh_handler_flag() ) );
+            __seh_install( $hb, $state, $action, $landing );
+            my i64 $rip = Brocken::i64_add( $image_base, $landing );
+            Brocken::store_i64( Brocken::ptr_add( $dispatch, 32 ), $rip );
+            Brocken::store_i64( Brocken::ptr_add( $ctx, 248 ), $rip );
+            # Transfer through the OS unwinder so intermediate frames are walked before the landing block runs.
+            Brocken::libc( "RtlUnwindEx", $frame, $rip, $record, 0, $ctx, 0 );
+            return 0;
+        }
+
+        # Restore the throw-site frame shape only in the frame that owns the selected landing. RtlUnwindEx has already
+        # unwound this frame virtually, so the ordinary unwind codes leave RBP/RSP in the caller's frame.
+        if ( ( $selected & eh_handler_flag() ) != 0 ) {
+            my ptr $site = __seh_find_site( $data, $ip );
+            if ( !Brocken::ptr_cmp_eq( $site, 0 ) ) {
+                my i64 $landing = Brocken::load_u32( Brocken::ptr_add( $site, 8 ) );
+                if ( $landing == Brocken::load_i64( Brocken::ptr_add( $state, 16 ) ) ) {
+                    __seh_restore_landing_context( $ctx, $frame, $site,
+                        Brocken::i64_add( $image_base, $landing ) );
+                }
+            }
+        }
+        return 1;
+    }
+
+    # Raise through Windows. ExceptionInformation[0] carries the SEH state; the args word stays alive inside it so a
+    # cleanup funclet can re-raise without allocating. RaiseException transfers control on the success path and returns
+    # only when no frame claimed the exception (the entry stub's BKTR handler normally prevents that).
+    sub __seh_raise( ptr $hb ) : returns(i64) {
+        if ( Brocken::native_eh() == 0 ) { return 1; }
+        my ptr $state = Brocken::libc( "malloc", 576 );
+        if ( Brocken::ptr_cmp_eq( $state, 0 ) ) { return 1; }
+        my ptr $args = Brocken::libc( "malloc", 8 );
+        if ( Brocken::ptr_cmp_eq( $args, 0 ) ) {
+            Brocken::libc( "free", $state );
+            return 1;
+        }
+        Brocken::store_i64( $state, seh_exc_code() );
+        Brocken::store_i64( Brocken::ptr_add( $state, 8 ), $hb );
+        Brocken::store_i64( Brocken::ptr_add( $state, 16 ), 0 );
+        Brocken::store_i64( Brocken::ptr_add( $state, 24 ), 0 );
+        Brocken::store_i64( Brocken::ptr_add( $state, 32 ), 0 );
+        Brocken::store_i64( $args, $state );
+        Brocken::store_i64( Brocken::ptr_add( $state, 40 ), $args );
+        Brocken::libc( "RaiseException", seh_exc_code(), 0, 1, $args );
+        Brocken::libc( "free", $args );
+        Brocken::libc( "free", $state );
+        return 1;
+    }
+
+    sub __seh_resume( ptr $exc ) : returns(i64) {
+        if ( Brocken::native_eh() == 0 ) { return 0; }
+        my ptr $args = Brocken::load_i64( Brocken::ptr_add( $exc, 40 ) );
+        Brocken::libc( "RaiseException", seh_exc_code(), 0, 1, $args );
+        return 0;
+    }
+
     # Native counterpart to rt_throw. The payload is already parked in ICB.thrown_value by the throw site.
     sub rt_native_throw( ptr $hb, i64 $val ) : returns(i64) {
         _release_thrown($hb);
         set_thrown_value( $hb, $val );
-        my i64 $status = __eh_raise($hb);
+        my i64 $status = Brocken::unwind_raise($hb);
         if ( $status != 0 ) {
             set_err_code( $hb, 5 );
         }
@@ -474,7 +733,6 @@ package Brocken::Runtime {
     # Hot path: check segregated free list (free16_head).
     # Cold path: line-aware bump allocation within current Immix block.
     sub bump_alloc( ptr $heap_base, i64 $size ) : returns(ptr) {
-
         # Isolate allocations >= 4 KiB into distinct virtual memory equivalent
         if ( Brocken::ptr_cmp_ge( $size, 4096 ) ) {
             my i64 $alloc_size    = Brocken::i64_add( $size, 16 );

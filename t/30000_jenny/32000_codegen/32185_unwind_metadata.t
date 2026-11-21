@@ -97,4 +97,67 @@ BROCKEN
         }
     };
 }
+subtest 'native EH helper families are selected per target' => sub {
+    my $source = <<'BROCKEN';
+sub boom(i64 $n) :returns(i64) {
+    throw $n;
+    return 0;
+}
+sub f(i64 $n) :returns(i64) {
+    my i64 $r = 0;
+    try {
+        $r = boom($n);
+    }
+    catch ($e) {
+        $r = $e + 1;
+    }
+    finally {
+        $r = $r + 2;
+    }
+    return $r;
+}
+exit f(7);
+BROCKEN
+    my %cases = (
+        'x86_64-pc-windows-gnu'  => 'Brocken::Runtime::__seh_handler',
+        'x86_64-unknown-linux-gnu' => 'Brocken::Runtime::__eh_personality',
+        'wasm32-unknown-wasi'     => undef,
+        'aarch64-pc-windows-msvc' => undef,
+        'aarch64-unknown-linux-gnu' => undef,
+        'riscv64-unknown-linux-gnu' => undef,
+    );
+    for my $triple ( sort keys %cases ) {
+        my $brocken = eval { Brocken->new( platform => Brocken::Katsuro::Platform::parse($triple) ) };
+        if ( my $e = $@ ) {
+            fail "$triple compiler creation";
+            diag($e);
+            next;
+        }
+        ok $brocken, "$triple compiler creation";
+        my $module = eval { $brocken->compile($source) };
+        if ( my $e = $@ ) {
+            fail "$triple compiles exception code";
+            diag($e);
+            next;
+        }
+        ok $module, "$triple compiles exception code";
+        my $blobs = eval { $brocken->codegen->emit_functions( $module->functions ) };
+        if ( my $e = $@ ) {
+            fail "$triple emits exception code";
+            diag($e);
+            next;
+        }
+        ok $blobs, "$triple emits exception code";
+        my @names = map { $_->{name} } @$blobs;
+        my $expected = $cases{$triple};
+        if ( defined $expected ) {
+            ok scalar( grep { $_ eq $expected } @names ), "$triple emits $expected";
+            my $other = $expected =~ /__seh_/ ? '__eh_personality' : '__seh_handler';
+            ok !( grep { $_ eq $other } @names ), "$triple does not emit $other";
+        }
+        else {
+            ok !( grep { m{^Brocken::Runtime::__(?:eh|seh)_} } @names ), "$triple keeps SJLJ/inert exception helpers";
+        }
+    }
+};
 done_testing;

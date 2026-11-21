@@ -586,6 +586,11 @@ class Brocken::Lindsay::IR::Function v0.0.1{
     # the names rather than byte offsets here lets codegen resolve labels after register allocation and encoding.
     field $unwind_regions : reader : param = [];
 
+    # Set by Katsuro when the source program uses a table-driven native dispatcher. The stack-guard cold path needs this
+    # to tell a compiler-generated program (which has the runtime's raise helper) from a hand-built IR function that must
+    # stay runtime-free and keep the SJLJ longjmp path.
+    field $native_eh : reader : param = 0;
+
     # Set by Module::add_function. Call instructions use this to tell an owned function (weak use edge) from a synthetic
     # extern declaration that nothing else owns (strong edge).
     field $module_owned : reader = 0;
@@ -594,6 +599,7 @@ class Brocken::Lindsay::IR::Function v0.0.1{
     method set_return_type($t) { $return_type = $t }
     method set_blocks($b)      { $blocks      = $b }
     method set_unwind_regions($r) { $unwind_regions = $r }
+    method set_native_eh($v)      { $native_eh = $v ? 1 : 0 }
     method add_unwind_region($r)  { push $unwind_regions->@*, $r }
 
     method append_block($name) {

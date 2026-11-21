@@ -127,7 +127,7 @@ package Brocken::Jenny::StackGuard v0.0.1 {
     # longjmp to a live try/catch handler or return 0. Returns the cold blocks; the caller appends them to the
     # MachineFunction *after* every normal block so the entry block keeps its block[0] position (the codegen and
     # regalloc treat block[0] as the function entry).
-    sub guard_user_function ( $mbb, $hb_vreg, $platform ) {
+    sub guard_user_function ( $mbb, $hb_vreg, $platform, $native_eh = 0 ) {
         my $ptr  = _ptr();
         my $i64  = _i64();
         my $fp   = _vreg( '%stk.fp',   $ptr );
@@ -144,16 +144,17 @@ package Brocken::Jenny::StackGuard v0.0.1 {
         $fail->add_instruction( _mi( 'mov', [ $err, _imm(Brocken::ICB::ERR_STACK) ], 'stk: ERR_STACK' ) );
         $fail->add_instruction( _mi( 'store', [ _mem( $hb_vreg, Brocken::ICB::ERR_CODE, $i64 ), $err ], 'stk: err_code = ERR_STACK' ) );
 
-        # On x86-64 ELF the zero-cost unwinder owns dispatch, so there is no jmp_buf to jump to. Park the raw ERR_STACK
-        # sentinel (the landing pad's coerce_thrown_box normalizes it) and raise a native exception. If no landing frame
-        # exists, _Unwind_RaiseException returns and the helper falls through to the graceful return below.
-        if ( $platform->is_x64 && $platform->format eq 'elf' ) {
+        # On native x86-64 targets the table-driven unwinder owns dispatch, so there is no jmp_buf to jump to. Park the raw
+        # ERR_STACK sentinel (the landing pad's coerce_thrown_box normalizes it) and raise through the selected dispatcher.
+        # If no landing frame exists the raise helper returns and the code falls through to the graceful return below.
+        if ( $native_eh && $platform->is_x64 && ( $platform->format eq 'elf' || $platform->format eq 'pe' ) ) {
+            my $raise = $platform->format eq 'pe' ? 'Brocken::Runtime::__seh_raise' : 'Brocken::Runtime::__eh_raise';
             my ($arg0) = $platform->abi->argument_locations( ['int'] )->@*;
             $fail->add_instruction(
                 _mi( 'store', [ _mem( $hb_vreg, Brocken::ICB::THROWN_VALUE, $i64 ), $err ], 'stk: thrown_value = ERR_STACK' ) );
             $fail->add_instruction( _mi( 'mov', [ _phys($arg0), _vreg( '%__heap_base', $ptr ) ], 'stk: raise arg0 = heap base' ) );
             $fail->add_instruction(
-                _mi( 'call_func', [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'func', value => 'Brocken::Runtime::__eh_raise' ) ],
+                _mi( 'call_func', [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'func', value => $raise ) ],
                     'stk: native raise' ) );
             $fail->add_instruction( _mi( 'jmp', [ _label('%stk.graceful') ], 'stk: raise returns only when unhandled' ) );
             my $grace = Brocken::Jenny::MIR::MachineBasicBlock->new( name => '%stk.graceful' );

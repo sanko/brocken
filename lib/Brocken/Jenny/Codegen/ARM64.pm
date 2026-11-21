@@ -63,8 +63,7 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
         for my $i ( 0 .. $#$ir_funcs ) {
             my $func = $ir_funcs->[$i];
             next unless $func->blocks->@*;
-            next if !Brocken::Jenny::Codegen::_native_eh_active($platform)
-                && Brocken::Jenny::Codegen::_is_native_eh_helper($func);
+            next if Brocken::Jenny::Codegen::_is_native_eh_helper( $func, $platform );
             if ( _is_core_runtime_func($func) ) {
                 push @core_ir, $func;
             }

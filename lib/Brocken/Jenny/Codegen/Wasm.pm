@@ -116,8 +116,7 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
         my @core_ir;
         my @user_ir;
         for my $ir_func ( $ir_funcs->@* ) {
-            next if !Brocken::Jenny::Codegen::_native_eh_active($platform)
-                && Brocken::Jenny::Codegen::_is_native_eh_helper($ir_func);
+            next if Brocken::Jenny::Codegen::_is_native_eh_helper( $ir_func, $platform );
             if ( _is_core_runtime_func($ir_func) ) {
                 push @core_ir, $ir_func;
             }

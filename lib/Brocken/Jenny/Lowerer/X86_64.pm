@@ -229,7 +229,8 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                 Brocken::Jenny::StackGuard::seed_entry( $mbb, '%__heap_base', $platform );
             }
             elsif ( $ir_func->blocks->[0] == $block && $mf->stack_guard ) {
-                @stk_tail = Brocken::Jenny::StackGuard::guard_user_function( $mbb, '%__heap_base', $platform );
+                @stk_tail
+                    = Brocken::Jenny::StackGuard::guard_user_function( $mbb, '%__heap_base', $platform, $ir_func->native_eh );
             }
             for my $inst ( $block->instructions->@* ) {
                 my $before_mir = scalar $mbb->instructions->@*;

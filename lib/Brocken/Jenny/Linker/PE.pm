@@ -10,10 +10,11 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
         map { ( "r$_" => $_ ) } 8 .. 15,
     );
 
-    # Build one UNWIND_INFO record plus its RUNTIME_FUNCTION entry from a codegen frame descriptor. The flags stay at
-    # zero in this phase: the SJLJ dispatcher still owns exception delivery, so these records describe stack shape for
-    # debuggers and the OS unwinder without advertising a language-specific handler yet.
-    method _build_x64_unwind ( $frame, $prolog_end, $alloc_end, $alloc_ops = undef ) {
+    # Build one UNWIND_INFO record from a codegen frame descriptor. Frames with no protected regions keep flags at zero,
+    # which preserves the SJLJ-era shape-only records used by runtime helpers and hand-built blobs. Native EH frames pass
+    # EHANDLER/UHANDLER flags plus the __seh_handler RVA and a BKSH scope table; Windows appends HandlerData directly
+    # after the handler RVA word and exposes it to the language handler as DISPATCHER_CONTEXT.HandlerData.
+    method _build_x64_unwind ( $frame, $prolog_end, $alloc_end, $alloc_ops = undef, $opts = {} ) {
         my @codes;
 
         for my $saved ( ( $frame->{saved_regs} // [] )->@* ) {
@@ -68,9 +69,42 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
         }
         my $code_slot_count = scalar @slots;
         push @slots, pack( 'v', 0 ) if @slots % 2;
-        my $record = pack( 'CCCC', 1, $prolog_end, $code_slot_count, 0 ) . join( '', @slots );
+        my $flags = $opts->{flags} // 0;
+        my $record = pack( 'CCCC', 1 | ( $flags << 3 ), $prolog_end, $code_slot_count, 0 ) . join( '', @slots );
+        $record .= "\0" x ( ( 4 - length($record) % 4 ) % 4 );
+        if ( $flags & 0x03 ) {
+            $opts->{handler_patch_offset} = length($record);
+            $record .= pack( 'V', $opts->{handler_rva} // 0 );
+            $record .= $opts->{handler_data} // '';
+        }
         $record .= "\0" x ( ( 4 - length($record) % 4 ) % 4 );
         return $record;
+    }
+
+    # Private language-handler data consumed by Brocken::Runtime::__seh_handler. Fields are image RVAs, not absolute
+    # addresses, so ASLR does not need base relocations for the table. The 32-byte stride and inner-first region order
+    # match the ELF personality's site search.
+    method _build_x64_handler_data ( $regions, $fn_rva, $handler_label = undef ) {
+        my $sites = '';
+        for my $region ( $regions->@* ) {
+            my $action = $region->{has_catch} ? 1 : ( $region->{has_finally} ? 2 : 0 );
+            next unless $action;
+            for my $range ( $region->{ranges}->@* ) {
+                $sites .= pack(
+                    'V8',
+                    $fn_rva + $range->{start},
+                    $fn_rva + $range->{end},
+                    $fn_rva + ( $region->{landing} // 0 ),
+                    $action,
+                    $region->{frame_size} // 0,
+                    $region->{cs_base} // 0,
+                    $region->{cs_shift} // 0,
+                    $region->{cs_mask} // 0,
+                );
+            }
+        }
+        return '' unless length $sites;
+        return pack( 'V2', 0x424B5348, length($sites) / 32 ) . $sites;
     }
 
     method write_executable ( $output_file, $code_data, $platform, $passed_argument = undef, $debug_bytes = undef ) {
@@ -108,6 +142,7 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
         my $data_bytes   = $writable_off             ? substr( $full_code, $writable_off )          : '';
         my $text         = $text_raw;
         my $entry_stub   = '';
+        my $entry_last_resort_offset = 0;
         if ( $self->type eq 'exe' ) {
             if ( $platform->is_arm64 ) {
                 builtin::load_module 'Brocken::Jenny::Codegen::ARM64::Inst';
@@ -135,23 +170,27 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             }
             else {
                 # Windows x86_64 Entry Stub with heap:
-                # Layout (34 bytes total):
+                # Layout (35 bytes total, functions start at offset 35):
                 #   0:  sub rsp, HEAP_SIZE    (1 MB heap allocation)
                 #   7:  mov rcx, rsp           (heap base in rcx, harmless if main takes no args)
                 #  10:  sub rsp, 40            (shadow space for main)
-                #  14:  call main
+                #  14:  call main             (disp32 = 16, i.e. RIP+19+16 = offset 35)
                 #  19:  add rsp, 40            (remove shadow space)
                 #  23:  add rsp, HEAP_SIZE
                 #  30:  movzx eax, al
                 #  33:  ret
+                #  34:  ret                    (SEH last-resort landing, EAX already set by the handler)
                 my $HEAP_SIZE = 1048576;
                 $entry_stub = pack( 'C3 V', 0x48, 0x81, 0xEC, $HEAP_SIZE );                          # sub rsp, HEAP_SIZE
                 $entry_stub .= pack( 'C3',   0x48, 0x89, 0xE1 );                                     # mov rcx, rsp
                 $entry_stub .= pack( 'C4',   0x48, 0x83, 0xEC, 0x28 );                               # sub rsp, 40
-                $entry_stub .= pack( 'C V',  0xE8, 15 + ( $func_offsets{_BROCKEN_ENTRY} // 0 ) );    # call main
+                $entry_stub .= pack( 'C V',  0xE8, 16 + ( $func_offsets{_BROCKEN_ENTRY} // 0 ) );    # call main
                 $entry_stub .= pack( 'C4',   0x48, 0x83, 0xC4, 0x28 );                               # add rsp, 40
                 $entry_stub .= pack( 'C3 V', 0x48, 0x81, 0xC4, $HEAP_SIZE );                         # add rsp, HEAP_SIZE
                 $entry_stub .= pack( 'C3',   0x0F, 0xB6, 0xC0 );                                     # movzx eax, al
+                $entry_stub .= pack( 'C',    0xC3 );                                                 # ret
+                # SEH's last-resort landing: the BKTR handler sets EAX=255 and resumes here with the entry frame unwound.
+                $entry_last_resort_offset = length($entry_stub);
                 $entry_stub .= pack( 'C',    0xC3 );                                                 # ret
             }
             $text = $entry_stub . $text_raw;
@@ -366,7 +405,7 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
 
         # Generate import stubs for undefined external functions
         my @kernel32_imports = qw(CreateThread WaitForSingleObject CloseHandle SetThreadAffinityMask GetExitCodeThread
-            VirtualAlloc VirtualFree
+            VirtualAlloc VirtualFree RaiseException RtlUnwindEx
             AcquireSRWLockExclusive ReleaseSRWLockExclusive InitializeConditionVariable
             SleepConditionVariableSRW WakeConditionVariable WakeAllConditionVariable);
         my %kernel32_imports = map { $_ => 1 } @kernel32_imports;
@@ -668,6 +707,9 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
         my $xdata_rva_base  = 0;
         my $has_xdata       = 0;
         if ( $platform->is_x64 && !$ENV{BROCKEN_SKIP_PDATA} ) {
+            my $native_seh = $platform->format eq 'pe';
+            my $handler_offset = $func_offsets{'Brocken::Runtime::__seh_handler'};
+            my $seh_handler_rva = defined($handler_offset) ? 0x1000 + $entry_size + $handler_offset : 0;
             if ( $self->type eq 'exe' && $entry_size > 0 ) {
                 push @x64_pdata_entries,
                     {
@@ -675,21 +717,42 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
                     end    => 0x1000 + $entry_size,
                     record => scalar @x64_unwind_records,
                     };
+                my $entry_opts = {};
+                if ( $native_seh && $seh_handler_rva && $entry_last_resort_offset ) {
+                    $entry_opts = {
+                        flags        => 0x03,
+                        handler_rva  => $seh_handler_rva,
+                        handler_data => pack( 'V3', 0x424B5452, 0x1000 + $entry_last_resort_offset, 1048576 + 40 ),
+                    };
+                }
                 push @x64_unwind_records,
-                    $self->_build_x64_unwind( {}, 14, undef, [ [ 7, 1048576 ], [ 14, 40 ] ] );
+                    $self->_build_x64_unwind( {}, 14, undef, [ [ 7, 1048576 ], [ 14, 40 ] ], $entry_opts );
             }
             if ( ref $code_data eq 'ARRAY' ) {
                 for my $fd ( $code_data->@* ) {
                     next unless length( $fd->{bytes} ) > 0;
-                    my $frame = ( $fd->{unwind} // {} )->{frame} // {};
+                    my $unwind = $fd->{unwind} // {};
+                    my $frame  = $unwind->{frame} // {};
+                    my $fn_rva = 0x1000 + $entry_size + ( $func_offsets{ $fd->{name} } // 0 );
                     push @x64_pdata_entries,
                         {
-                        rva    => 0x1000 + $entry_size + ( $func_offsets{ $fd->{name} } // 0 ),
-                        end    => 0x1000 + $entry_size + ( $func_offsets{ $fd->{name} } // 0 ) + length( $fd->{bytes} ),
+                        rva    => $fn_rva,
+                        end    => $fn_rva + length( $fd->{bytes} ),
                         record => scalar @x64_unwind_records,
                         };
+                    my $opts = {};
+                    my $regions = $unwind->{regions} // [];
+                    if ( $native_seh && @$regions ) {
+                        die "PE/x64 native EH needs Brocken::Runtime::__seh_handler" unless $seh_handler_rva;
+                        $opts = {
+                            flags        => 0x03,
+                            handler_rva  => $seh_handler_rva,
+                            handler_data => $self->_build_x64_handler_data( $regions, $fn_rva ),
+                        };
+                    }
                     push @x64_unwind_records,
-                        $self->_build_x64_unwind( $frame, $frame->{prolog_end} // 0, $frame->{alloc_end} );
+                        $self->_build_x64_unwind(
+                        $frame, $frame->{prolog_end} // 0, $frame->{alloc_end}, undef, $opts );
                 }
             }
             @x64_pdata_entries = sort { $a->{rva} <=> $b->{rva} } @x64_pdata_entries;

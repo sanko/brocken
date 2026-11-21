@@ -2445,6 +2445,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $param_defaults->{$name} = [ map { { name => $_->{name}, default => $_->{default} } } $ast->params->@* ]
             if grep { defined $_->{default} } $ast->params->@*;
         my $fn = Brocken::Lindsay::IR::Function->new( name => $name, return_type => $ret_type, params => \@params );
+        $fn->set_native_eh(1) if $self->_native_eh_active;
         $module->add_function($fn);
         $functions->{$name} = $fn;
     }
@@ -2531,6 +2532,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $param_defaults->{$name} = [ map { { name => $_->{name}, default => $_->{default} } } $params_ast->@* ]
             if grep { defined $_->{default} } $params_ast->@*;
         my $fn = Brocken::Lindsay::IR::Function->new( name => $name, return_type => $ret_type, params => \@params );
+        $fn->set_native_eh(1) if $self->_native_eh_active;
         $module->add_function($fn);
         $functions->{$name} = $fn;
     }
@@ -3748,15 +3750,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
     }
 
-    # Lower a finally body into an already-created block, with an explicit continuation. The normal exit uses the try's
-    # merge block; an EH cleanup uses a resume block; a non-local exit uses the next finalizer (or the real exit).
-    method _lower_finally_into( $finally_ast, $block, $cont_block, $line, $col ) {
-        $builder->position_at_end($block);
-        $current_block = $block;
-        $self->lower_block_body($finally_ast);
-        $builder->build_br( $cont_block, $line, $col ) unless $current_block->terminator;
-    }
-
     # Run active finalizers on `return`/`last`/`next` out of a try. Entries are stored innermost-last, so reverse the
     # requested suffix and chain each lowered body to the next. The final callback emits the original ret/branch from
     # whatever block the chain ends on.
@@ -4532,12 +4525,30 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $functions->{'setjmp'} = $setjmp_fn;
     }
 
-    # The zero-cost dispatcher is currently x86-64 ELF only. PE x64 SEH, Wasm and the 32-bit/other-arch native targets
-    # keep the SJLJ lowering so their existing exception semantics are untouched by this slice.
-    method _native_eh_active () {
+    # Native EH has two x86-64 dispatchers: libgcc on ELF and Windows SEH on PE. Wasm and the other native targets keep
+    # the SJLJ lowering, so their existing exception semantics are untouched.
+    method _native_eh_kind () {
         my $p = $target_platform // $platform;
-        return 0 unless $p && $p->can('is_x64') && $p->is_x64 && $p->can('format') && $p->format eq 'elf';
-        return 1;
+        return undef unless $p && $p->can('is_x64') && $p->is_x64 && $p->can('format');
+        return 'libgcc' if $p->format eq 'elf';
+        return 'seh'    if $p->format eq 'pe';
+        return undef;
+    }
+
+    method _native_eh_active () {
+        return $self->_native_eh_kind ? 1 : 0;
+    }
+
+    method _native_raise_helper () {
+        return $self->_native_eh_kind eq 'seh' ? '__seh_raise' : '__eh_raise';
+    }
+
+    method _native_resume_helper () {
+        return $self->_native_eh_kind eq 'seh' ? '__seh_resume' : '__eh_resume';
+    }
+
+    method _native_cleanup_helper () {
+        return $self->_native_eh_kind eq 'seh' ? '__seh_cleanup' : '__eh_cleanup';
     }
 
     # try/catch/finally lowering
@@ -4677,7 +4688,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $current_block = $cleanup_block;
                 $self->lower_block_body( $ast->finally_body );
                 my $exc    = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $exception_slot, undef, $line, $col );
-                my $resume = $self->_reflect_runtime( '__eh_resume', $ast, $line, $col );
+                my $resume = $self->_reflect_runtime( $self->_native_resume_helper, $ast, $line, $col );
                 my $cont   = $func->append_block( $self->unique_block_name('eh_resume_cont') );
                 $builder->build_call( $resume, [$exc], undef, $line, $col ) unless $current_block->terminator;
                 $builder->build_br( $cont, $line, $col ) unless $current_block->terminator;
@@ -4698,10 +4709,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $builder->position_at_end($catch_entry);
                 $current_block = $catch_entry;
 
-                # _Unwind_RaiseException does not return on the success path, so __eh_raise has no chance to delete the
-                # wrapper. The ICB's thrown_value box is independent of it, so free it here before binding $e.
+                # A native raise does not return on the success path, so the raise helper has no chance to delete its
+                # wrapper. The ICB's thrown_value box is independent of it, so free the wrapper here before binding $e.
                 my $exc = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $exception_slot, undef, $line, $col );
-                my $cleanup = $self->_reflect_runtime( '__eh_cleanup', $ast, $line, $col );
+                my $cleanup = $self->_reflect_runtime( $self->_native_cleanup_helper, $ast, $line, $col );
                 my $zero = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
                 $builder->build_call( $cleanup, [$zero, $exc], undef, $line, $col );
             }
@@ -8155,8 +8166,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return Brocken::Lindsay::IR::RodataRef->new( label => $sym_ast->value, bytes => '', type => Brocken::Lindsay::IR::Type::ptr() );
         }
 
-        # The table-driven unwinder is enabled only for x86-64 ELF. The same runtime source is lowered for every target,
-        # so these selectors resolve at compile time; non-ELF targets keep the SJLJ helpers and never declare the stubs.
+        # The native unwinder is enabled for x86-64 ELF (libgcc) and x86-64 PE (SEH). The same runtime source is lowered
+        # for every target, so these selectors resolve at compile time and non-native targets keep only the SJLJ helpers.
         my $i64 = Brocken::Lindsay::IR::Type::i64();
         my $ptr = Brocken::Lindsay::IR::Type::ptr();
         if ( $name eq 'native_eh' ) {
@@ -8164,7 +8175,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         if ( $name eq 'unwind_raise' || $name eq 'unwind_resume' ) {
             return Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ) unless $self->_native_eh_active;
-            my $rname = $name eq 'unwind_raise' ? '__eh_raise' : '__eh_resume';
+            my $rname = $name eq 'unwind_raise' ? $self->_native_raise_helper : $self->_native_resume_helper;
             my $fn    = $self->_reflect_runtime( $rname, $ast, $line, $col );
             return $builder->build_call( $fn, [ $args[0] ], undef, $line, $col );
         }
@@ -8174,10 +8185,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $builder->build_call( $fn, [ $args[0], $args[1] ], undef, $line, $col );
         }
         if ( $name eq 'unwind_resume_frame' ) {
-            # _Unwind_Resume keeps the saved exception object as the unwind cursor, so no separate IP/FP/frame-size
+            # Both dispatchers keep the saved exception object as the unwind cursor, so no separate IP/FP/frame-size
             # handoff is needed. The extra arguments are accepted for source compatibility but unused on this backend.
             return Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ) unless $self->_native_eh_active;
-            my $fn = $self->_reflect_runtime( '__eh_resume', $ast, $line, $col );
+            my $fn = $self->_reflect_runtime( $self->_native_resume_helper, $ast, $line, $col );
             return $builder->build_call( $fn, [ $args[3] ], undef, $line, $col );
         }
         # Synchronisation primitives backing the runtime's bounded channels. These are runtime plumbing rather than
