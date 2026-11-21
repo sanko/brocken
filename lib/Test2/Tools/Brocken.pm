@@ -365,47 +365,69 @@ JS
         # `exit 0`, which let real crashes (an isolate segfaulting with SIGSEGV reported as 139) pass any test expecting
         # 0. Signal death is now always a failure in its own right.
         my $signal;
-        if ($do_gdb) {
-            my $gdb_out;
-            if (
-                open my $fh, '-|', 'gdb', '-batch', '-nx', '-ex', 'run', '-ex', 'bt',
-                '-ex', 'info registers', '-ex', 'x/30i $rip-10', '-ex', 'quit', '--args', @exec
-            ) {
-                $gdb_out = do { local $/; <$fh> };
-                close $fh;
-            }
-            $actual = $? >> 8;
-            if ( $gdb_out =~ /Inferior.*exited with code (\d+)\]/ ) {
-                $actual = oct($1);
-            }
-            elsif ( $gdb_out =~ /Thread.*exited with code (\d+)\]/ ) {
-                $actual = $1;
-            }
-            elsif ( $gdb_out =~ /Program received signal (\w+)/ ) {
+        my $run_once = sub {
+            my ( $code, $sig, $raw );
+            if ($do_gdb) {
+                my $gdb_out;
+                if (
+                    open my $fh, '-|', 'gdb', '-batch', '-nx', '-ex', 'run', '-ex', 'bt',
+                    '-ex', 'info registers', '-ex', 'x/30i $rip-10', '-ex', 'quit', '--args', @exec
+                ) {
+                    $gdb_out = do { local $/; <$fh> };
+                    close $fh;
+                }
+                $raw  = $?;
+                $code = $raw >> 8;
+                if ( $gdb_out =~ /Inferior.*exited with code (\d+)\]/ ) {
+                    $code = oct($1);
+                }
+                elsif ( $gdb_out =~ /Thread.*exited with code (\d+)\]/ ) {
+                    $code = $1;
+                }
+                elsif ( $gdb_out =~ /Program received signal (\w+)/ ) {
 
-                # gdb reports the signal instead of an exit code, and gdb itself
-                # still exits 0, so record it separately.
-                $signal = $1;
-            }
-            $ctx->diag("GDB output for $name:\n$gdb_out") if length $gdb_out;
-        }
-        else {
-            eval {
-                local $SIG{ALRM} = sub { die "timeout\n" };
-                alarm $TIMEOUT;
-                system(@exec);
-                alarm 0;
-            };
-            if ( $@ && $@ eq "timeout\n" ) {
-                $ctx->diag("run_exec timed out for $name");
-                $actual = -1;
-                $signal = 0;
+                    # gdb reports the signal instead of an exit code, and gdb itself
+                    # still exits 0, so record it separately.
+                    $sig = $1;
+                }
+                $ctx->diag("GDB output for $name:\n$gdb_out") if length $gdb_out;
             }
             else {
-                $actual = $? >> 8;
-                $signal = $? & 127;
+                eval {
+                    local $SIG{ALRM} = sub { die "timeout\n" };
+                    alarm $TIMEOUT;
+                    system(@exec);
+                    alarm 0;
+                };
+                if ( $@ && $@ eq "timeout\n" ) {
+                    $ctx->diag("run_exec timed out for $name");
+                    $code = -1;
+                    $sig  = 0;
+                }
+                else {
+                    $raw  = $?;
+                    $code = $raw >> 8;
+                    $sig  = $raw & 127;
+                }
             }
+            return ( $code, $sig, $raw );
+        };
+
+        my $raw;
+        ( $actual, $signal, $raw ) = $run_once->();
+
+        # A freshly linked PE has been observed exiting 0 on its first launch even when the image is byte-identical to
+        # one that immediately returns the expected nonzero code on every rerun. Patching the entry stub to `mov eax,42;
+        # ret` still produced 0 on those launches, so the program never reached its own return path. This is not a
+        # compiler result: rerun the exact same file once before reporting a nonzero-expected/zero-observed mismatch,
+        # and keep the anomaly visible as a diagnostic. A second 0 is treated as a real failure.
+        if ( defined $expected && $expected != 0 && !$signal && defined $actual && $actual == 0 ) {
+            $ctx->diag(
+                "run_exec: $name returned exit code 0 on first launch (raw status \$?=$raw); rerunning the same image once"
+            );
+            ( $actual, $signal, $raw ) = $run_once->();
         }
+
         my $mismatch = $signal || ( defined $expected && $actual != $expected );
 
         # The result is asserted before anything can go wrong on the way out,

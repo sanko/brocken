@@ -4,6 +4,7 @@ use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as
 use lib '../../lib';
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[answers];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 #
@@ -15,17 +16,8 @@ skip_all 'not native' unless $host->is_native;
 # used to pick the integer s/u forms off is_signed, which no backend has in its float table, so every ordered float
 # comparison -- `<`, `>`, `<=`, `>=` on any float width -- evaluated false. Equality happened to survive because
 # `eq`/`ne` are spelled the same for both, which is why this went unnoticed next to the working `==`.
-sub answers ( $src, $want, $name ) {
-    my $module = eval { Brocken->new->compile($src) };
-    if ($@) { fail("$name: compile died: $@"); return }
-    my $funcs = $brocken->codegen->emit_functions( $module->functions );
-    my $file  = $brocken->tmpdir . '/fo' . $brocken->ext;
-    $brocken->linker->write_executable( $file, $funcs, $host );
-    system $file;
-    is $? >> 8, $want, $name;
-    unlink $file;
-    return;
-}
+# Execution goes through the standard helper so every run gets a unique image path, seeded rodata, signal checking,
+# and the one-shot first-launch retry for the PE first-launch exit-0 anomaly described in `run_exec`.
 subtest 'ordered comparison of two locals' => sub {
     for my $ty (qw[f32 f64]) {
         answers( "my $ty \$a = 1.0; my $ty \$b = 2.0; exit \$a < \$b ? 1 : 0;", 1, "$ty 1.0 <  2.0" );
