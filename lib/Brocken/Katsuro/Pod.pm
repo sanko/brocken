@@ -80,7 +80,7 @@ class Brocken::Katsuro::Pod::Document v0.0.1 {
                 push @out, ( '#' x $1 ) . ' ' . $heading, '';
                 push @out, @rest, '' if @rest;
             }
-            elsif ( $directive eq 'code' || $block->config->flag('code') ) {
+            elsif ( $directive eq 'code' || $block->kind eq 'code' || $block->config->flag('code') ) {
                 my $lang = $block->config->get('lang') // '';
                 push @out, "```$lang", $text, '```', '';
             }
@@ -97,6 +97,93 @@ class Brocken::Katsuro::Pod::Document v0.0.1 {
             }
             else {
                 push @out, $text, '' if $text ne '';
+            }
+        }
+        pop @out while @out && $out[-1] eq '';
+        return join "\n", @out, '';
+    }
+
+    sub html_escape($class, $text) {
+        my $out = defined $text ? "$text" : '';
+        $out =~ s/&/&amp;/g;
+        $out =~ s/</&lt;/g;
+        $out =~ s/>/&gt;/g;
+        $out =~ s/"/&quot;/g;
+        return $out;
+    }
+
+    method render_html($title = 'Documentation') {
+        my @out = (
+            '<!DOCTYPE html>', '<html>', '<head>', '<meta charset="utf-8">',
+            '<title>' . $self->html_escape($title) . '</title>', '</head>', '<body>',
+            '<h1>' . $self->html_escape($title) . '</h1>', ''
+        );
+        for my $block (@$blocks) {
+            my $directive = $block->directive;
+            my $text      = $block->text;
+            next if $directive eq 'cut' || $directive eq 'end' || $directive eq 'comment';
+
+            if ( $directive =~ /^head(\d+)$/ ) {
+                my $level   = $1;
+                my ( $heading, @rest ) = split /\n/, $text, 2;
+                push @out, "<h$level>" . $self->html_escape($heading) . "</h$level>", '';
+                if (@rest) {
+                    my $rest = join "\n", @rest;
+                    my $html = $self->html_escape($rest);
+                    $html =~ s/\r?\n/<br>\n/g;
+                    push @out, "<p>$html</p>", '';
+                }
+            }
+            elsif ( $directive eq 'code' || $block->kind eq 'code' || $block->config->flag('code') ) {
+                my $lang = $block->config->get('lang') // '';
+                my $attr = $lang ne '' ? ' class="language-' . $self->html_escape($lang) . '"' : '';
+                push @out, "<pre><code$attr>", $self->html_escape($text), '</code></pre>', '';
+            }
+            elsif ( $directive eq 'data' || $block->kind eq 'data' ) {
+                my $name = $block->config->get('name') // $block->argument // '';
+                push @out, '<section class="pod-data" data-name="' . $self->html_escape($name) . '">',
+                    '<pre>', $self->html_escape($text), '</pre>', '</section>', '';
+            }
+            elsif ( $directive eq 'meta' || $block->kind eq 'meta' ) {
+                # Meta blocks are inert documentation until an explicit gate interprets them.
+                push @out, '<!-- pod meta -->', '';
+            }
+            elsif ( $text ne '' ) {
+                my $html = $self->html_escape($text);
+                $html =~ s/\r?\n/<br>\n/g;
+                push @out, "<p>$html</p>", '';
+            }
+        }
+        push @out, '</body>', '</html>';
+        return join "\n", @out, '';
+    }
+
+    method render_text($title = 'Documentation') {
+        my @out = ( $title, '=' x length($title), '' );
+        for my $block (@$blocks) {
+            my $directive = $block->directive;
+            my $text      = $block->text;
+            next if $directive eq 'cut' || $directive eq 'end' || $directive eq 'comment';
+
+            if ( $directive =~ /^head(\d+)$/ ) {
+                my ( $heading, @rest ) = split /\n/, $text, 2;
+                push @out, $heading, '-' x length($heading), '';
+                push @out, @rest, '' if @rest;
+            }
+            elsif ( $directive eq 'code' || $block->kind eq 'code' || $block->config->flag('code') ) {
+                push @out, map { '    ' . $_ } split /\n/, $text;
+                push @out, '';
+            }
+            elsif ( $directive eq 'data' || $block->kind eq 'data' ) {
+                my $name = $block->config->get('name') // $block->argument // '';
+                push @out, "[data: $name]", '', map { '    ' . $_ } split /\n/, $text;
+                push @out, '';
+            }
+            elsif ( $directive eq 'meta' || $block->kind eq 'meta' ) {
+                push @out, '[meta]', '';
+            }
+            elsif ( $text ne '' ) {
+                push @out, $text, '';
             }
         }
         pop @out while @out && $out[-1] eq '';

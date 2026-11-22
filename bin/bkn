@@ -12,6 +12,8 @@ my $help = 0;
 my $version = 0;
 my $verbose = 0;
 my $quiet = 0;
+# Global options must precede the command; leave subcommand options such as --pod6 and --format intact.
+Getopt::Long::Configure(qw[pass_through no_permute]);
 GetOptions('help|h' => \$help, 'version|V' => \$version, 'verbose' => \$verbose, 'quiet|q' => \$quiet) or exit(1);
 
 if ($version) {
@@ -218,11 +220,21 @@ elsif ($cmd eq 'lint') {
 }
 elsif ($cmd eq 'doc') {
     local @ARGV = @args;
-    GetOptions('h|help' => \$help) or die "Invalid options for doc\n";
+    my $format = 'markdown';
+    GetOptions('h|help' => \$help, 'f|format=s' => \$format) or die "Invalid options for doc\n";
     if ($help) {
-        print "Usage: bkn doc [options] [path]\n\nOptions:\n  -h, --help         Show help\n";
+        print "Usage: bkn doc [options] [path]\n\nOptions:\n"
+            . "  -f, --format <markdown|html|text>  Output format (default: markdown)\n"
+            . "  -h, --help                        Show help\n";
         exit(0);
     }
+    my %extensions = ( markdown => 'md', md => 'md', html => 'html', text => 'txt', txt => 'txt' );
+    my $fmt = lc $format;
+    $fmt = 'markdown' if $fmt eq 'md';
+    $fmt = 'text'     if $fmt eq 'txt';
+    die "Unknown doc format '$format' (expected markdown, html, or text)\n" unless $extensions{$fmt};
+    my $renderer = $fmt eq 'html' ? 'render_html' : $fmt eq 'text' ? 'render_text' : 'render_markdown';
+
     require Brocken;
     my @files;
     for my $path (@ARGV) {
@@ -239,8 +251,22 @@ elsif ($cmd eq 'doc') {
         my $title = basename($file);
         $title =~ s/\.[^.]+\z//;
         my $doc = $program->pod;
-        my $out = File::Spec->catfile('docs', 'api', "$title.md");
-        write_file($out, $doc ? $doc->render_markdown($title) : "# $title\n");
+        my $rendered;
+        if ($doc) {
+            $rendered = $doc->$renderer($title);
+        }
+        elsif ($fmt eq 'html') {
+            $rendered = "<!DOCTYPE html>\n<html><head><title>" . $title . "</title></head>"
+                . "<body><h1>$title</h1></body></html>\n";
+        }
+        elsif ($fmt eq 'text') {
+            $rendered = "$title\n" . ( '=' x length($title) ) . "\n";
+        }
+        else {
+            $rendered = "# $title\n";
+        }
+        my $out = File::Spec->catfile( 'docs', 'api', "$title.$extensions{$fmt}" );
+        write_file($out, $rendered);
         ++$count;
     }
     print "Generated $count document(s) in docs/api\n" unless $quiet;

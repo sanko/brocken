@@ -162,6 +162,43 @@ subtest 'Perl-compatible POD source still compiles and runs' => sub {
     answers( $src, 7, 'default POD skipping does not affect execution', targets => [@native_targets] );
 };
 
+subtest 'one document tree renders markdown, HTML, and text' => sub {
+    my $src = <<'BROCKEN';
+use brocken::pod6;
+=head1 NAME <demo>
+Docs & more.
+
+=begin code :lang<brocken>
+say('hi');
+=end code
+
+=begin data :name<defaults>
+retries => 3
+=end data
+
+sub demo() :returns(i64) { return 1; }
+BROCKEN
+    my $doc = Brocken->new->parse($src)->pod;
+    isa_ok( $doc, ['Brocken::Katsuro::Pod::Document'] );
+
+    like $doc->render_markdown('demo'), qr/# NAME <demo>/, 'markdown keeps heading text';
+    like $doc->render_markdown('demo'), qr/```brocken/, 'markdown emits fenced code';
+
+    my $html = $doc->render_html('demo');
+    like $html, qr/<!DOCTYPE html>/, 'HTML renderer emits a document';
+    like $html, qr|<h1>demo</h1>|, 'HTML title is rendered';
+    like $html, qr|<h1>NAME &lt;demo&gt;</h1>|, 'HTML escapes heading text';
+    like $html, qr/class="language-brocken"/, 'code language becomes a CSS class';
+    like $html, qr/retries =&gt; 3/, 'HTML escapes data bodies';
+    like $html, qr/data-name="defaults"/, 'data block name is preserved';
+
+    my $text = $doc->render_text('demo');
+    like $text, qr/^demo\n=+\n/m, 'text renderer underlines the title';
+    like $text, qr/^NAME <demo>\n-+\n/m, 'text renderer underlines headings';
+    like $text, qr/^    say\('hi'\);/m, 'text renderer indents code';
+    like $text, qr/^\[data: defaults\]/m, 'text renderer names data blocks';
+};
+
 subtest 'bkn command surface includes the Pod6 gate' => sub {
     my $bkn = File::Spec->catfile( dirname(__FILE__), '..', '..', 'bin', 'bkn' );
     open my $fh, '<', $bkn or die "Cannot read $bkn: $!\n";
@@ -171,6 +208,22 @@ subtest 'bkn command surface includes the Pod6 gate' => sub {
     is $shebang, "#!/usr/bin/env perl\n", 'bkn has a portable shebang';
     like $script, qr/'pod6'\s*=>\s*\\\$pod6/, 'build/run/check accept --pod6';
     like $script, qr/Brocken->new\(pod6 => 1\)/, 'bkn doc enables Pod6 implicitly';
+    like $script, qr/'f\|format=s'/, 'bkn doc accepts --format';
+    like $script, qr/Getopt::Long::Configure\(qw\[pass_through no_permute\]\)/,
+        'global option parsing preserves subcommand flags';
+
+    my $lib = File::Spec->catdir( dirname(__FILE__), '..', '..', 'blib', 'lib' );
+    open my $build_help, '-|', $^X, '-I', $lib, $bkn, 'build', '--pod6', '--help'
+        or die "Cannot run bkn build --help: $!\n";
+    my $build_usage = do { local $/; <$build_help> };
+    close $build_help;
+    like $build_usage, qr/--pod6/, 'build --pod6 --help reaches the subcommand';
+
+    open my $doc_help, '-|', $^X, '-I', $lib, $bkn, 'doc', '--format', 'html', '--help'
+        or die "Cannot run bkn doc --help: $!\n";
+    my $doc_usage = do { local $/; <$doc_help> };
+    close $doc_help;
+    like $doc_usage, qr/--format/, 'doc --format --help reaches the subcommand';
 };
 
 done_testing;
