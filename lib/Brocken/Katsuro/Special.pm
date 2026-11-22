@@ -33,17 +33,89 @@ package Brocken::Katsuro::Special v0.0.1 {
         '$PID'        => { sigil => '$', name => '$',  status => 'global' },
         '$!'          => { sigil => '$', name => '!',  status => 'global', note => 'the host errno' },
         '$ERRNO'      => { sigil => '$', name => '!',  status => 'global' },
+
+        # Every other spelling the lexer emits as a SPECIAL token is reserved, even when Brocken has no runtime state
+        # for it yet. Keeping the full punctuation surface here is what lets the parser say "reserved but not
+        # implemented" instead of "unknown", which matters for old Perl source full of `$?`, `$/`, and `$^O`.
+        '$0'          => { sigil => '$', name => '0',  status => 'unsupported', note => 'the program name' },
+        '$&'          => { sigil => '$', name => '&',  status => 'unsupported', note => 'the whole last successful match' },
+        q{$'}         => { sigil => '$', name => q{'}, status => 'unsupported', note => 'the text after the last successful match' },
+        q{$`}         => { sigil => '$', name => '`',  status => 'unsupported', note => 'the text before the last successful match' },
+        '$+'          => { sigil => '$', name => '+',  status => 'unsupported', note => 'the last capture group' },
+        '$.'          => { sigil => '$', name => '.',  status => 'unsupported', note => 'the last line number read' },
+        '$/'          => { sigil => '$', name => '/',  status => 'unsupported', note => 'the input record separator' },
+        '$\\'         => { sigil => '$', name => '\\', status => 'unsupported', note => 'the output record separator' },
+        '$,'          => { sigil => '$', name => ',',  status => 'unsupported', note => 'the output field separator' },
+        '$;'          => { sigil => '$', name => ';',  status => 'unsupported', note => 'the subscript separator' },
+        '$|'          => { sigil => '$', name => '|',  status => 'unsupported', note => 'autoflush on the selected handle' },
+        '$?'          => { sigil => '$', name => '?',  status => 'unsupported', note => 'the child exit status' },
+        '$<'          => { sigil => '$', name => '<',  status => 'unsupported', note => 'the real user ID' },
+        '$>'          => { sigil => '$', name => '>',  status => 'unsupported', note => 'the effective user ID' },
+        '$('          => { sigil => '$', name => '(',  status => 'unsupported', note => 'the real group ID' },
+        '$)'          => { sigil => '$', name => ')',  status => 'unsupported', note => 'the effective group ID' },
+        '$['          => { sigil => '$', name => '[',  status => 'unsupported', note => 'the deprecated array base index' },
+        '$]'          => { sigil => '$', name => ']',  status => 'unsupported', note => 'the Perl version' },
+        '$#'          => { sigil => '$', name => '#',  status => 'unsupported', note => 'the default output format number' },
+        '$%'          => { sigil => '$', name => '%',  status => 'unsupported', note => 'the current page number' },
+        '$='          => { sigil => '$', name => '=',  status => 'unsupported', note => 'the page length' },
+        '$-'          => { sigil => '$', name => '-',  status => 'unsupported', note => 'the lines remaining on the page' },
+        '$~'          => { sigil => '$', name => '~',  status => 'unsupported', note => 'the current report format name' },
+        '$:'          => { sigil => '$', name => ':',  status => 'unsupported', note => 'the format line-break characters' },
+        '$"'          => { sigil => '$', name => '"',  status => 'unsupported', note => 'the list separator' },
+        '$*'          => { sigil => '$', name => '*',  status => 'unsupported', note => 'the deprecated multi-line matching flag' },
+        '$^'          => { sigil => '$', name => '^',  status => 'unsupported', note => 'a Perl compiler flag' },
+        '$^O'         => { sigil => '$', name => '^O', status => 'unsupported', note => 'the operating system name' },
+        '$^V'         => { sigil => '$', name => '^V', status => 'unsupported', note => 'the Perl version object' },
+        '$^X'         => { sigil => '$', name => '^X', status => 'unsupported', note => 'the Perl executable name' },
+        '$^W'         => { sigil => '$', name => '^W', status => 'unsupported', note => 'the warnings switch' },
+        '$^H'         => { sigil => '$', name => '^H', status => 'unsupported', note => 'the compiler hints' },
     );
 
-    # The registry entry for a source spelling, or undef when the spelling is not a reserved special at all.
+    for my $digit ( 1 .. 9 ) {
+        $SPECIAL{"\$$digit"} = {
+            sigil => '$', name => $digit, status => 'unsupported', note => "capture group $digit"
+        };
+    }
+
+    # The registry entry for a source spelling, or undef when the spelling is not a reserved special at all. The
+    # literal table covers the common punctuation names; these fallbacks cover the open-ended families the lexer also
+    # emits -- multi-digit captures and any other caret variable -- so no SPECIAL token is ever mistaken for a typo.
     sub special_status ($spelling) {
-        return $SPECIAL{$spelling};
+        return $SPECIAL{$spelling} if exists $SPECIAL{$spelling};
+        if ( $spelling =~ /^\$(\d+)$/ ) {
+            my $digits = $1;
+            return {
+                sigil  => '$',
+                name   => $digits,
+                status => 'unsupported',
+                note   => $digits eq '0' ? 'the program name' : "capture group $digits"
+            };
+        }
+        if ( $spelling =~ /^\$\^([A-Za-z])$/ ) {
+            my $letter = $1;
+            return {
+                sigil  => '$',
+                name   => "^$letter",
+                status => 'unsupported',
+                note   => "the Perl '$letter' compiler or regex variable"
+            };
+        }
+        if ( $spelling =~ /^\$[^\w\s]$/ ) {
+            my $punct = substr( $spelling, 1 );
+            return {
+                sigil  => '$',
+                name   => $punct,
+                status => 'unsupported',
+                note   => 'a reserved Perl punctuation variable'
+            };
+        }
+        return undef;
     }
 
     # The `[sigil, name]` pair the ordinary variable machinery uses for a spelling, or the empty list when the spelling
     # is not reserved.
     sub special_name ($spelling) {
-        my $sp = $SPECIAL{$spelling} or return;
+        my $sp = special_status($spelling) or return;
         return ( $sp->{sigil}, $sp->{name} );
     }
 } 1;

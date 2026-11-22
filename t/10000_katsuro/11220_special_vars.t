@@ -197,10 +197,40 @@ subtest 'unsupported special variables are a clear compile error' => sub {
     ok( !$ok, '`@_` outside a variadic sub is rejected' );
     like( $@, qr/Unknown array variable '\@_'/, 'and names the missing binding' );
 
-    # A punctuation `$` name the registry does not know is still reserved, not a stray sigil.
+    # Every punctuation `$` spelling the lexer recognizes is reserved, even when it is not implemented. The error now
+    # distinguishes a known-but-unsupported variable from a typo.
     $ok = eval { Brocken->new->parse('my $x = $;'); 1 };
-    ok( !$ok, 'an unknown punctuation special is rejected' );
-    like( $@, qr/Unknown special variable/, 'and says it is unknown' );
+    ok( !$ok, 'a reserved punctuation special is rejected' );
+    like( $@, qr/reserved but not implemented.*subscript separator/, 'and names what it stands for' );
+};
+
+subtest 'the registry covers every lexer-emitted special spelling' => sub {
+    use Brocken::Katsuro::Special;
+
+    # ASCII punctuation, excluding word characters and whitespace, is exactly the `$[^\w\s]` family the lexer emits.
+    my @punctuation = map { chr } 33 .. 47, 58 .. 64, 91 .. 96, 123 .. 126;
+    for my $punct (@punctuation) {
+        my $spelling = '$' . $punct;
+        my $entry = Brocken::Katsuro::Special::special_status($spelling);
+        ok( $entry, "$spelling is reserved" );
+        ok( defined $entry->{status}, "$spelling has a lowering status" ) if $entry;
+    }
+
+    for my $letter ( 'A' .. 'Z' ) {
+        my $spelling = "\$^$letter";
+        ok( Brocken::Katsuro::Special::special_status($spelling), "$spelling is reserved" );
+    }
+
+    for my $digits ( 0 .. 9, 10, 99 ) {
+        my $spelling = "\$$digits";
+        ok( Brocken::Katsuro::Special::special_status($spelling), "$spelling is reserved" );
+    }
+
+    my @supported = qw[$@ $! $$ @ARGV %ENV];
+    for my $spelling (@supported) {
+        my $entry = Brocken::Katsuro::Special::special_status($spelling);
+        ok( $entry && $entry->{status} ne 'unsupported', "$spelling remains supported" );
+    }
 };
 
 done_testing;
