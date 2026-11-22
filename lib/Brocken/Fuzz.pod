@@ -11,7 +11,7 @@ Brocken::Fuzz - Random program generator and differential runner
     my $fuzzer = Brocken::Fuzz->new( seed => 1234 );
 
     # A fixed number of cases
-    my $results = $fuzzer->fuzz( count => 50, max_ops => 20, max_vars => 5 );
+    my $results = $fuzzer->fuzz( 50, 20, 5 );
 
     for my $r ( @$results ) {
         next if $r->{status} eq 'pass';
@@ -19,7 +19,7 @@ Brocken::Fuzz - Random program generator and differential runner
     }
 
     # Reproduce one case exactly, in any process
-    my $one = $fuzzer->run_case( 17, max_ops => 20, max_vars => 5 );
+    my $one = $fuzzer->run_case( 17, 20, 5 );
     say $one->{case_id};
 
 =head1 DESCRIPTION
@@ -218,9 +218,10 @@ caller that wants the first failure and a non-zero exit has to pass it.
 C<fuzz_until_time> reports iterations per second, and the figure includes the process spawn, so it is a measure of the
 harness rather than of the compiler.
 
-The generator does not produce programs that use the 128-bit types, the floating-point types, or a Wasm target, because
-those paths are known not to work and including them would produce a steady stream of known failures that hide the
-interesting ones. The consequence is that the float and 128-bit lowering paths have no random coverage at all.
+The general profile covers the native integer widths, C<i128>/C<u128>, C<f64>, string literals, and boxed
+C<Int>/C<String> values; the C<eh> profile generates fixed exception-handling shapes. Wasm and the isolate/fiber
+profiles are not yet generated. Mixed-width and mixed-signedness edges are where the remaining oracle gaps live, so a
+longer run can still surface reproducers that need triage against the language spec.
 
 =head1 LICENSE & LEGAL
 

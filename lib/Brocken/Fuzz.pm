@@ -475,6 +475,30 @@ class Brocken::Fuzz v0.0.1 {
             push @stmts, "my $keyword \$$name = $fmt;";
         }
 
+        # Dedicated managed-container values. These are deliberately kept out of @var_names/@var_types: the numeric
+        # generators only know about machine-width slots, while boxed values are exercised through say and literal
+        # reassignment so the oracle stays exact.
+        my $boxed       = {};
+        my @boxed_names;
+        my @str_pool    = qw[hello world foo bar baz test ok hi yo];
+        my $n_boxed     = $self->_rand_int(2);                 # 0-2 boxed values
+        for my $bi ( 1 .. $n_boxed ) {
+            my $name = 'b' . $bi;
+            if ( $self->_rand_int(1) ) {
+                my $val  = $self->_rand_i64_val();
+                my $code = "my Int \$$name = $val;";
+                push @stmts, $code;
+                $boxed->{$name} = { kind => 'int', value => $val };
+            }
+            else {
+                my $val  = $str_pool[ $self->_rand_int($#str_pool) ];
+                my $code = "my String \$$name = \"$val\";";
+                push @stmts, $code;
+                $boxed->{$name} = { kind => 'string', value => $val };
+            }
+            push @boxed_names, $name;
+        }
+
         # Optionally generate sub definitions (0-3)
         my @subs_meta;
         my $n_subs = $self->_rand_int(3);
@@ -504,7 +528,7 @@ class Brocken::Fuzz v0.0.1 {
         my $expected_stdout = '';
         for my $oi ( 1 .. $n_ops ) {
             my $stmt = $self->_random_stmt( $vars, $var_types, \@var_names, $oi == $n_ops, \@subs_meta, $arrays, \@arr_names, $instances,
-                \@instance_names );
+                \@instance_names, $boxed, \@boxed_names );
             push @stmts, $stmt->{code} if $stmt->{code};
             $expected_stdout .= $stmt->{expected_output} if $stmt->{expected_output};
         }
@@ -723,7 +747,9 @@ BROCKEN
         $arrays         = {},
         $arr_names      = [],
         $instances      = {},
-        $instance_names = []
+        $instance_names = [],
+        $boxed          = {},
+        $boxed_names    = []
     ) {
         my $n_vars     = scalar( $var_names->@* );
         my @i1_vars    = grep { $var_types->{$_}{bits} == 1 } $var_names->@*;
@@ -733,8 +759,33 @@ BROCKEN
         my $n_subs     = scalar( $subs_meta->@* );
         my $n_arrs     = scalar( $arr_names->@* );
         my $n_insts    = scalar( $instance_names->@* );
-        my $n_total    = 16 + ( $n_subs >= 1 ? 1 : 0 ) + ( $n_arrs >= 1 ? 2 : 0 ) + ( $n_insts >= 1 ? 2 : 0 );
-        my $type       = $self->_rand_int($n_total);
+        my $n_boxed    = scalar( $boxed_names->@* );
+
+        # Build the set of generators that are actually available, then choose from it. The old $n_total arithmetic
+        # reserved only one slot per sub/array/instance feature but dispatched to five fixed tail branches, which made
+        # say(), most array reads, and class field access unreachable unless every optional feature was present.
+        my @choices = ( 0, 1 );
+        push @choices, 2  if $n_vars >= 2;
+        push @choices, 3  if $n_vars >= 2 && !$is_last;
+        push @choices, 4  if @i1_vars >= 2;
+        push @choices, 5  if @i1_vars >= 1;
+        push @choices, 6  if $n_f64_vars >= 2;
+        push @choices, 7  if $n_f64_vars >= 1 && $n_int_vars >= 1;
+        push @choices, 8  if $n_f64_vars >= 1 && $n_int_vars >= 1;
+        push @choices, 9  if $n_vars >= 2 && !$is_last;
+        push @choices, 10 if $n_vars >= 2 && !$is_last;
+        push @choices, 11 if $n_vars >= 2 && !$is_last;
+        push @choices, 12 if $n_subs >= 1;
+        push @choices, 13 if $n_vars >= 3;
+        push @choices, 14 if $n_vars >= 2;
+        push @choices, 15 if $n_vars >= 2 && !$is_last;
+        push @choices, 16 if $n_arrs >= 1;
+        push @choices, 17 if $n_arrs >= 1 && $n_vars >= 1;
+        push @choices, 18 if $n_insts >= 1 && $n_vars >= 1;
+        push @choices, 19 if $n_insts >= 1 && $n_vars >= 1;
+        push @choices, 20;
+        push @choices, 21 if $n_boxed >= 1;
+        my $type = $choices[ $self->_rand_int($#choices) ];
 
         if ( $type == 0 ) {
             return $self->_gen_binop_assign( $vars, $var_types, $var_names );
@@ -798,6 +849,9 @@ BROCKEN
         }
         elsif ( $type == 20 ) {
             return $self->_gen_say_stmt( $vars, $var_types, $var_names );
+        }
+        elsif ( $type == 21 ) {
+            return $self->_gen_boxed_stmt( $boxed, $boxed_names );
         }
         else {
             return $self->_gen_binop_assign( $vars, $var_types, $var_names );
@@ -1357,7 +1411,8 @@ BROCKEN
     # Generate a constructor call: my ptr $obj = ClassName->new(field => val, ...); Returns { code => '...', instance =>
     # { class => Name, fields => { field => val } } }
     method _gen_class_construct( $cname, $meta, $vars, $var_types, $var_names, $ivname ) {
-        my @args;
+        my @pairs;
+        my $fields = {};
         for my $f ( $meta->{fields}->@* ) {
             my @int_names = grep { $var_types->{$_}{signed} ne 'f' } $var_names->@*;
             my $val;
@@ -1365,25 +1420,14 @@ BROCKEN
             if ( @int_names && $self->_rand_int(3) ) {
                 my $vn = $int_names[ $self->_rand_int($#int_names) ];
                 $val      = $vars->{$vn};
-                $val_code = "$vn";
+                $val_code = "\$$vn";
             }
             else {
                 $val      = $self->_rand_i64_val() & 0xFF;
                 $val_code = "$val";
             }
-            push @args, $f->{name} => $val;
-        }
-        my $fields = {};
-        for my $i ( 0 .. $#{ $meta->{fields} } ) {
-            $fields->{ $meta->{fields}[$i]{name} } = $args[ $i * 2 + 1 ];
-        }
-        my $arg_str = join ', ', map {"$_ => $args[ $_ eq 'f1' ? 1 : $_ eq 'f2' ? 3 : 1 ]"} grep { !ref $_ } @args;
-
-        # Rebuild arg string properly
-        my @pairs;
-        for my $i ( 0 .. $#{ $meta->{fields} } ) {
-            my $f = $meta->{fields}[$i];
-            push @pairs, "$f->{name} => $args[ $i * 2 + 1 ]";
+            $fields->{ $f->{name} } = $val;
+            push @pairs, "$f->{name} => $val_code";
         }
         my $code = "my ptr \$$ivname = $cname->new(" . join( ', ', @pairs ) . ");";
         return { code => $code, instance => { class => $cname, fields => $fields } };
@@ -1430,6 +1474,35 @@ BROCKEN
         $fields->{$fname} = $val if defined $val;
         my $set_method = "set_$fname";
         return { code => "\$$ivname->$set_method($val_code);" };
+    }
+
+    # Exercise boxed Int/String values through the paths that actually understand them: stringification in say() and
+    # literal reassignment. Values are kept literal-only so the expected stdout remains exact and no numeric simulation
+    # for a managed box is needed.
+    method _gen_boxed_stmt( $boxed, $boxed_names ) {
+        return { code => undef } unless $boxed_names->@*;
+        my $name  = $boxed_names->[ $self->_rand_int($#$boxed_names) ];
+        my $meta  = $boxed->{$name};
+        my $kind  = $meta->{kind};
+        my @pool  = qw[hello world foo bar baz test ok hi yo];
+        my $value = $meta->{value};
+
+        my $pattern = $self->_rand_int(3);
+        if ( $pattern == 0 ) {
+            return { code => "say(\$$name);", expected_output => "$value\n" };
+        }
+        if ( $pattern == 1 ) {
+            my $new = $kind eq 'int'
+                ? $self->_rand_i64_val()
+                : $pool[ $self->_rand_int($#pool) ];
+            my $lit = $kind eq 'int' ? "$new" : "\"$new\"";
+            $meta->{value} = $new;
+            return {
+                code            => "\$$name = $lit;\nsay(\$$name);",
+                expected_output => "$new\n",
+            };
+        }
+        return { code => "say(\"boxed:\" . \$$name);", expected_output => "boxed:$value\n" };
     }
 
     # Float binary ops (+, -, *, / only; no shift/bitwise for float) Generate a say() statement with string concat
@@ -1815,22 +1888,24 @@ BROCKEN
     # Generate $n random bytes by drawing one rand() call per byte.  Byte-at-a-time keeps every value a function
     # of the seeded rand() stream, so a (seed, case_num) tuple still replays deterministically.
     method _rand_bytes($n) {
-        my $acc = 0;
-        $acc = ( $acc << 8 ) | int( rand(256) ) for 1 .. $n;
+        require Math::BigInt;
+        my $acc = Math::BigInt->new(0);
+        for ( 1 .. $n ) {
+            $acc->blsft(8);
+            $acc->badd( int( rand(256) ) );
+        }
         return $acc;
     }
 
     # Generate a random u64 spanning the full 0..2**64-1 range as a Math::BigInt.
     method _rand_u64_val() {
-        require Math::BigInt;
-        return Math::BigInt->new( $self->_rand_bytes(8) );
+        return $self->_rand_bytes(8);
     }
 
     # Generate a random i128 spanning the full unsigned 128-bit range as a Math::BigInt.
     # _clamp_i128 reinterprets the top bit as a sign for i128 destinations.
     method _rand_i128_val() {
-        require Math::BigInt;
-        return Math::BigInt->new( $self->_rand_bytes(16) );
+        return $self->_rand_bytes(16);
     }
 
     # Generate a random f64-compatible value (non-negative integer stored as Perl float; avoids negative-literal parse

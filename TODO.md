@@ -241,9 +241,15 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 - [x] **5-Digit Test Band Renumbering:** Standardized test directory bands (`00000_basic`, `10000_katsuro`, `20000_lindsay`, `30000_jenny`, `40000_runtime`, `50000_fuzz`).
 - [x] **Fuzz Replay Mechanism:** Reversible compact hex `case_id` encoding implemented in `Brocken::Fuzz`.
 - [ ] **Fuzzer Corpus Expansion (F0–F9):**
-  - [ ] F0: `bool`/`i1`, `i128`/`u128`, `f64`, and string-literal generators exist; dedicated boxed `Int` and `String` value generators are still missing.
+  - [x] F0: Cover `bool`/`i1`, `i128`/`u128`, `f64`, string literals, and dedicated boxed `Int`/`String` values. Fix statement selection so `say`, array reads, and class field access are reachable in ordinary programs, and accumulate 16-byte random values in `Math::BigInt`.
   - [x] F3: Add array and class property mutation fuzzing.
   - [x] F4/F5: Automated delta-debugging minimizer (`Brocken::Fuzz::minimize` / `minimize_case_id`, `bin/fuzz_runner.pl --minimize`). Failure signatures pin status, observed result fields, and observable statements; reduction passes delete chunks and simplify assignments/literals. Documented in `docs/fuzzing.md`.
+  - [x] Fuzz runner `--count` now runs the full batch and reports a pass/fail summary; only `--time-limit` uses bail-on-first-failure.
+- [ ] **Fuzzer-Discovered Spec/Compiler Gaps:** Reproducers found by the seeded 100-case survey; decide whether the language or the oracle is wrong for each.
+  - `my u8 $a = 71; my i16 $b = -$a; say($b);` leaves `$b` at `185` instead of `-71` (narrow unsigned negation is widened as unsigned).
+  - `my u128 $u = 5; my i128 $i = -82; say($u < $i);` prints `1` instead of `0` (mixed 128-bit signedness ordering).
+  - `my f64 $f = 4276294188515211903.0; my i64 $x = $f; exit $x;` follows the hardware `fptosi` out-of-range result while the oracle wraps modulo 2^64.
+  - `my bool $b = false; say($b . "hello");` prints `hello` instead of `0hello` (false booleans stringify as the empty string).
 - [x] **Unified `bkn` CLI Tool:** `bin/bkn` dispatches `build`, `run`, `check`, `test`, `clean`, `init|new`, `fmt`, `lint`, `doc`, `lsp`, and `repl` from a portable shebang.
   - [x] Package `bkn` with a shebang/install rule and pin its command surface with tests.
 - [x] **Parser-Backed Formatter (`bkn fmt`):** `Brocken::Katsuro::Formatter` parses the source as a gate, then reprints the lexical stream with canonical 4-space indentation, K&R braces, and normalized spacing. Strings, comments, POD, and data regions are copied verbatim, so no token spelling changes.

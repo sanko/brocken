@@ -8,10 +8,10 @@ jobs:
     runs-on: '${{ matrix.os }}'
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Perl 5.40
+      - name: Set up Perl 5.42
         uses: shogo82148/actions-setup-perl@v1
         with:
-          perl-version: 5.40
+          perl-version: 5.42
       - name: Install dependencies
         run: |
           cpanm --notest -q Module::Build::Tiny

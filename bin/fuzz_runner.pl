@@ -90,7 +90,12 @@ if ( defined $case_id ) {
         exit(1);
     }
 }
-my $fuzz = Brocken::Fuzz->new( defined $seed ? ( seed => $seed ) : (), profile => $profile, bail_on_fail => 1, );
+# --count is a survey: collect the full pass/fail breakdown. Only the time-limited loop stops on the first failure.
+my $fuzz = Brocken::Fuzz->new(
+    defined $seed ? ( seed => $seed ) : (),
+    profile      => $profile,
+    bail_on_fail => !defined $count,
+);
 if ( defined $count ) {
     my $results = $fuzz->fuzz( $count, $max_ops, $max_vars );
     my $pass    = grep { $_->{status} eq 'pass' } $results->@*;

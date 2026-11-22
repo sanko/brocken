@@ -38,8 +38,9 @@ perl bin/fuzz_runner.pl --profile eh --time-limit 300
 perl bin/fuzz_runner.pl --id 0102030405060708090a
 ```
 
-`--id` exits `0` when the case passes and `1` when it fails. The failure report includes the full source and the exact
-reason: mismatch, compile failure, codegen failure, link failure, or execution failure.
+`--count` runs the whole batch, prints a pass/fail summary, and exits `1` if any case failed. `--id` exits `0` when the
+case passes and `1` when it fails. The failure report includes the full source and the exact reason: mismatch, compile
+failure, codegen failure, link failure, or execution failure.
 
 ## Failure signatures
 
