@@ -36,6 +36,7 @@ Commands:
   fmt [options] [files]   Format source files (AST-based, preserves semantics)
   lint [options] [files]  Static analysis / style checks
   doc [options] [path]    Generate documentation from source
+  lsp                     Start a stdio JSON-RPC language server
   clean                   Remove build artifacts and caches
   repl                    Start an interactive REPL
   init|new <name>         Scaffold a new project
@@ -305,6 +306,12 @@ elsif ($cmd eq 'clean') {
         }
     }
     print "Cleaned build artifacts\n" unless $quiet;
+    exit(0);
+}
+elsif ($cmd eq 'lsp') {
+    require Brocken::LSP;
+    my $lsp = Brocken::LSP->new();
+    $lsp->run();
     exit(0);
 }
 elsif ($cmd eq 'repl') {

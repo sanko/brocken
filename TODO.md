@@ -249,7 +249,7 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 - [ ] **AST-Based Formatter (`bkn fmt`):** The current `fmt` branch is only a regex whitespace cleaner; no parser-backed formatter exists.
   - [ ] Implement canonical AST pretty-printer (4-space indent, K&R braces, normalized spacing).
 - [ ] **Language Server Protocol (`bkn lsp`):** No `lsp` command is wired into `bin/bkn` yet.
-  - [ ] Implement stdio JSON-RPC daemon providing hover information, completions, and compiler diagnostics.
+  - [ ] Implement stdio JSON-RPC daemon providing hover information and compiler diagnostics; completions remain unimplemented.
 
 ---
 
@@ -285,7 +285,7 @@ Pod stays a Perl-compatible comment by default. Everything below is gated behind
 - [x] **Compile-Time Folding:** Fold known-symbol `WHY(&greet)` and known-name `pod_data('defaults')` into ordinary string constants; no runtime tables or IR extensions are emitted when the builtins are unused.
 - [x] **Renderers:** Render one document tree to Markdown/HTML/text with `bkn doc --format`.
 - [x] **Pod Formatting Guard:** Preserve POD and data regions as opaque blocks in `bkn fmt`.
-- [ ] **Tooling Consumers:** Feed LSP hover from attached `.WHY` blocks and let diagnostics include attached summaries. Tracked in section 13.
+- [x] **Tooling Consumers:** Feed LSP hover from attached `.WHY` blocks and let diagnostics include attached summaries. Tracked in section 13.
 - [x] **CLI Packaging:** Add `--pod6` to `bkn build/run/check`, install/package `bkn` with a shebang, and pin its command surface with tests.
 - [x] **Regression Guardrails:** Keep `t/10000_katsuro/11354_data_pod.t` unchanged, add parser/lexer/document tests under `t/10000_katsuro/11360_*`, and verify no runtime behavior or emitted image changes for sources that do not opt in.
 
@@ -322,7 +322,7 @@ Track the read-only tooling layer that consumes attached Pod6 documentation. Thi
   - [x] `diagnostics($source, $filename, %opts)` catches the first compiler diagnostic, preserves its original message, extracts the source range, and attaches a Pod summary when an attached block is available.
 - [x] **Hover Coverage:** Resolve plain and `&`-prefixed names, qualified `Class::method` names, class-qualified method declarations, missing symbols, and sources without a Pod document.
 - [x] **Diagnostic Summaries:** Cover Pod read errors and ordinary compile errors, attach summaries without changing compiler croak text, and leave `bkn check` output untouched.
-- [ ] **LSP Protocol Layer:** Add `Brocken::LSP` using core `JSON::PP` and stdio `Content-Length` framing after the pure API is pinned by tests.
-- [ ] **`bkn lsp` Command:** Wire an explicit `lsp` command into `bin/bkn`, including help text and a narrow method set (`initialize`, `didOpen`, `didChange`, `hover`, `publishDiagnostics`, `shutdown`, `exit`).
-- [ ] **Protocol Tests:** Pin framing, initialize/shutdown, hover responses, published diagnostics, and malformed-message handling without writing files or executing programs.
+- [x] **LSP Protocol Layer:** Add `Brocken::LSP` using core `JSON::PP` and stdio `Content-Length` framing after the pure API is pinned by tests.
+- [x] **`bkn lsp` Command:** Wire an explicit `lsp` command into `bin/bkn`, including help text and a narrow method set (`initialize`, `didOpen`, `didChange`, `didClose`, `hover`, `publishDiagnostics`, `shutdown`, `exit`).
+- [x] **Protocol Tests:** Pin framing, initialize/shutdown, hover responses, published diagnostics, and malformed-message handling without writing files or executing programs.
 - [x] **Tooling Guardrails:** Keep compiler error strings unchanged, leave `11354_data_pod.t` untouched, do not update the stale `MANIFEST`, do not activate meta annotations implicitly, and add no runtime tables or IR extensions.
