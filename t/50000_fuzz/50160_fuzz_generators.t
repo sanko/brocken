@@ -93,4 +93,36 @@ subtest 'random 16-byte values are full-width Math::BigInts' => sub {
     is join( ',', map { "$_" } @again ), join( ',', map { "$_" } @values ), 'byte stream is seed-replayable';
 };
 
+subtest 'wide profile case ids round-trip with their profile' => sub {
+    my $id = Brocken::Fuzz::encode_case_id( 20261122, 7, 20, 5, 'wide' );
+    is length( pack( 'H*', $id ) ), 11, 'wide ids carry the profile byte';
+    is( [ Brocken::Fuzz::decode_case_id($id) ], [ 20261122, 7, 20, 5, 'wide' ], 'decoded profile is wide' );
+};
+
+subtest 'wide profile generates replayable full-width stringification programs' => sub {
+    my $fuzz = Brocken::Fuzz->new( seed => 20261122, profile => 'wide' );
+
+    srand(20261122);
+    my $program = $fuzz->generate_program( 8, 4 );
+    my $source  = $program->{source};
+
+    like $source, qr/use feature 'brocken_native_types';/, 'wide programs enable native types';
+    like $source, qr/my i128 \$wi = -?\d+;/, 'typed i128 declaration is present';
+    like $source, qr/my u128 \$wu = \d+;/, 'typed u128 declaration is present';
+    like $source, qr/my \$wb[12] = -?\d+;/, 'untyped wide box declarations are present';
+    unlike $source, qr{/|%|<<|>>|\bf64\b}, 'wide profile avoids other outstanding 128-bit paths';
+
+    my @lines = split /\n/, $program->{expected_stdout} // '';
+    ok @lines >= 1, 'wide program records stdout expectations';
+    ok scalar( grep { length($_) > 20 } @lines ) > 0, 'expectations contain full-width decimal values';
+
+    srand(20261122);
+    my $again = $fuzz->generate_program( 8, 4 );
+    is( $again, $program, 'wide generation is seed-replayable' );
+
+    my $result = $fuzz->test_program($program);
+    is $result->{status}, 'pass', 'wide generated program compiles, runs, and matches its decimal oracle'
+        or diag "FAIL: $result->{reason}\nSource:\n$source";
+};
+
 done_testing;

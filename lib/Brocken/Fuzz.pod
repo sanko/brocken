@@ -51,7 +51,9 @@ and C<max_vars>, the same program is generated in any process on any platform.
 Constructor parameter, C<general> by default. C<eh> selects the exception-focused generator: nested C<try> regions,
 callee throws, string payloads, C<finally>, non-local C<last>/C<next> exits that must pop handlers, and uncaught
 C<die>. EH cases are generated only on a native, non-Wasm host; other hosts get a trivial program so a missing SJLJ
-back end is not reported as a compiler bug.
+back end is not reported as a compiler bug. C<wide> selects a literal-only profile that stringifies full-width typed
+C<i128>/C<u128> values and untyped tag-6 boxes; it deliberately avoids wide arithmetic, shifts, division, float
+conversion, and dynamic unboxing so those outstanding gaps are not conflated with stringification coverage.
 
 =head2 C<bail_on_fail( )>
 
@@ -102,9 +104,10 @@ C<decode_case_id> unpacks it. A failure message carries this string, which is th
 identifies the case completely without shipping the source along with it, and C<run_case> turns it back into a
 reproducible run.
 
-General-profile IDs keep the original ten-byte layout. A non-default profile appends one version byte, so an EH failure
-carries an eleven-byte ID that C<decode_case_id> maps back to its profile and C<run_case_id> replays without extra
-command-line flags. Old IDs therefore remain valid forever, and a new profile does not need to renumber existing cases.
+General-profile IDs keep the original ten-byte layout. A non-default profile appends one version byte, so an EH or wide
+failure carries an eleven-byte ID that C<decode_case_id> maps back to its profile and C<run_case_id> replays without
+extra command-line flags. Old IDs therefore remain valid forever, and a new profile does not need to renumber existing
+cases.
 
 =head1 WHAT IT GENERATES
 
@@ -139,6 +142,9 @@ the arithmetic answer.
 
 =item * Under the C<eh> profile, exception paths: nested protected regions, throws from callees, C<die> with string
 payloads, normal and caught C<finally> paths, C<last>/C<next> escaping an inner handler, and uncaught diagnostics.
+
+=item * Under the C<wide> profile, full-width stringification of typed C<i128>/C<u128> locals and untyped tag-6 boxes,
+including boundary literals around 2^63, 2^64, 2^127, and the signed/unsigned 128-bit limits.
 
 =back
 

@@ -245,6 +245,7 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
   - [x] F3: Add array and class property mutation fuzzing.
   - [x] F4/F5: Automated delta-debugging minimizer (`Brocken::Fuzz::minimize` / `minimize_case_id`, `bin/fuzz_runner.pl --minimize`). Failure signatures pin status, observed result fields, and observable statements; reduction passes delete chunks and simplify assignments/literals. Documented in `docs/fuzzing.md`.
   - [x] Fuzz runner `--count` now runs the full batch and reports a pass/fail summary; only `--time-limit` uses bail-on-first-failure.
+  - [x] Added a replay-safe `wide` profile (`--profile wide`) that generates full-width typed `i128`/`u128` locals and untyped tag-6 boxes with exact `Math::BigInt` decimal oracles. It leaves the general profile's random stream unchanged.
 - [ ] **Fuzzer-Discovered Spec/Compiler Gaps:** Reproducers found by the seeded 100-case survey; decide whether the language or the oracle is wrong for each.
   - `my u8 $a = 71; my i16 $b = -$a; say($b);` leaves `$b` at `185` instead of `-71` (narrow unsigned negation is widened as unsigned).
   - [x] Mixed 128-bit ordering (`u128 5 < i128 -82`) is true because both operands take the left operand's signedness; the compiler and fuzzer oracle agree, and `docs/spec.md` now documents the left-operand-driven promotion rule (A4.6).
@@ -260,7 +261,7 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
   - Mixed `i128`/`u128` div/rem has inconsistent signedness IR, and shifts bypass width unification.
   - 128-to-float and float-to-128 conversions use only the low word.
   - Tag-6 `inc_dyn`/`dec_dyn` and `chan_deep_copy` still treat the box as a 16-byte scalar; unary neg has type-hygiene issues; wide fiber/yield payloads are latent.
-  - `README.md` is stale on 128-bit support, and the fuzz stringification generator still excludes 128-bit values.
+  - `README.md` is stale on 128-bit support.
 - [x] **Fuzz Minimizer Output Handling:** `expected_stdout`/`expected_stderr` keys with undefined values are treated as empty expectations; minimisation of a stdout mismatch keeps a non-empty source with its observable `say`.
 - [x] **Unified `bkn` CLI Tool:** `bin/bkn` dispatches `build`, `run`, `check`, `test`, `clean`, `init|new`, `fmt`, `lint`, `doc`, `lsp`, and `repl` from a portable shebang.
   - [x] Package `bkn` with a shebang/install rule and pin its command surface with tests.

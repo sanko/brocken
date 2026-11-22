@@ -12,10 +12,11 @@ program later, without storing the source:
 | Profile | Bytes | Layout |
 |---|---:|---|
 | `general` | 10 | `V` seed, `V` case number, `C` max ops, `C` max vars |
-| `eh` | 11 | the general layout plus one `C` profile byte |
+| `eh` | 11 | the general layout plus one `C` profile byte (id `1`) |
+| `wide` | 11 | the general layout plus one `C` profile byte (id `2`) |
 
 `Brocken::Fuzz::encode_case_id` and `Brocken::Fuzz::decode_case_id` are the canonical codec. A reported ID always
-includes the profile, so an EH case can be replayed without remembering to pass `--profile eh`.
+includes the profile, so an EH or wide case can be replayed without remembering to pass its `--profile` flag.
 
 ```perl
 use Brocken::Fuzz;
@@ -33,6 +34,9 @@ perl bin/fuzz_runner.pl --count 200 --seed 20260713
 
 # Run the EH profile until a failure is found or the time limit expires.
 perl bin/fuzz_runner.pl --profile eh --time-limit 300
+
+# Run the wide profile to exercise full-width typed and boxed stringification.
+perl bin/fuzz_runner.pl --profile wide --count 200 --seed 20261122
 
 # Replay one reported case.
 perl bin/fuzz_runner.pl --id 0102030405060708090a

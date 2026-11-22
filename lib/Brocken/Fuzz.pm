@@ -9,8 +9,8 @@ class Brocken::Fuzz v0.0.1 {
     # Utility subroutines callable as Brocken::Fuzz::encode_case_id(...)
     # without instantiating a Fuzz object. General-profile IDs keep the original ten-byte layout; a non-default profile
     # appends one profile byte so a reported ID always replays the program that produced the failure.
-    my %PROFILE_ID   = ( general => 0, eh => 1 );
-    my @PROFILE_NAME = qw[general eh];
+    my %PROFILE_ID   = ( general => 0, eh => 1, wide => 2 );
+    my @PROFILE_NAME = qw[general eh wide];
 
     sub encode_case_id ( $seed, $case_num, $max_ops, $max_vars, $profile = 'general' ) {
         my $id = $PROFILE_ID{$profile} // die "Unknown fuzz profile '$profile'";
@@ -415,7 +415,8 @@ class Brocken::Fuzz v0.0.1 {
     method generate_program( $max_ops = 15, $max_vars = 5 ) {
         $expect_crash = 0;
         $div_zero_hit = 0;
-        return $self->generate_eh_program( $max_ops, $max_vars ) if $profile eq 'eh';
+        return $self->generate_wide_stringify_program( $max_ops, $max_vars ) if $profile eq 'wide';
+        return $self->generate_eh_program( $max_ops, $max_vars )              if $profile eq 'eh';
         my $vars      = {};
         my $var_types = {};
         my @stmts;
@@ -737,6 +738,73 @@ BROCKEN
         my $msg      = $messages[ $self->_rand_int(2) ];
         my $src  = qq{die "$msg";\nexit 0;\n};
         return { source => $src, expected => 255, expected_stderr => "$msg\n" };
+    }
+
+    # Wide-stringification profile. This deliberately generates only literal declarations and `say` statements: the
+    # goal is to exercise full-width typed values and untyped tag-6 boxes without depending on any of the other
+    # outstanding 128-bit paths (wide arithmetic, shifts, div/rem, float conversion, or dynamic unboxing). Keeping this
+    # as a separate profile also leaves the general profile's rand() stream untouched, so existing case IDs still
+    # regenerate the same programs.
+    method generate_wide_stringify_program( $max_ops = 15, $max_vars = 5 ) {
+        my $limit = 1 + $self->_rand_int( $max_ops > 8 ? 8 : $max_ops );
+
+        my @values;
+        my $typed_i = $self->_clamp_i128( $self->_rand_wide_literal(), 1 );
+        push @values, {
+            name  => 'wi',
+            decl  => 'my i128 $wi = ' . "$typed_i" . ';',
+            text  => "$typed_i",
+        };
+        my $typed_u = $self->_clamp_i128( $self->_rand_wide_literal(), 0 );
+        push @values, {
+            name  => 'wu',
+            decl  => 'my u128 $wu = ' . "$typed_u" . ';',
+            text  => "$typed_u",
+        };
+        for my $i ( 1 .. 2 ) {
+            my $wide = $self->_rand_wide_literal(1);
+            my $name = "wb$i";
+            push @values, {
+                name => $name,
+                decl => "my \$$name = $wide;",
+                text => "$wide",
+            };
+        }
+
+        my @stmts   = map { $_->{decl} } @values;
+        my $expected_stdout = '';
+        for ( 1 .. $limit ) {
+            my $pattern = $self->_rand_int(3);
+            if ( $pattern == 0 ) {
+                my $v = $self->_rand_int( $#values );
+                push @stmts, "say(\$" . $values[$v]{name} . ");";
+                $expected_stdout .= $values[$v]{text} . "\n";
+            }
+            elsif ( $pattern == 1 ) {
+                my $v = $self->_rand_int( $#values );
+                push @stmts, 'say("p" . $' . $values[$v]{name} . ");";
+                $expected_stdout .= 'p' . $values[$v]{text} . "\n";
+            }
+            elsif ( $pattern == 2 ) {
+                my $v = $self->_rand_int( $#values );
+                push @stmts, 'say($' . $values[$v]{name} . ' . "s");';
+                $expected_stdout .= $values[$v]{text} . "s\n";
+            }
+            else {
+                my $a = $self->_rand_int( $#values );
+                my $b = ( $a + 1 + $self->_rand_int( $#values - 1 ) ) % scalar(@values);
+                push @stmts, 'say($' . $values[$a]{name} . ' . $' . $values[$b]{name} . ");";
+                $expected_stdout .= $values[$a]{text} . $values[$b]{text} . "\n";
+            }
+        }
+        push @stmts, 'exit 0;';
+
+        my $source = "use feature 'brocken_native_types';\n" . join( "\n", @stmts ) . "\n";
+        return {
+            source          => $source,
+            expected        => 0,
+            expected_stdout => $expected_stdout,
+        };
     }
 
     # Generate a single random statement (optionally including function calls,
@@ -1906,6 +1974,34 @@ BROCKEN
     # _clamp_i128 reinterprets the top bit as a sign for i128 destinations.
     method _rand_i128_val() {
         return $self->_rand_bytes(16);
+    }
+
+    # Generate a wide decimal literal as a Math::BigInt. Half the draws come from explicit boundaries that straddle
+    # the i64/i128/u128 limits; the other half are full 16-byte random values. When $want_box is true the result is
+    # forced outside the i64 range so an untyped declaration is promoted to a tag-6 box rather than truncated.
+    method _rand_wide_literal($want_box = 0) {
+        require Math::BigInt;
+        my $two63   = Math::BigInt->new(1)->blsft(63);
+        my $i64_max = $two63->copy->bdec;
+        my $i64_min = $two63->copy->bneg;
+        my @boundaries = (
+            $two63->copy,
+            $two63->copy->binc,
+            Math::BigInt->new('18446744073709551617'),
+            Math::BigInt->new('170141183460469231731687303715884105727'),
+            Math::BigInt->new('170141183460469231731687303715884105728'),
+            Math::BigInt->new('340282366920938463463374607431768211455'),
+            $two63->copy->bneg->bdec,
+            Math::BigInt->new('-18446744073709551617'),
+            Math::BigInt->new('-170141183460469231731687303715884105728'),
+        );
+        my $value = $self->_rand_int(1)
+            ? $boundaries[ $self->_rand_int($#boundaries) ]->copy
+            : $self->_rand_i128_val();
+        if ( $want_box && $value >= $i64_min && $value <= $i64_max ) {
+            $value = Math::BigInt->new('18446744073709551617');
+        }
+        return $value;
     }
 
     # Generate a random f64-compatible value (non-negative integer stored as Perl float; avoids negative-literal parse

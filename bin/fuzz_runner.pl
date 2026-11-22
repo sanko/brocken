@@ -47,7 +47,7 @@ Options:
   -o, --max-ops N         Maximum operations per program (default: 20)
   -v, --max-vars N        Maximum variables per program (default: 5)
   -c, --count N           Run exactly N iterations (instead of time-limited)
-  -p, --profile NAME      Program profile: general or eh (default: general)
+  -p, --profile NAME      Program profile: general, eh, or wide (default: general)
   -i, --id HEXID          Replay a specific fuzz case by its hex case_id
   -m, --minimize HEXID    Reduce a failing case by its hex case_id
       --max-tests N       Cap minimizer compile/run attempts (default: 500)
