@@ -244,12 +244,12 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
   - [ ] F0: `bool`/`i1`, `i128`/`u128`, `f64`, and string-literal generators exist; dedicated boxed `Int` and `String` value generators are still missing.
   - [x] F3: Add array and class property mutation fuzzing.
   - [x] F4/F5: Automated delta-debugging minimizer (`Brocken::Fuzz::minimize` / `minimize_case_id`, `bin/fuzz_runner.pl --minimize`). Failure signatures pin status, observed result fields, and observable statements; reduction passes delete chunks and simplify assignments/literals. Documented in `docs/fuzzing.md`.
-- [ ] **Unified `bkn` CLI Tool:** `bin/bkn` already dispatches `build`, `run`, `check`, `test`, `clean`, `init|new`, `fmt`, `lint`, `doc`, and `repl`, but it is not packaged as an installed executable and has no CLI tests.
-  - [ ] Package `bkn` with a shebang/install rule and pin its command surface with tests.
-- [ ] **AST-Based Formatter (`bkn fmt`):** The current `fmt` branch is only a regex whitespace cleaner; no parser-backed formatter exists.
-  - [ ] Implement canonical AST pretty-printer (4-space indent, K&R braces, normalized spacing).
-- [ ] **Language Server Protocol (`bkn lsp`):** No `lsp` command is wired into `bin/bkn` yet.
-  - [ ] Implement stdio JSON-RPC daemon providing hover information and compiler diagnostics; completions remain unimplemented.
+- [x] **Unified `bkn` CLI Tool:** `bin/bkn` dispatches `build`, `run`, `check`, `test`, `clean`, `init|new`, `fmt`, `lint`, `doc`, `lsp`, and `repl` from a portable shebang.
+  - [x] Package `bkn` with a shebang/install rule and pin its command surface with tests.
+- [x] **Parser-Backed Formatter (`bkn fmt`):** `Brocken::Katsuro::Formatter` parses the source as a gate, then reprints the lexical stream with canonical 4-space indentation, K&R braces, and normalized spacing. Strings, comments, POD, and data regions are copied verbatim, so no token spelling changes.
+  - [x] Implement canonical pretty-printer with `--check`, `--diff`, and idempotence tests.
+- [x] **Language Server Protocol (`bkn lsp`):** An explicit `lsp` command starts a stdio JSON-RPC daemon built on the pure `Brocken::Tooling` API.
+  - [x] Provide hover information and compiler diagnostics; completions remain unimplemented.
 
 ---
 

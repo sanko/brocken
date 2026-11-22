@@ -172,6 +172,7 @@ elsif ($cmd eq 'test') {
     if (system('prove', '-l', @files) == 0) { exit(0); } else { exit($? >> 8); }
 }
 elsif ($cmd eq 'fmt') {
+    require Brocken::Katsuro::Formatter;
     local @ARGV = @args;
     my $check = 0;
     my $diff = 0;
@@ -191,31 +192,12 @@ elsif ($cmd eq 'fmt') {
     my $changed = 0;
     foreach my $f (@files) {
         my $content = read_file($f);
-        my $orig = $content;
-        my @lines = split /(?<=\n)/, $content;
-        my $in_pod = 0;
-        my $in_data = 0;
-        for my $line (@lines) {
-            if ($in_data) { next; }
-            if ($in_pod) {
-                $in_pod = 0 if $line =~ /^=cut(?:\s|$)/;
-                next;
-            }
-            if ( $line =~ /^__(?:END|DATA)__(?=\r?\n|\z)/ ) {
-                $in_data = 1;
-                next;
-            }
-            if ( $line =~ /^=[A-Za-z]/ ) {
-                $in_pod = 1;
-                next;
-            }
-            $line =~ s/[ \t\r]+\n/\n/g;
-        }
-        $content = join '', @lines;
-        $content =~ s/\n*\z/\n/ unless $in_pod || $in_data;
-        if ($content ne $orig) {
+        my $formatted = eval { Brocken::Katsuro::Formatter->new( source => $content, filename => $f )->format() };
+        die "Cannot format $f: $@" if $@;
+        if ($formatted ne $content) {
+            print simple_diff( $f, $content, $formatted ) if $diff;
             if ($check) { print "$f would be formatted\n"; $changed = 1; }
-            else { write_file($f, $content); print "Formatted $f\n" unless $quiet; $changed = 1; }
+            else { write_file($f, $formatted); print "Formatted $f\n" unless $quiet; $changed = 1; }
         }
     }
     exit($check && $changed ? 1 : 0);
@@ -334,6 +316,21 @@ elsif ($cmd eq 'repl') {
     exit(0);
 }
 else { die "Unknown command: $cmd\n"; }
+
+sub simple_diff {
+    my ($path, $before, $after) = @_;
+    my @before = split /(?<=\n)/, $before;
+    my @after  = split /(?<=\n)/, $after;
+    my $out = "--- $path\n+++ $path (formatted)\n";
+    my $prefix = 0;
+    $prefix++ while $prefix < @before && $prefix < @after && $before[$prefix] eq $after[$prefix];
+    my $suffix = 0;
+    $suffix++ while $suffix < @before - $prefix && $suffix < @after - $prefix
+        && $before[-$suffix - 1] eq $after[-$suffix - 1];
+    for my $line ( @before[ $prefix .. $#before - $suffix ] ) { $out .= "-$line"; }
+    for my $line ( @after[ $prefix .. $#after - $suffix ] )   { $out .= "+$line"; }
+    return $out;
+}
 
 sub read_file {
     my ($path) = @_;
