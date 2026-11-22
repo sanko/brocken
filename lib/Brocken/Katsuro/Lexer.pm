@@ -43,6 +43,30 @@ class Brocken::Katsuro::Lexer v0.0.1 {
                 next;
             }
 
+            # Perl data markers and POD directives are recognized only at the start of a line. A data marker ends the
+            # compilation unit; a POD block is skipped through its `=cut` line. Both go through _advance_pos so later
+            # diagnostics still report the real source line.
+            if ( $col == 1 ) {
+                last if $remaining =~ /^__(?:END|DATA)__(?=\r?\n|\z)/;
+                if ( $remaining =~ /^=[A-Za-z]/ ) {
+                    my $offset = 0;
+                    my $skip   = length($remaining);
+                    my $len    = length($remaining);
+                    while ( $offset < $len ) {
+                        my $newline = index( $remaining, "\n", $offset );
+                        my $end     = $newline < 0 ? $len : $newline + 1;
+                        my $text    = substr( $remaining, $offset, $end - $offset );
+                        $offset     = $end;
+                        if ( $text =~ /^=cut\b/ ) {
+                            $skip = $offset;
+                            last;
+                        }
+                    }
+                    $self->_advance_pos($skip);
+                    next;
+                }
+            }
+
             # A version literal, as written after `package NAME`: a v-string (`v1.2.3`) or a dotted decimal with three
             # or more parts (`1.0.0`). It must precede the identifier and number rules, which would otherwise split it.
             if ( $remaining =~ /^(v\d+(?:\.\d+)+|\d+(?:\.\d+){2,})/ ) {
