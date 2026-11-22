@@ -401,8 +401,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
     method parse_var_decl($keyword = 'my') {
         $self->advance();
         if ( $self->check('[') || $self->check('(') ) {
-            Carp::croak("'$keyword' arrays and list declarations are not supported; use a scalar 'state \$x'")
-                if $keyword eq 'state';
+            Carp::croak("'$keyword' arrays and list declarations are not supported; use a scalar '$keyword \$x'")
+                if $keyword eq 'state' || $keyword eq 'our';
             return $self->check('[') ? $self->parse_array_decl() : $self->parse_list_var_decl();
         }
         my $type = 'Any';
@@ -413,7 +413,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $sigil     = substr( $var_token->{value}, 0, 1 );
         my $name      = substr( $var_token->{value}, 1 );
         Carp::croak("'$keyword' currently supports scalar variables only at " . $self->_loc())
-            if $keyword eq 'state' && $sigil ne '$';
+            if ( $keyword eq 'state' || $keyword eq 'our' ) && $sigil ne '$';
         my $attrs   = $self->parse_attrs();
         my $init    = undef;
         my $init_op = '=';

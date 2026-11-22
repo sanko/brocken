@@ -85,9 +85,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $captured_cell     = {};     # var_name -> 1 (in the function being lowered: names that live in an immortal heap cell)
     field $anon_counter      = 0;      # monotonic counter naming synthesized hidden closure functions
     field $closure_arity     = {};     # var_name -> N (user-parameter count of the closure currently bound to a variable)
-    field $state_decls      = {};     # slot -> { ast, type } for every `state` declaration in the program
+    field $state_decls      = {};     # slot -> { ast, type } for every persistent declaration in the program
     field $state_slot_count = 0;      # number of persistent-state cells this program needs
-    field $state_var        = {};     # var_name -> 1 for state variables visible in the function being lowered
+    field $state_var        = {};     # var_name -> 1 for persistent variables visible in the function being lowered
+    field $global_slots     = {};     # qualified name -> state slot for each `our` package global
     field $state_table_slot;          # per-function alloca caching the isolate's state-table pointer
 
     #
@@ -1248,7 +1249,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return unless defined $node && ref $node;
         return if $node->isa('Brocken::Katsuro::AST::Expr::AnonSub');
         if ( $node->isa('Brocken::Katsuro::AST::Stmt::VarDecl') && $node->sigil eq '$' ) {
-            $set->{ $node->name } = $node->type // 'Any';
+
+            # An `our` name is a package slot, not a lexical the enclosing function owns. Leaving it out of the
+            # available set keeps a closure from capturing it through an environment cell; the hidden function binds
+            # the same state-table cell through the global fallback instead.
+            $set->{ $node->name } = $node->type // 'Any' unless ( $node->storage // 'my' ) eq 'our';
         }
         elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::ListVarDecl') ) {
             for my $t ( $node->targets->@* ) {
@@ -1380,24 +1385,37 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return @new_decls;
     }
 
-    # Collect every `state` declaration in the program and index each one by the stable slot the parser stamped on it.
-    # This runs before closure hoisting duplicates anonymous-sub bodies, so one source declaration keeps exactly one
-    # slot even when its function is lowered more than once. The declaration site allocates and zeroes the table lazily.
+    # Collect every persistent declaration in the program and index each one by the stable slot the parser stamped on
+    # it. `state` owns one slot per source declaration; `our` declarations that name the same package global share one
+    # slot, so repeating `our $x` in several functions never resets the value. This runs before closure hoisting
+    # duplicates anonymous-sub bodies, so one source declaration keeps exactly one slot. The declaration site
+    # allocates and zeroes the table lazily.
     method _collect_state_decls($roots) {
         $state_decls      = {};
         $state_slot_count = 0;
+        $global_slots     = {};
         my @queue = @$roots;
         while (@queue) {
             my $node = shift @queue;
             next unless defined $node && ref $node;
-            if ( $node->isa('Brocken::Katsuro::AST::Stmt::VarDecl') && ( $node->storage // 'my' ) eq 'state' ) {
-                my $slot = $node->state_slot;
-                Carp::croak( "A state declaration has no slot at " . $self->_loc($node) ) unless defined $slot;
-                if ( $state_decls->{$slot} ) {
-                    Carp::croak( "Two state declarations share slot $slot at " . $self->_loc($node) );
+            if ( $node->isa('Brocken::Katsuro::AST::Stmt::VarDecl') ) {
+                my $storage = $node->storage // 'my';
+                if ( $storage eq 'state' || $storage eq 'our' ) {
+                    my $slot = $node->state_slot;
+                    Carp::croak( "A $storage declaration has no slot at " . $self->_loc($node) ) unless defined $slot;
+                    my $key = $storage eq 'our' ? $self->_qualify( $node->name, $node->package ) : undef;
+                    if ( defined $key && exists $global_slots->{$key} ) {
+                        $node->set_state_slot( $global_slots->{$key} );
+                    }
+                    else {
+                        if ( $state_decls->{$slot} ) {
+                            Carp::croak( "Two persistent declarations share slot $slot at " . $self->_loc($node) );
+                        }
+                        $state_decls->{$slot} = { ast => $node, type => $node->type // 'Any', global_key => $key };
+                        $global_slots->{$key} = $slot if defined $key;
+                        $state_slot_count = $slot + 1 if $slot + 1 > $state_slot_count;
+                    }
                 }
-                $state_decls->{$slot} = { ast => $node, type => $node->type // 'Any' };
-                $state_slot_count = $slot + 1 if $slot + 1 > $state_slot_count;
             }
             push @queue, $self->_closure_children($node);
         }
@@ -1653,6 +1671,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $state_decls               = {};
         $state_slot_count          = 0;
         $state_var                 = {};
+        $global_slots              = {};
         $state_table_slot          = undef;
         $array_elem_types          = { %{ $snap->{array_elem_types} } };
         $array_counts              = { %{ $snap->{array_counts} } };
@@ -3158,6 +3177,39 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_load( $ptr_t, $state_table_slot, undef, $line, $col );
     }
 
+    # Resolve a scalar name to a declared `our` slot. A bare name is qualified through the package in effect where the
+    # reference was parsed; a fully-qualified name is looked up directly. Returns the canonical key or undef.
+    method _global_key_for($name) {
+        return $name if exists $global_slots->{$name};
+        my $qualified = $self->_qualify( $name, $current_package );
+        return $qualified if exists $global_slots->{$qualified};
+        return undef;
+    }
+
+    # Bind an undeclared scalar reference to its package global's state-table cell. This is what lets a function read or
+    # write `our $x` declared in another function: the collector knows every global before any body is lowered, and the
+    # per-function state-table cache makes the cell address available without passing it explicitly.
+    method _bind_global_symbol( $name, $line = 0, $col = 0 ) {
+        return 1 if $symbols->{$name};
+        my $key = $self->_global_key_for($name) or return 0;
+        my $slot = $global_slots->{$key};
+        my $decl = $state_decls->{$slot} or return 0;
+        my $table = $self->_emit_state_table_ptr( $line, $col );
+        my $value = $builder->build_add( $table, $self->_const_i64( 16 * $slot + 8 ), undef, $line, $col );
+        my $type  = eval { $self->type_from_name( $decl->{type} // 'Any' ) } // Brocken::Lindsay::IR::Type::dynamic();
+        my $cell  = Brocken::Lindsay::IR::CellRef->new(
+            type           => Brocken::Lindsay::IR::Type::ptr(),
+            name           => $value->name,
+            allocated_type => $type
+        );
+        $symbols->{$name} = $cell;
+        $symbols->{$key}  = $cell if $key ne $name;
+        $state_var->{$name} = 1;
+        $state_var->{$key}  = 1;
+        $self->_note_rc($name) if $type->kind eq 'dynamic';
+        return 1;
+    }
+
     # Evaluate a state declaration's initializer and store it into its persistent value cell. Plain `=` arrives here
     # only on the first execution, when the cell is guaranteed to hold zero; `//=`/`||=` arrive here whenever the value
     # is absent/false, so a dynamic slot uses the owned-store path that releases the displaced box.
@@ -3199,9 +3251,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return;
     }
 
-    # Lower `state TYPE $x [op EXPR]`. Each declaration owns one 16-byte cell in the isolate's state table: an i64
-    # "initialized" guard at offset 0 and the typed value at offset 8. The value slot is a CellRef so ordinary loads,
-    # stores, field access and owned `Any` assignment all use the same paths as a local.
+    # Lower a persistent scalar declaration: `state TYPE $x [op EXPR]` or `our TYPE $x [op EXPR]`. Each declaration owns
+    # one 16-byte cell in the isolate's state table: an i64 "initialized" guard at offset 0 and the typed value at
+    # offset 8. The value slot is a CellRef so ordinary loads, stores, field access and owned `Any` assignment all use
+    # the same paths as a local. An `our` cell is keyed by its qualified package name, so every declaration of the same
+    # global (and every bare reference resolved through the global fallback) shares the one slot.
     #
     # A plain `=` initializer runs exactly once per isolate, even inside loops and recursive calls. The `//=` and `||=`
     # spellings keep the condition observable on every execution: the initializer is evaluated and stored only when the
@@ -3587,6 +3641,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $field_rec;
         if ( $target->isa('Brocken::Katsuro::AST::Expr::Var') ) {
             my $key = $target->sigil eq '@' ? '@' . $target->name : $target->name;
+            $self->_bind_global_symbol( $target->name, $line, $col ) if $target->sigil eq '$';
             $addr = $symbols->{$key};
             Carp::croak( "Undefined variable '" . $target->name . "' at " . $self->_loc($target) ) unless $addr;
             if ( $addr->isa('Brocken::Lindsay::IR::Instruction::GetElementPtr') && $current_class ) {
@@ -5539,6 +5594,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     method lower_var_ref($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
+
+        # A scalar read may name an `our` package slot declared in another function. Bind it on first use so both
+        # reads and later assigns share the same state-table CellRef.
+        $self->_bind_global_symbol( $ast->name, $line, $col ) if $ast->sigil eq '$';
 
         # Array variables: @arr returns the base pointer directly
         if ( $ast->sigil eq '@' ) {
