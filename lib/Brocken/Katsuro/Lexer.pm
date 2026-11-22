@@ -118,6 +118,14 @@ class Brocken::Katsuro::Lexer v0.0.1 {
                 next;
             }
 
+            # Under Pod6, `$=pod` is one opaque table-handle token. Without the opt-in it stays the reserved `$=` punctuation
+            # special followed by an identifier, so the ordinary "reserved but not implemented" diagnostic is unchanged.
+            if ( $pod6 && $remaining =~ /^\$=(?=pod(?![\w:]))/ ) {
+                push @tokens, $self->_token( 'SPECIAL', '$=pod' );
+                $self->_advance_pos( 5 );
+                next;
+            }
+
             # Perl's punctuation special variables (`$$`, `$!`, `$@`, `$?`, `$0`, `$.`, `$/`, `$^X`, ...). A `$`
             # directly followed by punctuation -- or by a caret variable's letter, or by digits -- is one reserved
             # token, kept whole so the special-variable registry can decide whether Brocken supports it. Without this

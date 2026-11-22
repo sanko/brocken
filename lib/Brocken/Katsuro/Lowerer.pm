@@ -5,8 +5,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     use Brocken::Lindsay::IR;
     use Brocken::Lindsay::IR::Builder;
     use Brocken::ICB;
+    use Brocken::Katsuro::PodTable ();
     use Carp        ();
     use Digest::MD5 ();
+    use Scalar::Util qw[blessed refaddr];
     #
     field $module : param = Brocken::Lindsay::IR::Module->new( name => 'main' );
     field $platform : reader : param = undef;
@@ -67,6 +69,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $ref_info                  = {};    # var_name -> Expr::Ref whose pointer the variable holds (postderef metadata)
     field $rodata : reader           = {};    # label -> bytes for string constants
     field $pod_document              = undef; # opt-in Pod6 document for the Program currently being lowered
+    field $pod_table_requested       = 0;     # true when this Program reads $=pod or a Pod6 table builtin
+    field $pod_table_value           = undef; # cached RodataRef for the lazily emitted Pod6 block table
     field $writer_map                = {};    # "Class::name" -> class name (auto-generated writers return their receiver)
     field $_loop_header_blocks       = [];    # stack of header block labels
     field $_loop_check_blocks        = [];    # stack of iteration-check block labels (counter guard)
@@ -1423,11 +1427,51 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return;
     }
 
+    # Find explicit Pod6 runtime-table uses before lowering any declaration. This keeps the old literal-only diagnostics
+    # for `pod_data($dynamic)` unless the program also asked for the table via `$=pod`, `pod_blocks`, `pod_for`,
+    # `pod_block_field`, or `pod_block_text`.
+    method _pod_uses_runtime_table( $node, $seen = {} ) {
+        return 0 unless ref $node;
+        if ( ref($node) eq 'ARRAY' ) {
+            for my $child (@$node) {
+                return 1 if $self->_pod_uses_runtime_table( $child, $seen );
+            }
+            return 0;
+        }
+        if ( ref($node) eq 'HASH' ) {
+            for my $child ( values %$node ) {
+                return 1 if $self->_pod_uses_runtime_table( $child, $seen );
+            }
+            return 0;
+        }
+        return 0 unless blessed($node);
+        my $addr = refaddr($node);
+        return 0 if $seen->{$addr}++;
+        return 1 if $node->isa('Brocken::Katsuro::AST::Expr::PodTable');
+        if ( $node->isa('Brocken::Katsuro::AST::Expr::Call') ) {
+            my $name = $node->func_name // '';
+            return 1 if $name =~ /\A(?:pod_blocks|pod_for|pod_block_field|pod_block_text)\z/;
+        }
+        for my $accessor (qw[
+            statements body then elsif else expr args lhs rhs target init cond code obj hash array key index indices
+            keys elements pairs list block params fields methods adjusts destroys adjoins captures default size_expr
+            postfix from to try_body catch_body finally_body callee operand subscripts
+        ]) {
+            next unless $node->can($accessor);
+            my $child = eval { $node->$accessor() };
+            next if $@;
+            return 1 if $self->_pod_uses_runtime_table( $child, $seen );
+        }
+        return 0;
+    }
+
     # Main entry point
     method lower_program($ast) {
         # Reset per Program: the runtime snapshot is lowered with its own AST first, and only the user AST can carry a
         # Pod6 document. Without this reset a stale document could leak into a later compile on a reused lowerer.
-        $pod_document = $ast->pod;
+        $pod_document        = $ast->pod;
+        $pod_table_requested = $pod_document && $self->_pod_uses_runtime_table($ast) ? 1 : 0;
+        $pod_table_value     = undef;
         my @decls;
         my @top_stmts;
         my @role_decls;
@@ -5319,6 +5363,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Const') ) {
             return $self->lower_const($expr);
         }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::PodTable') ) {
+            return $self->_lower_pod_table_expr($expr);
+        }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Var') ) {
             return $self->lower_special_var($expr) if $expr->sigil eq '$' && $expr->name eq '@';
             return $self->lower_process_special($expr)
@@ -5426,16 +5473,20 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # happens to lower. That stability is what lets the back ends cache emitted core-runtime blobs -- which embed these
     # labels -- across compilations: with an order-dependent counter, a cached blob could reference a label that a later
     # compilation handed to a different literal. Content-derived labels also make the emitted image deterministic.
-    method _intern_rodata($bytes) {
-        my $label = '__str_' . Digest::MD5::md5_hex($bytes);
+    method _intern_rodata_prefixed( $prefix, $bytes ) {
+        my $label = $prefix . Digest::MD5::md5_hex($bytes);
 
         # An md5 collision is infeasible in practice, but if one ever occurred the re-hash below yields a distinct,
         # still content-derived label rather than silently aliasing two literals.
         while ( exists $rodata->{$label} && $rodata->{$label} ne $bytes ) {
-            $label = '__str_' . Digest::MD5::md5_hex( $label . $bytes );
+            $label = $prefix . Digest::MD5::md5_hex( $label . $bytes );
         }
         $rodata->{$label} = $bytes;
         return ( $label, $bytes );
+    }
+
+    method _intern_rodata($bytes) {
+        return $self->_intern_rodata_prefixed( '__str_', $bytes );
     }
 
     method lower_const($ast) {
@@ -5446,9 +5497,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return Brocken::Lindsay::IR::Constant->new( type => $self->native_type_from_name( $ast->type ), value => $ast->value );
     }
 
-    # Opt-in Pod reads are compile-time lookups only. They turn a literal name into an ordinary String constant, which
-    # `lower_const` interns through the existing content-derived rodata path. No runtime table, helper, or IR opcode is
-    # introduced, and an unused data block leaves the emitted module untouched.
+    # Literal opt-in Pod reads continue to compile-time lookups: a literal name becomes an ordinary String constant
+    # through the existing content-derived rodata path. Programs that request the runtime table use `_lower_pod_lookup`
+    # for dynamic names instead; the compiler error text and unused-Pod image guarantees remain unchanged.
     method _lower_pod_read( $name, $ast, $line, $col ) {
         Carp::croak( "$name() needs an opt-in Pod6 document at " . $self->_loc($ast) ) unless $pod_document;
         my $args = $ast->args;
@@ -5472,6 +5523,74 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 type  => 'String',
             )
         );
+    }
+
+    # Lazily serialize the opt-in Pod6 document into one content-derived rodata label. The blob is emitted only after a
+    # program actually reads $=pod or calls a table builtin, so unused Pod blocks still leave the emitted image exactly
+    # unchanged (see 11360_pod6.t).
+    method _pod_table_ref($ast) {
+        Carp::croak( "Pod6 table needs an opt-in Pod6 document at " . $self->_loc($ast) ) unless $pod_document;
+        $pod_table_requested = 1;
+        return $pod_table_value if $pod_table_value;
+        my $bytes = Brocken::Katsuro::PodTable::build_bytes($pod_document);
+        my ($label) = $self->_intern_rodata_prefixed( '__pod6_', $bytes );
+        $pod_table_value = Brocken::Lindsay::IR::RodataRef->new(
+            label => $label,
+            bytes => $bytes,
+            type  => Brocken::Lindsay::IR::Type::ptr(),
+        );
+        return $pod_table_value;
+    }
+
+    method _lower_pod_table_expr($ast) {
+        return $self->_pod_table_ref($ast);
+    }
+
+    method _lower_pod_table_count( $ast, $line, $col ) {
+        Carp::croak( "pod_blocks() expects no arguments at " . $self->_loc($ast) ) if $ast->args->@*;
+        my $table = $self->_pod_table_ref($ast);
+        my $fn    = $self->_reflect_runtime( 'pod_table_count', $ast, $line, $col );
+        $self->_emit_fuel_check( $line, $col );
+        return $builder->build_call( $fn, [$table], undef, $line, $col );
+    }
+
+    method _lower_pod_block_field( $ast, $line, $col ) {
+        Carp::croak( "pod_block_field() expects 2 arguments at " . $self->_loc($ast) ) unless $ast->args->@* == 2;
+        my $table = $self->_pod_table_ref($ast);
+        my $index = $self->lower_expression( $ast->args->[0] );
+        my $field = $self->lower_expression( $ast->args->[1] );
+        my $fn    = $self->_reflect_runtime( 'pod_block_word', $ast, $line, $col );
+        $self->_emit_fuel_check( $line, $col );
+        return $builder->build_call( $fn, [ $table, $index, $field ], undef, $line, $col );
+    }
+
+    method _lower_pod_block_text( $ast, $line, $col ) {
+        Carp::croak( "pod_block_text() expects 1 argument at " . $self->_loc($ast) ) unless $ast->args->@* == 1;
+        my $table = $self->_pod_table_ref($ast);
+        my $index = $self->lower_expression( $ast->args->[0] );
+        my $fn    = $self->_reflect_runtime( 'pod_block_text', $ast, $line, $col );
+        $self->_emit_fuel_check( $line, $col );
+        return $builder->build_call( $fn, [ $table, $index ], undef, $line, $col );
+    }
+
+    method _lower_pod_lookup( $name, $ast, $line, $col ) {
+        Carp::croak( "$name() expects exactly one argument at " . $self->_loc($ast) ) unless $ast->args->@* == 1;
+        my $table = $self->_pod_table_ref($ast);
+        my $raw   = $self->lower_expression( $ast->args->[0] );
+        my $key;
+        if ( $raw->type->kind eq 'dynamic' ) {
+            my $key_fn = $self->_reflect_runtime( 'pod_key_string', $ast, $line, $col );
+            $key = $builder->build_call( $key_fn, [ $table, $raw ], undef, $line, $col );
+        }
+        else {
+            $key = $self->_stringify( $raw, $line, $col );
+        }
+        my $mode  = $name eq 'pod_data' ? 1 : 2;
+        my $fn    = $self->_reflect_runtime( 'pod_table_find_text', $ast, $line, $col );
+        $self->_emit_fuel_check( $line, $col );
+        my $result = $builder->build_call( $fn, [ $table, $self->_const_i64($mode), $key ], undef, $line, $col );
+        $self->_release_owned_call_temp( $raw, $line, $col );
+        return $result;
     }
 
     # `$@` and its long spelling `$EVAL_ERROR` (spec 2.3): the payload of the last failing `try`. Every `throw`/`die`
@@ -7895,8 +8014,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method lower_call_expr($ast) {
         my $name     = $ast->func_name;
         my ( $line, $col ) = ( $ast->line, $ast->col );
-        if ( $pod_document && ( $name eq 'pod_data' || $name eq 'WHY' ) ) {
-            return $self->_lower_pod_read( $name, $ast, $line, $col );
+        if ($pod_document) {
+            return $self->_lower_pod_table_count( $ast, $line, $col ) if $name eq 'pod_blocks';
+            return $self->_lower_pod_block_field( $ast, $line, $col ) if $name eq 'pod_block_field';
+            return $self->_lower_pod_block_text( $ast, $line, $col )  if $name eq 'pod_block_text';
+        }
+        if ( $name eq 'pod_data' || $name eq 'WHY' || $name eq 'pod_for' ) {
+            my $args = $ast->args;
+            my $literal = @$args == 1 && $args->[0]->isa('Brocken::Katsuro::AST::Expr::Const') && $args->[0]->type eq 'String';
+            return $self->_lower_pod_read( $name, $ast, $line, $col ) if $pod_document && $literal;
+            return $self->_lower_pod_lookup( $name, $ast, $line, $col ) if $pod_document && $pod_table_requested;
+            # Preserve the old literal-only diagnostic when a Pod6 document exists but no table was requested.
+            return $self->_lower_pod_read( $name, $ast, $line, $col ) if $pod_document && $name ne 'pod_for';
         }
         my $callee   = $functions->{$name};
         my $resolved = $name;

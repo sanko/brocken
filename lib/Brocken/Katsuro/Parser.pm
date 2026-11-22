@@ -90,25 +90,36 @@ class Brocken::Katsuro::Parser v0.0.1 {
     }
 
     # `WHY(&name)` is the Pod6 spelling for "the declarator doc attached to name". `&` is otherwise only an infix
-    # bitwise operator, so this is parsed as one narrow call form instead of making `&` a prefix operator. The result
-    # is an ordinary call to a literal string argument; the Lowerer folds it through the Pod document.
+    # bitwise operator, so this is parsed as one narrow call form instead of making `&` a prefix operator. Literal
+    # names become a string constant that the Lowerer folds through the Pod document. Other argument forms fall back
+    # to an ordinary call so they can use the runtime table when the program requested one.
     method _parse_pod_why_call($token) {
         # The call parenthesis has already been consumed by the Pratt loop before `led` runs.
-        $self->advance() if $self->check( 'OP', '&' );
-        my $name_tok = $self->check('STRING') ? $self->advance()
-            : $self->check('IDENT')          ? $self->advance()
-            :                                  undef;
-        Carp::croak( "WHY() expects &name, name, or 'name' at " . $self->_loc($name_tok) ) unless $name_tok;
-        $self->consume(')');
-        my $literal = Brocken::Katsuro::AST::Expr::Const->new(
-            $self->_pos_token($name_tok),
-            value => $name_tok->{value},
-            type  => 'String',
-        );
+        if ( $self->check( 'OP', '&' ) || $self->check('STRING') || $self->check('IDENT') ) {
+            $self->advance() if $self->check( 'OP', '&' );
+            my $name_tok = $self->check('STRING') ? $self->advance()
+                : $self->check('IDENT')          ? $self->advance()
+                :                                  undef;
+            Carp::croak( "WHY() expects &name, name, or 'name' at " . $self->_loc($name_tok) ) unless $name_tok;
+            $self->consume(')');
+            my $literal = Brocken::Katsuro::AST::Expr::Const->new(
+                $self->_pos_token($name_tok),
+                value => $name_tok->{value},
+                type  => 'String',
+            );
+            return Brocken::Katsuro::AST::Expr::Call->new(
+                $self->_pos_token($token),
+                func_name => 'WHY',
+                args      => [$literal],
+            );
+        }
+        # Keep the old empty-call diagnostic exactly as it was before dynamic arguments were allowed.
+        Carp::croak( "WHY() expects &name, name, or 'name' at " . $self->_loc() ) if $self->check(')');
+        my $args = $self->parse_call_args_after_paren();
         return Brocken::Katsuro::AST::Expr::Call->new(
             $self->_pos_token($token),
             func_name => 'WHY',
-            args      => [$literal],
+            args      => $args,
         );
     }
 
@@ -1674,6 +1685,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # ordinary variable node. Reads share this path with interpolation so a `const` is a literal in both places, and
     # the Special registry still decides which punctuation names are reserved.
     method _variable_node_from_spelling( $spelling, $token ) {
+        if ( $pod6 && $spelling eq '$=pod' ) {
+            return Brocken::Katsuro::AST::Expr::PodTable->new( $self->_pos_token($token) );
+        }
         my $const = $self->_lookup_constant($spelling);
         return $self->_const_node_at( $const, $token ) if $const;
         my $sp = Brocken::Katsuro::Special::special_status($spelling);

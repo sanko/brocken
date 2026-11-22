@@ -4021,6 +4021,117 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         }
     }
 
+    # ==============================================================================
+    # Opt-in Pod6 runtime table
+    #
+    # The compiler emits one content-addressed rodata blob when a program actually reads $=pod or calls a Pod6 table
+    # builtin. Brocken::Katsuro::PodTable owns the layout: an 8-word header, 18-word block records, 5-word config
+    # entries, 2-word child records, then an inline NUL-terminated string pool. Every field is read with
+    # load_unaligned_i64 because rodata labels are concatenated without per-label alignment. The table is never
+    # written, and the helpers below never allocate a container over it. Text lookups return a borrowed C-string pointer
+    # into the inline pool, which is the representation the ordinary `length`/`say`/string helpers already expect.
+    # ==============================================================================
+    sub pod_header_word( ptr $table, i64 $word ) : returns(i64) {
+        return load_unaligned_i64( Brocken::ptr_add( $table, Brocken::shl( $word, 3 ) ) );
+    }
+
+    sub pod_block_word( ptr $table, i64 $index, i64 $word ) : returns(i64) {
+        my i64 $slot = $index * 18 + $word;
+        my i64 $offset = pod_header_word( $table, 4 ) + Brocken::shl( $slot, 3 );
+        return load_unaligned_i64( Brocken::ptr_add( $table, $offset ) );
+    }
+
+    sub pod_config_word( ptr $table, i64 $index, i64 $word ) : returns(i64) {
+        my i64 $slot = $index * 5 + $word;
+        my i64 $offset = pod_header_word( $table, 5 ) + Brocken::shl( $slot, 3 );
+        return load_unaligned_i64( Brocken::ptr_add( $table, $offset ) );
+    }
+
+    sub pod_table_count( ptr $table ) : returns(i64) {
+        return pod_header_word( $table, 2 );
+    }
+
+    sub pod_empty_str( ptr $table ) : returns(ptr) {
+        return Brocken::ptr_add( $table, pod_header_word( $table, 7 ) );
+    }
+
+    # Dynamic lookup keys are strings. Reading a String box directly avoids the generic stringifier's unused float arm,
+    # which would pull `sprintf` into a Wasm image that does not provide it. Non-String boxes become the empty key, so a
+    # mistaken int lookup misses instead of reinterpreting its payload as a pointer.
+    sub pod_key_string( ptr $table, ptr $value ) : returns(ptr) {
+        if ( box_tag($value) == 4 ) {
+            my ptr $chars = unbox_ptr($value);
+            if ( Brocken::ptr_cmp_eq( $chars, 0 ) == 0 ) { return $chars; }
+        }
+        return pod_empty_str($table);
+    }
+
+    sub pod_block_text( ptr $table, i64 $index ) : returns(ptr) {
+        if ( $index < 0 || $index >= pod_table_count($table) ) {
+            return pod_empty_str($table);
+        }
+        my i64 $offset = pod_block_word( $table, $index, 6 );
+        if ( $offset == 0 ) {
+            return pod_empty_str($table);
+        }
+        return Brocken::ptr_add( $table, $offset );
+    }
+
+    # The data-block name always lives in the `:name` config entry. Comparing the fixed key text keeps the table self-contained
+    # and avoids adding a string literal to the shared runtime rodata snapshot.
+    sub pod_config_key_is_name( ptr $table, i64 $index ) : returns(i64) {
+        my i64 $offset = pod_config_word( $table, $index, 0 );
+        if ( $offset == 0 ) { return 0; }
+        my ptr $key = Brocken::ptr_add( $table, $offset );
+        if ( Brocken::load_i8($key) != 110 ) { return 0; }      # n
+        if ( Brocken::load_i8( Brocken::ptr_add( $key, 1 ) ) != 97 ) { return 0; }  # a
+        if ( Brocken::load_i8( Brocken::ptr_add( $key, 2 ) ) != 109 ) { return 0; } # m
+        if ( Brocken::load_i8( Brocken::ptr_add( $key, 3 ) ) != 101 ) { return 0; } # e
+        if ( Brocken::load_i8( Brocken::ptr_add( $key, 4 ) ) != 0 ) { return 0; }
+        return 1;
+    }
+
+    # mode 1 finds a data block whose :name config matches the key; mode 2 finds a block whose attached symbol
+    # matches. Missing names yield -1 so callers can decide whether to diagnose or return an empty string.
+    sub pod_table_find( ptr $table, i64 $mode, ptr $key ) : returns(i64) {
+        my i64 $count = pod_table_count($table);
+        my i64 $i = 0;
+        while ( $i < $count ) {
+            if ( $mode == 1 ) {
+                my i64 $cfg_start = pod_block_word( $table, $i, 12 );
+                my i64 $cfg_count = pod_block_word( $table, $i, 13 );
+                my i64 $j = 0;
+                while ( $j < $cfg_count ) {
+                    my i64 $key_off = pod_config_word( $table, $cfg_start + $j, 0 );
+                    my i64 $flags   = pod_config_word( $table, $cfg_start + $j, 4 );
+                    if ( $key_off != 0 && Brocken::band( $flags, 1 ) == 0 ) {
+                        if ( pod_config_key_is_name( $table, $cfg_start + $j ) != 0 ) {
+                            my i64 $value_off = pod_config_word( $table, $cfg_start + $j, 2 );
+                            if ( $value_off != 0 && str_eq( Brocken::ptr_add( $table, $value_off ), $key ) != 0 ) {
+                                return $i;
+                            }
+                        }
+                    }
+                    $j = $j + 1;
+                }
+            }
+            elsif ( $mode == 2 ) {
+                my i64 $sym_off = pod_block_word( $table, $i, 8 );
+                if ( $sym_off != 0 && str_eq( Brocken::ptr_add( $table, $sym_off ), $key ) != 0 ) {
+                    return $i;
+                }
+            }
+            $i = $i + 1;
+        }
+        return -1;
+    }
+
+    sub pod_table_find_text( ptr $table, i64 $mode, ptr $key ) : returns(ptr) {
+        my i64 $index = pod_table_find( $table, $mode, $key );
+        return pod_empty_str($table) if $index < 0;
+        return pod_block_text( $table, $index );
+    }
+
     # Stamp a fresh (or recycled) block as an empty tag-8 table and clear every bucket key.
     sub hash_init( ptr $obj, i64 $cap, i64 $body ) : returns(ptr) {
         Brocken::store_i64( $obj, Brocken::i64_add( 1, Brocken::shl( 8, 24 ) ) );

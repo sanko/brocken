@@ -94,6 +94,9 @@ class Brocken::Katsuro::AST::Expr::Var v0.0.1 : isa(Brocken::Katsuro::AST::Node)
     field $sigil : param : reader;
     field $name  : param : reader;
 };
+class Brocken::Katsuro::AST::Expr::PodTable v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    # `$=pod` under the explicit Pod6 gate: an opaque pointer to the lazily emitted read-only block table.
+};
 
 # Subroutine / Class Declarations
 class Brocken::Katsuro::AST::Stmt::SubDecl v0.0.1 : isa(Brocken::Katsuro::AST::Node) {

@@ -281,19 +281,20 @@ Pod stays a Perl-compatible comment by default. Everything below is gated behind
 - [x] **Declarator Attachment (`.WHY`/`.WHEREFORE`):** Attach the nearest pending `=for method`, `=for sub`, `=for class`, or `=for field` block to the following declaration node. Expose `why` on declarations and `Program->pod_for('Class::method')` for tooling; default programs have no attached docs.
 - [x] **Data Blocks:** Fold opaque `=begin data :name<...>` bodies into `Expr::Const(String)` values through the existing content-derived rodata labels, and expose read-only `pod_data('name')` access. Bodies stay inert text: no expression evaluation, executable code, or filesystem reads.
 - [x] **Meta Blocks:** Parse `=begin meta` blocks as inert document annotations. Under a separate `use brocken::pod6 :meta;` gate, whitelist target/ABI annotations, link/import hints, doc categories, code-language tags, and renderer hints, and expose them through read-only `Document->meta`/`meta_values` queries. No `=include`, arbitrary paths, or arbitrary config expressions.
-- [ ] **Static Runtime Tables (later):** When a program actually uses a POD builtin, intern block strings in existing rodata and emit a deterministic read-only table of block kinds, config indices, child ranges, and attached symbols. Provide `$=pod`, `pod_blocks()`, `pod_for()`, `WHY()`, and `pod_data()` as read-only builtins; emit nothing when unused.
+- [x] **Static Runtime Tables:** When a program actually reads `$=pod` or calls `pod_blocks()`, `pod_for()`, dynamic `pod_data()`/`WHY()`, `pod_block_field()`, or `pod_block_text()`, intern one canonical read-only blob in the existing rodata map. `Brocken::Katsuro::PodTable` serializes source-ordered block records, config entries, child ranges, and an inline string pool with blob-relative offsets; portable helpers in `core.brocken` read them with unaligned little-endian loads. There are no typed globals, mutable containers over rodata, data-to-data relocations, or per-label alignment. Emission is lazy, so unused Pod still adds nothing to the image.
 - [x] **Compile-Time Folding:** Fold known-symbol `WHY(&greet)` and known-name `pod_data('defaults')` into ordinary string constants; no runtime tables or IR extensions are emitted when the builtins are unused.
 - [x] **Renderers:** Render one document tree to Markdown/HTML/text with `bkn doc --format`.
 - [x] **Pod Formatting Guard:** Preserve POD and data regions as opaque blocks in `bkn fmt`.
 - [x] **Tooling Consumers:** Feed LSP hover from attached `.WHY` blocks and let diagnostics include attached summaries. Tracked in section 13.
 - [x] **CLI Packaging:** Add `--pod6` to `bkn build/run/check`, install/package `bkn` with a shebang, and pin its command surface with tests.
 - [x] **Regression Guardrails:** Keep `t/10000_katsuro/11354_data_pod.t` unchanged, add parser/lexer/document tests under `t/10000_katsuro/11360_*`, and verify no runtime behavior or emitted image changes for sources that do not opt in.
+- [x] **Runtime Table Tests:** `t/10000_katsuro/11361_pod6_runtime_table.t` pins canonical source-ordered bytes, hash-seed determinism, lazy emission, gated `$=pod`, the unchanged plain-`$=` and empty-`WHY()` diagnostics, and native/Wasm lookups through `pod_blocks()`, `pod_data()`, `WHY()`, `pod_for()`, `pod_block_field()`, and `pod_block_text()`.
 
 ### Suggested implementation phases
 
 1. [x] **Structured lexer + document API:** opt-in tokens and `->pod`; no codegen.
 2. [x] **Declarator attachment:** `.WHY`/`.WHEREFORE` on AST nodes and tooling consumers.
-3. [ ] **Static runtime tables:** `$=pod`, `pod_blocks`; compile-time `WHY`/`pod_data` reads need no runtime table.
+3. [x] **Static runtime tables:** `$=pod`, `pod_blocks`, dynamic `pod_for`/`pod_data`/`WHY`, and raw block accessors; compile-time literal `WHY`/`pod_data` reads still need no runtime table.
 4. [x] **Data blocks:** opaque literal text folded to rodata and read through `pod_data`.
 5. [x] **Meta directives:** explicitly whitelisted build metadata.
 6. [x] **Renderers:** Markdown/HTML/text from one document tree.
@@ -325,4 +326,4 @@ Track the read-only tooling layer that consumes attached Pod6 documentation. Thi
 - [x] **LSP Protocol Layer:** Add `Brocken::LSP` using core `JSON::PP` and stdio `Content-Length` framing after the pure API is pinned by tests.
 - [x] **`bkn lsp` Command:** Wire an explicit `lsp` command into `bin/bkn`, including help text and a narrow method set (`initialize`, `didOpen`, `didChange`, `didClose`, `hover`, `publishDiagnostics`, `shutdown`, `exit`).
 - [x] **Protocol Tests:** Pin framing, initialize/shutdown, hover responses, published diagnostics, and malformed-message handling without writing files or executing programs.
-- [x] **Tooling Guardrails:** Keep compiler error strings unchanged, leave `11354_data_pod.t` untouched, do not update the stale `MANIFEST`, do not activate meta annotations implicitly, and add no runtime tables or IR extensions.
+- [x] **Tooling Guardrails:** Keep compiler error strings unchanged, leave `11354_data_pod.t` untouched, do not update the stale `MANIFEST`, do not activate meta annotations implicitly, and add no runtime tables or IR extensions to the tooling layer itself. The separate opt-in runtime-table track in section 12 does not change tooling output or default compilation.
