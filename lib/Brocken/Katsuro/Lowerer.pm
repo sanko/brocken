@@ -2078,6 +2078,29 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $f = $self->_reflect_rodata('');
             return $builder->build_select( $val, $t, $f, undef, $line, $col );
         }
+        # A 128-bit value is one IR value that the backends split into a register pair. Handing it to i64_to_str keeps
+        # only the low word, so route it through the full-width runtime helpers instead.
+        if ( $kind eq 'int' && $type->bits == 128 ) {
+            my $helper = $type->is_signed ? 'i128_to_str' : 'u128_to_str';
+            my $to_str = $functions->{"Brocken::Runtime::$helper"};
+            Carp::croak("Runtime function $helper not found") unless $to_str;
+            my $hb
+                = $symbols->{'__heap_base'} ?
+                $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col ) :
+                undef;
+            Carp::croak("_stringify requires __heap_base for 128-bit int conversion at line $line, col $col") unless $hb;
+
+            # The helper takes the two 64-bit halves as separate scalar arguments. A single 128-bit argument would be
+            # split by the native backends but left as one i32 slot by Wasm, so the call sites would disagree about the
+            # callee's signature. Narrowing here produces an i64-typed mask instruction for each half, which every
+            # backend can pass as an ordinary scalar.
+            my $i64_ty = Brocken::Lindsay::IR::Type::i64();
+            my $lo     = $self->maybe_convert_type( $val, $i64_ty, $line, $col );
+            my $shift  = Brocken::Lindsay::IR::Constant->new( type => $type, value => 64 );
+            my $hi128  = $builder->build_lshr( $val, $shift, undef, $line, $col );
+            my $hi     = $self->maybe_convert_type( $hi128, $i64_ty, $line, $col );
+            return $builder->build_call( $to_str, [ $hb, $lo, $hi ], undef, $line, $col );
+        }
         if ( $kind eq 'int' ) {
             my $sprintf_arg = $val;
             my $to_str_fn;
@@ -2134,24 +2157,33 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Stringify an arbitrary value to a String pointer -- the conversion `say`, `print`, and `builtin::stringify` all
     # need. `_stringify` already covers a String (identity), an int, and a float; a boxed `Any` is read through its
     # header tag: tag 3 is a float, tag 4 is a String pointer (the payload is the characters themselves, so stringify
-    # is the identity on the unboxed pointer), and anything else renders through the integer payload.
+    # is the identity on the unboxed pointer), tag 6 is an i128, and anything else renders through the integer payload.
     #
     # `select` evaluates both arms, so the float route -- `unbox_f64` widened through `sprintf("%f")` -- is built for a
     # String or integer box too. That arm's value is discarded, but the `sprintf` call itself still runs, so any value
-    # it can carry has to be safe to format. The fix for the `%f` result living there is in the x86-64 call lowering
-    # (`al` for a variadic call); this method is deliberately left as a flat `select` so no extra block is introduced.
+    # it can carry has to be safe to format. The i128 helper likewise checks the tag before reading its two-word
+    # payload, so the eager call is safe for every box shape. The fix for the `%f` result living there is in the
+    # x86-64 call lowering (`al` for a variadic call); this method is deliberately left as a flat `select` so no
+    # extra block is introduced.
     method _stringify_value( $val, $ast, $line, $col ) {
         return $self->_stringify( $val, $line, $col ) unless $val->type->kind eq 'dynamic';
         my $tag      = $self->_reflect_box_tag( $val, $line, $col );
         my $is_undef = $self->_icmp_eq_i64( $tag, 0, $line, $col );
         my $is_float = $self->_icmp_eq_i64( $tag, 3, $line, $col );
         my $is_str   = $self->_icmp_eq_i64( $tag, 4, $line, $col );
+        my $is_wide  = $self->_icmp_eq_i64( $tag, 6, $line, $col );
         my $fstr = $self->_stringify( $builder->build_call( $self->_reflect_runtime( 'unbox_f64', $ast, $line, $col ), [$val], undef, $line, $col ),
             $line, $col );
         my $istr = $self->_stringify( $builder->build_call( $self->_reflect_runtime( 'unbox_i64', $ast, $line, $col ), [$val], undef, $line, $col ),
             $line, $col );
         my $pstr = $builder->build_call( $self->_reflect_runtime( 'unbox_ptr', $ast, $line, $col ), [$val], undef, $line, $col );
+        my $wstr = $istr;
+        if ( $functions->{'Brocken::Runtime::i128_box_to_str'} && $symbols->{'__heap_base'} ) {
+            my $hb = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col );
+            $wstr = $builder->build_call( $functions->{'Brocken::Runtime::i128_box_to_str'}, [ $hb, $val, $tag ], undef, $line, $col );
+        }
         my $num  = $builder->build_select( $is_float, $fstr, $istr, undef, $line, $col );
+        $num     = $builder->build_select( $is_wide,  $wstr, $num,  undef, $line, $col );
         my $str  = $builder->build_select( $is_str,   $pstr, $num,  undef, $line, $col );
 
         # undef renders as the empty string (Perl's behaviour), and it is the one box left with tag 0.
@@ -7292,6 +7324,20 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $op eq '-' && $operand->isa('Brocken::Lindsay::IR::Constant') && $operand->type->kind eq 'float' ) {
             return Brocken::Lindsay::IR::Constant->new( type => $operand->type, value => -( $operand->value ) );
         }
+
+        # A wide integer literal reaches here as a positive Math::BigInt typed `Int`/i64. Lowering `-$lit` as an i64 neg
+        # before the declaration widens it loses the magnitude: `-1e24` became the sign-extended low word. Fold the
+        # negation into the constant so the existing constant-widening path can re-tag the full value to i128. Small
+        # literals are left as runtime negs, preserving the existing wrapping behaviour for narrow types.
+        if ( $op eq '-' && $operand->isa('Brocken::Lindsay::IR::Constant') && $operand->type->kind eq 'int' ) {
+            my $v = $operand->value;
+            if ( ref($v) && $v->isa('Math::BigInt') ) {
+                require Math::BigInt;
+                my $max_i64 = Math::BigInt->new('9223372036854775807');
+                return Brocken::Lindsay::IR::Constant->new( type => $operand->type, value => $v->copy->bneg )
+                    if $v->bcmp($max_i64) > 0;
+            }
+        }
         return $builder->build_neg( $operand, undef, $line, $col ) if $op eq '-';
         Carp::croak( "Unknown unary operator '$op' at " . $self->_loc($ast) );
     }
@@ -9016,6 +9062,27 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         # Box: native -> dynamic
         if ( $target_type->kind eq 'dynamic' && $val->type->kind ne 'dynamic' ) {
+            # A large literal reaches the boxer as an i64-typed Math::BigInt. Letting it through unchanged kept only the
+            # low word, so `my $x = 18446744073709551617; say($x);` printed 1. Re-tag it to a native 128-bit type before
+            # boxing; that makes the backend emit a 32-byte tag-6 box with both words and the wide stringify helper pick
+            # the right decimal conversion.
+            if ( $val->isa('Brocken::Lindsay::IR::Constant') && $val->type->kind eq 'int' && $val->type->bits == 64 ) {
+                my $cv = $val->value;
+                if ( ref($cv) && $cv->isa('Math::BigInt') ) {
+                    require Math::BigInt;
+                    my $i64_max = Math::BigInt->new('9223372036854775807');
+                    my $i64_min = Math::BigInt->new('-9223372036854775808');
+                    my $i128_max = ( Math::BigInt->new(1) << 127 ) - 1;
+                    my $u128_max = ( Math::BigInt->new(1) << 128 ) - 1;
+                    if ( $cv->bcmp($i64_max) > 0 || $cv->bcmp($i64_min) < 0 ) {
+                        my $wide_type = $cv->bcmp($i128_max) <= 0 ? Brocken::Lindsay::IR::Type::i128() :
+                            $cv->bcmp($u128_max) <= 0 ? Brocken::Lindsay::IR::Type::u128() : undef;
+                        if ($wide_type) {
+                            $val = Brocken::Lindsay::IR::Constant->new( type => $wide_type, value => $cv->copy );
+                        }
+                    }
+                }
+            }
             if ( $val->type->kind eq 'int' && $val->type->bits < 32 ) {
                 my $wt = $val->type->is_signed ? Brocken::Lindsay::IR::Type::i32() : Brocken::Lindsay::IR::Type::u32();
                 $val = $val->type->is_signed ? $builder->build_sext( $val, $wt, undef, $line, $col ) :

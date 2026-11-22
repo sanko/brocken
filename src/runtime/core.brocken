@@ -23,6 +23,9 @@
 # Offsets match lib/Brocken/ICB.pm constants. If the ICB layout changes, update these functions and regenerate ICB.pm
 # via Brocken::Layout.
 package Brocken::Runtime {
+    # The wide decimal helpers below use u128/i128 locals and unsigned 128-bit division.
+    use feature 'brocken_native_types';
+
     sub get_heap_cursor( ptr $hb ) : returns(ptr)         { return Brocken::load_i64($hb); }
     sub set_heap_cursor( ptr $hb, ptr $val )              { Brocken::store_i64( $hb, $val ); }
     sub get_current_fcb( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( Brocken::ptr_add( $hb, 8 ) ); }
@@ -783,6 +786,32 @@ package Brocken::Runtime {
             }
         }
 
+        # Hot path 2: a freed tag-6 box is a 32-byte slot on free_big with its size at +24. It cannot come from free16
+        # (the second payload word would be overwritten), so scan the big list for a wide-box slot that fits. The scan
+        # skips array/hash slabs, whose own allocators use the size at +16 and must keep ownership of their slots.
+        if ( Brocken::ptr_cmp_ge( $size, 24 ) != 0 && Brocken::ptr_cmp_le( $size, 32 ) != 0 ) {
+            my ptr $prev = 0;
+            my ptr $slot = get_free_big_head($heap_base);
+            while ( Brocken::ptr_cmp_eq( $slot, 0 ) == 0 ) {
+                my i64 $free_tag = Brocken::band( Brocken::shr( Brocken::load_i64($slot), 24 ), 255 );
+                if ( Brocken::ptr_cmp_eq( $free_tag, 6 ) ) {
+                    my i64 $slot_bytes = Brocken::load_i64( Brocken::ptr_add( $slot, 24 ) );
+                    if ( Brocken::ptr_cmp_ge( $slot_bytes, $size ) ) {
+                        my ptr $next = Brocken::load_i64( Brocken::ptr_add( $slot, 8 ) );
+                        if ( Brocken::ptr_cmp_eq( $prev, 0 ) ) {
+                            set_free_big_head( $heap_base, $next );
+                        }
+                        else {
+                            Brocken::store_i64( Brocken::ptr_add( $prev, 8 ), $next );
+                        }
+                        return $slot;
+                    }
+                }
+                $prev = $slot;
+                $slot = Brocken::load_i64( Brocken::ptr_add( $slot, 8 ) );
+            }
+        }
+
         # Memory limit check for allocations requiring fresh memory (inlined ICB accessors)
         my i64 $mem_limit = Brocken::load_i64( Brocken::ptr_add( $heap_base, 88 ) );
         if ( Brocken::ptr_cmp_gt( $mem_limit, 0 ) ) {
@@ -937,13 +966,18 @@ package Brocken::Runtime {
         Brocken::store_u16( $obj, $new_rc );
         if ( Brocken::ptr_cmp_eq( $new_rc, 0 ) && Brocken::ptr_cmp_eq( $heap_base, 0 ) == 0 ) {
 
-            # Tag 9 arrays and tag 8 hashes are recycled through the segregated free_big list: the bytes field at [obj+16]
-            # survives the free (only [obj+8] carries the next pointer), so alloc_array/hash_alloc can size-match a future
-            # request to it. Block live_count recycling is skipped: big-object reuse is slab-granular, not block-granular.
-            # A hash's stored values are released by hash_release before it is decref'd, never from here, so that a grow
-            # (which moves the values into the new table) can drop the old table without touching them.
+            # Tag 9 arrays, tag 8 hashes, and tag 6 wide scalars are recycled through the segregated free_big list:
+            # arrays/hashes keep their size field at [obj+16], while a 32-byte tag-6 box zeroes that field so their
+            # allocators cannot claim it and keeps its own allocation size at [obj+24] for bump_alloc. Block live_count
+            # recycling is skipped: big-object reuse is slab-granular, not block-granular. A hash's stored values are
+            # released by hash_release before it is decref'd, never from here, so that a grow (which moves the values
+            # into the new table) can drop the old table without touching them.
             my i64 $tag = Brocken::load_i8( Brocken::ptr_add( $obj, 3 ) );
-            if ( Brocken::ptr_cmp_eq( $tag, 9 ) || Brocken::ptr_cmp_eq( $tag, 8 ) ) {
+            if ( Brocken::ptr_cmp_eq( $tag, 9 ) || Brocken::ptr_cmp_eq( $tag, 8 ) || Brocken::ptr_cmp_eq( $tag, 6 ) ) {
+                if ( Brocken::ptr_cmp_eq( $tag, 6 ) ) {
+                    Brocken::store_i64( Brocken::ptr_add( $obj, 16 ), 0 );
+                    Brocken::store_i64( Brocken::ptr_add( $obj, 24 ), 32 );
+                }
                 my ptr $big_head = Brocken::load_i64( Brocken::ptr_add( $heap_base, 144 ) );
                 Brocken::store_i64( Brocken::ptr_add( $obj,       8 ),   $big_head );
                 Brocken::store_i64( Brocken::ptr_add( $heap_base, 144 ), $obj );
@@ -1570,16 +1604,21 @@ package Brocken::Runtime {
         return;
     }
 
-    # Return a reclaimed cycle member to the correct free list, mirroring the tag split in `decref`: tag 8 hashes and tag 9
-    # arrays go to the size-segregated free_big list (their bytes field at [obj+16] must survive for a future size match),
-    # everything else to free16 with the owning block's live_count dropped. The object's out-edges already lost their
-    # references during MarkGray, so nothing is decref'd here.
+    # Return a reclaimed cycle member to the correct free list, mirroring the tag split in `decref`: tag 8 hashes, tag 9
+    # arrays, and tag 6 wide scalars go to the size-segregated free_big list (arrays/hashes keep their bytes field at
+    # [obj+16], wide scalars zero that field and keep their allocation size at [obj+24]), everything else to free16 with
+    # the owning block's live_count dropped. The object's out-edges already lost their references during MarkGray, so
+    # nothing is decref'd here.
     sub gc_free_collected( ptr $obj, ptr $hb ) {
         my i64 $header = Brocken::load_i64($obj);
         my i64 $tag    = Brocken::band( Brocken::shr( $header, 24 ), 255 );
         my i64 $old_rc = Brocken::band( $header,                     65535 );
         Brocken::store_i64( $obj, Brocken::i64_sub( $header, $old_rc ) );
-        if ( Brocken::ptr_cmp_eq( $tag, 9 ) || Brocken::ptr_cmp_eq( $tag, 8 ) ) {
+        if ( Brocken::ptr_cmp_eq( $tag, 9 ) || Brocken::ptr_cmp_eq( $tag, 8 ) || Brocken::ptr_cmp_eq( $tag, 6 ) ) {
+            if ( Brocken::ptr_cmp_eq( $tag, 6 ) ) {
+                Brocken::store_i64( Brocken::ptr_add( $obj, 16 ), 0 );
+                Brocken::store_i64( Brocken::ptr_add( $obj, 24 ), 32 );
+            }
             my ptr $big_head = get_free_big_head($hb);
             Brocken::store_i64( Brocken::ptr_add( $obj, 8 ), $big_head );
             set_free_big_head( $hb, $obj );
@@ -1749,6 +1788,112 @@ package Brocken::Runtime {
         }
         Brocken::store_i8( $cursor, 0 );
         return $buf;
+    }
+
+    # Convert an unsigned u128 to a NUL-terminated decimal string. u64_to_str would truncate to the low word, so the
+    # repeated division runs on the full 128-bit value; the divisor is a u128 constant so `%` and `/` stay unsigned.
+    # The value arrives as two i64 words rather than one u128 parameter: Wasm gives a 128-bit IR parameter a single
+    # i32 slot, so a caller passing the backend's low/high pair would not match the callee's signature. Reassembling
+    # here keeps every calling convention scalar while the division itself stays full-width.
+    sub u128_to_str( ptr $hb, i64 $lo_word, i64 $hi_word ) : returns(ptr) {
+        my u128 $lo          = $lo_word;
+        my u128 $mask        = 18446744073709551615;
+        $lo                  = $lo & $mask;
+        my u128 $hi          = $hi_word;
+        my u128 $val         = $lo | ( $hi << 64 );
+        my ptr $buf          = bump_alloc( $hb, 48 );
+        my ptr $cursor       = $buf;
+        my ptr $digits_start = $buf;
+        my u128 $ten         = 10;
+        while (1) {
+            my u128 $wide_digit = $val % $ten;
+            my i64 $digit       = $wide_digit;
+            my i64 $ch          = Brocken::i64_add( $digit, 48 );
+            Brocken::store_i8( $cursor, $ch );
+            $cursor = Brocken::ptr_add( $cursor, 1 );
+            $val    = $val / $ten;
+            if ( $val == 0 ) { last; }
+        }
+        my ptr $end = Brocken::ptr_add( $cursor, -1 );
+        while ( Brocken::ptr_cmp_lt( $digits_start, $end ) != 0 ) {
+            my i8 $a = Brocken::load_i8($digits_start);
+            my i8 $b = Brocken::load_i8($end);
+            Brocken::store_i8( $digits_start, $b );
+            Brocken::store_i8( $end,          $a );
+            $digits_start = Brocken::ptr_add( $digits_start,  1 );
+            $end          = Brocken::ptr_add( $end,          -1 );
+        }
+        Brocken::store_i8( $cursor, 0 );
+        return $buf;
+    }
+
+    # Signed counterpart. Negating the minimum i128 would overflow, so the magnitude is taken in u128 arithmetic from
+    # the bit pattern. The sign byte is written before the digit region and is deliberately left outside the reversal.
+    # As above, the two i64 words reassemble into an i128 local before any arithmetic is attempted.
+    sub i128_to_str( ptr $hb, i64 $lo_word, i64 $hi_word ) : returns(ptr) {
+        my i128 $lo    = $lo_word;
+        my i128 $mask  = 18446744073709551615;
+        $lo            = $lo & $mask;
+        my i128 $hi    = $hi_word;
+        my i128 $val   = $lo | ( $hi << 64 );
+        my ptr $buf    = bump_alloc( $hb, 48 );
+        my ptr $cursor = $buf;
+        my u128 $uval  = $val;
+        if ( $val < 0 ) {
+            Brocken::store_i8( $cursor, 45 );
+            $cursor = Brocken::ptr_add( $cursor, 1 );
+            my u128 $zero = 0;
+            $uval = $zero - $uval;
+        }
+        my ptr $digits_start = $cursor;
+        my u128 $ten         = 10;
+        while (1) {
+            my u128 $wide_digit = $uval % $ten;
+            my i64 $digit       = $wide_digit;
+            my i64 $ch          = Brocken::i64_add( $digit, 48 );
+            Brocken::store_i8( $cursor, $ch );
+            $cursor = Brocken::ptr_add( $cursor, 1 );
+            $uval   = $uval / $ten;
+            if ( $uval == 0 ) { last; }
+        }
+        my ptr $end = Brocken::ptr_add( $cursor, -1 );
+        while ( Brocken::ptr_cmp_lt( $digits_start, $end ) != 0 ) {
+            my i8 $a = Brocken::load_i8($digits_start);
+            my i8 $b = Brocken::load_i8($end);
+            Brocken::store_i8( $digits_start, $b );
+            Brocken::store_i8( $end,          $a );
+            $digits_start = Brocken::ptr_add( $digits_start,  1 );
+            $end          = Brocken::ptr_add( $end,          -1 );
+        }
+        Brocken::store_i8( $cursor, 0 );
+        return $buf;
+    }
+
+    # Stringify a boxed 128-bit scalar (tag 6). The payload occupies the two words after the header, low word first;
+    # rebuilding the value before calling the decimal helper keeps the full magnitude instead of reading only the low
+    # word. Bit 32 of the header records signedness: i128 and u128 share type tag 6, but u128 max must not print as -1.
+    # Other tags return an empty string because `select` evaluates every arm -- only the tag-6 arm is chosen by the
+    # caller, but the call itself must always be safe.
+    sub i128_box_to_str( ptr $hb, ptr $dyn, i64 $tag ) : returns(ptr) {
+        # This call is built eagerly for every dynamic value because `select` evaluates both arms, so a null `Any`
+        # reaches it too. Return before touching memory in that case; `box_tag` reports 0 for null and non-wide boxes
+        # never have the two-word payload, so neither may be dereferenced here.
+        if ( Brocken::ptr_cmp_eq( $dyn, 0 ) != 0 ) { return ""; }
+        if ( $tag != 6 ) { return ""; }
+        my i64 $header = Brocken::load_i64($dyn);
+        my i64 $actual = Brocken::band( Brocken::shr( $header, 24 ), 255 );
+        if ( $actual != 6 ) { return ""; }
+        my i128 $lo   = Brocken::load_i64( Brocken::ptr_add( $dyn, 8 ) );
+        my i128 $hi   = Brocken::load_i64( Brocken::ptr_add( $dyn, 16 ) );
+        my i128 $mask = 18446744073709551615;
+        $lo = $lo & $mask;
+        my i128 $val = $lo | ( $hi << 64 );
+        my i64 $lo_word = $lo;
+        my i64 $hi_word = $hi;
+        if ( Brocken::band( $header, 4294967296 ) != 0 ) {
+            return u128_to_str( $hb, $lo_word, $hi_word );
+        }
+        return i128_to_str( $hb, $lo_word, $hi_word );
     }
 
     sub suspect_count( ptr $hb ) : returns(i64) {

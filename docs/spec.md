@@ -151,6 +151,8 @@ For Tag 4, Offset 4 stores:
 - **String:** The cached `u32` byte length of the string.
 - **Class Instance:** A non-zero `u32` Class ID. Class instances place fields starting at Offset 8.
 
+**Wide Scalar Boxes (Tag 6):** A tag-6 scalar is a 32-byte extension of the Fat Scalar: the standard 8-byte header is followed by the low word at `+8`, the high word at `+16`, and the allocation's size key at `+24`, which lets `bump_alloc` reclaim the slot from `free_big`. When a wide box is freed, `+16` is zeroed so array/hash allocators (which size their slabs by the field at `+16`) skip it; they do not need a tag check in their hot recycle loops. Bit 32 of the header is the signedness key (`0` = `i128`, `1` = `u128`); bits 24..31 still hold the type tag. An untyped `Any` local assigned an integer literal that does not fit in `i64` is promoted to a tag-6 box rather than truncated to its low word, so `my $x = 18446744073709551617;` prints its full value. Wide boxes are never placed on the 16-byte free list.
+
 **Nullability:** Managed containers **default to `undef`** (Type Tag 0, Payload 0).
 
 **String to Numeric Coercion:**
@@ -187,6 +189,8 @@ In conditionals (`if ($x)`), dynamic `Any` variables invoke the runtime helper `
 
 The `say()`, `print()`, and concatenation (`.`) operators automatically stringify values:
 - `Int` and `i64` invoke `i64_to_str` / `u64_to_str`.
+- `i128` and `u128` invoke `i128_to_str` / `u128_to_str`. These operate on the full 128-bit register pair, so values above `2**64` and below `-2**64` keep their magnitude. `i128_to_str` negates the minimum value in unsigned arithmetic to avoid an overflowing negation.
+- A boxed `Any` selects at runtime: tag 3 goes through `unbox_f64`, tag 4 is the string pointer itself, tag 2 and narrower integer tags use `unbox_i64`, and tag 6 calls `i128_box_to_str`, which reads both payload words and honors the header's signedness bit.
 - `Float` and `f64` invoke runtime `sprintf("%f")`.
 - `Bool` stringifies to `"1"` or `""`.
 - Classes and Arrays stringify to `"ClassName=ptr:0x..."`.
@@ -222,6 +226,12 @@ for my $i (0 .. 1000) { ... }
 ### 4.6 Binary and Compound Assignment Operators
 
 Compound assignments (`+=`, `-=`, `*=`, etc.) lower to `$target = $target OP $expr`.
+
+**128-bit mixed signedness:** There is no bidirectional rank promotion for `i128`/`u128`. The comparison predicate is
+chosen from the **left operand's** type: `i128` comparisons are signed, `u128` comparisons are unsigned, and the right
+operand is reinterpreted at that width. Thus `my u128 $a = 5; my i128 $b = -82; say($a < $b);` prints `1`, because the
+left operand makes the comparison unsigned and `-82` is read as `2**128 - 82`. Reversing the operands makes the
+comparison signed and prints `0`. The fuzzer oracle uses the same rule.
 
 #### Defined-or, Logical-or, and Logical-and (`//`, `||`, `&&`)
 

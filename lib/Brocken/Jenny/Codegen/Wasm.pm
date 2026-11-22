@@ -585,7 +585,7 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
     # meeting an i64 offset, or a pointer argument, and disagreeing.
     method _wasm_valtype($ir_type) {
         return VALTYPE_I32 if $ir_type->kind eq 'int' && $ir_type->bits <= 32;      # i32
-        return VALTYPE_I64 if $ir_type->kind eq 'int' && $ir_type->bits == 64;      # i64
+        return VALTYPE_I64 if $ir_type->kind eq 'int' && $ir_type->bits >= 64;      # i64 (a 128-bit value is split into i64 words)
         return VALTYPE_I64 if $ir_type->kind eq 'ptr';                              # pointer
         return VALTYPE_I64 if $ir_type->kind eq 'dynamic';                          # boxed value is an address
         return VALTYPE_F32 if $ir_type->kind eq 'float' && $ir_type->bits <= 32;    # f32

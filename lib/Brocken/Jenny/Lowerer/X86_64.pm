@@ -271,7 +271,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                             $opcode eq 'max' )
                     ) {
                         if ( $opcode eq 'shl' || $opcode eq 'lshr' || $opcode eq 'ashr' ) {
-                            my ( $lo_lhs, $hi_lhs ) = $self->_split_i128($lhs);
+                            my ( $lo_lhs, $hi_lhs ) = $self->_split_i128( $lhs, $mbb, ( $inst->name // 'i128' ) . '_lhs' );
                             my $lo_dst = Brocken::Jenny::MIR::MachineOperand->new(
                                 kind  => 'virt_reg',
                                 value => $inst->name . '_lo',
@@ -910,8 +910,8 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                             }
                         }
                         elsif ( $opcode eq 'mul' ) {
-                            my ( $lo_lhs, $hi_lhs ) = $self->_split_i128($lhs);
-                            my ( $lo_rhs, $hi_rhs ) = $self->_split_i128($rhs);
+                            my ( $lo_lhs, $hi_lhs ) = $self->_split_i128( $lhs, $mbb, ( $inst->name // 'i128' ) . '_lhs' );
+                            my ( $lo_rhs, $hi_rhs ) = $self->_split_i128( $rhs, $mbb, ( $inst->name // 'i128' ) . '_rhs' );
                             my $lo_dst = Brocken::Jenny::MIR::MachineOperand->new(
                                 kind  => 'virt_reg',
                                 value => $inst->name . '_lo',
@@ -1026,8 +1026,8 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                             # A u128 divisor took both of them and came back with a negative answer for every dividend
                             # above 2^127.
                             my $is_signed = $opcode eq 'div' || $opcode eq 'rem';
-                            my ( $lo_lhs, $hi_lhs ) = $self->_split_i128($lhs);
-                            my ( $lo_rhs, $hi_rhs ) = $self->_split_i128($rhs);
+                            my ( $lo_lhs, $hi_lhs ) = $self->_split_i128( $lhs, $mbb, ( $inst->name // 'i128' ) . '_lhs' );
+                            my ( $lo_rhs, $hi_rhs ) = $self->_split_i128( $rhs, $mbb, ( $inst->name // 'i128' ) . '_rhs' );
                             my $fast_path;
                             if ( $lo_rhs->kind eq 'imm' && $hi_rhs->kind eq 'imm' ) {
                                 $fast_path = $hi_rhs->value == 0;
@@ -1798,8 +1798,8 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                             );
                         }
                         elsif ( $opcode eq 'min' || $opcode eq 'max' ) {
-                            my ( $lo_lhs, $hi_lhs ) = $self->_split_i128($lhs);
-                            my ( $lo_rhs, $hi_rhs ) = $self->_split_i128($rhs);
+                            my ( $lo_lhs, $hi_lhs ) = $self->_split_i128( $lhs, $mbb, ( $inst->name // 'i128' ) . '_lhs' );
+                            my ( $lo_rhs, $hi_rhs ) = $self->_split_i128( $rhs, $mbb, ( $inst->name // 'i128' ) . '_rhs' );
                             my $lo_dst = Brocken::Jenny::MIR::MachineOperand->new(
                                 kind  => 'virt_reg',
                                 value => $inst->name . '_lo',
@@ -2015,8 +2015,8 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                             );
                         }
                         else {
-                            my ( $lo_lhs, $hi_lhs ) = $self->_split_i128($lhs);
-                            my ( $lo_rhs, $hi_rhs ) = $self->_split_i128($rhs);
+                            my ( $lo_lhs, $hi_lhs ) = $self->_split_i128( $lhs, $mbb, ( $inst->name // 'i128' ) . '_lhs' );
+                            my ( $lo_rhs, $hi_rhs ) = $self->_split_i128( $rhs, $mbb, ( $inst->name // 'i128' ) . '_rhs' );
                             my $lo_dst = Brocken::Jenny::MIR::MachineOperand->new(
                                 kind  => 'virt_reg',
                                 value => $inst->name . '_lo',
@@ -2290,8 +2290,9 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                             value => $inst->name . '_hi',
                             type  => Brocken::Lindsay::IR::Type::i64()
                         );
-                        my $src = $self->_lower_opnd($val);
-                        if ( $src->kind eq 'imm' ) {
+                        my $src      = $self->_lower_opnd($val);
+                        my $src_bits = $val->type ? $val->type->bits : 64;
+                        if ( $src->kind eq 'imm' && $src_bits <= 32 ) {
                             my $tmp
                                 = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name . '_tmp', type => $val->type );
                             $mbb->add_instruction(
@@ -2301,23 +2302,20 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                                     comment  => 'i128 sext materialize imm'
                                 )
                             );
-                            $mbb->add_instruction(
-                                Brocken::Jenny::MIR::MachineInstruction->new(
-                                    opcode   => 'movsx',
-                                    operands => [ $lo, $tmp ],
-                                    comment  => 'i128 sext lo from ' . ( $val->name || $val->value )
-                                )
-                            );
+                            $src = $tmp;
                         }
-                        else {
-                            $mbb->add_instruction(
-                                Brocken::Jenny::MIR::MachineInstruction->new(
-                                    opcode   => 'movsx',
-                                    operands => [ $lo, $src ],
-                                    comment  => 'i128 sext lo from ' . ( $val->name || $val->value )
-                                )
-                            );
-                        }
+
+                        # MOVSXD reads a 32-bit source even with REX.W, so using it for a 64-bit value sign-extends only
+                        # the low half (1000000000000 became -1454759936). A 64-bit source is already the low word; its
+                        # sign is replicated into the high word by the ASHR below.
+                        my $lo_op = $src_bits >= 64 ? 'mov' : 'movsx';
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => $lo_op,
+                                operands => [ $lo, $src ],
+                                comment  => 'i128 sext lo from ' . ( $val->name || $val->value )
+                            )
+                        );
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new(
                                 opcode   => 'mov',
@@ -2551,8 +2549,8 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                         );
                     }
                     elsif ( $lhs->type && $lhs->type->kind eq 'int' && $lhs->type->bits == 128 ) {
-                        my ( $lo_lhs, $hi_lhs ) = $self->_split_i128($lhs);
-                        my ( $lo_rhs, $hi_rhs ) = $self->_split_i128($rhs);
+                        my ( $lo_lhs, $hi_lhs ) = $self->_split_i128( $lhs, $mbb, ( $inst->name // 'i128' ) . '_lhs' );
+                        my ( $lo_rhs, $hi_rhs ) = $self->_split_i128( $rhs, $mbb, ( $inst->name // 'i128' ) . '_rhs' );
                         my $t0 = Brocken::Jenny::MIR::MachineOperand->new(
                             kind  => 'virt_reg',
                             value => $inst->name . '_t0',
@@ -3065,8 +3063,8 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                     my $result_type = $inst->type;
                     my $is_i128     = $result_type && $result_type->kind eq 'int' && $result_type->bits == 128;
                     if ($is_i128) {
-                        my ( $true_lo,  $true_hi )  = $self->_split_i128($true_val);
-                        my ( $false_lo, $false_hi ) = $self->_split_i128($false_val);
+                        my ( $true_lo,  $true_hi )  = $self->_split_i128( $true_val, $mbb, $inst->name . '_true' );
+                        my ( $false_lo, $false_hi ) = $self->_split_i128( $false_val, $mbb, $inst->name . '_false' );
                         my $dst_lo = Brocken::Jenny::MIR::MachineOperand->new(
                             kind  => 'virt_reg',
                             value => $inst->name . '_lo',
@@ -3130,7 +3128,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                                 my ( $lo_reg_name, $hi_reg_name ) = $abi->return_pair_registers;
                                 my $lo_reg = Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $lo_reg_name );
                                 my $hi_reg = Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $hi_reg_name );
-                                my ( $lo, $hi ) = $self->_split_i128($val);
+                                my ( $lo, $hi ) = $self->_split_i128( $val, $mbb, ( $inst->name // 'i128' ) . '_val' );
                                 $mbb->add_instruction(
                                     Brocken::Jenny::MIR::MachineInstruction->new(
                                         opcode   => 'mov',
@@ -3229,7 +3227,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                     my $store_type = $self->_find_alloca_stored_type( $ir_func, $ptr->name );
                     my $is_i128 = $val->type && $val->type->kind eq 'int' && $val->type->bits == 128 && ( !$store_type || $store_type->bits >= 128 );
                     if ($is_i128) {
-                        my ( $lo, $hi ) = $self->_split_i128($val);
+                        my ( $lo, $hi ) = $self->_split_i128( $val, $mbb, ( $inst->name // 'i128' ) . '_val' );
                         my $mem_lo = Brocken::Jenny::MIR::MachineOperand->new(
                             kind  => 'mem',
                             value => { base => $ptr->name, disp => 0 },
@@ -3396,7 +3394,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                     }
                     elsif ( $opcode eq 'neg' ) {
                         if ( $inst->type && $inst->type->bits == 128 ) {
-                            my ( $lo_src, $hi_src ) = $self->_split_i128($val);
+                            my ( $lo_src, $hi_src ) = $self->_split_i128( $val, $mbb, $inst->name . '_neg' );
                             my $dst_lo = Brocken::Jenny::MIR::MachineOperand->new(
                                 kind  => 'virt_reg',
                                 value => $inst->name . '_lo',
@@ -3471,7 +3469,11 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                     my $val       = $inst->operands->[0];
                     my $heap_base = $inst->operands->[1];             # optional
                     my $tag       = $self->_type_tag( $val->type );
-                    my $size      = 16;                               # fat scalar: 16 bytes (8 header + 8 payload)
+                    my $is_wide   = $val->type && $val->type->kind eq 'int' && $val->type->bits == 128;
+
+                    # A wide scalar needs two payload words plus room for the free-list size key the runtime writes at
+                    # +24 when it recycles the slot. Smaller fat scalars stay 16 bytes and reuse the hot free16 list.
+                    my $size = $is_wide ? 32 : 16;
                     my $dyn       = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
                     if ($heap_base) {
                         my @arg_regs = $self->_abi->param_registers->@*;
@@ -3526,8 +3528,10 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                         );
                     }
 
-                    # store [%dyn + 0], header (refcount|flags|tag|pad = tag << 24)
-                    my $header_val = $tag << 24;
+                    # store [%dyn + 0], header (refcount|flags|tag|pad = tag << 24). For tag 6, bit 32 distinguishes a
+                    # u128 from an i128 so stringification can choose the signed or unsigned decimal helper.
+                    my $header_val = ( $tag << 24 );
+                    $header_val |= 1 << 32 if $is_wide && !$val->type->is_signed;
                     my $mem_header = Brocken::Jenny::MIR::MachineOperand->new(
                         kind  => 'mem',
                         value => { base => $inst->name, disp => 0 },
@@ -3548,27 +3552,50 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                         )
                     );
 
-                    # store [%dyn + 8], %val
-                    my $mem_val
-                        = Brocken::Jenny::MIR::MachineOperand->new( kind => 'mem', value => { base => $inst->name, disp => 8 }, type => $val->type );
+                    # store [%dyn + 8], %val (and [%dyn + 16] for a wide scalar)
+                    if ($is_wide) {
+                        my ( $lo, $hi ) = $self->_split_i128( $val, $mbb, ( $inst->name // 'box' ) . '.i128' );
+                        my $i64 = Brocken::Lindsay::IR::Type::i64();
+                        for my $half ( [ $lo, 8, 'lo' ], [ $hi, 16, 'hi' ] ) {
+                            my ( $src, $disp, $label ) = @$half;
+                            $mbb->add_instruction(
+                                Brocken::Jenny::MIR::MachineInstruction->new(
+                                    opcode   => $src->kind eq 'imm' ? 'store_imm' : 'store',
+                                    operands => [
+                                        Brocken::Jenny::MIR::MachineOperand->new(
+                                            kind  => 'mem',
+                                            value => { base => $inst->name, disp => $disp },
+                                            type  => $i64
+                                        ),
+                                        $src
+                                    ],
+                                    comment => "box: store i128 $label"
+                                )
+                            );
+                        }
+                    }
+                    else {
+                        my $mem_val
+                            = Brocken::Jenny::MIR::MachineOperand->new( kind => 'mem', value => { base => $inst->name, disp => 8 }, type => $val->type );
 
-                    # A float payload goes out through the SSE store. Both `store` and `store_imm` pick a 64-bit GP move
-                    # for a memory operand that is not an int, so `my $x = 1.5;` stored the integer 1 into the box and
-                    # the float was gone before anything could read it back.
-                    my $is_float = $val->type && $val->type->kind eq 'float';
-                    my $store_op = $is_float ? 'fstore' : $val->isa('Brocken::Lindsay::IR::Constant') ? 'store_imm' : 'store';
+                        # A float payload goes out through the SSE store. Both `store` and `store_imm` pick a 64-bit GP
+                        # move for a memory operand that is not an int, so `my $x = 1.5;` stored the integer 1 into the
+                        # box and the float was gone before anything could read it back.
+                        my $is_float = $val->type && $val->type->kind eq 'float';
+                        my $store_op = $is_float ? 'fstore' : $val->isa('Brocken::Lindsay::IR::Constant') ? 'store_imm' : 'store';
 
-                    # A string literal arrives as a RodataRef, which carries a label but no register name; `_lower_opnd`
-                    # would hand the store an unnamed virt_reg and the boxed pointer would be garbage.  `_materialize`
-                    # emits the `lea_rodata` first.  Constants and ordinary values pass through unchanged.
-                    my $store_src = $self->_materialize( $mbb, $val );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => $store_op,
-                            operands => [ $mem_val, $store_src ],
-                            comment  => 'box: store payload'
-                        )
-                    );
+                        # A string literal arrives as a RodataRef, which carries a label but no register name;
+                        # `_lower_opnd` would hand the store an unnamed virt_reg and the boxed pointer would be garbage.
+                        # `_materialize` emits the `lea_rodata` first. Constants and ordinary values pass unchanged.
+                        my $store_src = $self->_materialize( $mbb, $val );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => $store_op,
+                                operands => [ $mem_val, $store_src ],
+                                comment  => 'box: store payload'
+                            )
+                        );
+                    }
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Unbox') ) {
                     my $dyn = $inst->operands->[0];
@@ -3754,7 +3781,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                         my $reg      = $arg_regs[$i];
                         if ( ref $reg && $reg->[0] eq 'stack' ) {
                             if ($is_i128) {
-                                my ( $lo, $hi ) = $self->_split_i128( $args[$i] );
+                                my ( $lo, $hi ) = $self->_split_i128( $args[$i], $mbb, $inst->name . '_arg' . $i );
                                 my $lo_disp = $stack_param_base_calls + $reg->[1] * 8;
                                 my $hi_disp = $lo_disp + 8;
                                 my $mem_lo  = $slot->( $lo_disp, Brocken::Lindsay::IR::Type::i64() );
@@ -3792,7 +3819,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                             my ( $lo_reg_name, $hi_reg_name ) = $reg->@*;
                             my $lo_reg = Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $lo_reg_name );
                             my $hi_reg = Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $hi_reg_name );
-                            my ( $lo, $hi ) = $self->_split_i128( $args[$i] );
+                            my ( $lo, $hi ) = $self->_split_i128( $args[$i], $mbb, $inst->name . '_arg' . $i );
                             $mbb->add_instruction(
                                 Brocken::Jenny::MIR::MachineInstruction->new(
                                     opcode   => 'mov',
@@ -5101,7 +5128,11 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
         return 0;
     }
 
-    method _split_i128($ir_val) {
+    # Split an IR value into its 64-bit halves. When a block is supplied, a constant half that does not fit a signed
+    # 32-bit immediate is materialised into a virtual register first: x86-64 add/sub/and/or/xor/adc/sbb/mul only encode a
+    # sign-extended imm32, so handing them a raw 40-bit half silently truncated every wide i128 constant used in
+    # arithmetic (my i128 $a = 1000000000000; -$a produced the low 32 bits of the negation).
+    method _split_i128($ir_val, $mbb = undef, $tag = 'i128wide') {
         if ( $ir_val->isa('Brocken::Lindsay::IR::Constant') ) {
             my $val = $ir_val->value;
             my $lo;
@@ -5113,10 +5144,15 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
             $hi = ( ( $n >> 64 ) & $mask64 )->numify;
             $hi = -( ~$hi & 0xFFFFFFFFFFFFFFFF ) - 1 if $hi >= 0x8000000000000000;
             $lo = -( ~$lo & 0xFFFFFFFFFFFFFFFF ) - 1 if $lo >= 0x8000000000000000;
-            return (
-                Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $lo, type => Brocken::Lindsay::IR::Type::i64() ),
-                Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $hi, type => Brocken::Lindsay::IR::Type::i64() )
-            );
+            my $lo_op = Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $lo, type => Brocken::Lindsay::IR::Type::i64() );
+            my $hi_op = Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $hi, type => Brocken::Lindsay::IR::Type::i64() );
+            if ($mbb) {
+                state $wi = 0;
+                my $id = $tag . '_' . $wi++;
+                $lo_op = $self->_materialize_wide_imm( $mbb, $lo_op, 64, $id . '_lo' );
+                $hi_op = $self->_materialize_wide_imm( $mbb, $hi_op, 64, $id . '_hi' );
+            }
+            return ( $lo_op, $hi_op );
         }
         return (
             Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $ir_val->name . '_lo', type => Brocken::Lindsay::IR::Type::i64() ),

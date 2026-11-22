@@ -247,9 +247,21 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
   - [x] Fuzz runner `--count` now runs the full batch and reports a pass/fail summary; only `--time-limit` uses bail-on-first-failure.
 - [ ] **Fuzzer-Discovered Spec/Compiler Gaps:** Reproducers found by the seeded 100-case survey; decide whether the language or the oracle is wrong for each.
   - `my u8 $a = 71; my i16 $b = -$a; say($b);` leaves `$b` at `185` instead of `-71` (narrow unsigned negation is widened as unsigned).
-  - `my u128 $u = 5; my i128 $i = -82; say($u < $i);` prints `1` instead of `0` (mixed 128-bit signedness ordering).
+  - [x] Mixed 128-bit ordering (`u128 5 < i128 -82`) is true because both operands take the left operand's signedness; the compiler and fuzzer oracle agree, and `docs/spec.md` now documents the left-operand-driven promotion rule (A4.6).
   - `my f64 $f = 4276294188515211903.0; my i64 $x = $f; exit $x;` follows the hardware `fptosi` out-of-range result while the oracle wraps modulo 2^64.
   - `my bool $b = false; say($b . "hello");` prints `hello` instead of `0hello` (false booleans stringify as the empty string).
+- [x] **128-bit Runtime Stringification & Wide Boxes:** Full-width `u128_to_str`/`i128_to_str` cover min/max, shifts, multiplication, and ordering. Tag-6 boxes are 32 bytes (low word at `+8`, high word at `+16`, size key at `+24`, signedness in header bit 32), recycle through `free_big`, and are read by `i128_box_to_str`. A freed tag-6 box zeroes `+16` so array/hash recyclers skip it without a branch in their hot loops. Untyped `Any` locals assigned an out-of-`i64` literal now promote to tag 6 instead of keeping only the low word.
+  - [x] Fixed x86-64 `sext` for 64-bit sources, `_split_i128` materialization of wide immediate halves, and large negative literal folding before `sext`.
+  - [x] Fixed the `bump_alloc` free-list scan that boxed boolean subexpressions when `&&` received raw `ptr_cmp_*` results; the recursive `bump_alloc` call it emitted caused a stack overflow on `say 1`.
+  - [x] Fixed the eager wide stringify helper dereferencing null `Any` boxes, and the Wasm `i128` parameter/local valtype mismatch in the new decimal helpers.
+  - [x] Added surface-level regressions for typed/untyped wide values, concatenation, multiplication, shifts, high/low words, and comparisons in `t/50000_fuzz/50100_fuzz_regressions.t`.
+- [ ] **Remaining 128-bit Audit Gaps:** The stringification/boxing work above is complete, but a read-only audit found other 128-bit paths that still need dedicated fixes and tests:
+  - Dynamic-to-`i128`/`u128` unbox loads only the low word; Wasm wide `neg` and variable shifts are wrong; native variable shifts are not normalised.
+  - Mixed `i128`/`u128` div/rem has inconsistent signedness IR, and shifts bypass width unification.
+  - 128-to-float and float-to-128 conversions use only the low word.
+  - Tag-6 `inc_dyn`/`dec_dyn` and `chan_deep_copy` still treat the box as a 16-byte scalar; unary neg has type-hygiene issues; wide fiber/yield payloads are latent.
+  - `README.md` is stale on 128-bit support, and the fuzz stringification generator still excludes 128-bit values.
+- [x] **Fuzz Minimizer Output Handling:** `expected_stdout`/`expected_stderr` keys with undefined values are treated as empty expectations; minimisation of a stdout mismatch keeps a non-empty source with its observable `say`.
 - [x] **Unified `bkn` CLI Tool:** `bin/bkn` dispatches `build`, `run`, `check`, `test`, `clean`, `init|new`, `fmt`, `lint`, `doc`, `lsp`, and `repl` from a portable shebang.
   - [x] Package `bkn` with a shebang/install rule and pin its command surface with tests.
 - [x] **Parser-Backed Formatter (`bkn fmt`):** `Brocken::Katsuro::Formatter` parses the source as a gate, then reprints the lexical stream with canonical 4-space indentation, K&R braces, and normalized spacing. Strings, comments, POD, and data regions are copied verbatim, so no token spelling changes.

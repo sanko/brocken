@@ -2724,7 +2724,8 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Box') ) {
                     my $val       = $inst->operands->[0];
                     my $heap_base = $inst->operands->[1];
-                    my $size      = 16;
+                    my $is_wide   = $val->type && $val->type->kind eq 'int' && $val->type->bits == 128;
+                    my $size      = $is_wide ? 32 : 16;
                     my $dyn       = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
                     if ($heap_base) {
                         my @arg_regs = $self->_abi->param_registers->@*;
@@ -2778,6 +2779,7 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                         );
                     }
                     my $header_val = $self->_type_tag( $val->type ) << 24;
+                    $header_val |= 1 << 32 if $is_wide && !$val->type->is_signed;
                     my $header_mem = Brocken::Jenny::MIR::MachineOperand->new(
                         kind  => 'mem',
                         value => { base => $inst->name, disp => 0 },
@@ -2797,24 +2799,47 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                             comment => 'box: store header'
                         )
                     );
-                    my $payload_mem
-                        = Brocken::Jenny::MIR::MachineOperand->new( kind => 'mem', value => { base => $inst->name, disp => 8 }, type => $val->type );
+                    if ($is_wide) {
+                        my ( $lo, $hi ) = $self->_split_i128($val);
+                        my $i64 = Brocken::Lindsay::IR::Type::i64();
+                        for my $half ( [ $lo, 8, 'lo' ], [ $hi, 16, 'hi' ] ) {
+                            my ( $src, $disp, $label ) = @$half;
+                            $mbb->add_instruction(
+                                Brocken::Jenny::MIR::MachineInstruction->new(
+                                    opcode   => $src->kind eq 'imm' ? 'store_imm' : 'store',
+                                    operands => [
+                                        Brocken::Jenny::MIR::MachineOperand->new(
+                                            kind  => 'mem',
+                                            value => { base => $inst->name, disp => $disp },
+                                            type  => $i64
+                                        ),
+                                        $src
+                                    ],
+                                    comment => "box: store i128 $label"
+                                )
+                            );
+                        }
+                    }
+                    else {
+                        my $payload_mem
+                            = Brocken::Jenny::MIR::MachineOperand->new( kind => 'mem', value => { base => $inst->name, disp => 8 }, type => $val->type );
 
-                    # A float payload goes out through the FP store. `store_imm` cannot express one, so a float constant
-                    # reached the box as its integer value and the float was lost here.
-                    my $is_float = $val->type && $val->type->kind eq 'float';
-                    my $store_op = $is_float ? 'fstore' : $val->isa('Brocken::Lindsay::IR::Constant') ? 'store_imm' : 'store';
-                    my $payload_src
-                        = $val->isa('Brocken::Lindsay::IR::RodataRef') ? $self->_materialize( $mbb, $val ) :
-                        $is_float                                      ? $self->_materialize( $mbb, $val ) :
-                        $self->_lower_opnd($val);
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => $store_op,
-                            operands => [ $payload_mem, $payload_src ],
-                            comment  => 'box: store payload'
-                        )
-                    );
+                        # A float payload goes out through the FP store. `store_imm` cannot express one, so a float
+                        # constant reached the box as its integer value and the float was lost here.
+                        my $is_float = $val->type && $val->type->kind eq 'float';
+                        my $store_op = $is_float ? 'fstore' : $val->isa('Brocken::Lindsay::IR::Constant') ? 'store_imm' : 'store';
+                        my $payload_src
+                            = $val->isa('Brocken::Lindsay::IR::RodataRef') ? $self->_materialize( $mbb, $val ) :
+                            $is_float                                      ? $self->_materialize( $mbb, $val ) :
+                            $self->_lower_opnd($val);
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => $store_op,
+                                operands => [ $payload_mem, $payload_src ],
+                                comment  => 'box: store payload'
+                            )
+                        );
+                    }
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Unbox') ) {
                     my $dyn = $inst->operands->[0];

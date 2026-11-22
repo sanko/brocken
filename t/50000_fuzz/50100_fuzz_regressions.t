@@ -15,6 +15,13 @@ sub test_prog ( $name, $source, $expected ) {
     ok $result->{status} eq 'pass', $name or diag "FAIL: $result->{reason}\nSource:\n$source";
 }
 
+sub test_stdout ( $name, $source, $want ) {
+    my $fuzz   = Brocken::Fuzz->new();
+    my $result = $fuzz->test_program(
+        { source => $source, expected => 0, capture_stdout => 1, expected_stdout => $want } );
+    is $result->{status}, 'pass', $name or diag "FAIL: $result->{reason}\nSource:\n$source";
+}
+
 # Bug: signed div/rem used unsigned DIV (IDIV missing).
 #   - / and % with negative operands computed wrong results.
 #   - Fix: added sdiv MIR opcode emitting CQO + IDIV.
@@ -1181,6 +1188,64 @@ SRC
     is $pass->{tests},   0, 'passing baseline runs no candidate tests';
     is $pass->{rounds},  0, 'passing baseline runs no reduction rounds';
     is $pass->{source}, "my i64 \$x = 1;\nexit \$x;\n", 'passing baseline source is unchanged';
+
+    # A generated program may carry an expected-output key whose value was never filled in. That is an absent
+    # expectation, not an undefined string to compare against. It must not turn a passing baseline into a compile or
+    # runtime error, and minimisation of a stdout failure must not collapse the program to empty source.
+    my $undef_out = $fuzz->test_program(
+        { source => "exit 0;\n", expected => 0, capture_stdout => 1, expected_stdout => undef } );
+    is $undef_out->{status}, 'pass', 'undef expected_stdout is treated as empty output';
+    my $undef_err = $fuzz->test_program(
+        { source => "exit 0;\n", expected => 0, capture_stderr => 1, expected_stderr => undef } );
+    is $undef_err->{status}, 'pass', 'undef expected_stderr is treated as empty output';
+
+    my $out_min = $fuzz->minimize( {
+        source          => "say \"x\";\nexit 0;\n",
+        expected        => 0,
+        expected_stdout => "y\n",
+        case_id         => 'stdout-minimizer-test',
+    } );
+    is $out_min->{baseline}{status}, 'fail', 'stdout mismatch fails the baseline';
+    isnt $out_min->{source}, '', 'stdout minimizer keeps a non-empty source';
+    like $out_min->{source}, qr/\bsay\b/, 'stdout minimizer keeps the observable say';
+};
+
+subtest '128-bit stringification regressions' => sub {
+    my $gate = "use feature 'brocken_native_types';\n";
+
+    # Typed values go through _stringify's full-width helpers. Both signednesses and the boundary values must survive.
+    test_stdout( 'typed u128 max', $gate . 'my u128 $x = 340282366920938463463374607431768211455; say($x); exit 0;',
+        "340282366920938463463374607431768211455\n" );
+    test_stdout( 'typed i128 min', $gate . 'my i128 $x = -170141183460469231731687303715884105728; say($x); exit 0;',
+        "-170141183460469231731687303715884105728\n" );
+    test_stdout( 'typed i128 max', $gate . 'my i128 $x = 170141183460469231731687303715884105727; say($x); exit 0;',
+        "170141183460469231731687303715884105727\n" );
+
+    # An untyped scalar holding a wide literal used to keep only the low word: a box was 16 bytes with one payload
+    # word, and the dynamic stringify path read that word as an i64. The box now carries both halves and tag 6 records
+    # signedness, so `say`, concatenation, and the full unsigned range print the whole value.
+    test_stdout( 'dynamic 2**64+1', $gate . 'my $x = 18446744073709551617; say($x); exit 0;',
+        "18446744073709551617\n" );
+    test_stdout( 'dynamic 2**127', $gate . 'my $x = 170141183460469231731687303715884105728; say($x); exit 0;',
+        "170141183460469231731687303715884105728\n" );
+    test_stdout( 'dynamic u128 max', $gate . 'my $x = 340282366920938463463374607431768211455; say($x); exit 0;',
+        "340282366920938463463374607431768211455\n" );
+    test_stdout( 'dynamic negative', $gate . 'my $x = -1000000000000000000000000; say($x); exit 0;',
+        "-1000000000000000000000000\n" );
+    test_stdout( 'dynamic concatenation', $gate . 'my $x = 18446744073709551617; say("v=" . $x); exit 0;',
+        "v=18446744073709551617\n" );
+
+    # Wide arithmetic and bit operations must produce full-width strings too.
+    test_stdout( 'typed multiplication', $gate . 'my i128 $a = 1000000000000; my i128 $b = 1000000000000; say($a * $b); exit 0;',
+        "1000000000000000000000000\n" );
+    test_stdout( 'typed left shift', $gate . 'my i128 $a = 1; say($a << 100); exit 0;',
+        "1267650600228229401496703205376\n" );
+    test_stdout( 'i128 min high and low words',
+        $gate . 'my i128 $x = -170141183460469231731687303715884105728; say($x >> 64); say($x & 18446744073709551615); exit 0;',
+        "-9223372036854775808\n0\n" );
+    test_stdout( 'i128 ordering',
+        $gate . 'my i128 $a = -170141183460469231731687303715884105728; my i128 $b = 170141183460469231731687303715884105727; say($a < $b); exit 0;',
+        "1\n" );
 };
 
 done_testing;

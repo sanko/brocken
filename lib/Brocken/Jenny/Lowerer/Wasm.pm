@@ -2449,6 +2449,8 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                     my $val       = $inst->operands->[0];
                     my $heap_base = $inst->operands->[1];
                     my $tag       = $self->_type_tag( $val->type );
+                    my $is_wide   = $val->type && $val->type->kind eq 'int' && $val->type->bits == 128;
+                    my $size      = $is_wide ? 32 : 16;
                     if ($heap_base) {
 
                         # Allocate from the Immix arena, not this frame's `%heap_ptr` region. A frame's bump region is
@@ -2460,7 +2462,7 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new(
                                 opcode   => 'i64_const',
-                                operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 16 ) ],
+                                operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $size ) ],
                                 comment  => 'box: arg 1 size'
                             )
                         );
@@ -2490,13 +2492,13 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                             )
                         );
 
-                        # heap_ptr += 16
+                        # heap_ptr += size
                         $mbb->add_instruction( $self->_wasm_push_vreg( '%heap_ptr', 'box: push heap', Brocken::Lindsay::IR::Type::ptr() ) );
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new(
                                 opcode   => 'i64_const',
-                                operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 16 ) ],
-                                comment  => 'box: bump 16'
+                                operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $size ) ],
+                                comment  => 'box: bump size'
                             )
                         );
                         $mbb->add_instruction(
@@ -2504,48 +2506,89 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                         $mbb->add_instruction( $self->_wasm_set_vreg( '%heap_ptr', 'box: save heap', Brocken::Lindsay::IR::Type::ptr() ) );
                     }
 
-                    # store header (tag << 24) at [%dyn + 0]
+                    # store header (tag << 24, plus the u128 signedness bit) at [%dyn + 0]. Runtime helpers read the
+                    # whole header as i64, so the store must be 64-bit for bit 32 to survive.
                     my $header_val = $tag << 24;
+                    $header_val |= 1 << 32 if $is_wide && !$val->type->is_signed;
                     $mbb->add_instruction( $self->_wasm_push_vreg( $inst->name, 'box: push dyn' ) );
                     $self->_wasm_wrap_addr( $mbb, 'box: addr' );
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'i32_const',
+                            opcode   => 'i64_const',
                             operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $header_val ) ],
                             comment  => 'box: header'
                         )
                     );
                     $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i32_store', operands => [], comment => 'box: store header' ) );
+                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_store', operands => [], comment => 'box: store header' ) );
 
-                    # store payload at [%dyn + 8]
-                    $mbb->add_instruction( $self->_wasm_push_vreg( $inst->name, 'box: push dyn' ) );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'i64_const',
-                            operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 8 ) ],
-                            comment  => 'box: offset 8'
-                        )
-                    );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_add', operands => [], comment => 'box: add offset' ) );
-                    $self->_wasm_wrap_addr( $mbb, 'box: addr' );
-                    $mbb->add_instruction( $self->_wasm_push( $val, 'box: push val' ) );
-
-                    # The payload keeps the width of the value it boxes. i32_store here truncated every boxed i64 to 32
-                    # bits, and because a Wasm store declares the value it takes, pushing an i64 at an i32_store is not
-                    # a silent truncation but a validation error -- so an untyped `my`, which is boxed as an i64, made
-                    # the whole module uncompilable. An untyped variable is the common case, so this broke nearly every
-                    # program.
-                    my $pay_op;
-                    if ( $val->type && $val->type->kind eq 'float' ) {
-                        $pay_op = $val->type->bits >= 64 ? 'f64_store' : 'f32_store';
+                    if ($is_wide) {
+                        my ( $lo, $hi ) = $self->_split_i128($val);
+                        for my $half ( [ $lo, 8, 'lo' ], [ $hi, 16, 'hi' ] ) {
+                            my ( $src, $disp, $label ) = @$half;
+                            $mbb->add_instruction( $self->_wasm_push_vreg( $inst->name, 'box: push dyn' ) );
+                            $mbb->add_instruction(
+                                Brocken::Jenny::MIR::MachineInstruction->new(
+                                    opcode   => 'i64_const',
+                                    operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $disp ) ],
+                                    comment  => "box: offset $disp"
+                                )
+                            );
+                            $mbb->add_instruction(
+                                Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_add', operands => [], comment => 'box: add offset' ) );
+                            $self->_wasm_wrap_addr( $mbb, 'box: addr' );
+                            if ( $src->kind eq 'imm' ) {
+                                $mbb->add_instruction(
+                                    Brocken::Jenny::MIR::MachineInstruction->new(
+                                        opcode   => 'i64_const',
+                                        operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $src->value ) ],
+                                        comment  => "box: i128 $label"
+                                    )
+                                );
+                            }
+                            else {
+                                $mbb->add_instruction(
+                                    Brocken::Jenny::MIR::MachineInstruction->new(
+                                        opcode   => 'local_get',
+                                        operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $src->value ) ],
+                                        comment  => "box: i128 $label"
+                                    )
+                                );
+                            }
+                            $mbb->add_instruction(
+                                Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_store', operands => [], comment => "box: store i128 $label" ) );
+                        }
                     }
                     else {
-                        $pay_op = $val->type && $val->type->bits >= 64 ? 'i64_store' : 'i32_store';
+                        # store payload at [%dyn + 8]
+                        $mbb->add_instruction( $self->_wasm_push_vreg( $inst->name, 'box: push dyn' ) );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'i64_const',
+                                operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 8 ) ],
+                                comment  => 'box: offset 8'
+                            )
+                        );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_add', operands => [], comment => 'box: add offset' ) );
+                        $self->_wasm_wrap_addr( $mbb, 'box: addr' );
+                        $mbb->add_instruction( $self->_wasm_push( $val, 'box: push val' ) );
+
+                        # The payload keeps the width of the value it boxes. i32_store here truncated every boxed i64 to
+                        # 32 bits, and because a Wasm store declares the value it takes, pushing an i64 at an i32_store is
+                        # not a silent truncation but a validation error -- so an untyped `my`, which is boxed as an i64,
+                        # made the whole module uncompilable. An untyped variable is the common case, so this broke nearly
+                        # every program.
+                        my $pay_op;
+                        if ( $val->type && $val->type->kind eq 'float' ) {
+                            $pay_op = $val->type->bits >= 64 ? 'f64_store' : 'f32_store';
+                        }
+                        else {
+                            $pay_op = $val->type && $val->type->bits >= 64 ? 'i64_store' : 'i32_store';
+                        }
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => $pay_op, operands => [], comment => 'box: store payload' ) );
                     }
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => $pay_op, operands => [], comment => 'box: store payload' ) );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Unbox') ) {
                     my $dyn = $inst->operands->[0];

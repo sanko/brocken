@@ -2101,7 +2101,7 @@ BROCKEN
         }
         if ($want_stdout) {
             my $got = $exec_result->{stdout} // '';
-            my $exp = $program->{expected_stdout};
+            my $exp = $program->{expected_stdout} // '';
             if ( $got ne $exp ) {
                 return {
                     %$result,
@@ -2114,7 +2114,7 @@ BROCKEN
         }
         if ($want_stderr) {
             my $got = $exec_result->{stderr} // '';
-            my $exp = $program->{expected_stderr};
+            my $exp = $program->{expected_stderr} // '';
             if ( $got ne $exp ) {
                 return {
                     %$result,
