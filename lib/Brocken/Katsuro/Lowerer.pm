@@ -9134,23 +9134,34 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # the box actually holds: unbox_f64 widens an integer payload, unbox_i64 truncates a float payload toward
             # zero.
             #
-            # f32 and i128 keep the direct load. There is no fptrunc/fpext in the IR to narrow what unbox_f64 returns,
-            # and unbox_i64 would only ever hand back the low eight bytes of an i128 payload. Both were already excluded
-            # as unsupported; this does not make them worse.
+            # f32 keeps the direct load: there is no fptrunc/fpext in the IR to narrow what unbox_f64 returns. A 128-bit
+            # destination used to keep it too, which read only the low eight bytes; the two tag-aware word helpers below
+            # keep the whole payload (and give non-wide boxes the right sign extension) for both i128 and u128.
             my $kind = $target_type->kind;
             my $bits = $target_type->bits;
             if ( $kind eq 'float' && $bits == 64 ) {
                 my $fn = $functions->{'Brocken::Runtime::unbox_f64'} or Carp::croak("Runtime function unbox_f64 not found at line $line, col $col");
                 return $builder->build_call( $fn, [$val], undef, $line, $col );
             }
+            my $cur_file = $builder->current_file;
+            my $file_val = ( !$target_is_wasm && defined $cur_file && length $cur_file ) ? $self->_reflect_rodata($cur_file) :
+                Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 );
+            my $line_val = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $line );
+            my $col_val  = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $col );
+            if ( $kind eq 'int' && $bits == 128 ) {
+                my $lo_fn = $functions->{'Brocken::Runtime::unbox_i64'}    or Carp::croak("Runtime function unbox_i64 not found at line $line, col $col");
+                my $hi_fn = $functions->{'Brocken::Runtime::unbox_i128_hi'} or Carp::croak("Runtime function unbox_i128_hi not found at line $line, col $col");
+                my $lo    = $builder->build_call( $lo_fn, [ $val, $file_val, $line_val, $col_val ], undef, $line, $col );
+                my $unsigned = Brocken::Lindsay::IR::Constant->new(
+                    type  => Brocken::Lindsay::IR::Type::i64(),
+                    value => $target_type->is_signed ? 0 : 1
+                );
+                my $hi = $builder->build_call( $hi_fn, [ $val, $unsigned ], undef, $line, $col );
+                return $builder->build_i128( $lo, $hi, $target_type, undef, $line, $col );
+            }
             if ( $kind eq 'int' && $bits <= 64 ) {
                 my $fn = $functions->{'Brocken::Runtime::unbox_i64'} or Carp::croak("Runtime function unbox_i64 not found at line $line, col $col");
-                my $cur_file = $builder->current_file;
-                my $file_val = ( !$target_is_wasm && defined $cur_file && length $cur_file ) ? $self->_reflect_rodata($cur_file) :
-                    Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 );
-                my $line_val = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $line );
-                my $col_val  = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $col );
-                my $wide     = $builder->build_call( $fn, [ $val, $file_val, $line_val, $col_val ], undef, $line, $col );
+                my $wide = $builder->build_call( $fn, [ $val, $file_val, $line_val, $col_val ], undef, $line, $col );
                 return $bits == 64 ? $wide : $self->maybe_convert_type( $wide, $target_type, $line, $col );
             }
             return $builder->build_unbox( $val, $target_type, undef, $line, $col );

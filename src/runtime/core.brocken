@@ -2165,6 +2165,24 @@ package Brocken::Runtime {
         return $f;
     }
 
+    # High word of a dynamic value unboxed into an explicit i128/u128 slot. `unbox_i64` already handles the tag-aware low
+    # word; only a tag-6 box actually carries a second one. For every other payload the high word is the sign extension
+    # of the low word when the destination is signed, and zero when it is unsigned. Ignoring the source box's signedness
+    # here is deliberate: an explicit `my i128`/`my u128` is a reinterpretation of the same 128 bits.
+    sub unbox_i128_hi( ptr $dyn, i64 $unsigned ) : returns(i64) {
+        if ( Brocken::ptr_cmp_eq( $dyn, 0 ) ) {
+            return 0;
+        }
+        if ( box_tag($dyn) == 6 ) {
+            return Brocken::load_i64( Brocken::ptr_add( $dyn, 16 ) );
+        }
+        if ( $unsigned != 0 ) {
+            return 0;
+        }
+        my i64 $lo = unbox_i64($dyn);
+        return $lo < 0 ? -1 : 0;
+    }
+
     # Read a boxed payload as a pointer -- the characters of a String, or the identity of an instance. A null box (undef)
     # reads as the null pointer rather than faulting, for the same reason `unbox_i64` tolerates one.
     sub unbox_ptr( ptr $dyn ) : returns(ptr) {

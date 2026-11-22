@@ -1255,6 +1255,17 @@ subtest '128-bit stringification regressions' => sub {
         "1\n" );
 };
 
+subtest 'dynamic wide unbox keeps both words' => sub {
+    my $native = "use feature 'brocken_native_types'; ";
+    test_stdout( 'boxed value above 2**64 into i128',
+        $native . 'my $x = 18446744073709551617; my i128 $y = $x; say($y); exit 0;', "18446744073709551617\n" );
+    test_stdout( 'boxed u128 max into u128',
+        $native . 'my $x = 340282366920938463463374607431768211455; my u128 $y = $x; say($y); exit 0;',
+        "340282366920938463463374607431768211455\n" );
+    test_stdout( 'boxed negative wide value into i128',
+        $native . 'my $x = -18446744073709551617; my i128 $y = $x; say($y); exit 0;', "-18446744073709551617\n" );
+};
+
 subtest 'dynamic wide negation regressions' => sub {
     # `-` on a box used to call unbox_f64, which rounded a tag-6 value above 2**53. The runtime now dispatches on the
     # box tag and negates both payload words, retagging the result as a signed i128 box.

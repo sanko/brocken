@@ -785,5 +785,24 @@ $check->(
     is scalar @single, 0, 'Wasm i128 neg does not overwrite a single wide local';
     is scalar @borrow, 1, 'Wasm i128 neg computes the cross-word borrow';
 }
+{
+    my $func    = Brocken::Lindsay::IR::Function->new( name => 'build_i128', return_type => Brocken::Lindsay::IR::Type::i128() );
+    my $builder = Brocken::Lindsay::IR::Builder->new();
+    $builder->position_at_end( $func->append_block('entry') );
+    $builder->build_ret(
+        $builder->build_i128(
+            Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 1 ),
+            Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 1 ),
+            Brocken::Lindsay::IR::Type::i128(),
+            '%r'
+        )
+    );
+    my $lowerer = Brocken::Jenny::Lowerer::Wasm->new();
+    my $mf      = $lowerer->lower($func);
+    my @insts   = $mf->blocks->[0]->instructions->@*;
+    my @local_sets = grep { $_->opcode eq 'local_set' } @insts;
+    is scalar( grep { $_->operands->[0]->value eq '%r_lo' } @local_sets ), 1, 'Wasm build_i128 stores the low word';
+    is scalar( grep { $_->operands->[0]->value eq '%r_hi' } @local_sets ), 1, 'Wasm build_i128 stores the high word';
+}
 #
 done_testing;

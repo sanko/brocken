@@ -2855,6 +2855,24 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                         )
                     );
                 }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::BuildI128') ) {
+                    my ( $lo, $hi ) = $inst->operands->@*;
+                    my ( $lo_dst, $hi_dst ) = $self->_split_i128($inst);
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'mv',
+                            operands => [ $lo_dst, $self->_lower_opnd($lo) ],
+                            comment  => 'build_i128 lo'
+                        )
+                    );
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'mv',
+                            operands => [ $hi_dst, $self->_lower_opnd($hi) ],
+                            comment  => 'build_i128 hi'
+                        )
+                    );
+                }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Incref') || $inst->isa('Brocken::Lindsay::IR::Instruction::Decref') ) {
                     my $val       = $inst->operands->[0];
                     my $op_name   = $inst->opcode;

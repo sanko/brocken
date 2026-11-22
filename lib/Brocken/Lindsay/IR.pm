@@ -249,6 +249,18 @@ class Brocken::Lindsay::IR::Instruction::Unbox v0.0.1 : isa(Brocken::Lindsay::IR
     }
 };
 
+# Join two 64-bit halves into one 128-bit SSA value. A target's wide values are always represented as a `%name_lo` /
+# `%name_hi` pair, so each lowerer only has to get the two incoming words into those registers; this is not a numeric
+# operation and must not go through the ordinary widen/extend paths, which only know how to grow one scalar at a time.
+class Brocken::Lindsay::IR::Instruction::BuildI128 v0.0.1 : isa(Brocken::Lindsay::IR::Instruction) {
+
+    method render() {
+        my ( $lo, $hi ) = $self->operands->@*;
+        return sprintf '  %s = build_i128 %s %s, %s %s', ( $self->name // '%<anon>' ), $lo->type->as_string, $lo->as_string,
+            $hi->type->as_string, $hi->as_string;
+    }
+};
+
 class Brocken::Lindsay::IR::Instruction::Zext v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
     field $target_type : reader : param;
 

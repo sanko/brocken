@@ -403,6 +403,20 @@ class Brocken::Lindsay::IR::Builder v0.0.1 {
         return $insert_block->append_inst($inst);
     }
 
+    method build_i128( $lo, $hi, $dest_type, $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::BuildI128->new(
+            name     => $name // $self->_next_id(),
+            type     => $dest_type,
+            opcode   => 'build_i128',
+            operands => [ $lo, $hi ],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
     method build_incref( $val, $line = 0, $col = 0 ) {
         my $inst = Brocken::Lindsay::IR::Instruction::Incref->new(
             name     => undef,
