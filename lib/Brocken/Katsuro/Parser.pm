@@ -145,7 +145,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # `led`, so it is not an argument start.
     method _starts_argument($t) {
         return 0 unless $t;
-        return 1 if $t->{type} =~ /^(?:NUM|FLOAT|STRING|VAR|IDENT)$/;
+        return 1 if $t->{type} =~ /^(?:NUM|FLOAT|STRING|QW|VAR|IDENT)$/;
         return 1 if $t->{type} eq 'KEYWORD' && $TERM_KEYWORDS{ $t->{value} };
         return 0;
     }

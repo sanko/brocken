@@ -74,6 +74,18 @@ class Brocken::Katsuro::Lexer v0.0.1 {
                 $self->_advance_pos( length($1) );
                 next;
             }
+
+            # Perl's quote-like operators win over the identifier rule: `q(...)`, `qq{...}` and `qw/.../` are string and
+            # list literals, not calls to subs named q/qq/qw. The operator must be followed by a supported delimiter --
+            # `q => 1` stays a bareword hash key instead of being mistaken for a quote.
+            if ( $remaining =~ /^(q|qq|qw)(?![\w])/ ) {
+                my $quoted = $self->_lex_quote_like( $1, $remaining );
+                if ($quoted) {
+                    push @tokens, $quoted->{token};
+                    $self->_advance_pos( $quoted->{length} );
+                    next;
+                }
+            }
             if ( $remaining =~ /^([\$@%]?[a-zA-Z_]\w*(?:::[a-zA-Z_]\w*)*)/ ) {
                 my $val  = $1;
                 my $type = 'IDENT';
