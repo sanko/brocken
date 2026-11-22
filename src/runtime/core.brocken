@@ -3294,11 +3294,27 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
 
     # Allocate a fresh 16-byte box (refcount 0, owned by the caller) holding an integer or pointer payload. The header is
     # `tag << 24` exactly as the IR `box` instruction writes it, so incref/decref/box_tag read it the same way. The three
-    # constructors cover the payload shapes `++`/`--` can produce: an i64, an f64, and a String's bytes pointer.
+    # constructors cover the payload shapes `++`/`--` can produce: an i64, an i128/u128 pair, an f64, and a String's bytes pointer.
     sub make_box_i64( ptr $hb, i64 $val ) : returns(ptr) {
         my ptr $box = bump_alloc( $hb, 16 );
         Brocken::store_i64( $box,                        Brocken::shl( 2, 24 ) );
         Brocken::store_i64( Brocken::ptr_add( $box, 8 ), $val );
+        return $box;
+    }
+
+    # Fresh 32-byte tag-6 box for wide `++`/`--` results. The two payload words keep the full value and the size key at
+    # +24 keeps the allocator's free_big contract. Header bit 32 is the signedness key shared with the backend boxing
+    # sites and `i128_box_to_str`.
+    sub make_box_i128( ptr $hb, i64 $lo, i64 $hi, i64 $unsigned ) : returns(ptr) {
+        my ptr $box    = bump_alloc( $hb, 32 );
+        my i64 $header = Brocken::shl( 6, 24 );
+        if ( $unsigned != 0 ) {
+            $header = Brocken::bor( $header, 4294967296 );
+        }
+        Brocken::store_i64( $box,                         $header );
+        Brocken::store_i64( Brocken::ptr_add( $box, 8 ),  $lo );
+        Brocken::store_i64( Brocken::ptr_add( $box, 16 ), $hi );
+        Brocken::store_i64( Brocken::ptr_add( $box, 24 ), 32 );
         return $box;
     }
 
@@ -3504,8 +3520,8 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
     }
 
     # `++` of one boxed value, returning a fresh (refcount 0) box. A float box gains 1.0; a String box takes the magical
-    # increment when it applies and otherwise the numeric fallback of 1; every other box (int, i128, undef) is read as an
-    # integer and gains 1.
+    # increment when it applies and otherwise the numeric fallback of 1; a wide box keeps its full 128-bit value and
+    # signedness; every other box (int, undef) is read as an integer and gains 1.
     sub inc_dyn( ptr $hb, ptr $dyn ) : returns(ptr) {
         my i64 $tag = box_tag($dyn);
         if ( $tag == 3 ) {
@@ -3523,11 +3539,38 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
                 return make_box_i64( $hb, 1 );
             }
         }
+        if ( $tag == 6 ) {
+            my i64 $header  = Brocken::load_i64($dyn);
+            my i64 $lo_word = Brocken::load_i64( Brocken::ptr_add( $dyn, 8 ) );
+            my i64 $hi_word = Brocken::load_i64( Brocken::ptr_add( $dyn, 16 ) );
+            my u128 $mask   = 18446744073709551615;
+            my u128 $base   = 18446744073709551616;
+            if ( Brocken::band( $header, 4294967296 ) != 0 ) {
+                my u128 $lo   = $lo_word;
+                $lo           = $lo & $mask;
+                my u128 $hi   = $hi_word;
+                my u128 $val  = $lo | ( $hi << 64 );
+                $val          = $val + 1;
+                my i64 $new_lo = $val & $mask;
+                my i64 $new_hi = $val / $base;
+                return make_box_i128( $hb, $new_lo, $new_hi, 1 );
+            }
+            my i128 $lo   = $lo_word;
+            $lo           = $lo & $mask;
+            my i128 $hi   = $hi_word;
+            my i128 $val  = $lo | ( $hi << 64 );
+            $val          = $val + 1;
+            my u128 $bits  = $val;
+            my i64 $new_lo = $bits & $mask;
+            my i64 $new_hi = $bits / $base;
+            return make_box_i128( $hb, $new_lo, $new_hi, 0 );
+        }
         return make_box_i64( $hb, Brocken::i64_add( unbox_i64($dyn), 1 ) );
     }
 
     # `--` of one boxed value, returning a fresh (refcount 0) box. Always numeric: a float box loses 1.0, a String box
-    # coerces to its leading integer, and every other box is read as an integer. Null (undef) is 0, so the result is -1.
+    # coerces to its leading integer, a wide box keeps its full 128-bit value and signedness, and every other box is read
+    # as an integer. Null (undef) is 0, so the result is -1.
     sub dec_dyn( ptr $hb, ptr $dyn ) : returns(ptr) {
         my i64 $tag = box_tag($dyn);
         if ( $tag == 3 ) {
@@ -3540,6 +3583,32 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             if ( $class_id == 0 ) {
                 return make_box_i64( $hb, Brocken::i64_sub( str_to_i64( unbox_ptr($dyn) ), 1 ) );
             }
+        }
+        if ( $tag == 6 ) {
+            my i64 $header  = Brocken::load_i64($dyn);
+            my i64 $lo_word = Brocken::load_i64( Brocken::ptr_add( $dyn, 8 ) );
+            my i64 $hi_word = Brocken::load_i64( Brocken::ptr_add( $dyn, 16 ) );
+            my u128 $mask   = 18446744073709551615;
+            my u128 $base   = 18446744073709551616;
+            if ( Brocken::band( $header, 4294967296 ) != 0 ) {
+                my u128 $lo   = $lo_word;
+                $lo           = $lo & $mask;
+                my u128 $hi   = $hi_word;
+                my u128 $val  = $lo | ( $hi << 64 );
+                $val          = $val - 1;
+                my i64 $new_lo = $val & $mask;
+                my i64 $new_hi = $val / $base;
+                return make_box_i128( $hb, $new_lo, $new_hi, 1 );
+            }
+            my i128 $lo   = $lo_word;
+            $lo           = $lo & $mask;
+            my i128 $hi   = $hi_word;
+            my i128 $val  = $lo | ( $hi << 64 );
+            $val          = $val - 1;
+            my u128 $bits  = $val;
+            my i64 $new_lo = $bits & $mask;
+            my i64 $new_hi = $bits / $base;
+            return make_box_i128( $hb, $new_lo, $new_hi, 0 );
         }
         return make_box_i64( $hb, Brocken::i64_sub( unbox_i64($dyn), 1 ) );
     }
@@ -5446,7 +5515,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             return $dst;
         }
         if ( $tag == 6 ) {
-            my ptr $dst = chan_alloc( $hb, 24 );
+            my ptr $dst = chan_alloc( $hb, 32 );
             if ( Brocken::ptr_cmp_eq( $dst, 0 ) ) { return $value; }
             chan_map_put( $map, $src, $dst );
             Brocken::store_i64( $dst, $new_header );
@@ -5454,6 +5523,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
                 Brocken::store_i8( Brocken::ptr_add( $dst, $i + 8 ), Brocken::load_i8( Brocken::ptr_add( $src, $i + 8 ) ) );
                 $i = $i + 1;
             }
+            Brocken::store_i64( Brocken::ptr_add( $dst, 24 ), 32 );
             return $dst;
         }
         if ( $tag == 4 && $class_id == 0 ) {

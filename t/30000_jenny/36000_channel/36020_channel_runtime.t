@@ -67,6 +67,19 @@ SKIP: {
                 'exit 0;',
             0, 'the box handed to recv is a fresh allocation'
         );
+        $run->(
+            'my Any $x = 18446744073709551617;' .
+                'my ptr $c = Brocken::chan_create(2);' .
+                'Brocken::chan_send($c, $x);' .
+                'my ptr $r = Brocken::chan_recv($c);' .
+                'my i64 $tag  = Brocken::band(Brocken::shr(Brocken::load_i64($r), 24), 255);' .
+                'my i64 $lo   = Brocken::load_i64(Brocken::ptr_add($r, 8));' .
+                'my i64 $hi   = Brocken::load_i64(Brocken::ptr_add($r, 16));' .
+                'my i64 $size = Brocken::load_i64(Brocken::ptr_add($r, 24));' .
+                'if ($tag == 6 && $lo == 1 && $hi == 1 && $size == 32) { exit 0; }' .
+                'exit 1;',
+            0, 'a copied tag-6 box keeps both words and its 32-byte size key'
+        );
     };
 
     subtest 'a cyclic aggregate copies without looping' => sub {
@@ -126,6 +139,19 @@ SKIP: {
                 'if ($p == $q) { exit 1; }' .
                 'exit Brocken::Runtime::unbox_i64($q);',
             123, 'a boxed value is copied into the receiving heap'
+        );
+        $run->(
+            'my Any $x = 18446744073709551617;' .
+                'my ptr $c = Brocken::chan_create(2);' .
+                'Brocken::chan_send($c, $x);' .
+                'my ptr $r = Brocken::chan_recv($c);' .
+                'my i64 $tag  = Brocken::band(Brocken::shr(Brocken::load_i64($r), 24), 255);' .
+                'my i64 $lo   = Brocken::load_i64(Brocken::ptr_add($r, 8));' .
+                'my i64 $hi   = Brocken::load_i64(Brocken::ptr_add($r, 16));' .
+                'my i64 $size = Brocken::load_i64(Brocken::ptr_add($r, 24));' .
+                'if ($tag == 6 && $lo == 1 && $hi == 1 && $size == 32) { exit 0; }' .
+                'exit 1;',
+            0, 'a copied tag-6 box keeps both words and its 32-byte size key'
         );
         $run->(
             'my %h; %h{"self"} = \%h; %h{"n"} = 7;' .

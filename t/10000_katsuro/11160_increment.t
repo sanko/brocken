@@ -37,6 +37,35 @@ subtest 'Any slots step numerically' => sub {
     answers( 'my Any $x; $x++; exit $x;',                      1,  'undef increments to 1' );
     native_case( 'my Any $x; $x--; exit $x;', 255, 'undef decrements to -1' );
 };
+subtest 'Any wide boxes step at full 128-bit width' => sub {
+
+    # Wasm's linker still has no `sprintf` import, and dynamic stringification builds an eager `%f` arm; these cases
+    # therefore pin the allocator/boxing behavior on native targets. Wasm tag-6 layout is covered by the channel test.
+    native_case(
+        'my Any $x = 18446744073709551617; $x++; exit ("$x" eq "18446744073709551618") ? 1 : 0;',
+        1, 'tag-6 increment keeps the high word'
+    );
+    native_case(
+        'my Any $x = 18446744073709551617; my Any $y = $x++; exit ("$y" eq "18446744073709551617" && "$x" eq "18446744073709551618") ? 1 : 0;',
+        1, 'tag-6 postfix increment returns the pre-value and steps the slot'
+    );
+    native_case(
+        'my Any $x = 18446744073709551615; $x++; exit ("$x" eq "18446744073709551616") ? 1 : 0;',
+        1, 'tag-6 increment crosses the 64-bit boundary'
+    );
+    native_case(
+        'my Any $x = 340282366920938463463374607431768211455; $x++; exit ("$x" eq "0") ? 1 : 0;',
+        1, 'u128 increment wraps at its maximum'
+    );
+    native_case(
+        'my Any $x = -18446744073709551617; $x++; exit ("$x" eq "-18446744073709551616") ? 1 : 0;',
+        1, 'signed tag-6 increment keeps the high word'
+    );
+    native_case(
+        'my Any $x = -170141183460469231731687303715884105728; $x--; exit ("$x" eq "170141183460469231731687303715884105727") ? 1 : 0;',
+        1, 'i128 decrement wraps at its minimum'
+    );
+};
 subtest 'magical ASCII increment for incrementable strings' => sub {
 
     # "az" -> "ba": the trailing 'z' carries to 'a' and the 'a' to its left is bumped.
