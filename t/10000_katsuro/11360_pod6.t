@@ -304,4 +304,104 @@ subtest 'bkn command surface includes the Pod6 gate' => sub {
     like $doc_usage, qr/--format/, 'doc --format --help reaches the subcommand';
 };
 
+subtest 'literal Pod reads fold into existing string constants' => sub {
+    my $src = <<'BROCKEN';
+use brocken::pod6;
+
+=begin data :name<defaults>
+retries => 3
+=end data
+
+exit length(pod_data('defaults'));
+BROCKEN
+    my $module = Brocken->new->compile($src);
+    my ($label) = grep { $module->rodata->{$_} eq "retries => 3\0" } keys %{ $module->rodata };
+    like $label, qr/^__str_[0-9a-f]{32}$/, 'data text reuses a content-derived rodata label';
+    answers( $src, 12, 'pod_data returns an ordinary string value', targets => [@native_targets] );
+
+    my $why_src = <<'BROCKEN';
+use brocken::pod6;
+=for method greet
+Greets one caller.
+
+sub greet() :returns(i64) { return 1; }
+exit length(WHY(&greet));
+BROCKEN
+    answers( $why_src, length('Greets one caller.'), 'WHY(&name) folds attached documentation', targets => [@native_targets] );
+
+    my $plain_why = <<'BROCKEN';
+use brocken::pod6;
+=for method greet
+Greets one caller.
+
+sub greet() :returns(i64) { return 1; }
+exit length(WHY('greet'));
+BROCKEN
+    answers( $plain_why, length('Greets one caller.'), "WHY('name') accepts a string literal", targets => [@native_targets] );
+};
+
+subtest 'WHY call forms parse narrowly under the Pod6 gate' => sub {
+    for my $spelling ( '&greet', 'greet', "'greet'" ) {
+        my $src = "use brocken::pod6;\n=for method greet\nDocs.\n\nsub greet() :returns(i64) { return 1; }\nexit WHY($spelling);";
+        my $prog = Brocken->new->parse($src);
+        my $exit = $prog->statements->[-1];
+        isa_ok( $exit->code, ['Brocken::Katsuro::AST::Expr::Call'], "WHY($spelling) parses as a call" );
+        is $exit->code->func_name, 'WHY', 'callee name is WHY';
+        is $exit->code->args->[0]->value, 'greet', 'argument is a string literal symbol';
+    }
+};
+
+subtest 'unused Pod blocks emit no extra code or rodata' => sub {
+    my $plain = 'exit 5;';
+    my $with_pod = <<'BROCKEN';
+use brocken::pod6;
+=begin data :name<unused>
+SENTINEL
+=end data
+exit 5;
+BROCKEN
+    my $plain_module = Brocken->new->compile($plain);
+    my $pod_module   = Brocken->new->compile($with_pod);
+    is $pod_module->rodata, $plain_module->rodata, 'unused data block adds no rodata';
+    is $pod_module->as_string, $plain_module->as_string, 'unused data block leaves the module unchanged';
+    ok !grep { $_ eq "SENTINEL\0" } values %{ $pod_module->rodata }, 'data sentinel is not interned';
+};
+
+subtest 'Pod reads reject missing or non-literal targets' => sub {
+    my $missing_data = <<'BROCKEN';
+use brocken::pod6;
+=begin data :name<defaults>
+value
+=end data
+exit length(pod_data('missing'));
+BROCKEN
+    my $err = dies { Brocken->new->compile($missing_data) };
+    like $err, qr/No Pod6 data block named 'missing'/, 'unknown data name is a compile-time error';
+
+    my $missing_doc = <<'BROCKEN';
+use brocken::pod6;
+=for method greet
+Greets one caller.
+
+sub greet() :returns(i64) { return 1; }
+exit length(WHY(&missing));
+BROCKEN
+    $err = dies { Brocken->new->compile($missing_doc) };
+    like $err, qr/No Pod6 documented symbol named 'missing'/, 'unknown documented symbol is a compile-time error';
+
+    my $dynamic = <<'BROCKEN';
+use brocken::pod6;
+=begin data :name<defaults>
+value
+=end data
+my $name = 'defaults';
+exit length(pod_data($name));
+BROCKEN
+    $err = dies { Brocken->new->compile($dynamic) };
+    like $err, qr/pod_data\(\) expects a string literal argument/, 'dynamic data names are rejected';
+
+    $err = dies { Brocken->new->compile("exit length(pod_data('x'));") };
+    like $err, qr/Undefined function 'pod_data'/, 'non-Pod6 source keeps the ordinary undefined-call diagnostic';
+};
+
 done_testing;

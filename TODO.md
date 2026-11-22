@@ -279,10 +279,10 @@ Pod stays a Perl-compatible comment by default. Everything below is gated behind
 - [x] **Pod Document AST:** Add `Brocken::Katsuro::Pod::{Document,Block,Config}` with blocks, config maps, source spans, and read-only queries (`blocks`, `for_symbol`, `data`, `render_markdown`). Keep it parallel to the executable AST so lowering never sees documentation unless a future builtin asks for it.
 - [x] **Pod6 Config Parser:** Parse Raku-style `:key<value>`, `:key('value')`, `:key`, and `:!key` spelling into an inert ordered config map. Support `:kind<Method>`, `:numbered`, `:lang<brocken>`, `:name<defaults>`, and `:caption<...>` without evaluating expressions.
 - [x] **Declarator Attachment (`.WHY`/`.WHEREFORE`):** Attach the nearest pending `=for method`, `=for sub`, `=for class`, or `=for field` block to the following declaration node. Expose `why` on declarations and `Program->pod_for('Class::method')` for tooling; default programs have no attached docs.
-- [ ] **Data Blocks:** Fold `=begin data :name<...>` bodies through a restricted constant-expression grammar, reuse the existing `Expr::Const` folder and content-derived rodata labels, and expose read-only `pod_data('name')` access. No executable code or filesystem reads inside data blocks.
+- [x] **Data Blocks:** Fold opaque `=begin data :name<...>` bodies into `Expr::Const(String)` values through the existing content-derived rodata labels, and expose read-only `pod_data('name')` access. Bodies stay inert text: no expression evaluation, executable code, or filesystem reads.
 - [x] **Meta Blocks:** Parse `=begin meta` blocks as inert document annotations. Under a separate `use brocken::pod6 :meta;` gate, whitelist target/ABI annotations, link/import hints, doc categories, code-language tags, and renderer hints, and expose them through read-only `Document->meta`/`meta_values` queries. No `=include`, arbitrary paths, or arbitrary config expressions.
 - [ ] **Static Runtime Tables (later):** When a program actually uses a POD builtin, intern block strings in existing rodata and emit a deterministic read-only table of block kinds, config indices, child ranges, and attached symbols. Provide `$=pod`, `pod_blocks()`, `pod_for()`, `WHY()`, and `pod_data()` as read-only builtins; emit nothing when unused.
-- [ ] **Compile-Time Folding (later):** Fold known-symbol `WHY(&greet)` and known-name `pod_data('defaults')` into existing constants so reflection is free in the common case.
+- [x] **Compile-Time Folding:** Fold known-symbol `WHY(&greet)` and known-name `pod_data('defaults')` into ordinary string constants; no runtime tables or IR extensions are emitted when the builtins are unused.
 - [x] **Renderers:** Render one document tree to Markdown/HTML/text with `bkn doc --format`.
 - [x] **Pod Formatting Guard:** Preserve POD and data regions as opaque blocks in `bkn fmt`.
 - [ ] **Tooling Consumers:** Feed LSP hover from attached `.WHY` blocks and let diagnostics include attached summaries.
@@ -293,10 +293,11 @@ Pod stays a Perl-compatible comment by default. Everything below is gated behind
 
 1. [x] **Structured lexer + document API:** opt-in tokens and `->pod`; no codegen.
 2. [x] **Declarator attachment:** `.WHY`/`.WHEREFORE` on AST nodes and tooling consumers.
-3. [ ] **Static runtime tables:** `$=pod`, `WHY`, `pod_blocks`.
-4. [ ] **Data blocks:** safe literal folding to rodata and `pod_data`.
+3. [ ] **Static runtime tables:** `$=pod`, `pod_blocks`; compile-time `WHY`/`pod_data` reads need no runtime table.
+4. [x] **Data blocks:** opaque literal text folded to rodata and read through `pod_data`.
 5. [x] **Meta directives:** explicitly whitelisted build metadata.
 6. [x] **Renderers:** Markdown/HTML/text from one document tree.
+7. [x] **Compile-time reflection:** known-symbol `WHY(&name)` folds into existing constants.
 
 ### Compatibility guardrails
 

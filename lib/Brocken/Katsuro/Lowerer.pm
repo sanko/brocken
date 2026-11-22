@@ -66,6 +66,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $hash_value_type           = {};    # var_name -> IR type of the hash's stored values (defaults to dynamic)
     field $ref_info                  = {};    # var_name -> Expr::Ref whose pointer the variable holds (postderef metadata)
     field $rodata : reader           = {};    # label -> bytes for string constants
+    field $pod_document              = undef; # opt-in Pod6 document for the Program currently being lowered
     field $writer_map                = {};    # "Class::name" -> class name (auto-generated writers return their receiver)
     field $_loop_header_blocks       = [];    # stack of header block labels
     field $_loop_check_blocks        = [];    # stack of iteration-check block labels (counter guard)
@@ -1424,6 +1425,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     # Main entry point
     method lower_program($ast) {
+        # Reset per Program: the runtime snapshot is lowered with its own AST first, and only the user AST can carry a
+        # Pod6 document. Without this reset a stale document could leak into a later compile on a reused lowerer.
+        $pod_document = $ast->pod;
         my @decls;
         my @top_stmts;
         my @role_decls;
@@ -5442,6 +5446,34 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return Brocken::Lindsay::IR::Constant->new( type => $self->native_type_from_name( $ast->type ), value => $ast->value );
     }
 
+    # Opt-in Pod reads are compile-time lookups only. They turn a literal name into an ordinary String constant, which
+    # `lower_const` interns through the existing content-derived rodata path. No runtime table, helper, or IR opcode is
+    # introduced, and an unused data block leaves the emitted module untouched.
+    method _lower_pod_read( $name, $ast, $line, $col ) {
+        Carp::croak( "$name() needs an opt-in Pod6 document at " . $self->_loc($ast) ) unless $pod_document;
+        my $args = $ast->args;
+        Carp::croak( "$name() expects exactly one literal argument at " . $self->_loc($ast) )
+            unless @$args == 1;
+        my $arg = $args->[0];
+        Carp::croak( "$name() expects a string literal argument at " . $self->_loc($ast) )
+            unless $arg->isa('Brocken::Katsuro::AST::Expr::Const') && $arg->type eq 'String';
+
+        my $key   = $arg->value;
+        my $block = $name eq 'pod_data' ? $pod_document->data($key) : $pod_document->for_symbol($key);
+        Carp::croak( "No Pod6 " . ( $name eq 'pod_data' ? 'data block' : 'documented symbol' ) . " named '$key' at " . $self->_loc($ast) )
+            unless $block;
+
+        return $self->lower_const(
+            Brocken::Katsuro::AST::Expr::Const->new(
+                file  => $ast->file,
+                line  => $line,
+                col   => $col,
+                value => $block->text,
+                type  => 'String',
+            )
+        );
+    }
+
     # `$@` and its long spelling `$EVAL_ERROR` (spec 2.3): the payload of the last failing `try`. Every `throw`/`die`
     # parks its value in the ICB's `thrown_value` slot -- a box for `throw`/`die`, the raw ERR_STACK sentinel for the
     # native stack guard, which `coerce_thrown_box` normalizes -- and `lower_trycatch` clears the slot when a try body
@@ -7862,13 +7894,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     method lower_call_expr($ast) {
         my $name     = $ast->func_name;
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        if ( $pod_document && ( $name eq 'pod_data' || $name eq 'WHY' ) ) {
+            return $self->_lower_pod_read( $name, $ast, $line, $col );
+        }
         my $callee   = $functions->{$name};
         my $resolved = $name;
         if ( !$callee && defined $current_package && length $current_package ) {
             my $qualified = $current_package . '::' . $name;
             if ( my $f = $functions->{$qualified} ) { $callee = $f; $resolved = $qualified; }
         }
-        my ( $line, $col ) = ( $ast->line, $ast->col );
         unless ($callee) {
             if ( $name eq 'say' || $name eq 'print' ) {
                 my $puts_name = $self->_puts_name;

@@ -89,6 +89,29 @@ class Brocken::Katsuro::Parser v0.0.1 {
         $self->advance();
     }
 
+    # `WHY(&name)` is the Pod6 spelling for "the declarator doc attached to name". `&` is otherwise only an infix
+    # bitwise operator, so this is parsed as one narrow call form instead of making `&` a prefix operator. The result
+    # is an ordinary call to a literal string argument; the Lowerer folds it through the Pod document.
+    method _parse_pod_why_call($token) {
+        # The call parenthesis has already been consumed by the Pratt loop before `led` runs.
+        $self->advance() if $self->check( 'OP', '&' );
+        my $name_tok = $self->check('STRING') ? $self->advance()
+            : $self->check('IDENT')          ? $self->advance()
+            :                                  undef;
+        Carp::croak( "WHY() expects &name, name, or 'name' at " . $self->_loc($name_tok) ) unless $name_tok;
+        $self->consume(')');
+        my $literal = Brocken::Katsuro::AST::Expr::Const->new(
+            $self->_pos_token($name_tok),
+            value => $name_tok->{value},
+            type  => 'String',
+        );
+        return Brocken::Katsuro::AST::Expr::Call->new(
+            $self->_pos_token($token),
+            func_name => 'WHY',
+            args      => [$literal],
+        );
+    }
+
     method consume( $type, $value = undef, $msg = undef ) {
         my $t = $self->peek();
         if ( !$msg ) {
@@ -2242,6 +2265,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 my $args = $self->parse_call_args_after_paren();
                 return Brocken::Katsuro::AST::Expr::IndirectCall->new( $self->_pos_token($token), callee => $left, args => $args );
             }
+            return $self->_parse_pod_why_call($token) if $pod6 && $name eq 'WHY';
             my $args = $self->parse_call_args_after_paren();
             if ( $name =~ /^Brocken::([^:]+)$/ ) {
                 return Brocken::Katsuro::AST::Expr::IntrinsicCall->new( $self->_pos_token($token), name => $1, args => $args );
