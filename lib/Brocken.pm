@@ -72,6 +72,7 @@ class Brocken v0.0.1 {
     field $stack_commit  : reader : param = Brocken::Jenny::Linker::DEFAULT_STACK_COMMIT();
     field $runtime       : reader : param = __CLASS__->DEFAULT_RUNTIME;
     field $pod6          : reader : param = 0;    # opt-in Pod6 documentation/metadata parsing
+    field $pod6_meta     : reader : param = 0;    # opt-in validation of Pod6 meta annotations
     #
     ADJUST {
         # The platform knows which back end targets it, and which extension the output needs, so there is no dispatch
@@ -102,17 +103,28 @@ class Brocken v0.0.1 {
     # pattern is intentionally narrow (line-start `use` forms), and only turns documentation into metadata; it never
     # changes executable statements.
     sub _source_enables_pod6($source) {
-        return 1 if $source =~ /^[ \t]*use[ \t]+brocken::pod6[ \t]*;/m;
+        return 1 if $source =~ /^[ \t]*use[ \t]+brocken::pod6(?:[ \t]+:meta)?[ \t]*;/m;
         return 1 if $source =~ /^[ \t]*use[ \t]+feature[ \t]+['"]pod6['"][ \t]*;/m;
         return 1 if $source =~ /^[ \t]*use[ \t]+feature[ \t]*\([ \t]*['"]pod6['"][ \t]*\)[ \t]*;/m;
         return 0;
     }
 
+    sub _source_enables_pod6_meta($source) {
+        return 1 if $source =~ /^[ \t]*use[ \t]+brocken::pod6[ \t]+:meta[ \t]*;/m;
+        return 0;
+    }
+
     method parse( $source, $filename = '(eval)' ) {
-        my $enable_pod6 = $pod6 || _source_enables_pod6($source);
+        my $enable_meta = $pod6_meta || _source_enables_pod6_meta($source);
+        my $enable_pod6 = $pod6 || $enable_meta || _source_enables_pod6($source);
         my $lexer  = Brocken::Katsuro::Lexer->new( source => $source, filename => $filename, pod6 => $enable_pod6 );
         my $tokens = $lexer->lex();
-        my $parser = Brocken::Katsuro::Parser->new( tokens => $tokens, filename => $filename, pod6 => $enable_pod6 );
+        my $parser = Brocken::Katsuro::Parser->new(
+            tokens     => $tokens,
+            filename   => $filename,
+            pod6       => $enable_pod6,
+            pod6_meta  => $enable_meta,
+        );
         return $parser->parse_program();
     }
 

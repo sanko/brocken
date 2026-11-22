@@ -1,6 +1,7 @@
 use v5.42;
 use feature qw[class];
 no warnings qw[experimental::class];
+use Carp ();
 
 # The Pod document model is deliberately parallel to the executable AST: it is only built when the source, API, or CLI
 # opted into Pod6, and lowering never walks it unless a future builtin explicitly asks for documentation data.
@@ -63,10 +64,24 @@ class Brocken::Katsuro::Pod::Document v0.0.1 {
     field $data_blocks : param : reader = [];
     field $by_symbol   : param : reader = {};
     field $by_data     : param : reader = {};
+    field $meta_index  : param = {};
+    field $meta_gate   : param : reader = 0;
     field $file        : param : reader = '';
 
     method for_symbol($symbol) { $by_symbol->{$symbol} }
     method data($name)         { $by_data->{$name} }
+
+    # Only populated when the source/API/CLI enabled the separate :meta gate. Without that gate, meta blocks stay
+    # inert document text and cannot influence compilation or tooling.
+    method meta( $key, $default = undef ) {
+        my $values = $meta_index->{$key};
+        return defined $values && @$values ? $values->[0] : $default;
+    }
+
+    method meta_values($key) {
+        my $values = $meta_index->{$key};
+        return $values ? @$values : ();
+    }
 
     method render_markdown($title = 'Documentation') {
         my @out = ( "# $title", '' );
@@ -194,6 +209,19 @@ class Brocken::Katsuro::Pod::Document v0.0.1 {
 class Brocken::Katsuro::Pod v0.0.1 {
     my %DECLARATORS = map { $_ => 1 } qw[sub method func function class role field constant const];
 
+    # The first meta pass deliberately accepts only inert scalar hints. Nothing here resolves a path, loads a module,
+    # or changes lowering; the values are available for build/tooling queries only after an explicit :meta opt-in.
+    my %META_VALUE = (
+        target   => qr/\A[A-Za-z0-9_.+-]+(?:-[A-Za-z0-9_.+-]+)*\z/,
+        abi      => qr/\A[A-Za-z_][A-Za-z0-9_.+-]*\z/,
+        link     => qr/\A[A-Za-z_][A-Za-z0-9_:.-]*\z/,
+        import   => qr/\A[A-Za-z_][A-Za-z0-9_:.-]*\z/,
+        doc      => qr/\A[A-Za-z_][A-Za-z0-9_:+-]*\z/,
+        category => qr/\A[A-Za-z_][A-Za-z0-9_:+-]*\z/,
+        lang     => qr/\A[A-Za-z_][A-Za-z0-9_:+-]*\z/,
+        renderer => qr/\A[A-Za-z_][A-Za-z0-9_:+-]*\z/,
+    );
+
     sub parse_config($class, $text) {
         my @entries;
         my $len = length( $text // '' );
@@ -242,10 +270,37 @@ class Brocken::Katsuro::Pod v0.0.1 {
         return Brocken::Katsuro::Pod::Config->new( entries => \@entries );
     }
 
+    # Meta annotations may be written on the =begin line or as colon-prefixed body lines. Both forms go through the
+    # same inert config parser; ordinary prose inside a meta block is still opaque text.
+    sub config_text_for_token($class, $token) {
+        my $text = $token->{config} // '';
+        return $text unless ( $token->{directive} // '' ) eq 'meta' || ( $token->{name} // '' ) eq 'meta';
+        for my $line ( split /\r?\n/, $token->{body} // '' ) {
+            $text .= ' ' . $line if $line =~ /^\s*:/;
+        }
+        return $text;
+    }
+
+    sub validate_meta_block($class, $block) {
+        for my $entry ( @{ $block->config->entries } ) {
+            my $key = $entry->{key};
+            my $where = ( $block->file // '(eval)' ) . ' line ' . ( $block->line // 0 );
+            my $pattern = $META_VALUE{$key}
+                or Carp::croak( "Unsupported Pod6 meta config ':$key' at $where" );
+            Carp::croak( "Pod6 meta config ':$key' cannot be negated at $where" ) if $entry->{negated};
+            my $value = $entry->{value};
+            Carp::croak( "Pod6 meta config ':$key' needs a single scalar value at $where" )
+                if ref $value || !defined $value || $value eq '';
+            Carp::croak( "Invalid value '$value' for Pod6 meta config ':$key' at $where" )
+                unless $value =~ $pattern;
+        }
+        return;
+    }
+
     sub block_from_token($class, $token) {
         my $directive = $token->{directive} // 'para';
         my $name      = $token->{name} // $directive;
-        my $config    = $class->parse_config( $token->{config} // '' );
+        my $config    = $class->parse_config( $class->config_text_for_token($token) );
         my $kind      = 'named';
         $kind = 'code'    if $directive eq 'code' || $config->flag('code') || $config->get('lang');
         $kind = 'comment' if $directive eq 'comment' || $directive eq 'for' && $name eq 'comment';
@@ -279,8 +334,9 @@ class Brocken::Katsuro::Pod v0.0.1 {
         return $target;
     }
 
-    sub build_document($class, $items) {
-        my ( @blocks, @data_blocks, %by_symbol, %by_data );
+    sub build_document($class, $items, %opts) {
+        my $meta_gate = $opts{meta_gate} // 0;
+        my ( @blocks, @data_blocks, %by_symbol, %by_data, %meta );
         for my $item (@$items) {
             my $block;
             if ( ref($item) eq 'HASH' ) {
@@ -297,6 +353,12 @@ class Brocken::Katsuro::Pod v0.0.1 {
                 $by_data{$name} = $block if defined $name && $name ne '';
                 push @data_blocks, $block;
             }
+            if ( $block->kind eq 'meta' && $meta_gate ) {
+                $class->validate_meta_block($block);
+                for my $entry ( @{ $block->config->entries } ) {
+                    push @{ $meta{ $entry->{key} } }, $entry->{value};
+                }
+            }
             # The parser may already have qualified a declarator symbol with its class/package. Keep that spelling so
             # `pod_for('Class::method')` and the node's `.WHY` agree.
             my $symbol = $block->symbol // $class->symbol_for_block($block);
@@ -311,6 +373,8 @@ class Brocken::Katsuro::Pod v0.0.1 {
             data_blocks => \@data_blocks,
             by_symbol   => \%by_symbol,
             by_data     => \%by_data,
+            meta_index  => \%meta,
+            meta_gate   => $meta_gate,
         );
     }
 };

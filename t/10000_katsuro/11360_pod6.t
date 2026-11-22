@@ -132,6 +132,62 @@ subtest 'API and feature opt-ins' => sub {
     isa_ok( $feature_doc, ['Brocken::Katsuro::Pod::Document'], "use feature 'pod6' enables parsing" );
 };
 
+subtest 'meta annotations require an explicit gate' => sub {
+    my $src = <<'BROCKEN';
+use brocken::pod6 :meta;
+=begin meta :target<x86_64-pc-linux-gnu> :abi<gnu> :category<api> :lang<brocken> :renderer<markdown>
+:doc<internal>
+:link<Build::Meta>
+:import<Pod::Types>
+=end meta
+
+exit 7;
+BROCKEN
+    my $doc = Brocken->new->parse($src)->pod;
+    isa_ok( $doc, ['Brocken::Katsuro::Pod::Document'] );
+    ok $doc->meta_gate, ':meta gate is recorded on the document';
+    is $doc->meta('target'),   'x86_64-pc-linux-gnu', 'target annotation is indexed';
+    is $doc->meta('abi'),      'gnu',                 'ABI annotation is indexed';
+    is $doc->meta('doc'),      'internal',            'colon-prefixed body line is parsed';
+    is( [ $doc->meta_values('category') ], ['api'], 'meta_values returns every occurrence' );
+
+    my @meta = grep { $_->kind eq 'meta' } @{ $doc->blocks };
+    is scalar @meta, 1, 'meta block remains in the document tree';
+    is $meta[0]->config->get('link'),   'Build::Meta', 'link hint is parsed inertly';
+    is $meta[0]->config->get('import'), 'Pod::Types',  'import hint is parsed inertly';
+
+    answers( $src, 7, 'meta metadata does not affect execution', targets => [@native_targets] );
+};
+
+subtest 'meta config stays inert without the gate' => sub {
+    my $src = <<'BROCKEN';
+use brocken::pod6;
+=begin meta :execute<not-allowed> :doc<internal>
+body prose stays opaque
+=end meta
+exit 7;
+BROCKEN
+    my $doc = Brocken->new->parse($src)->pod;
+    ok !$doc->meta_gate, 'document records that the meta gate is off';
+    is $doc->meta('doc'),     undef, 'meta queries return nothing without the gate';
+    is $doc->meta('execute'), undef, 'unvalidated keys are not exposed';
+    ok( ( grep { $_->kind eq 'meta' } @{ $doc->blocks } ), 'meta block is still opaque document text' );
+};
+
+subtest 'meta gate enforces its whitelist' => sub {
+    my $bad_key = "use brocken::pod6 :meta;\n=begin meta :execute<no>\n=end meta\nexit 0;";
+    my $err     = dies { Brocken->new->parse($bad_key) };
+    like $err, qr/Unsupported Pod6 meta config ':execute'/, 'unknown meta key is rejected under the gate';
+
+    my $bad_value = "use brocken::pod6 :meta;\n=begin meta :target<../../etc/passwd>\n=end meta\nexit 0;";
+    $err = dies { Brocken->new->parse($bad_value) };
+    like $err, qr/Invalid value.*:target/, 'path-like target value is rejected';
+
+    my $api_doc = Brocken->new( pod6_meta => 1 )->parse("=begin meta :doc<public>\n=end meta\nexit 0;")->pod;
+    ok $api_doc->meta_gate, 'Brocken->new(pod6_meta => 1) enables the gate';
+    is $api_doc->meta('doc'), 'public', 'API gate indexes whitelisted values';
+};
+
 subtest 'no opt-in leaves the executable AST unchanged' => sub {
     my $src = "=head1 OLD\n\nnot code\n\n=cut\nsay('ok');";
     my $prog = Brocken->new->parse($src);
@@ -227,6 +283,7 @@ subtest 'bkn command surface includes the Pod6 gate' => sub {
     close $fh;
     is $shebang, "#!/usr/bin/env perl\n", 'bkn has a portable shebang';
     like $script, qr/'pod6'\s*=>\s*\\\$pod6/, 'build/run/check accept --pod6';
+    like $script, qr/'pod6-meta'\s*=>\s*\\\$pod6_meta/, 'build/run/check accept --pod6-meta';
     like $script, qr/Brocken->new\(pod6 => 1\)/, 'bkn doc enables Pod6 implicitly';
     like $script, qr/'f\|format=s'/, 'bkn doc accepts --format';
     like $script, qr/Getopt::Long::Configure\(qw\[pass_through no_permute\]\)/,
@@ -238,6 +295,7 @@ subtest 'bkn command surface includes the Pod6 gate' => sub {
     my $build_usage = do { local $/; <$build_help> };
     close $build_help;
     like $build_usage, qr/--pod6/, 'build --pod6 --help reaches the subcommand';
+    like $build_usage, qr/--pod6-meta/, 'build --pod6-meta --help reaches the subcommand';
 
     open my $doc_help, '-|', $^X, '-I', $lib, $bkn, 'doc', '--format', 'html', '--help'
         or die "Cannot run bkn doc --help: $!\n";

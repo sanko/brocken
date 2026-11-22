@@ -11,6 +11,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     field $filename : param = '';
     field $pos      : param = 0;
     field $pod6           : param = 0;  # opt-in flag; set from source/API/CLI by the caller
+    field $pod6_meta      : param = 0;  # gate for validating Pod6 meta annotations
     field $pod_blocks     = [];         # raw POD tokens collected for the document tree
     field $pending_pod    = [];         # blocks waiting for the next declaration
     field $features        = {};
@@ -72,6 +73,20 @@ class Brocken::Katsuro::Parser v0.0.1 {
     method _loc( $t = undef ) {
         $t //= $self->peek();
         return $t ? "$filename line $t->{line}, col $t->{col}" : 'end of input';
+    }
+
+    # `use brocken::pod6 :meta;` arrives as OP(':') + IDENT('meta'). Look ahead without consuming so the ordinary
+    # `use brocken::pod6;` path and its error messages stay unchanged.
+    method _has_pod6_meta_suffix() {
+        my $colon = $tokens->[$pos];
+        my $meta  = $tokens->[ $pos + 1 ];
+        return $colon && $colon->{type} eq 'OP' && $colon->{value} eq ':'
+            && $meta && $meta->{type} eq 'IDENT' && $meta->{value} eq 'meta';
+    }
+
+    method _consume_pod6_meta_suffix() {
+        $self->advance();
+        $self->advance();
     }
 
     method consume( $type, $value = undef, $msg = undef ) {
@@ -197,7 +212,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
             my $stmt = $self->parse_decl_or_stmt();
             push @stmts, $stmt if defined $stmt;
         }
-        my $document = @$pod_blocks ? Brocken::Katsuro::Pod->build_document($pod_blocks) : undef;
+        my $document = @$pod_blocks
+            ? Brocken::Katsuro::Pod->build_document( $pod_blocks, meta_gate => $pod6_meta )
+            : undef;
         return Brocken::Katsuro::AST::Program->new( $self->_pos_token( $tokens->[0] // $stmts[0] ), statements => \@stmts,
             pod => $document );
     }
@@ -366,6 +383,11 @@ class Brocken::Katsuro::Parser v0.0.1 {
             $self->advance();
             $pragmas->{'brocken::pod6'} = 1;
             $pod6 = 1;
+            if ( $self->_has_pod6_meta_suffix() ) {
+                $self->_consume_pod6_meta_suffix();
+                $pod6_meta = 1;
+                $pragmas->{'brocken::pod6:meta'} = 1;
+            }
             $self->_semicolon("Expected ';' after use brocken::pod6");
             return undef;
         }
@@ -402,6 +424,11 @@ class Brocken::Katsuro::Parser v0.0.1 {
             $self->advance();
             $pragmas->{'brocken::pod6'} = 0;
             $pod6 = 0;
+            $pod6_meta = 0;
+            if ( $self->_has_pod6_meta_suffix() ) {
+                $self->_consume_pod6_meta_suffix();
+                delete $pragmas->{'brocken::pod6:meta'};
+            }
             $self->_semicolon("Expected ';' after no brocken::pod6");
             return undef;
         }

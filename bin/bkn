@@ -75,6 +75,7 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
     my $release = 0;
     my $output;
     my $pod6 = 0;
+    my $pod6_meta = 0;
     my $help_cmd = 0;
     local @ARGV = @args;
     GetOptions(
@@ -82,6 +83,7 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
         'release' => \$release,
         'o|output=s' => \$output,
         'pod6' => \$pod6,
+        'pod6-meta' => \$pod6_meta,
         'h|help' => \$help_cmd,
     ) or die "Invalid options for $cmd\n";
     if ($help_cmd) {
@@ -92,6 +94,7 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
                 --target <triple>       Cross-compile target
                 --release               Release build
                 --pod6                  Parse opt-in Pod6 documentation/metadata
+                --pod6-meta             Validate whitelisted Pod6 meta annotations
                 -o, --output <file>     Output file
                 -h, --help              Show help
             END
@@ -109,6 +112,7 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
     require Brocken;
     my %opts;
     $opts{pod6} = 1 if $pod6;
+    $opts{pod6_meta} = 1 if $pod6_meta;
     if ($target) {
         eval {
             require Brocken::Katsuro::Platform;
