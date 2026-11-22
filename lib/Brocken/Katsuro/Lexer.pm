@@ -76,38 +76,65 @@ class Brocken::Katsuro::Lexer v0.0.1 {
                 next;
             }
 
-            # 3. Match Numbers (hex, float, then decimal)
-            if ( $remaining =~ /^(0x([0-9a-fA-F]+))/ ) {
-                my $h   = $2;
-                my $val = length($h) > 8 ? do { require Math::BigInt; Math::BigInt->new( '0x' . $h ) } : hex($h);
-                push @tokens, $self->_token( 'NUM', $val );
-                $self->_advance_pos( length($1) );
+            # 3. Match Numbers. Historical Perl spellings are recognized ahead of the decimal rule: `0b...`, `0x...`,
+            # leading-zero octal, and underscores between digits. The underscore is only a separator -- it is removed
+            # before the value is computed, while the token still advances over the full source spelling.
+            if ( $remaining =~ /^(0[bB]([01](?:_?[01])*))/ ) {
+                my ( $raw, $digits ) = ( $1, $2 );
+                push @tokens, $self->_token( 'NUM', $self->_integer_value( $digits, 2 ) );
+                $self->_advance_pos( length($raw) );
                 next;
             }
-
-            # `\d+\.(?!\.)\d*` keeps `1.` a float but lets the range operator win in `0..3`: without the lookahead the
-            # leading `\d+\.\d*` would eat `0.` as a float and leave `.3` as a second one.
-            if ( $remaining =~ /^((?:\d+\.(?!\.)\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)/ ) {
-                my $val = 0 + $1;
-                push @tokens, $self->_token( 'FLOAT', $val );
-                $self->_advance_pos( length($1) );
+            if ( $remaining =~ /^(0[xX]([0-9a-fA-F](?:_?[0-9a-fA-F])*))/ ) {
+                my ( $raw, $digits ) = ( $1, $2 );
+                push @tokens, $self->_token( 'NUM', $self->_integer_value( $digits, 16 ) );
+                $self->_advance_pos( length($raw) );
                 next;
             }
-            if ( $remaining =~ /^(\d+)/ ) {
-                my $raw = $1;
-                my $val = length($raw) > 18 ? do { require Math::BigInt; Math::BigInt->new($raw) } : $raw;
-                push @tokens, $self->_token( 'NUM', $val );
+            if ( $remaining =~ /^(0(?:_?[0-7])+)/ ) {
+                my $raw  = $1;
+                my $tail = substr( $remaining, length($raw) );
+                croak "Invalid octal digit '$1' in numeric literal at $filename line $line, col $col"
+                    if $tail =~ /^_?([89])/;
+                push @tokens, $self->_token( 'NUM', $self->_integer_value( $raw, 8 ) );
                 $self->_advance_pos( length($raw) );
                 next;
             }
 
-            # 4. Match Strings (Double or Single Quoted)
-            if ( $remaining =~ /^"((?:[^"\\]|\\.)*)"/s || $remaining =~ /^'((?:[^'\\]|\\.)*)'/s ) {
+            # A leading zero makes the rest of the literal octal in Perl, so `08` and `0_8` are errors rather than
+            # decimal values (or a stray `0` followed by another number). Report the bad digit where it was written.
+            if ( $remaining =~ /^0(?:_?[0-7])*(_?[89])/ ) {
+                my $bad = $1;
+                $bad =~ tr/_//d;
+                croak "Invalid octal digit '$bad' in numeric literal at $filename line $line, col $col";
+            }
+
+            # `\d+\.(?!\.)\d*` keeps `1.` a float but lets the range operator win in `0..3`: without the lookahead the
+            # leading `\d+\.\d*` would eat `0.` as a float and leave `.3` as a second one. Integer parts and fractions
+            # accept Perl-style separators, so `1_000.5` is one FLOAT token.
+            if ( $remaining =~ /^((?:(?:\d(?:_?\d)*)\.(?!\.)(\d(?:_?\d)*)*|\.\d(?:_?\d)*)(?:[eE][+-]?\d+)?|\d(?:_?\d)*[eE][+-]?\d+)/ ) {
                 my $raw = $1;
-                my $val = $raw;
-                my %esc = ( 'n' => "\n", 't' => "\t", 'r' => "\r", '0' => "\0", '\\' => "\\", '"' => '"', "'" => "'" );
-                $val =~ s{\\(.)}{ $esc{$1} // "\\$1" }ges;
-                push @tokens, $self->_token( 'STRING', $val );
+                ( my $clean = $raw ) =~ s/_//g;
+                push @tokens, $self->_token( 'FLOAT', 0 + $clean );
+                $self->_advance_pos( length($raw) );
+                next;
+            }
+            if ( $remaining =~ /^(\d(?:_?\d)*)/ ) {
+                my $raw = $1;
+                push @tokens, $self->_token( 'NUM', $self->_integer_value( $raw, 10 ) );
+                $self->_advance_pos( length($raw) );
+                next;
+            }
+
+            # 4. Match Strings (Double or Single Quoted). The quote style rides along so the parser can interpolate
+            # double-quoted strings (and `qq`) while leaving single-quoted ones untouched.
+            if ( $remaining =~ /^"((?:[^"\\]|\\.)*)"/s || $remaining =~ /^'((?:[^'\\]|\\.)*)'/s ) {
+                my $raw   = $1;
+                my $close = substr( $remaining, 0, 1 );
+                my $style = $close eq '"' ? 'double' : 'single';
+                my $val   = $self->_decode_string_body($raw);
+                push @tokens,
+                    $self->_token( 'STRING', $val, quote => $style, raw => $raw, quote_close => $close );
                 $self->_advance_pos( length($raw) + 2 );    # account for quotes
                 next;
             }
@@ -145,8 +172,93 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         return \@tokens;
     }
 
-    method _token( $type, $val ) {
-        return { type => $type, value => $val, line => $line, col => $col };
+    # Lex one of Perl's quote-like operators at the current position. Returns the token and how many characters of
+    # $remaining it consumed, or undef when the next character is not a supported delimiter. Balanced delimiters nest,
+    # and an escaped delimiter never closes the literal.
+    method _lex_quote_like( $op, $remaining ) {
+        my $cursor = length($op);
+        $cursor++ while substr( $remaining, $cursor, 1 ) =~ /[ \t]/;
+        return undef if substr( $remaining, $cursor, 2 ) eq '=>';
+
+        my $delim = substr( $remaining, $cursor, 1 );
+        return undef unless defined $delim && $delim =~ m{^[\(\{\[\<\|\!\#~/'"]$};
+
+        my %paired  = ( '(' => ')', '{' => '}', '[' => ']', '<' => '>' );
+        my $close   = $paired{$delim} // $delim;
+        my @body;
+        my $depth = 0;
+        my $i     = $cursor + 1;
+        my $len   = length($remaining);
+        while ( $i < $len ) {
+            my $ch = substr( $remaining, $i, 1 );
+            if ( $ch eq '\\' && $i + 1 < $len ) {
+                push @body, $ch, substr( $remaining, $i + 1, 1 );
+                $i += 2;
+                next;
+            }
+            if ( $paired{$delim} && $ch eq $delim ) {
+                $depth++;
+                push @body, $ch;
+                $i++;
+                next;
+            }
+            if ( $ch eq $close ) {
+                last if !$paired{$delim} || $depth == 0;
+                $depth--;
+                push @body, $ch;
+                $i++;
+                next;
+            }
+            push @body, $ch;
+            $i++;
+        }
+        croak "Unterminated '$op' quote-like literal at $filename line $line, col $col" if $i >= $len;
+
+        my $raw     = join '', @body;
+        my $decoded = $self->_decode_string_body( $raw, { $delim => $delim, $close => $close } );
+        my $consumed = $i + 1;
+        if ( $op eq 'qw' ) {
+            ( my $words = $decoded ) =~ s/\\(\s)/$1/g;
+            my @words = grep { length } split /\s+/, $words;
+            return { token => $self->_token( 'QW', \@words, quote => 'single' ), length => $consumed };
+        }
+        return {
+            token => $self->_token(
+                'STRING', $decoded,
+                quote       => $op eq 'qq' ? 'double' : 'single',
+                raw         => $raw,
+                quote_close => $close
+            ),
+            length => $consumed
+        };
+    }
+
+    # Decode the backslash escapes inside a string body. Extra mappings let a quote-like delimiter escape itself.
+    method _decode_string_body( $raw, $extra = {} ) {
+        my %esc = ( 'n' => "\n", 't' => "\t", 'r' => "\r", '0' => "\0", '\\' => "\\", '"' => '"', "'" => "'", %$extra );
+        $raw =~ s{\\(.)}{ $esc{$1} // "\\$1" }ges;
+        return $raw;
+    }
+
+    # Compute an integer literal's value after separators have been stripped. Small values stay plain Perl scalars so
+    # the parser's constant folder keeps its existing shape; only genuinely wide literals become Math::BigInt objects.
+    method _integer_value( $digits, $base ) {
+        my $clean = $digits;
+        $clean =~ tr/_//d;
+        if ( $base == 16 ) {
+            return length($clean) > 8 ? do { require Math::BigInt; Math::BigInt->from_hex($clean) } : hex($clean);
+        }
+        if ( $base == 2 ) {
+            return length($clean) > 18 ? do { require Math::BigInt; Math::BigInt->from_bin($clean) } : oct("0b$clean");
+        }
+        if ( $base == 8 ) {
+            return length($clean) > 18 ? do { require Math::BigInt; Math::BigInt->from_oct($clean) } : oct("0$clean");
+        }
+        return length($clean) > 18 ? do { require Math::BigInt; Math::BigInt->new($clean) } : $clean;
+    }
+
+    method _token( $type, $val, %extra ) {
+        return { type => $type, value => $val, line => $line, col => $col, %extra };
     }
 
     method _advance_pos($count) {

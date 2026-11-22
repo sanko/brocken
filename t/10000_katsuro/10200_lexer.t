@@ -137,5 +137,30 @@ subtest 'Lexer recognizes ++ and -- as single operators' => sub {
     ok( ( grep { $_ eq '--' } @ops ), '-- is lexed as one operator' );
     is( scalar( grep { $_ eq '-' } @ops ), 0, 'no bare - token produced for --' );
 };
+subtest 'historical numeric spellings' => sub {
+    my $lexer  = Brocken::Katsuro::Lexer->new( source => '0b1010 0xFF 0755 1_000 1_000.5 0..3' );
+    my @tokens = grep { $_->{type} ne 'EOF' } @{ $lexer->lex() };
+    my @literals = grep { $_->{type} eq 'NUM' || $_->{type} eq 'FLOAT' } @tokens;
+
+    is(
+        [ map { $_->{type} } @literals ],
+        [qw[NUM NUM NUM NUM FLOAT NUM NUM]],
+        'binary, hex, octal, separated integer, separated float and a range endpoint are recognized'
+    );
+    is(
+        [ map { 0 + $_->{value} } @literals ],
+        [ 10, 255, 493, 1000, 1000.5, 0, 3 ],
+        'separators are removed and the historical bases are converted to values'
+    );
+    is( [ map { $_->{value} } grep { $_->{type} eq 'OP' } @tokens ], ['..'], '0..3 still lexes as a range' );
+};
+subtest 'invalid octal digits are rejected' => sub {
+    for my $bad ( '08', '0_8', '018', '0_1_8' ) {
+        my $lexer = Brocken::Katsuro::Lexer->new( source => $bad );
+        my $err   = dies { $lexer->lex() };
+        ok( $err, "$bad is rejected" );
+        like( $err, qr/Invalid octal digit '8'/, "$bad names the bad digit" ) if $err;
+    }
+};
 #
 done_testing;
