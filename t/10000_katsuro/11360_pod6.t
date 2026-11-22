@@ -1,0 +1,176 @@
+use v5.42;
+use Test2::V0 '!subtest';
+use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
+use blib;
+use Brocken;
+use Brocken::Katsuro::Lexer;
+use File::Basename qw[dirname];
+use File::Spec;
+use Test2::Tools::Brocken qw[answers executable_targets];
+
+my @native_targets = grep { $_->[0] ne 'wasm32-unknown-wasi' } executable_targets();
+
+sub pod_source {
+    return <<'BROCKEN';
+use brocken::pod6;
+
+=head1 NAME
+pod6 smoke test
+
+=for method greet :kind<Method>
+Greets one caller.
+
+sub greet(String $who) :returns(String) { return $who; }
+
+=begin data :name<defaults>
+retries => 3
+=end data
+
+=begin meta :target<x86_64-pc-linux-gnu>
+:doc<internal>
+=end meta
+
+say('ok');
+BROCKEN
+}
+
+subtest 'default lexer still skips POD' => sub {
+    my $tokens = Brocken::Katsuro::Lexer->new( source => "=head1 OLD\n\nnot code\n\n=cut\nsay('ok');" )->lex();
+    is scalar( grep { $_->{type} eq 'POD' } @$tokens ), 0, 'no POD tokens without opt-in';
+    ok( ( grep { $_->{type} eq 'KEYWORD' && $_->{value} eq 'say' } @$tokens ), 'code after =cut still lexes' );
+};
+
+subtest 'Pod6 lexer emits structured tokens' => sub {
+    my $tokens = Brocken::Katsuro::Lexer->new( source => pod_source(), pod6 => 1 )->lex();
+    my @pod = grep { $_->{type} eq 'POD' } @$tokens;
+    is scalar @pod, 4, 'four POD blocks';
+    is( [ map { $_->{directive} } @pod ], [qw[head1 for begin begin]], 'directives are preserved' );
+    is $pod[1]{name},      'method',            '=for subject names the declarator kind';
+    is $pod[1]{argument},  'greet',             '=for subject names the declaration';
+    is $pod[1]{config},    ':kind<Method>',     'config text is separated from the subject';
+    is $pod[2]{name},      'data',              'begin block name is preserved';
+    like $pod[0]{body}, qr/pod6 smoke test/, 'heading body includes its text';
+};
+
+subtest 'config parser keeps Raku spellings inert' => sub {
+    my $cfg = Brocken::Katsuro::Pod->parse_config(
+        ':kind<Method> :numbered :!draft :lang<brocken> :caption("A table")' );
+    is $cfg->get('kind'), 'Method', ':key<value> is parsed';
+    is $cfg->flag('numbered'), 1, ':key is a true flag';
+    is $cfg->flag('draft'), 0, ':!key is a false flag';
+    is $cfg->get('lang'), 'brocken', ':lang<brocken> is parsed';
+    is $cfg->get('caption'), 'A table', ':key("value") strips quotes';
+};
+
+subtest 'Pod6 DATA token stays opaque' => sub {
+    my $tokens = Brocken::Katsuro::Lexer->new( source => "__DATA__\nraw <x>\n", pod6 => 1 )->lex();
+    my ($data) = grep { $_->{type} eq 'DATA' } @$tokens;
+    ok( $data, 'DATA token emitted' );
+    is $data->{value}, '__DATA__', 'marker is the token value';
+    is $data->{body}, "raw <x>\n", 'body is kept verbatim';
+    is scalar( grep { $_->{type} eq 'IDENT' || $_->{type} eq 'KEYWORD' } @$tokens ), 0,
+        'no code tokens are produced after the data marker';
+};
+
+subtest 'Pod6 document tree and declarator attachment' => sub {
+    my $prog = Brocken->new->parse( pod_source(), 'pod6.brocken' );
+    my $doc  = $prog->pod;
+    isa_ok( $doc, ['Brocken::Katsuro::Pod::Document'] );
+    is scalar @{ $doc->blocks }, 4, 'four document blocks';
+
+    my $greet = $doc->for_symbol('greet');
+    isa_ok( $greet, ['Brocken::Katsuro::Pod::Block'] );
+    is $greet->text, 'Greets one caller.', 'declarator doc is indexed by symbol';
+    is $greet->config->get('kind'), 'Method', 'config value is parsed';
+    is $prog->pod_for('greet')->text, 'Greets one caller.', 'Program->pod_for is the tooling entry point';
+
+    my $data = $doc->data('defaults');
+    isa_ok( $data, ['Brocken::Katsuro::Pod::Block'] );
+    is $data->kind, 'data', 'data block has the data kind';
+    like $data->text, qr/retries => 3/, 'data body is opaque for now';
+
+    my $decl = $prog->statements->[0];
+    isa_ok( $decl, ['Brocken::Katsuro::AST::Stmt::SubDecl'] );
+    isa_ok( $decl->why, ['Brocken::Katsuro::Pod::Block'] );
+    is $decl->why->text, 'Greets one caller.', 'nearest declarator block is attached as .WHY';
+    is $decl->wherefore->text, 'Greets one caller.', '.WHEREFORE is an alias for .WHY';
+
+    like $doc->render_markdown('pod6'), qr/# NAME/, 'renderer emits headings';
+};
+
+subtest 'declarator docs attach inside classes' => sub {
+    my $src = <<'BROCKEN';
+use brocken::pod6;
+class Point {
+=for field x
+The x coordinate.
+
+    field i64 $x :param :reader;
+
+=for method move
+Moves the point.
+
+    method move(i64 $dx) :returns(i64) { return $dx; }
+}
+BROCKEN
+    my $prog  = Brocken->new->parse( $src, 'class_pod.brocken' );
+    my $class = $prog->statements->[0];
+    isa_ok( $class, ['Brocken::Katsuro::AST::Stmt::ClassDecl'] );
+    is $class->fields->[0]->why->text,  'The x coordinate.', 'field gets its declarator doc';
+    is $class->methods->[0]->why->text, 'Moves the point.',   'method gets its declarator doc';
+    is $prog->pod_for('Point::move')->text, 'Moves the point.', 'class docs are indexed by qualified symbol';
+};
+
+subtest 'API and feature opt-ins' => sub {
+    my $api_src = "=for sub f\nDocs.\n\nsub f() :returns(i64) { return 1; }";
+    my $api_doc = Brocken->new( pod6 => 1 )->parse($api_src)->pod;
+    isa_ok( $api_doc, ['Brocken::Katsuro::Pod::Document'], 'Brocken->new(pod6 => 1) enables parsing' );
+
+    my $feature_src = "use feature 'pod6';\n=for sub g\nDocs.\n\nsub g() :returns(i64) { return 2; }";
+    my $feature_doc = Brocken->new->parse($feature_src)->pod;
+    isa_ok( $feature_doc, ['Brocken::Katsuro::Pod::Document'], "use feature 'pod6' enables parsing" );
+};
+
+subtest 'no opt-in leaves the executable AST unchanged' => sub {
+    my $src = "=head1 OLD\n\nnot code\n\n=cut\nsay('ok');";
+    my $prog = Brocken->new->parse($src);
+    is $prog->pod, undef, 'no document tree without opt-in';
+    is scalar @{ $prog->statements }, 1, 'only the real statement is parsed';
+};
+
+subtest 'unknown directives remain opaque text' => sub {
+    my $tokens = Brocken::Katsuro::Lexer->new( source => "=future-thing :x<1>\nbody\n\n=cut\n", pod6 => 1 )->lex();
+    my ($pod) = grep { $_->{type} eq 'POD' } @$tokens;
+    is $pod->{name}, 'future-thing', 'unknown directive is kept as a block name';
+    is $pod->{body}, "body\n", 'unknown directive body is not tokenized';
+};
+
+subtest 'Pod6 source still compiles and runs' => sub {
+    my $src = <<'BROCKEN';
+use brocken::pod6;
+=head1 EXAMPLE
+Documentation is inert.
+
+=cut
+exit 7;
+BROCKEN
+    answers( $src, 7, 'POD6 metadata does not affect execution', targets => [@native_targets] );
+};
+
+subtest 'Perl-compatible POD source still compiles and runs' => sub {
+    my $src = "=head1 OLD\n\nnot code\n\n=cut\nexit 7;";
+    answers( $src, 7, 'default POD skipping does not affect execution', targets => [@native_targets] );
+};
+
+subtest 'bkn command surface includes the Pod6 gate' => sub {
+    my $bkn = File::Spec->catfile( dirname(__FILE__), '..', '..', 'bin', 'bkn' );
+    open my $fh, '<', $bkn or die "Cannot read $bkn: $!\n";
+    my $shebang = <$fh>;
+    my $script  = do { local $/; <$fh> };
+    close $fh;
+    is $shebang, "#!/usr/bin/env perl\n", 'bkn has a portable shebang';
+    like $script, qr/'pod6'\s*=>\s*\\\$pod6/, 'build/run/check accept --pod6';
+    like $script, qr/Brocken->new\(pod6 => 1\)/, 'bkn doc enables Pod6 implicitly';
+};
+
+done_testing;

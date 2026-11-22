@@ -6,10 +6,17 @@ class Brocken::Katsuro::AST::Node v0.0.1 {
     field $line    : param : reader = 0;
     field $col     : param : reader = 0;
     field $package : param : reader = undef;    # namespace a `package NAME` declaration put this node in
+    field $why     : param : reader = undef;    # attached Pod6 declarator block (`.WHY`), when opted in
     method set_package($name) { $package = $name; }
+    method set_why($block)    { $why = $block }
+    method wherefore()        { $why }    # Pod6's `.WHEREFORE` spelling for the same declarator doc
 };
 class Brocken::Katsuro::AST::Program v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $statements : param : reader = [];    # Array of Statement Nodes
+    field $pod        : param : reader = undef; # Brocken::Katsuro::Pod::Document, when Pod6 is enabled
+
+    method pod_for($symbol) { $pod ? $pod->for_symbol($symbol) : undef }
+    method pod_data($name)  { $pod ? $pod->data($name) : undef }
 };
 
 # Statements

@@ -5,6 +5,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
     use Carp qw[croak];
     field $source : param;
     field $filename : param = '(eval)';
+    field $pod6 : param = 0;                 # opt-in: keep POD as structured tokens instead of skipping it
     field $pos  = 0;
     field $line = 1;
     field $col  = 1;
@@ -43,12 +44,29 @@ class Brocken::Katsuro::Lexer v0.0.1 {
                 next;
             }
 
-            # Perl data markers and POD directives are recognized only at the start of a line. A data marker ends the
-            # compilation unit; a POD block is skipped through its `=cut` line. Both go through _advance_pos so later
-            # diagnostics still report the real source line.
+            # Perl data markers and POD directives are recognized only at the start of a line. By default a data marker
+            # ends the compilation unit and a POD block is skipped through `=cut`. Under the Pod6 opt-in the same source
+            # produces structured POD/DATA tokens; the text still stops code tokenization. Both paths go through
+            # _advance_pos so later diagnostics report the real source line.
             if ( $col == 1 ) {
-                last if $remaining =~ /^__(?:END|DATA)__(?=\r?\n|\z)/;
+                if ( $pod6 && $remaining =~ /^__(?:END|DATA)__(?=\r?\n|\z)/ ) {
+                    my ($marker) = $remaining =~ /^(__[A-Z]+__)/;
+                    my $body = $remaining;
+                    $body =~ s/^__[A-Z]+__(?:\r?\n)?//;
+                    push @tokens, $self->_token( 'DATA', $marker, body => $body );
+                    $self->_advance_pos( length($remaining) );
+                    last;
+                }
+                last if !$pod6 && $remaining =~ /^__(?:END|DATA)__(?=\r?\n|\z)/;
                 if ( $remaining =~ /^=[A-Za-z]/ ) {
+                    if ($pod6) {
+                        my $pod = $self->_lex_pod6($remaining);
+                        if ($pod) {
+                            push @tokens, @{ $pod->{tokens} };
+                            $self->_advance_pos( $pod->{consumed} );
+                            next;
+                        }
+                    }
                     my $offset = 0;
                     my $skip   = length($remaining);
                     my $len    = length($remaining);
@@ -206,6 +224,94 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         }
         push @tokens, $self->_token( 'EOF', '' );
         return \@tokens;
+    }
+
+    # Structured Pod6 lexing. This is only reached under the explicit pod6 opt-in; the default path above keeps the
+    # Perl-compatible "skip POD" behaviour. Each directive becomes one token carrying its source span and raw body, so
+    # the parser can build a document tree without ever treating documentation text as executable source.
+    method _lex_pod6($remaining) {
+        my $len       = length($remaining);
+        my $newline   = index( $remaining, "\n" );
+        my $first_end = $newline < 0 ? $len : $newline + 1;
+        my $first     = substr( $remaining, 0, $first_end );
+        ( my $first_line = $first ) =~ s/\r?\n\z//;
+        my ( $directive, $rest ) = $first_line =~ /^=([A-Za-z][\w-]*)\b(.*)$/;
+        $rest //= '';
+        $rest =~ s/^\s+//;
+
+        # `=cut` belongs to Perl POD's skip form. In Pod6 mode it simply ends a region; `=end NAME` is consumed by the
+        # matching `=begin` scanner below, but a stray one is still harmless.
+        return { tokens => [], consumed => $first_end } if $directive eq 'cut' || $directive eq 'end';
+
+        my ( $name, $config );
+        if ( $directive eq 'begin' || $directive eq 'for' ) {
+            ( $name, $config ) = $rest =~ /^([A-Za-z_][\w:-]*)(?:\s+(.*))?$/;
+            $name   //= $directive eq 'for' ? 'para' : lc($directive);
+            $config //= '';
+        }
+        else {
+            $name   = $directive;
+            $config = $rest;
+        }
+
+        # A first bare word is the block's subject (`=for method greet`); the remainder is Pod6 config. Config-only
+        # forms such as `=begin data :name<defaults>` keep an empty subject and the whole `:key<value>` text as config.
+        my $argument = $config;
+        if ( $config =~ /^([^\s:][^\s]*)(?:\s+(.*))?$/ ) {
+            $argument = $1;
+            $config   = $2 // '';
+        }
+
+        my $raw_token = sub ( $body, $consumed ) {
+            my $raw = substr( $remaining, 0, $consumed );
+            return {
+                tokens => [
+                    $self->_token(
+                        'POD', $raw,
+                        directive => $directive,
+                        name      => $name,
+                        config    => $config,
+                        argument  => $argument,
+                        body      => $body,
+                    )
+                ],
+                consumed => $consumed,
+            };
+        };
+
+        if ( $directive eq 'begin' ) {
+            my $scan     = $first_end;
+            my $body     = '';
+            my $consumed = $len;
+            while ( $scan < $len ) {
+                my $nl   = index( $remaining, "\n", $scan );
+                my $end  = $nl < 0 ? $len : $nl + 1;
+                my $line = substr( $remaining, $scan, $end - $scan );
+                ( my $clean = $line ) =~ s/\r?\n\z//;
+                if ( $clean =~ /^=end\s+\Q$name\E\b/ ) {
+                    $consumed = $end;
+                    last;
+                }
+                $body .= $line;
+                $scan = $end;
+            }
+            return $raw_token->( $body, $consumed );
+        }
+
+        # Single-line directives own one paragraph, so a blank line returns to code. That is what lets a declarator doc
+        # attach to the next declaration and keeps unknown directives opaque instead of swallowing later source text.
+        # Heading text lives on the directive line; other bodies start on the following line.
+        my $body = $directive =~ /^head\d+$/ ? "$rest\n" : '';
+        my $scan = $first_end;
+        while ( $scan < $len ) {
+            my $nl   = index( $remaining, "\n", $scan );
+            my $end  = $nl < 0 ? $len : $nl + 1;
+            my $line = substr( $remaining, $scan, $end - $scan );
+            last if $line =~ /^=[A-Za-z]/ || $line =~ /^\s*$/;
+            $body .= $line;
+            $scan = $end;
+        }
+        return $raw_token->( $body, $scan );
     }
 
     # Lex one of Perl's quote-like operators at the current position. Returns the token and how many characters of

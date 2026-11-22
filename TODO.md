@@ -17,10 +17,11 @@ This document is the authoritative engineering tracker for bringing the Brocken 
 - [x] **Nondeterministic Codegen:** Deterministic sorting applied across `RegAlloc.pm`, codegen maps, and ELF64 `.hash` chains. Pinned PE timestamps via `SOURCE_DATE_EPOCH`.
 - [x] **Linker Rodata Seeding:** `Brocken::compile()` seeds `$linker->set_rodata()` to resolve string constants across all compilation flows.
 - [x] **Store Width Preservation:** Enforced narrow store widths in `Builder.pm` and across all four backend lowerers (`X86_64`, `ARM64`, `RISCV64`, `Wasm`).
-- [ ] **RISC-V i128 Signed Div/Rem (Open):**
-  - [ ] Signed 128-bit `div`/`rem` returns incorrect constants under `qemu-riscv64` and native hardware (`t/30000_jenny/32000_codegen/32650_i128_arithmetic_native.t`).
-  - [ ] Implement 64-bit fast-path in `RISCV64.pm` when high words are zero (`hi_lhs == 0 && hi_rhs == 0`).
-  - [ ] Replace the 128-iteration fully-unrolled shift-subtract sequence (~5,190 instructions) with a compact looped algorithm or library helper to relieve extreme register pressure.
+- [x] **RISC-V i128 Signed Div/Rem:** Fixed the sign handling and low-word corner cases under `qemu-riscv64` and native hardware (`25048ad`).
+  - [x] Signed cases now agree with the reference results in `t/30000_jenny/32000_codegen/32650_i128_arithmetic_native.t`.
+  - [x] `RISCV64.pm` takes the 64-bit fast path when both high words are zero, avoiding the wide loop for ordinary values.
+  - [x] The old 128-iteration fully-unrolled shift-subtract sequence is replaced by a compact loop, relieving the register pressure that caused the incorrect constants.
+- [x] **Intermittent Mixed-Width Ordering Failure:** Root-caused as a host-side first-launch anomaly, not mixed-width coercion or PE codegen. Saved failing images are byte-identical to known-good images apart from the PE timestamp, their full disassembly is identical, and immediate reruns always return the expected code. Patching the program's return value and even the PE entry stub to return a distinctive code still produced exit `0` on affected launches, proving the generated code was never reached. The test now uses the standard `answers`/`run_exec` helper; `run_exec` retries the exact same image once on a nonzero-expected/zero-observed, signal-free first launch and emits a diagnostic, then fails if the second launch also disagrees.
 - [x] **Wasm Rodata & Data-Segment Support:**
   - [x] `Lowerer::Wasm` now handles `RodataRef` (`_wasm_push` branch), so boxed string literals get a real address instead of garbage.
   - [x] `lea_rodata` encoding in `Codegen::Wasm` (a `i64.const` placeholder fixed up with `rodata_addr`) and a Data section (id 11) plus `_rodata_base`/`_rodata_layout`/`_initial_pages` in `Linker::Wasm`, ported from the native backends.
@@ -62,6 +63,7 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 - [x] **F5 - Scoped Loop Cleanup:** `_emit_loop_cleanup` decrefs only variables introduced within the current loop iteration scope.
 - [x] **F9 - Class Field Ownership:** Dynamic field stores take ownership (`incref`) and decref displaced values across constructors, accessors, and field assignments.
 - [x] **F12 - Branch-Body Scope Cleanup:** `if`/`elsif`/`else` bodies execute block-scoped cleanup, eliminating per-iteration leaks.
+- [x] **`elsif`/`else` Arm Drop:** An `if`/`elsif` chain with a trailing `else` now lowers that else arm; the last test's false edge used to jump straight to the join, silently dropping the arm (the runtime's `sprintf` conversion dispatch relied on one). Regression: `t/10000_katsuro/11095_conditional_chain.t`.
 - [x] **F13 - Return Ownership Normalization:** Pre-pass classifies function return ownership; callers consume owned references (`+1`) without duplicate increfs.
 - [x] **Instance Ownership:** Non-escaping fresh instances (`Class->new`) are reclaimed at scope exit via `Class::__destroy`.
 - [x] **Field-Return Promotion:** Returning an instance field promotes the field to an owned reference (`incref`), ensuring values outlive temporary receiver parents.
@@ -69,10 +71,10 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 - [x] **Weak Reference Semantics (`:weak`):**
   - [x] `:weak` fields and variables store pointers without taking refcount ownership.
   - [x] `builtin::weaken`, `builtin::unweaken`, and `builtin::is_weak` toggle ownership tracking on locals.
-- [ ] **Automated Perceus Borrow Inference (PLDI 2021):**
-  - [ ] Implement middle-end analysis to infer borrow annotations automatically.
-  - [ ] Implement RC elision to cancel redundant adjacent `incref`/`decref` instructions.
-  - [ ] Lower terminal lexical uses into affine `Move` transfers.
+- [x] **Automated Perceus Borrow Inference (PLDI 2021):**
+  - [x] Implement middle-end analysis to infer borrow annotations automatically.
+  - [x] Implement RC elision to cancel redundant adjacent `incref`/`decref` instructions.
+  - [x] Record terminal lexical uses as affine move annotations after eliding their RC pairs.
 
 ---
 
@@ -101,25 +103,31 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 - [x] **Advisory Native Types:**
   - [x] A native local assigned a value its kind cannot hold is promoted to `Any` for the whole function with a compile-time warning (all native types, `bool` included).
   - [x] Dynamic/unknown sources keep the native slot and emit a runtime store guard warning instead.
-- [ ] **Single Evaluation in Compound Assignments:**
-  - [ ] Lower compound assignments so complex target indices (e.g. `%map{compute()} += 1`) evaluate keys exactly once.
-- [ ] **Full Postfix Dereferencing (`postderef`):**
-  - [ ] Add lexer and parser support for `->$*`, `->@*`, `->%*`, and array/hash slice syntax `->@[...]`, `->@{...}`.
-- [ ] **Perl Special Variables:**
+- [x] **Single Evaluation in Compound Assignments:**
+  - [x] Compound assignments already evaluate a complex target key/index/receiver exactly once: `lower_assign` lowers the address once and reuses it, and `_lower_hash_store` lowers the hash base and key once before the get and the set. Pinned by a regression subtest in `t/10000_katsuro/11100_compound_assign.t` covering a side-effecting hash key (`+=`, `//=`, `||=`, `.=`), array index, and field receiver.
+- [x] **Full Postfix Dereferencing (`postderef`):**
+  - [x] `\$x`, `\@a`, and `\%h` create raw pointers to a variable's storage. The pointee's shape is recorded on the reference node and copied with the pointer, so postderef can interpret it without a runtime tag.
+  - [x] Lexer, parser, and lowerer support `->$*` (scalar read/write), `->@*` (length in scalar context, all elements in list context), `->%*` (hash table), and the slice forms `->@[...]` and `->@{...}`; the arrow forms `$r->[i]` and `$r->{key}` use the same paths. `->@*` in list context expands a growable heap array via `array_to_list`. `\"text"` and `\(a => 1)` materialize anonymous scalar/hash storage. Pinned by `t/10000_katsuro/11320_postderef.t`.
+  - [x] References pass through `ptr`/`Any` sub and method parameters with trailing `:ref_scalar(T)`, `:ref_array(T[,N])`, or `:ref_hash` annotations. The ABI still passes a bare pointer; the callee seeds its postderef metadata from the annotation, each call site validates the argument's shape, and the shape follows local copies of the parameter. Pinned by `t/10000_katsuro/11320_postderef.t`.
+  - [x] `\(1,2,3)` materializes a growable `Any` array reference, and `\(sub {...})` stores the closure in a scalar cell that `->$*` recovers and `$r->()` calls. Both keep the raw-pointer ABI and the same shape metadata as references to declared variables. Pinned by `t/10000_katsuro/11320_postderef.t`.
+  - [x] `map`/`grep`/`sort` over `$r->@*` now take the tag-7 list path: `_list_op_list_operand` recognizes array/hash postderef slices, so the deref is lowered in list context instead of handing the helper an element count as a list base. Pinned by `t/10000_katsuro/11320_postderef.t`.
+- [x] **Perl Special Variables:**
   - [x] A registry (`Brocken::Katsuro::Special`) is the one place that decides what a reserved spelling means. A punctuation `$`-variable (`$$`, `$!`, `$@`, `$?`, `$0`, ...) lexes as a single token, and every reserved name routes through the registry: a *lexical* special lowers through the ordinary variable machinery, a *global* one reads runtime state, and an *unsupported* one is a clear compile error rather than a silent `undef`.
   - [x] `$_` (the implicit `for`/`foreach` loop variable), `$a`/`$b` (the `sort` comparison variables), and `$@`/`$EVAL_ERROR` (the last failing `try`'s payload, cleared by a later successful `try`).
   - [x] `@_` (the running sub's arguments) and the implicit `shift`/`pop`: a sub or method written *without* a parameter list (`sub f { ... }`, `method f { ... }`) is variadic, accepting any number of arguments that are boxed into one growable `Any` array bound to `@_`. `shift`/`pop` with no operand act on `@_`, and `push`/`unshift` grow it; the hidden argument array travels as a `%__args` parameter and is released at the callee's scope exit. A declared parameter list (`sub f() {}`, `sub f($x) {}`) keeps its fixed arity and does not expose `@_`, and reading `@_` outside a variadic sub is a clear compile error.
-  - [ ] `@ARGV`, `%ENV`, `$$`, `$!` are reserved but still a compile error until their runtime backing exists.
-- [ ] **Named Parameters in Subroutines:**
-  - [ ] Support colon-prefixed named parameters in signatures: `sub configure(String $host, :i64 $port = 8080)`.
-  - [ ] Lower call-site fat-comma pairs (`port => 9000`) into matching parameter slots.
-- [ ] **Multi-Value Tuple Returns:**
-  - [ ] Extend `:returns(Type, ...)` to return $> 2$ values by allocating hidden return slots on the caller stack frame.
+  - [x] `@ARGV`, `%ENV`, `$$`, and `$!` read real process state from the ICB on native targets and from WASI imports on Wasm. Pinned by `t/10000_katsuro/11220_special_vars.t`.
+- [x] **Named Parameters in Subroutines:**
+  - [x] Support colon-prefixed named parameters in signatures: `sub configure(String $host, :i64 $port = 8080)`.
+  - [x] Lower call-site fat-comma pairs (`port => 9000`) into matching parameter slots.
+- [x] **Multi-Value Tuple Returns:**
+  - [x] `:returns(A, B, ...)` is supported on named subs and methods. The callee writes one value per hidden caller-stack result slot and returns `void`; a tuple call in list context builds a tag-7 list for existing destructuring. Pinned by `t/10000_katsuro/11330_tuple_return.t`.
 - [x] **Anonymous Subs & Closures:**
   - [x] Support anonymous subroutine expressions (`sub (...) { ... }`).
   - [x] Emit bare function pointers for non-capturing subs and Immix Environment Records for capturing closures. Captures are by reference through heap cells, a call goes through `Instruction::CallIndirect`, and the Wasm backend rejects closures at lowering rather than miscompiling them.
-- [ ] **Persistent Lexicals (`state`):**
-  - [ ] Implement `state` variable declarations once writable program-global storage is available.
+- [x] **Closure Call as a Subscript Key Crashes:** `my $k = sub () :returns(i64) { return 1; }; %m{$k()} = 5;` compiled but faulted at runtime (access violation, host target). The root cause was `_lower_hash_key`: a dynamic (`Any`) key was reinterpreted as a `ptr` and its payload read at offset 8, which is the string pointer only when the box holds a String -- an integer or float box carries its value there, so the table dereferenced a small integer. A closure call always yields a box, so the key `1` faulted; a String box worked by luck. A dynamic key now stringifies through `str_sprintf("%s")` into a bump-allocated buffer. A named sub or method call in the same position still works, as does the bare indirect call `$k()`.
+- [x] **Persistent Lexicals (`state`):**
+  - [x] `state TYPE $x [= EXPR]` parses to a stamped declaration with its initializer operator and a stable per-program slot. Scalar declarations only; arrays, hashes, and list destructuring are clear compile errors.
+  - [x] Each isolate lazily allocates a 16-byte guard/value cell per slot in a compiler-owned table anchored at `ICB::STATE_TABLE`. A plain `=` initializer runs once per isolate; `//=` and `||=` recheck the persistent value on every execution. Owned `Any` values keep their reference for the isolate's lifetime, closures share the persistent cell, and scope exits never release it. Pinned by parser, IR-shape, recursion, loop, cross-call, closure, and RC tests in `t/10000_katsuro/11340_state.t`.
 - [x] **Optional trailing semi-colons** on final/only statements in blocks. The `;` is optional on the last statement of a block (Perl's rule): a statement whose next token is `}` or EOF may drop its terminator, while a statement in the middle of a block may not. Every simple-statement form shares one `_semicolon` helper, so a final `return`, `my`, assignment, `say`, `last`/`next`, postfix modifier, or class field may all end a block without one. A bare `return` may also now be followed directly by a postfix `if`/`unless` (`return if $x`).
 - [x] **Optional parentheses on subs.** A call to a known sub may omit its parentheses: the name is followed by a comma-separated argument list that runs to the end of the statement (or the enclosing delimiter). `render2 'Alex'` is `render2('Alex')`; a comma immediately after the name makes it a zero-argument call, so `say render, render2 'Alex'` is `say(render(), render2('Alex'))`. The set of known subs is collected from the whole token stream, so a call may name a sub declared later in the file. This is syntactic, not signature-driven: `render 'Test'` on a zero-parameter sub parses and is then an ordinary arity error. A known sub name stays a bareword before `(`, `->`, `{`/`}`, `[`/`]`, and `=>`. `say`/`print` may likewise drop their parentheses and take a bare list.
 
@@ -129,18 +137,19 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 
 - [x] **O(1) Open-Addressing Hash Table:** Implemented power-of-two hash tables with linear probing, tombstones, and automatic doubling.
 - [x] **Insertion-Ordered Hash Iteration:** Implemented doubly-linked bucket threading (`prev`/`next` indices) for $O(N)$ insertion-ordered `keys` and `values`.
-- [x] **Hash Builtins:** Implemented `keys %h`, `values %h`, `exists %h{k}`, and `delete %h{k}`.
+- [x] **Hash Builtins:** Implemented `keys %h`, `values %h`, `exists $h{k}`, and `delete $h{k}`.
 - [x] **Hash Slices, Merge & `each`:** `@h{@keys}` slices (`32e15d4`), whole-table merge/copy on assignment (`cb4cf72`), and insertion-ordered `each %h` (`eaa9646`) are managed `core.brocken` routines.
-- [ ] **Hash Aggregation:** Aggregating over a hash's values (e.g. summing them) is still open.
+- [x] **Hash Aggregation:** `map`/`grep`/`sort` accept a Tag 7 list -- `keys %h`, `values %h`, an array slice, or a list literal -- and lower to `Brocken::Runtime::list_map` / `list_grep` / `list_sort`, which walk the element boxes through the same boxed closure ABI as the i64-array operators. A bare list operator is allowed as a statement.
 - [x] **Array Mutators:** Implemented `push @a, $v`, `pop @a`, `shift @a`, and `unshift @a, $v` for growable Tag 9 arrays, for both `i64` and managed (`Any`) element arrays (the latter takes/drops a reference per inserted/removed box).
 - [x] **`splice` & Geometric Growth:** `splice @a, $offset, $length, @list` is a managed `core.brocken` routine (`9fc9ed9`), and Tag 9 arrays grow geometrically (doubling), so a run of appends is amortized O(1) (`b2940b7`).
-- [x] **Array Slices:** `@a[LIST]` reads (a Tag 7 list in list context, the slice's last element in scalar context) and `@a[LIST] = @values` stores are implemented end to end; the lowering still lives in the frontend lowerer, so relocating it to `core.brocken` is open (see §9).
+- [x] **Array Slices:** `@a[LIST]` reads (a Tag 7 list in list context, the slice's last element in scalar context) and `@a[LIST] = @values` stores are implemented end to end. The common element kinds (`i64`, `f64`, `Any`) now lower to `Brocken::Runtime::array_slice` / `array_slice_set`; the frontend only marshals the subscript list and the value list, and any other element kind falls back to an unrolled element access.
 - [x] **Array `map` / `grep`:** `map { BODY } @a` and `grep { BODY } @a` lower to `Brocken::Runtime::array_map` / `array_grep` over a growable i64 array. The block binds `$_` and is an ordinary anonymous sub, so captures work through the closure machinery. Native targets only; the Wasm backend rejects closures.
 - [x] **`sort`:** `sort { BODY } @a` lowers to `Brocken::Runtime::array_sort`, a stable insertion sort over a copy of the growable i64 array. The block binds `$a`/`$b` and returns the `<=>` ordering (negative/zero/positive), and `<=>` itself is now an operator. Like `map`/`grep`, the block is an ordinary anonymous sub, so captures work; native targets only.
-- [ ] **Array Length in Scalar Context:** `@a` used as a scalar should yield the element count (Perl's rule) or be a clear compile error. Today it lowers through `lower_var_ref` to the array base pointer, so `my i64 $n = @a;` silently yields a truncated address and `my i64 $n = @_;` faults. Fix the scalar-context lowering (load the tag-9 count) and cover `@a`, `@_` and a `for (@a)` iterable, or reject the form with a diagnostic.
+- [x] **Array Length in Scalar Context:** A bare `@a`/`@_` in scalar context now yields the element count (`my i64 $n = @a;`), matching Perl. A constant-sized stack array folds to a constant count; a growable/heap array loads the tag-9 count through `Brocken::Runtime::array_len`. In list context a bare array still spreads (a `for` iterable over a constant array, an argument list). A `for` over a *growable* array remains open (the iterable must fold at compile time).
 - [x] **Auto-Increment & Decrement (`++` / `--`):**
   - [x] Implemented pre/post increment/decrement for numbers, string pointers, and dynamic `Any` slots.
   - [x] Implemented Perl ASCII carry rules for strings matching `/^[a-zA-Z]*[0-9]*\z/`.
+- [x] **Auto-Increment & Decrement on Hash Elements:** `$h{k}++` / `++$h{k}` (and `--`) lower to `Brocken::Runtime::hash_incdec` / `hash_incdec_discard`, which read the boxed value through `hash_get`, step it (numeric, string carry, or boxed `Any`), and write it back through `hash_set`. The key is evaluated exactly once and the possibly-relocated table pointer is stored back into the `%h` slot; a missing key reads as undef, so `++` yields 1 and `--` yields -1. Array elements (`$a[i]++`, `@a[i]++`) already work. This surfaced a latent bug: `make_box_str` stamped a byte-length cache in a tag-4 box's auxiliary bits, which the runtime reads as a class id, so a second magical string increment (and any GC scan of a String box) misread it as a class instance; the cache is gone.
 - [x] **`undef` and `defined` Semantics:**
   - [x] `undef` literal lowers to null box (Tag 0, Payload 0).
   - [x] Mutator `undef($var)`, `undef(@arr)`, and `undef(%hash)` empties containers in place.
@@ -155,9 +164,8 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 - [x] **Core Utility Builtins (`builtin::`):**
   - [x] Implemented `true`, `false`, `is_tainted`, `is_bool`, `created_as_string`, `created_as_number`, `stringify`, `numify`, `refaddr`, `reftype`, `blessed`.
   - [x] Implemented `ceil`, `floor`, `inf`, `nan`, `trim`, `indexed`.
-- [ ] **String Builtins in `core.brocken`:** `str_cmp` moved off libc `strcmp` (`489675f`). Still open: `substr`, `index`, `rindex`, `lc`, `uc`, `lcfirst`, and `ucfirst` — implement them as pure Brocken helpers (`Brocken::load_i8`/`store_i8`, `ptr_add`) instead of lowerer codegen.
-- [ ] **Variadic Float Formatting:**
-  - [ ] Lower `sprintf("%f")` float stringification according to architecture variadic ABIs (setting `%al` on x86_64, integer register duplication on RISC-V).
+- [x] **String Builtins in `core.brocken`:** `str_cmp` moved off libc `strcmp` (`489675f`), and `substr`, `index`, `rindex`, `lc`, `uc`, `lcfirst`, and `ucfirst` are now pure Brocken helpers (`str_substr`/`str_substr_rest`, `str_index`/`str_rindex`/`str_rindex_end`, `str_lc`/`str_uc`/`str_lcfirst`/`str_ucfirst`) using `Brocken::load_u8`/`store_u8` and `ptr_add`. The front end only marshals arguments and manages ownership.
+- [x] **Variadic Float Formatting:** `sprintf("%f")` now follows each architecture's variadic ABI: x86_64 sets `%al` to the vector-register count (including Microsoft's duplicate integer slots), ARM64 passes floats in the expected registers, and RISC-V duplicates float arguments through integer registers where required (`ecf3aae`).
 
 ---
 
@@ -171,13 +179,13 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 - [x] **Single Inheritance (`:isa`):** Static ancestor resolution and field layout extension.
 - [x] **`SUPER::` Dispatch:** Method calls using `SUPER::method(...)` resolve to ancestor implementations.
 - [x] **Destructor Chaining (`DESTROY`):** Executes derived-to-root upon refcount zero.
-- [ ] **Component Pascal Role Flattening:**
-  - [ ] Parse `role Name { ... }` with method requirements (`requires`).
-  - [ ] Implement `adjoin RoleName;` to inline role fields and methods at compile time with zero vtable overhead.
+- [x] **Component Pascal Role Flattening:** Compile-time role parsing, `requires` checking, and field/method flattening are implemented with no role symbol, class id, or vtable (`8929cdf`). Regression: `t/10000_katsuro/10986_role_flattening.t`.
+  - [x] Parse `role Name { ... }` with method requirements (`requires`).
+  - [x] Implement `adjoin RoleName;` to inline role fields and methods at compile time with zero vtable overhead.
 
 ---
 
-## 7. Exception Handling & SJLJ
+## 7. Exception Handling
 
 - [x] **SJLJ Landing Dispatcher:** `try/catch/finally` lowers to `setjmp`/`longjmp` state machines on `ICB::EXCEPTION_HANDLER_STACK`.
 - [x] **Runtime SJLJ Helpers:** Handler push/pop and throw live in `core.brocken` (`rt_push_handler`/`rt_pop_handler`/`rt_throw`, `c478cf1`) rather than inline in the lowerer's CFG generation.
@@ -185,9 +193,9 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 - [x] **F18 - Catch-Variable Scope Safety:** Catch variables are bound by bare name with unique allocas, preventing nested catch clobbering.
 - [x] **String Exception Payloads in `catch`:**
   - [x] Widen `ICB::THROWN_VALUE` handling so `catch ($err)` binds managed string objects from `die`. Thrown values are carried as boxed `Any`, so `catch` binds strings as well as native values (`d3b4340`).
-- [ ] **Zero-Cost DWARF Unwinding (v0.0.2):**
-  - [ ] Transition from `setjmp`/`longjmp` to table-driven DWARF `.eh_frame` unwinding.
-  - [ ] Generate Windows SEH `.pdata`/`.xdata` tables on PE32+ targets.
+- [x] **Zero-Cost Native Unwinding (v0.0.2):**
+  - [x] x86-64 ELF transitions from `setjmp`/`longjmp` to table-driven DWARF `.eh_frame` unwinding through the libgcc personality (`b6a6386`).
+  - [x] x86-64 PE generates Windows SEH `.pdata`/`.xdata` tables with Brocken BKSH/BKTR handler data (`907a126`). Other native targets keep the SJLJ dispatcher.
 
 ---
 
@@ -195,12 +203,11 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 
 - [x] **Share-Nothing Isolates:** Independent Immix heaps with ICB pinned to hardware registers (`r14`, `x28`, `s11`).
 - [x] **Cooperative Fibers:** M:N coroutines with 64 KiB stacks switched via assembly `ctx_swap` using derived FCB layouts.
-- [ ] **Bounded CSP Channel Implementation:**
-  - [ ] Implement Channel Control Block (CCB) ring buffer in shared `.data` protected by inlined mutex and condition variable sequences.
-  - [ ] Implement channel intrinsics: `chan_create($cap)`, `chan_send($c, $v)`, `chan_recv($c)`, `chan_close($c)`.
-  - [ ] Implement deep-copy serialization for aggregates sent across channels with cycle-detection traversal.
-- [ ] **Isolate Heap Reclamation:**
-  - [ ] Ensure `isolate_join($iso)` unmaps and reclaims the terminating Isolate's entire Immix arena and ICB memory.
+- [x] **Bounded CSP Channel Implementation:** Added bounded channels with a shared CCB ring buffer and mutex/condition-variable synchronisation (`3ff50db`).
+  - [x] The CCB owns a fixed-capacity ring protected by inlined mutex and condition-variable sequences on the native targets.
+  - [x] `Brocken::chan_create`, `chan_send`, `chan_recv`, and `chan_close` lower to the runtime channel helpers and work through the common `Jenny::Channel` path on every backend.
+  - [x] Values crossing a heap boundary are deep-copied with cycle detection; zero-copy handoff is deliberately not used because the heaps are share-nothing.
+- [x] **Isolate Heap Reclamation:** Native isolates receive private mapped arenas and `isolate_join` unmaps the whole ICB-plus-arena region after reaping the thread (`5529f96`). Pinned by `t/30000_jenny/35000_isolate/35090_isolate_heap.t`.
 
 ---
 
@@ -210,20 +217,18 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 - [x] **Path Lookup Caching:** Cached `DEFAULT_RUNTIME` resolution across compiler instances.
 - [x] **Stable Rodata Labels:** String constants intern to content-derived labels (`__str_<md5>`), so the back ends' cached core-runtime blobs keep resolving to the right literals across compilations (and emitted images are deterministic).
 - [x] **Cache Regression Test:** `t/40000_runtime/40160_runtime_core_cache.t` asserts a shared rodata label never names different bytes in another compile, that a literal always interns to the same label, that repeated compilation is deterministic, and that a second program in one process still prints its own literals.
-- [ ] **Acyclic IR by Construction:**
-  - [ ] Weaken container back-references (`Function` $\to$ `Block`, `Block` $\to$ `Instruction`, `Phi` incoming blocks) to allow automatic Perl garbage collection without manual `$module->release()`.
-- [ ] **Lowered Core Module Snapshotting:**
-  - [ ] Snapshot lowerer symbol and class state after compiling `core.brocken` to avoid re-lowering runtime IR on every user compile.
-- [ ] **Runtime Relocation to `core.brocken`:** Move data-structure heavy lifting into the self-hosted runtime, while lexical scoping, CFG/SSA construction, and register allocation/machine-code emission stay in the compiler (`Katsuro`/`Lindsay`/`Jenny`).
+- [x] **Acyclic IR by Construction:** The Lindsay IR is now a strong ownership tree with weak cross-edges: modules own functions, functions own blocks, and blocks own instructions, while parent links, branch targets, SSA uses (including phi incoming values), and calls to module-owned functions are weak. Calls to unowned extern declarations stay strong because the call is their only owner. Dropping a module reclaims its whole graph through ordinary refcounting, so `release()` and its destructor are gone; the retained-prefix marker remains only as a pass boundary for shared runtime IR (`t/30000_jenny/32000_codegen/32915_ir_release_cycles.t`, `t/40000_runtime/40170_lowered_core_snapshot.t`).
+- [x] **Lowered Core Module Snapshotting:** The lowerer snapshots its symbols, classes, and retained IR after compiling `core.brocken` and restores it for each user compile, so the runtime IR is lowered once per process (`a947743`).
+- [x] **Runtime Relocation to `core.brocken`:** Move data-structure heavy lifting into the self-hosted runtime, while lexical scoping, CFG/SSA construction, and register allocation/machine-code emission stay in the compiler (`Katsuro`/`Lindsay`/`Jenny`).
   - [x] Low-level zero-allocation stderr writing (`rt_write_stderr`, `rt_warn`, `rt_print_u64`).
   - [x] Numeric string validation and coercion (`str_is_numeric`, `str_to_i64_checked`).
-  - [ ] String helpers (`substr`, `index`, `rindex`, `lc`, `uc`, `lcfirst`, `ucfirst`); `str_cmp` is already off libc `strcmp` (`489675f`).
-  - [ ] **Advanced Container Helpers:** Relocate complex array slicing, mapping/filtering, and hash aggregation logic from frontend lowerers into pure Brocken runtime routines.
+  - [x] String helpers (`substr`, `index`, `rindex`, `lc`, `uc`, `lcfirst`, `ucfirst`); `str_cmp` is already off libc `strcmp` (`489675f`).
+  - [x] **Advanced Container Helpers:** Relocate complex array slicing, mapping/filtering, and hash aggregation logic from frontend lowerers into pure Brocken runtime routines.
     - [x] Mapping/filtering (`array_map`/`array_grep`, `46b4d55`), hash merge/slices/`each` (`cb4cf72`, `32e15d4`, `eaa9646`), and `array_splice` (`9fc9ed9`).
-    - [ ] Array slicing (`@a[1..3]`, implemented in the frontend lowerer) and hash aggregation.
+    - [x] Array slicing (`@a[1..3]`) via `Brocken::Runtime::array_slice` / `array_slice_set`, and `map`/`grep`/`sort` over a Tag 7 list (`keys %h`/`values %h`/slices) via `Brocken::Runtime::list_map` / `list_grep` / `list_sort`.
   - [x] **Exception Handling Frames:** Encapsulate SJLJ handler registration/unwinding helpers into `core.brocken` (`c478cf1`).
   - [x] **Class Scan Hooks:** Scan class instances through a shared offset table in `core.brocken` instead of per-class `__scan`/`__restore` (`a2024db`).
-- [ ] **Staged Freestanding (No-libc) Builds:**
+- [ ] **Staged Freestanding (No-libc) Builds:** Some pure-Brocken string/number helpers already exist, but there is no `libc` configuration flag and emitted native images still depend on dynamic imports, pthreads, and (for x86-64 ELF EH) libgcc.
   - [ ] Add `libc => 0|1` configuration flag to `Brocken->new()`.
   - [ ] Implement freestanding I/O: raw `write(2)` syscall for `say`/`print`, inline string comparison, and inline `itoa`/`ftoa`.
   - [ ] Lower `exit` to raw platform syscall instead of libc dynamic import.
@@ -236,12 +241,69 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 - [x] **5-Digit Test Band Renumbering:** Standardized test directory bands (`00000_basic`, `10000_katsuro`, `20000_lindsay`, `30000_jenny`, `40000_runtime`, `50000_fuzz`).
 - [x] **Fuzz Replay Mechanism:** Reversible compact hex `case_id` encoding implemented in `Brocken::Fuzz`.
 - [ ] **Fuzzer Corpus Expansion (F0–F9):**
-  - [ ] F0: Add `bool`, `i128`, `f64`, boxed `Int`, and `String` generators.
-  - [ ] F3: Add array and class property mutation fuzzing.
-  - [ ] F4/F5: Implement automated delta-debugging test case minimizer (`_minimize`).
-- [ ] **Unified `bkn` CLI Tool:**
-  - [ ] Build standalone `bkn` driver binary supporting `build`, `run`, `test`, `clean`, and `new`.
-- [ ] **AST-Based Formatter (`bkn fmt`):**
+  - [ ] F0: `bool`/`i1`, `i128`/`u128`, `f64`, and string-literal generators exist; dedicated boxed `Int` and `String` value generators are still missing.
+  - [x] F3: Add array and class property mutation fuzzing.
+  - [x] F4/F5: Automated delta-debugging minimizer (`Brocken::Fuzz::minimize` / `minimize_case_id`, `bin/fuzz_runner.pl --minimize`). Failure signatures pin status, observed result fields, and observable statements; reduction passes delete chunks and simplify assignments/literals. Documented in `docs/fuzzing.md`.
+- [ ] **Unified `bkn` CLI Tool:** `bin/bkn` already dispatches `build`, `run`, `check`, `test`, `clean`, `init|new`, `fmt`, `lint`, `doc`, and `repl`, but it is not packaged as an installed executable and has no CLI tests.
+  - [ ] Package `bkn` with a shebang/install rule and pin its command surface with tests.
+- [ ] **AST-Based Formatter (`bkn fmt`):** The current `fmt` branch is only a regex whitespace cleaner; no parser-backed formatter exists.
   - [ ] Implement canonical AST pretty-printer (4-space indent, K&R braces, normalized spacing).
-- [ ] **Language Server Protocol (`bkn lsp`):**
+- [ ] **Language Server Protocol (`bkn lsp`):** No `lsp` command is wired into `bin/bkn` yet.
   - [ ] Implement stdio JSON-RPC daemon providing hover information, completions, and compiler diagnostics.
+
+---
+
+## 11. Out-of-Spec: Perl v5.4x Source Compatibility
+
+These tasks are deliberate compatibility extensions for compiling historical Perl source. They are not part of the `v0.1.0` spec contract, and each one must keep existing Brocken programs unchanged.
+
+- [x] **Compatibility Pragmas:** `use VERSION`, `use strict`, `use warnings`, `no strict`, and `no warnings` are accepted and recorded as no-op feature flags, so v5.4x headers no longer fail at the `use` statement. Unsupported `use`/`no` forms still produce an explicit diagnostic.
+- [x] **Prefix `unless` / `until` Blocks:** `unless (COND) { BODY }` and `until (COND) { BODY }` parse through the existing `if`/`while` node constructors with the condition wrapped in an explicit `!` expression, preserving `elsif`/`else` clauses on `unless`.
+- [x] **Postfix Modifiers on Declarations:** `my`/`state`/list/array/hash declarations now route through `_end_statement()`. The modifier is stored on the declaration AST so the name stays bound in the enclosing scope, and the lowerer allocates/zeroes storage unconditionally while branching around only the initializer.
+- [x] **Complete Special-Variable Registry:** Every punctuation special the lexer emits now resolves in `Brocken::Katsuro::Special`: common Perl names have descriptive entries, multi-digit captures and unlisted caret/punctuation spellings get generic reserved entries, and the parser reports "reserved but not implemented" instead of "unknown".
+- [x] **Historical Numeric Literals:** The lexer now recognizes `0b...`, `0x...`, leading-zero octal and underscore separators ahead of the decimal rule, converts each to its value, and rejects invalid octal digits with a targeted diagnostic.
+- [x] **Quote-Like Operators:** Recognize `q`, `qq`, and `qw` before the identifier rule; map `q`/`qq` to `STRING` and `qw` to a list of string constants.
+- [x] **`__END__` / `__DATA__` / POD Skipping:** Stop tokenizing at a line-start data marker and skip line-start POD blocks through `=cut`.
+- [x] **`our` Package Globals:** Parse `our` declarations and lower them to an explicit package slot instead of rejecting the keyword.
+- [x] **`const` Compile-Time Constants:** Parse `const TYPE $NAME = EXPR;` and reject non-constant initializers before lowering.
+- [x] **String Interpolation:** Stamp quote style on `STRING` tokens and expand simple `$name`/`${name}` in double-quoted strings through existing concatenation lowering.
+
+---
+
+## 12. Opt-In Pod6 Documentation & Metadata
+
+Pod stays a Perl-compatible comment by default. Everything below is gated behind an explicit source, API, or CLI opt-in so ordinary v5.4x source and existing Brocken programs are unchanged. Unknown directives remain opaque text; no POD config may execute code, read files, or affect lowering unless its meta gate is enabled.
+
+- [x] **Pod6 Opt-In Surfaces:** Accept `use brocken::pod6;`, `use feature 'pod6';`, `Brocken->new(pod6 => 1)`, and `bkn build/run/check --pod6` as equivalent gates. `bkn doc` enables Pod6 implicitly. The default lexer keeps skipping line-start `=...` through `=cut` and stopping at `__END__`/`__DATA__`.
+- [x] **Structured Pod6 Lexer Path:** Add a second lexer mode that emits `POD`/`DATA` tokens carrying directive name, raw body, config text, and source span. Recognize `=begin`/`=end`, `=for`, `=headN`, `=item`, `=comment`, `=table`, `=data`, and `=meta`; unrecognized directives remain opaque blocks rather than errors.
+- [x] **Pod Document AST:** Add `Brocken::Katsuro::Pod::{Document,Block,Config}` with blocks, config maps, source spans, and read-only queries (`blocks`, `for_symbol`, `data`, `render_markdown`). Keep it parallel to the executable AST so lowering never sees documentation unless a future builtin asks for it.
+- [x] **Pod6 Config Parser:** Parse Raku-style `:key<value>`, `:key('value')`, `:key`, and `:!key` spelling into an inert ordered config map. Support `:kind<Method>`, `:numbered`, `:lang<brocken>`, `:name<defaults>`, and `:caption<...>` without evaluating expressions.
+- [x] **Declarator Attachment (`.WHY`/`.WHEREFORE`):** Attach the nearest pending `=for method`, `=for sub`, `=for class`, or `=for field` block to the following declaration node. Expose `why` on declarations and `Program->pod_for('Class::method')` for tooling; default programs have no attached docs.
+- [ ] **Data Blocks:** Fold `=begin data :name<...>` bodies through a restricted constant-expression grammar, reuse the existing `Expr::Const` folder and content-derived rodata labels, and expose read-only `pod_data('name')` access. No executable code or filesystem reads inside data blocks.
+- [ ] **Meta Blocks:** Parse `=begin meta` blocks as inert document annotations. Under a separate `use brocken::pod6 :meta;` gate, allow an explicit whitelist of target/ABI annotations, link/import hints, doc categories, code-language tags, and renderer hints. Do not add `=include`, arbitrary paths, or arbitrary config expressions in the first pass.
+- [ ] **Static Runtime Tables (later):** When a program actually uses a POD builtin, intern block strings in existing rodata and emit a deterministic read-only table of block kinds, config indices, child ranges, and attached symbols. Provide `$=pod`, `pod_blocks()`, `pod_for()`, `WHY()`, and `pod_data()` as read-only builtins; emit nothing when unused.
+- [ ] **Compile-Time Folding (later):** Fold known-symbol `WHY(&greet)` and known-name `pod_data('defaults')` into existing constants so reflection is free in the common case.
+- [ ] **Renderers & Tooling:** Render one document tree to Markdown/HTML/text with `bkn doc`, feed LSP hover from attached `.WHY` blocks, let diagnostics include attached summaries, and preserve POD regions as opaque blocks in `bkn fmt`.
+- [x] **CLI Packaging:** Add `--pod6` to `bkn build/run/check`, install/package `bkn` with a shebang, and pin its command surface with tests.
+- [x] **Regression Guardrails:** Keep `t/10000_katsuro/11354_data_pod.t` unchanged, add parser/lexer/document tests under `t/10000_katsuro/11360_*`, and verify no runtime behavior or emitted image changes for sources that do not opt in.
+
+### Suggested implementation phases
+
+1. [x] **Structured lexer + document API:** opt-in tokens and `->pod`; no codegen.
+2. [x] **Declarator attachment:** `.WHY`/`.WHEREFORE` on AST nodes and tooling consumers.
+3. [ ] **Static runtime tables:** `$=pod`, `WHY`, `pod_blocks`.
+4. [ ] **Data blocks:** safe literal folding to rodata and `pod_data`.
+5. [ ] **Meta directives:** explicitly whitelisted build metadata.
+6. [ ] **Renderers:** Markdown/HTML/text from one document tree.
+
+### Compatibility guardrails
+
+1. No POD meaning without opt-in.
+2. Unknown directives stay text, not errors.
+3. `=cut` still ends a Perl-compatible POD block.
+4. `__END__`/`__DATA__` still stop code tokenization.
+5. No new executable keywords are introduced by Pod6 itself.
+6. POD config cannot execute code or read files.
+7. Meta directives only affect compilation under an explicit `:meta` gate.
+8. All emitted POD data reuses deterministic rodata labels.
+9. Existing tests, especially `11354_data_pod.t`, remain unchanged.

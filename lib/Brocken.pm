@@ -71,6 +71,7 @@ class Brocken v0.0.1 {
     field $stack_reserve : reader : param = Brocken::Jenny::Linker::DEFAULT_STACK_RESERVE();
     field $stack_commit  : reader : param = Brocken::Jenny::Linker::DEFAULT_STACK_COMMIT();
     field $runtime       : reader : param = __CLASS__->DEFAULT_RUNTIME;
+    field $pod6          : reader : param = 0;    # opt-in Pod6 documentation/metadata parsing
     #
     ADJUST {
         # The platform knows which back end targets it, and which extension the output needs, so there is no dispatch
@@ -97,10 +98,21 @@ class Brocken v0.0.1 {
         $src_cache{$key};
     }
 
+    # A source-level Pod6 opt-in is detected before lexing because the lexer must choose its POD path up front. The
+    # pattern is intentionally narrow (line-start `use` forms), and only turns documentation into metadata; it never
+    # changes executable statements.
+    sub _source_enables_pod6($source) {
+        return 1 if $source =~ /^[ \t]*use[ \t]+brocken::pod6[ \t]*;/m;
+        return 1 if $source =~ /^[ \t]*use[ \t]+feature[ \t]+['"]pod6['"][ \t]*;/m;
+        return 1 if $source =~ /^[ \t]*use[ \t]+feature[ \t]*\([ \t]*['"]pod6['"][ \t]*\)[ \t]*;/m;
+        return 0;
+    }
+
     method parse( $source, $filename = '(eval)' ) {
-        my $lexer  = Brocken::Katsuro::Lexer->new( source => $source, filename => $filename );
+        my $enable_pod6 = $pod6 || _source_enables_pod6($source);
+        my $lexer  = Brocken::Katsuro::Lexer->new( source => $source, filename => $filename, pod6 => $enable_pod6 );
         my $tokens = $lexer->lex();
-        my $parser = Brocken::Katsuro::Parser->new( tokens => $tokens, filename => $filename );
+        my $parser = Brocken::Katsuro::Parser->new( tokens => $tokens, filename => $filename, pod6 => $enable_pod6 );
         return $parser->parse_program();
     }
 

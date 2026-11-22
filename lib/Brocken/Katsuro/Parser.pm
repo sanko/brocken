@@ -4,11 +4,15 @@ no warnings qw[experimental::class experimental::builtin];
 #
 class Brocken::Katsuro::Parser v0.0.1 {
     use Brocken::Katsuro::AST;
+    use Brocken::Katsuro::Pod;
     use Brocken::Katsuro::Special;
     use Carp ();
     field $tokens   : param;
     field $filename : param = '';
     field $pos      : param = 0;
+    field $pod6           : param = 0;  # opt-in flag; set from source/API/CLI by the caller
+    field $pod_blocks     = [];         # raw POD tokens collected for the document tree
+    field $pending_pod    = [];         # blocks waiting for the next declaration
     field $features        = {};
     field $pragmas         = {};       # compatibility pragmas (`use strict`, `use VERSION`, and friends)
     field $current_package = undef;    # namespace from a `package NAME` declaration; stamped onto following nodes
@@ -186,18 +190,64 @@ class Brocken::Katsuro::Parser v0.0.1 {
     method parse_program() {
         my @stmts;
         while ( !$self->check('EOF') ) {
+            if ( $self->check('POD') || $self->check('DATA') ) {
+                $self->_collect_pod_token( $self->advance() );
+                next;
+            }
             my $stmt = $self->parse_decl_or_stmt();
             push @stmts, $stmt if defined $stmt;
         }
-        return Brocken::Katsuro::AST::Program->new( $self->_pos_token( $tokens->[0] // $stmts[0] ), statements => \@stmts );
+        my $document = @$pod_blocks ? Brocken::Katsuro::Pod->build_document($pod_blocks) : undef;
+        return Brocken::Katsuro::AST::Program->new( $self->_pos_token( $tokens->[0] // $stmts[0] ), statements => \@stmts,
+            pod => $document );
     }
 
     method parse_decl_or_stmt() {
-        return $self->parse_class_decl()   if $self->check( 'KEYWORD', 'class' );
-        return $self->parse_role_decl()    if $self->check( 'KEYWORD', 'role' );
-        return $self->parse_sub_decl()     if $self->check( 'KEYWORD', 'sub' );
-        return $self->parse_package_decl() if $self->check( 'KEYWORD', 'package' );
+        if ( $self->check('POD') || $self->check('DATA') ) {
+            $self->_collect_pod_token( $self->advance() );
+            return undef;
+        }
+        return $self->_attach_pod( $self->parse_class_decl() )   if $self->check( 'KEYWORD', 'class' );
+        return $self->_attach_pod( $self->parse_role_decl() )    if $self->check( 'KEYWORD', 'role' );
+        return $self->_attach_pod( $self->parse_sub_decl() )     if $self->check( 'KEYWORD', 'sub' );
+        return $self->_attach_pod( $self->parse_package_decl() ) if $self->check( 'KEYWORD', 'package' );
         return $self->parse_statement();
+    }
+
+    # Pod6 blocks are collected instead of becoming executable statements. Declarator blocks (`=for method foo`) wait
+    # for the next declaration; any Node that can carry `why` receives the nearest one. This is pure metadata: lowering
+    # never walks it.
+    method _collect_pod_token($token) {
+        if ( $token->{type} eq 'POD' ) {
+            # Keep one Block instance shared by the pending declarator attachment and the document tree, so a qualified
+            # symbol recorded by `_attach_pod` is the same one the document index sees.
+            my $block = Brocken::Katsuro::Pod->block_from_token($token);
+            push @$pod_blocks, $block;
+            push @$pending_pod, $block;
+        }
+        return;
+    }
+
+    method _stmt_symbol($stmt) {
+        my $name = $stmt->can('name') ? $stmt->name : '';
+        return undef unless defined $name && $name ne '';
+        my $package = $stmt->can('package') ? $stmt->package : undef;
+        return $name if $package && $name =~ /::/;
+        return $package ? "$package::$name" : $name;
+    }
+
+    method _attach_pod($stmt, $owner = undef) {
+        return $stmt unless defined $stmt && @$pending_pod && $stmt->can('set_why');
+        my $block  = $pending_pod->[-1];
+        my $symbol = Brocken::Katsuro::Pod->symbol_for_block($block) // $self->_stmt_symbol($stmt);
+        if ( defined $symbol && $symbol !~ /::/ ) {
+            my $qualifier = $owner // $current_package;
+            $symbol = $qualifier . '::' . $symbol if defined $qualifier && $qualifier ne '';
+        }
+        $block->set_symbol($symbol) if defined $symbol;
+        $stmt->set_why($block);
+        @$pending_pod = ();
+        return $stmt;
     }
 
     # `package NAME;` sets the namespace for later declarations in the same scope; `package NAME { ... }` scopes it to
@@ -308,6 +358,15 @@ class Brocken::Katsuro::Parser v0.0.1 {
             my $name_tok = $self->consume( 'STRING', undef, "Expected feature name string after 'use feature'" );
             $self->_semicolon("Expected ';' after use feature");
             $features->{ $name_tok->{value} } = 1;
+            $pod6 = 1 if $name_tok->{value} eq 'pod6';
+            return undef;
+        }
+
+        if ( $next && $next->{type} eq 'IDENT' && $next->{value} eq 'brocken::pod6' ) {
+            $self->advance();
+            $pragmas->{'brocken::pod6'} = 1;
+            $pod6 = 1;
+            $self->_semicolon("Expected ';' after use brocken::pod6");
             return undef;
         }
 
@@ -335,6 +394,15 @@ class Brocken::Katsuro::Parser v0.0.1 {
             my $name_tok = $self->consume( 'STRING', undef, "Expected feature name string after 'no feature'" );
             $self->_semicolon("Expected ';' after no feature");
             delete $features->{ $name_tok->{value} };
+            $pod6 = 0 if $name_tok->{value} eq 'pod6';
+            return undef;
+        }
+
+        if ( $next && $next->{type} eq 'IDENT' && $next->{value} eq 'brocken::pod6' ) {
+            $self->advance();
+            $pragmas->{'brocken::pod6'} = 0;
+            $pod6 = 0;
+            $self->_semicolon("Expected ';' after no brocken::pod6");
             return undef;
         }
 
@@ -1248,14 +1316,17 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my @adjusts;
         my @destroys;
         until ( $self->check('}') || $self->check('EOF') ) {
-            if ( $self->check( 'KEYWORD', 'field' ) ) {
-                push @fields, $self->parse_field_decl();
+            if ( $self->check('POD') || $self->check('DATA') ) {
+                $self->_collect_pod_token( $self->advance() );
+            }
+            elsif ( $self->check( 'KEYWORD', 'field' ) ) {
+                push @fields, $self->_attach_pod( $self->parse_field_decl(), $name_token->{value} );
             }
             elsif ( $self->check( 'KEYWORD', 'method' ) ) {
-                push @methods, $self->parse_method_decl();
+                push @methods, $self->_attach_pod( $self->parse_method_decl(), $name_token->{value} );
             }
             elsif ( $self->check( 'KEYWORD', 'adjoin' ) ) {
-                push @adjoins, $self->parse_adjoin();
+                push @adjoins, $self->_attach_pod( $self->parse_adjoin(), $name_token->{value} );
             }
             elsif ( $self->check( 'KEYWORD', 'ADJUST' ) ) {
                 my $adjust_tok = $self->advance();
@@ -1317,14 +1388,17 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my @methods;
         my @requires;
         until ( $self->check('}') || $self->check('EOF') ) {
-            if ( $self->check( 'KEYWORD', 'field' ) ) {
-                push @fields, $self->parse_field_decl();
+            if ( $self->check('POD') || $self->check('DATA') ) {
+                $self->_collect_pod_token( $self->advance() );
+            }
+            elsif ( $self->check( 'KEYWORD', 'field' ) ) {
+                push @fields, $self->_attach_pod( $self->parse_field_decl(), $name_token->{value} );
             }
             elsif ( $self->check( 'KEYWORD', 'method' ) ) {
-                push @methods, $self->parse_method_decl();
+                push @methods, $self->_attach_pod( $self->parse_method_decl(), $name_token->{value} );
             }
             elsif ( $self->check( 'KEYWORD', 'requires' ) ) {
-                push @requires, $self->parse_requires_decl();
+                push @requires, $self->_attach_pod( $self->parse_requires_decl(), $name_token->{value} );
             }
             elsif ( $self->check( 'KEYWORD', 'adjoin' ) ) {
                 push @adjoins, $self->parse_adjoin();

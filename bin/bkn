@@ -1,3 +1,4 @@
+#!/usr/bin/env perl
 use v5.42;
 use warnings;
 use Getopt::Long qw[GetOptions];
@@ -71,12 +72,14 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
     my $target;
     my $release = 0;
     my $output;
+    my $pod6 = 0;
     my $help_cmd = 0;
     local @ARGV = @args;
     GetOptions(
         'target=s' => \$target,
         'release' => \$release,
         'o|output=s' => \$output,
+        'pod6' => \$pod6,
         'h|help' => \$help_cmd,
     ) or die "Invalid options for $cmd\n";
     if ($help_cmd) {
@@ -86,6 +89,7 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
             Options:
                 --target <triple>       Cross-compile target
                 --release               Release build
+                --pod6                  Parse opt-in Pod6 documentation/metadata
                 -o, --output <file>     Output file
                 -h, --help              Show help
             END
@@ -102,6 +106,7 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
     }
     require Brocken;
     my %opts;
+    $opts{pod6} = 1 if $pod6;
     if ($target) {
         eval {
             require Brocken::Katsuro::Platform;
@@ -218,8 +223,27 @@ elsif ($cmd eq 'doc') {
         print "Usage: bkn doc [options] [path]\n\nOptions:\n  -h, --help         Show help\n";
         exit(0);
     }
+    require Brocken;
+    my @files;
+    for my $path (@ARGV) {
+        if (-f $path) { push @files, $path; }
+        elsif (-d $path) { push @files, find_brocken_files($path); }
+    }
+    @files = find_brocken_files('.') unless @files;
     make_path('docs/api');
-    print "Generating docs in docs/api (stub)\n" unless $quiet;
+    my $count = 0;
+    for my $file (@files) {
+        my $brocken = Brocken->new(pod6 => 1);
+        my $program = eval { $brocken->parse(read_file($file), $file) };
+        if ($@) { warn "Skipping $file: $@"; next; }
+        my $title = basename($file);
+        $title =~ s/\.[^.]+\z//;
+        my $doc = $program->pod;
+        my $out = File::Spec->catfile('docs', 'api', "$title.md");
+        write_file($out, $doc ? $doc->render_markdown($title) : "# $title\n");
+        ++$count;
+    }
+    print "Generated $count document(s) in docs/api\n" unless $quiet;
     exit(0);
 }
 elsif ($cmd eq 'clean') {
