@@ -944,6 +944,13 @@ exit($v1);
 PROG
 };
 
+# Bug: unary minus on a narrow unsigned slot produced an unsigned-typed neg, so `-u8(71)` wrapped to 185 before the
+# widening store into i16. The neg now runs in the next wider signed type.
+subtest 'narrow unsigned negation keeps its sign' => sub {
+    test_stdout( 'u8 negated into i16', 'my u8 $a = 71; my i16 $b = -$a; say($b); exit 0;', "-71\n" );
+    test_stdout( 'u16 negated into i32', 'my u16 $a = 60000; my i32 $b = -$a; say($b); exit 0;', "-60000\n" );
+};
+
 # Bug: set_rodata was skipped when a case had no string literals, so the previous case's table leaked into the
 # linker.  Seed stale rodata by hand and run a program that has none.
 subtest 'stale rodata does not persist between fuzz cases' => sub {
@@ -1246,6 +1253,21 @@ subtest '128-bit stringification regressions' => sub {
     test_stdout( 'i128 ordering',
         $gate . 'my i128 $a = -170141183460469231731687303715884105728; my i128 $b = 170141183460469231731687303715884105727; say($a < $b); exit 0;',
         "1\n" );
+};
+
+subtest 'dynamic wide negation regressions' => sub {
+    # `-` on a box used to call unbox_f64, which rounded a tag-6 value above 2**53. The runtime now dispatches on the
+    # box tag and negates both payload words, retagging the result as a signed i128 box.
+    test_stdout( 'dynamic neg 2**64+1', 'my $x = 18446744073709551617; my $r = -$x; say($r); exit 0;',
+        "-18446744073709551617\n" );
+    test_stdout( 'dynamic double neg', 'my $x = 18446744073709551617; my $r = -(-$x); say($r); exit 0;',
+        "18446744073709551617\n" );
+    test_stdout( 'dynamic neg i128 min wraps', 'my $x = -170141183460469231731687303715884105728; my $r = -$x; say($r); exit 0;',
+        "-170141183460469231731687303715884105728\n" );
+    test_stdout( 'dynamic neg u128 high bit keeps unsignedness',
+        'my $x = 170141183460469231731687303715884105728; my $r = -$x; say($r); exit 0;',
+        "170141183460469231731687303715884105728\n" );
+    test_stdout( 'dynamic neg zero', 'my $x = 0; my $r = -$x; say($r); exit 0;', "0\n" );
 };
 
 done_testing;

@@ -2145,11 +2145,70 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                 elsif ( $opcode eq 'neg' || $opcode eq 'abs' || $opcode eq 'sqrt' ) {
                     my ($val) = $inst->operands->@*;
                     my $kind = $inst->type ? $inst->type->kind : '';
+                    my $wide_result = 0;
                     if ( $kind eq 'float' ) {
                         my $p = $inst->type->bits >= 64 ? 'f64' : 'f32';
                         $mbb->add_instruction( $self->_wasm_push( $val, 'unop: val' ) );
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new( opcode => "${p}_${opcode}", operands => [], comment => $opcode ) );
+                    }
+                    elsif ( $opcode eq 'neg' && $kind eq 'int' && $inst->type->bits == 128 ) {
+
+                        # A 128-bit negation is a two-word two's-complement subtract. The low word borrows whenever it is
+                        # nonzero; that borrow has to come out of the high word as well. Emitting one `i64.sub` and storing
+                        # a single local left every consumer of `%name_lo`/`%name_hi` reading the old (or undefined) halves.
+                        my ( $lo_src, $hi_src ) = $self->_split_i128($val);
+                        my ( $lo_dst, $hi_dst ) = $self->_split_i128($inst);
+                        my $zero = Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0 );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $zero, 'neg zero lo' ) );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $lo_src, 'neg lo_src' ) );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_sub', operands => [], comment => 'neg lo' ) );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'local_set',
+                                operands => [$lo_dst],
+                                comment  => 'store neg lo'
+                            )
+                        );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $zero, 'neg zero borrow' ) );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $lo_src, 'neg borrow src' ) );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_lt_u', operands => [], comment => 'neg borrow' ) );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'i64_extend_i32_u',
+                                operands => [],
+                                comment  => 'neg borrow i32->i64'
+                            )
+                        );
+                        my $borrow = Brocken::Jenny::MIR::MachineOperand->new(
+                            kind  => 'virt_reg',
+                            value => $inst->name . '_borrow',
+                            type  => Brocken::Lindsay::IR::Type::i64()
+                        );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'local_set',
+                                operands => [$borrow],
+                                comment  => 'save neg borrow'
+                            )
+                        );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $zero, 'neg zero hi' ) );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $hi_src, 'neg hi_src' ) );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_sub', operands => [], comment => 'neg hi' ) );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $borrow, 'neg borrow' ) );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_sub', operands => [], comment => 'neg hi borrow' ) );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'local_set',
+                                operands => [$hi_dst],
+                                comment  => 'store neg hi'
+                            )
+                        );
+                        $wide_result = 1;
                     }
                     elsif ( $opcode eq 'neg' ) {
 
@@ -2194,10 +2253,12 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                     else {
                         die "Wasm has no integer sqrt";
                     }
-                    my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$dst], comment => 'store ' . $inst->name )
-                    );
+                    unless ($wide_result) {
+                        my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$dst], comment => 'store ' . $inst->name )
+                        );
+                    }
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Br') ) {
                     $mbb->add_instruction(

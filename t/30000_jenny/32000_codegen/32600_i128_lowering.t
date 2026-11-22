@@ -1,4 +1,5 @@
 use v5.42;
+use Math::BigInt;
 use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
@@ -758,5 +759,31 @@ $check->(
     },
     i64_sub => 'Wasm i128 rem: i64_sub produced'
 );
+{
+    my $func    = Brocken::Lindsay::IR::Function->new( name => 'i128_neg', return_type => Brocken::Lindsay::IR::Type::i128() );
+    my $builder = Brocken::Lindsay::IR::Builder->new();
+    $builder->position_at_end( $func->append_block('entry') );
+    $builder->build_ret(
+        $builder->build_neg(
+            Brocken::Lindsay::IR::Constant->new(
+                type  => Brocken::Lindsay::IR::Type::i128(),
+                value => Math::BigInt->new('18446744073709551617')
+            ),
+            '%r'
+        )
+    );
+    my $lowerer = Brocken::Jenny::Lowerer::Wasm->new();
+    my $mf      = $lowerer->lower($func);
+    my @insts   = $mf->blocks->[0]->instructions->@*;
+    my @local_sets = grep { $_->opcode eq 'local_set' } @insts;
+    my @lo = grep { $_->operands->[0]->value eq '%r_lo' } @local_sets;
+    my @hi = grep { $_->operands->[0]->value eq '%r_hi' } @local_sets;
+    my @single = grep { $_->operands->[0]->value eq '%r' } @local_sets;
+    my @borrow = grep { $_->opcode eq 'i64_lt_u' && $_->comment =~ /neg borrow/ } @insts;
+    is scalar @lo,     1, 'Wasm i128 neg stores the low word once';
+    is scalar @hi,     1, 'Wasm i128 neg stores the high word once';
+    is scalar @single, 0, 'Wasm i128 neg does not overwrite a single wide local';
+    is scalar @borrow, 1, 'Wasm i128 neg computes the cross-word borrow';
+}
 #
 done_testing;

@@ -7296,12 +7296,26 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $builder->build_icmp( 'eq', $operand, $zero, undef, $line, $col );
         }
 
-        # Negation of an untyped (dynamic) operand reads it at f64, not i64. A box may hold a float, and `unbox_i64`
-        # truncates a float payload toward zero, so `my $x = -3.5; -$x` came out -3. Reading it as f64 follows the same
-        # Perl scalar rule the binary untyped arithmetic uses (`lower_binop`): `unbox_f64` widens an integer payload, so
-        # one f64 neg serves either kind of box and preserves the fraction a float box carries. The neg of an f64 is an
-        # `fneg`; a constant operand is never dynamic, so the float-literal fold below is untouched.
+        # Negation of an untyped (dynamic) operand dispatches on the box tag. Reading every box through `unbox_f64`
+        # preserved a float's fraction but silently rounded a tag-6 integer wider than 53 bits, so `-18446744073709551617`
+        # lost its low word. The runtime helper keeps tag 6 as a two-word box with its signedness key, keeps float boxes
+        # as floats, and keeps ordinary integer boxes as integers. A constant operand is never dynamic, so the folds below
+        # are untouched.
         if ( $op eq '-' && $operand->type->kind eq 'dynamic' ) {
+            my $fn = $functions->{'Brocken::Runtime::neg_dyn'};
+            my $hb
+                = $symbols->{'__heap_base'} ?
+                $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col ) :
+                undef;
+            if ( $fn && $hb ) {
+                # The helper returns a fresh pointer at the ABI level, just like `hash_incdec` and `str_inc_bytes`. Use the
+                # owned-call wrapper so the caller's IR sees `dynamic`, consumes the +1 reference, and does not retain or
+                # release it twice. Reinterpreting the pointer through a local would hide the call from that ownership
+                # bookkeeping and strand the reference.
+                return $self->_owned_dynamic_runtime_call( 'neg_dyn', [ $hb, $operand ], $line, $col );
+            }
+
+            # A runtime helper compiling its own unary minus has no injected heap base; keep the old scalar path there.
             $operand = $self->maybe_convert_type( $operand, Brocken::Lindsay::IR::Type::f64() );
         }
 
@@ -7310,10 +7324,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $operand = $self->maybe_convert_type( $operand, Brocken::Lindsay::IR::Type::i64() );
         }
 
-        # Promote i1 before negation: neg(i1) wraps (-1==1 in 1-bit)
-        # but i8(-1) sign-extends correctly to wider types.
-        if ( $op eq '-' && $operand->type->kind eq 'int' && $operand->type->bits == 1 ) {
-            $operand = $self->maybe_convert_type( $operand, Brocken::Lindsay::IR::Type::i8() );
+        # Promote i1 before negation: neg(i1) wraps (-1==1 in 1-bit) but i8(-1) sign-extends correctly to wider types.
+        # An unsigned source likewise has to become a signed result: leaving it unsigned made `my u8 $a = 71;
+        # my i16 $b = -$a;` zero-extend the wrapped u8 (-71 as 185) into 185. Widen unsigned values to the next signed
+        # width first so the full magnitude of the negation survives, then negate in that signed type.
+        if ( $op eq '-' && $operand->type->kind eq 'int' ) {
+            if ( $operand->type->bits == 1 ) {
+                $operand = $self->maybe_convert_type( $operand, Brocken::Lindsay::IR::Type::i8() );
+            }
+            elsif ( !$operand->type->is_signed && $operand->type->bits < 128 ) {
+                my $signed_type = Brocken::Lindsay::IR::Type::signed_for( $operand->type->bits * 2 );
+                $operand = $self->maybe_convert_type( $operand, $signed_type, $line, $col );
+            }
         }
 
         # Fold negation of a float literal, so `-1.5` is a negative constant rather than an fneg of a positive one.

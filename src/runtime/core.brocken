@@ -3325,6 +3325,36 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         return $box;
     }
 
+    # Unary minus on a boxed scalar. A tag-6 box keeps its two payload words and becomes a signed i128 box, so negating a
+    # value above i64 does not go through f64 and lose precision. Other tags keep their existing Perl scalar behaviour:
+    # a float stays a float, an integer stays an integer, and a String coerces numerically. The result is always a fresh
+    # owned (refcount 0) box; the caller's box is left untouched.
+    sub neg_dyn( ptr $hb, ptr $dyn ) : returns(ptr) {
+        my i64 $tag = box_tag($dyn);
+        if ( $tag == 6 ) {
+            my i64 $header  = Brocken::load_i64($dyn);
+            my i64 $lo_word = Brocken::load_i64( Brocken::ptr_add( $dyn, 8 ) );
+            my i64 $hi_word = Brocken::load_i64( Brocken::ptr_add( $dyn, 16 ) );
+
+            # Two's-complement 128-bit negation: ~x + 1 across the low word, carrying only when the low word was zero.
+            # The unsignedness key has to survive as well: negating a u128 above i128::MAX wraps to another value whose
+            # high bit is still set, and printing that as a signed i128 would show a negative number.
+            my i64 $unsigned = Brocken::band( $header, 4294967296 ) != 0 ? 1 : 0;
+            my i64 $new_lo   = Brocken::i64_add( Brocken::bxor( $lo_word, -1 ), 1 );
+            my i64 $carry    = $lo_word == 0 ? 1 : 0;
+            my i64 $new_hi   = Brocken::i64_add( Brocken::bxor( $hi_word, -1 ), $carry );
+            return make_box_i128( $hb, $new_lo, $new_hi, $unsigned );
+        }
+        if ( $tag == 3 ) {
+            return make_box_f64( $hb, 0.0 - unbox_f64($dyn) );
+        }
+        if ( $tag == 4 ) {
+            my f64 $f = unbox_i64($dyn);
+            return make_box_f64( $hb, 0.0 - $f );
+        }
+        return make_box_i64( $hb, Brocken::i64_sub( 0, unbox_i64($dyn) ) );
+    }
+
     # Box a String as a tag-4 box whose payload is the character pointer. The auxiliary bits (bytes 4..7) stay zero,
     # which is what tells the runtime a tag-4 box is a String rather than a class instance -- a class instance carries
     # its dense class id there (see `gc_scan_obj` and the object-header tests). A stale length cache used to live there,
