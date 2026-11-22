@@ -187,8 +187,27 @@ elsif ($cmd eq 'fmt') {
     foreach my $f (@files) {
         my $content = read_file($f);
         my $orig = $content;
-        $content =~ s/[ \t\r]+\n/\n/g;
-        $content =~ s/\n*$/\n/;
+        my @lines = split /(?<=\n)/, $content;
+        my $in_pod = 0;
+        my $in_data = 0;
+        for my $line (@lines) {
+            if ($in_data) { next; }
+            if ($in_pod) {
+                $in_pod = 0 if $line =~ /^=cut(?:\s|$)/;
+                next;
+            }
+            if ( $line =~ /^__(?:END|DATA)__(?=\r?\n|\z)/ ) {
+                $in_data = 1;
+                next;
+            }
+            if ( $line =~ /^=[A-Za-z]/ ) {
+                $in_pod = 1;
+                next;
+            }
+            $line =~ s/[ \t\r]+\n/\n/g;
+        }
+        $content = join '', @lines;
+        $content =~ s/\n*\z/\n/ unless $in_pod || $in_data;
         if ($content ne $orig) {
             if ($check) { print "$f would be formatted\n"; $changed = 1; }
             else { write_file($f, $content); print "Formatted $f\n" unless $quiet; $changed = 1; }

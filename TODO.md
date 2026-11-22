@@ -284,7 +284,8 @@ Pod stays a Perl-compatible comment by default. Everything below is gated behind
 - [ ] **Static Runtime Tables (later):** When a program actually uses a POD builtin, intern block strings in existing rodata and emit a deterministic read-only table of block kinds, config indices, child ranges, and attached symbols. Provide `$=pod`, `pod_blocks()`, `pod_for()`, `WHY()`, and `pod_data()` as read-only builtins; emit nothing when unused.
 - [ ] **Compile-Time Folding (later):** Fold known-symbol `WHY(&greet)` and known-name `pod_data('defaults')` into existing constants so reflection is free in the common case.
 - [x] **Renderers:** Render one document tree to Markdown/HTML/text with `bkn doc --format`.
-- [ ] **Tooling Consumers:** Feed LSP hover from attached `.WHY` blocks, let diagnostics include attached summaries, and preserve POD regions as opaque blocks in `bkn fmt`.
+- [x] **Pod Formatting Guard:** Preserve POD and data regions as opaque blocks in `bkn fmt`.
+- [ ] **Tooling Consumers:** Feed LSP hover from attached `.WHY` blocks and let diagnostics include attached summaries.
 - [x] **CLI Packaging:** Add `--pod6` to `bkn build/run/check`, install/package `bkn` with a shebang, and pin its command surface with tests.
 - [x] **Regression Guardrails:** Keep `t/10000_katsuro/11354_data_pod.t` unchanged, add parser/lexer/document tests under `t/10000_katsuro/11360_*`, and verify no runtime behavior or emitted image changes for sources that do not opt in.
 

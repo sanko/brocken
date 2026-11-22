@@ -6,6 +6,7 @@ use Brocken;
 use Brocken::Katsuro::Lexer;
 use File::Basename qw[dirname];
 use File::Spec;
+use File::Temp qw[tempdir];
 use Test2::Tools::Brocken qw[answers executable_targets];
 
 my @native_targets = grep { $_->[0] ne 'wasm32-unknown-wasi' } executable_targets();
@@ -197,6 +198,25 @@ BROCKEN
     like $text, qr/^NAME <demo>\n-+\n/m, 'text renderer underlines headings';
     like $text, qr/^    say\('hi'\);/m, 'text renderer indents code';
     like $text, qr/^\[data: defaults\]/m, 'text renderer names data blocks';
+};
+
+subtest 'bkn fmt leaves POD and data regions opaque' => sub {
+    my $dir  = tempdir( CLEANUP => 1 );
+    my $file = File::Spec->catfile( $dir, 'fmt.brocken' );
+    open my $fh, '>', $file or die "Cannot write $file: $!\n";
+    print {$fh} "=head1 TITLE\nbody   \n\n=cut\nsay('ok');   \n\n__DATA__\nraw   \n";
+    close $fh;
+
+    my $lib = File::Spec->catdir( dirname(__FILE__), '..', '..', 'blib', 'lib' );
+    my $bkn = File::Spec->catfile( dirname(__FILE__), '..', '..', 'bin', 'bkn' );
+    is system( $^X, '-I', $lib, $bkn, '-q', 'fmt', $file ), 0, 'bkn fmt succeeds';
+
+    open my $in, '<', $file or die "Cannot read $file: $!\n";
+    my $formatted = do { local $/; <$in> };
+    close $in;
+    like $formatted, qr/^body   $/m,      'POD body whitespace is preserved';
+    like $formatted, qr/^say\('ok'\);$/m, 'code trailing whitespace is removed';
+    like $formatted, qr/^raw   $/m,       'data body whitespace is preserved';
 };
 
 subtest 'bkn command surface includes the Pod6 gate' => sub {
