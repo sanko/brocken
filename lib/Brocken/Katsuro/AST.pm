@@ -80,7 +80,8 @@ class Brocken::Katsuro::AST::Expr::IncDec v0.0.1 : isa(Brocken::Katsuro::AST::No
 };
 class Brocken::Katsuro::AST::Expr::Const v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $value : param : reader;
-    field $type  : param : reader;                # 'Int', 'Float', 'String', 'Bool'
+    field $type  : param : reader;                # 'Int', 'Float', 'String', 'Bool', or a native type name
+    field $name  : param : reader = undef;        # source spelling when this constant came from a `const` declaration
 };
 class Brocken::Katsuro::AST::Expr::Var v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $sigil : param : reader;

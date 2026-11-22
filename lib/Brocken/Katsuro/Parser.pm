@@ -15,6 +15,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     field $class_type_names;           # cache: { ClassName => 1 } for every `class NAME` in the token stream
     field $_sub_names;                 # cache: { subname => 1 } for every `sub NAME` in the token stream
     field $state_counter = 0;           # stable slot index for each `state` declaration in this parse
+    field $constants     = {};          # source spelling (`$NAME`) -> folded Expr::Const for each `const` declaration
 
     # Precedence constants
     use constant {
@@ -249,6 +250,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $self->_parse_no()  if $self->check( 'KEYWORD', 'no' );
         return $self->parse_var_decl()     if $self->check( 'KEYWORD', 'my' );
         return $self->parse_var_decl('state') if $self->check( 'KEYWORD', 'state' );
+        return $self->parse_var_decl('our') if $self->check( 'KEYWORD', 'our' );
+        return $self->parse_const_decl()   if $self->check( 'KEYWORD', 'const' );
         return $self->parse_if()           if $self->check( 'KEYWORD', 'if' );
         return $self->parse_unless()       if $self->check( 'KEYWORD', 'unless' );
         return $self->parse_while()        if $self->check( 'KEYWORD', 'while' );
@@ -276,6 +279,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         }
         my $assign_tok = $self->peek();
         if ( $assign_tok && $assign_tok->{type} eq 'OP' && $ASSIGN_OPS{ $assign_tok->{value} } ) {
+            $self->_assert_not_const_write( $expr, $assign_tok->{value}, $assign_tok );
             my $op_tok = $self->advance();
             my $rhs    = $self->parse_expression(0);
             my $assign
@@ -426,7 +430,204 @@ class Brocken::Katsuro::Parser v0.0.1 {
             init       => $init,
             init_op    => $init_op,
             storage    => $keyword,
-            state_slot => $keyword eq 'state' ? $state_counter++ : undef
+            state_slot => ( $keyword eq 'state' || $keyword eq 'our' ) ? $state_counter++ : undef
+        );
+        return $self->_end_statement( $stmt, "Expected ';' after variable declaration" );
+    }
+
+    # `const TYPE $NAME = EXPR;` is a compile-time alias, not storage. The initializer must fold to an
+    # `Expr::Const`, after which every reference to `$NAME` parses directly as that constant and `lower_const` emits
+    # the literal (a content-derived rodata label for strings). There is deliberately no runtime declaration node.
+    method parse_const_decl() {
+        $self->advance();
+        my $type_tok = $self->peek();
+        Carp::croak( 'A const declaration requires an explicit type at ' . $self->_loc($type_tok) )
+            unless $self->is_type($type_tok);
+        my $type = $self->advance()->{value};
+        my $var  = $self->consume( 'VAR', undef, "Expected scalar variable name after 'const $type'" );
+        my $spelling = $var->{value};
+        Carp::croak("'const' currently supports scalar variables only at " . $self->_loc($var))
+            unless $spelling =~ /^\$/;
+        $self->consume( 'OP', '=', "Expected '=' in const declaration" );
+        my $init = $self->parse_expression(0);
+        Carp::croak( 'Statement modifiers are not supported on const declarations at ' . $self->_loc() )
+            if $self->check( 'KEYWORD', 'if' ) || $self->check( 'KEYWORD', 'unless' );
+        $self->_semicolon("Expected ';' after const declaration");
+
+        my $folded = $self->_fold_const_expr($init)
+            or Carp::croak( "The initializer for const $spelling must be a compile-time constant at " . $self->_loc($var) );
+        my $constant = $self->_coerce_const_type( $folded, $type, $spelling, $var );
+        $constants->{$spelling} = $self->_const_clone( $constant, name => $spelling );
+        return undef;
+    }
+
+    # The canonical node stored for a constant keeps the source spelling so an attempted write can be rejected even
+    # though reads have become literals. Clone it per use so each reference carries its own source position.
+    method _const_node_at( $const, $token, %overrides ) {
+        return Brocken::Katsuro::AST::Expr::Const->new(
+            $self->_pos_token($token),
+            value => exists $overrides{value} ? $overrides{value} : $const->value,
+            type  => exists $overrides{type}  ? $overrides{type}  : $const->type,
+            name  => exists $overrides{name}  ? $overrides{name}  : $const->name,
+        );
+    }
+
+    method _const_clone( $const, %overrides ) {
+        return Brocken::Katsuro::AST::Expr::Const->new(
+            file  => $const->file,
+            line  => $const->line,
+            col   => $const->col,
+            value => exists $overrides{value} ? $overrides{value} : $const->value,
+            type  => exists $overrides{type}  ? $overrides{type}  : $const->type,
+            name  => exists $overrides{name}  ? $overrides{name}  : $const->name,
+        );
+    }
+
+    method _lookup_constant($spelling) {
+        return $constants->{$spelling} if exists $constants->{$spelling};
+        if ( defined $current_package && length $current_package && $spelling =~ /^\$([^:].*)$/ ) {
+            my $qualified = '$' . $current_package . '::' . $1;
+            return $constants->{$qualified} if exists $constants->{$qualified};
+        }
+        return undef;
+    }
+
+    method _const_loc($node) {
+        my $file = $node->file || $filename;
+        return "$file line " . ( $node->line // 0 ) . ', col ' . ( $node->col // 0 );
+    }
+
+    method _const_is_numeric($const) {
+        return $const->type =~ /^(?:Int|Float|Bool|bool|i1|i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|f32|f64)$/ ? 1 : 0;
+    }
+
+    method _const_is_float($const) {
+        return $const->type =~ /^(?:Float|f32|f64)$/ ? 1 : 0;
+    }
+
+    method _const_truthy($const) {
+        return $const->value != 0 if $const->type ne 'String' && $self->_const_is_numeric($const);
+        return length( $const->value ) && $const->value ne '0' if $const->type eq 'String';
+        return $const->value ? 1 : 0;
+    }
+
+    method _const_string_value($const) {
+        return '' . $const->value if $const->type eq 'String';
+        return $self->_const_truthy($const) ? '1' : '0' if $const->type eq 'Bool' || $const->type eq 'bool';
+        return '' . $const->value;
+    }
+
+    # Fold only expressions whose value is fixed by the source. Constants declared earlier in the unit participate, so
+    # `const i64 $B = $A + 1;` is as fixed as a literal. Anything that would need runtime state returns undef and the
+    # caller reports a targeted diagnostic.
+    method _fold_const_expr($expr) {
+        return undef unless $expr;
+        my $prefix = 'Brocken::Katsuro::AST::Expr::';
+        if ( $expr->isa( $prefix . 'Const' ) ) {
+            return $self->_const_clone($expr);
+        }
+        if ( $expr->isa( $prefix . 'Paren' ) ) {
+            return $self->_fold_const_expr( $expr->expr );
+        }
+        if ( $expr->isa( $prefix . 'Var' ) ) {
+            return undef unless $expr->sigil eq '$';
+            my $const = $self->_lookup_constant( '$' . $expr->name ) or return undef;
+            return $self->_const_clone($const);
+        }
+        if ( $expr->isa( $prefix . 'UnOp' ) ) {
+            my $operand = $self->_fold_const_expr( $expr->expr ) or return undef;
+            my $op      = $expr->op;
+            return $self->_const_clone( $operand, value => ( $self->_const_truthy($operand) ? 0 : 1 ), type => 'Bool' )
+                if $op eq '!';
+            return undef unless $self->_const_is_numeric($operand);
+            return $self->_const_clone( $operand, value => -$operand->value ) if $op eq '-';
+            return $self->_const_clone($operand) if $op eq '+';
+            return undef;
+        }
+        return undef unless $expr->isa( $prefix . 'BinOp' );
+
+        my $op = $expr->op;
+        my $lhs = $self->_fold_const_expr( $expr->lhs ) or return undef;
+        my $rhs = $self->_fold_const_expr( $expr->rhs ) or return undef;
+
+        if ( $op eq '&&' || $op eq '||' || $op eq '//' ) {
+            my $lhs_true = $self->_const_truthy($lhs);
+            return $self->_const_clone( $op eq '&&' && !$lhs_true || $op eq '||' && $lhs_true ? $rhs : $lhs );
+        }
+        if ( $op eq '.' ) {
+            return $self->_const_clone(
+                $lhs,
+                value => $self->_const_string_value($lhs) . $self->_const_string_value($rhs),
+                type  => 'String'
+            );
+        }
+        my %string_cmp = map { $_ => 1 } qw[eq ne lt gt le ge cmp];
+        if ( $string_cmp{$op} ) {
+            my $cmp = $self->_const_string_value($lhs) cmp $self->_const_string_value($rhs);
+            my %value = ( eq => $cmp == 0, ne => $cmp != 0, lt => $cmp < 0, gt => $cmp > 0, le => $cmp <= 0, ge => $cmp >= 0 );
+            return $self->_const_clone( $lhs, value => $op eq 'cmp' ? $cmp : ( $value{$op} ? 1 : 0 ), type => $op eq 'cmp' ? 'Int' : 'Bool' );
+        }
+        return undef unless $self->_const_is_numeric($lhs) && $self->_const_is_numeric($rhs);
+        my $float = $self->_const_is_float($lhs) || $self->_const_is_float($rhs);
+        my $result_type = $float ? 'Float' : 'Int';
+        my ( $l, $r ) = ( $lhs->value, $rhs->value );
+        if ( $op eq '/' || $op eq '%' ) {
+            Carp::croak( 'Division by zero in const initializer at ' . $self->_const_loc($expr) ) if $r == 0;
+            my $quotient = $l / $r;
+            return $self->_const_clone( $lhs, value => $op eq '%' ? $l - int($quotient) * $r : $quotient, type => $result_type )
+                if $float;
+            my $truncated = int($quotient);
+            return $self->_const_clone( $lhs, value => $op eq '%' ? $l - $truncated * $r : $truncated, type => $result_type );
+        }
+        my %value = (
+            '+'  => sub { $l + $r },             '-'  => sub { $l - $r },
+            '*'  => sub { $l * $r },             '&'  => sub { $l & $r },
+            '|'  => sub { $l | $r },             '^'  => sub { $l ^ $r },
+            '<<' => sub { $l << $r },            '>>' => sub { $l >> $r },
+            '==' => sub { $l == $r },            '!=' => sub { $l != $r },
+            '<'  => sub { $l < $r },             '>'  => sub { $l > $r },
+            '<=' => sub { $l <= $r },            '>=' => sub { $l >= $r },
+            '<=>' => sub { $l <=> $r },
+        );
+        return undef unless $value{$op};
+        my $is_compare = $op =~ /^(?:==|!=|<|>|<=|>=)$/ ? 1 : 0;
+        return $self->_const_clone(
+            $lhs,
+            value => $value{$op}->(),
+            type  => $is_compare ? 'Bool' : ( $op eq '<=>' ? 'Int' : $result_type )
+        );
+    }
+
+    method _coerce_const_type( $const, $type, $spelling, $token ) {
+        if ( $type eq 'Any' || $type eq 'ptr' ) {
+            Carp::croak( "const $spelling cannot hold a raw $type value at " . $self->_loc($token) );
+        }
+        if ( $type eq 'String' ) {
+            Carp::croak( "The initializer for const $spelling must be a string at " . $self->_loc($token) )
+                unless $const->type eq 'String';
+            return $self->_const_clone( $const, type => $type );
+        }
+        Carp::croak( "The initializer for const $spelling must be numeric at " . $self->_loc($token) )
+            unless $self->_const_is_numeric($const);
+        if ( $type eq 'Bool' || $type eq 'bool' || $type eq 'i1' ) {
+            return $self->_const_clone( $const, value => ( $self->_const_truthy($const) ? 1 : 0 ), type => $type );
+        }
+        if ( $type eq 'Float' || $type eq 'f32' || $type eq 'f64' ) {
+            return $self->_const_clone( $const, value => 0 + $const->value, type => $type );
+        }
+        if ( $type =~ /^(?:Int|int|i(?:8|16|32|64|128)|u(?:8|16|32|64|128))$/ ) {
+            my $value = ref( $const->value ) ? $const->value : int( $const->value );
+            return $self->_const_clone( $const, value => $value, type => $type );
+        }
+        Carp::croak( "Unsupported const type '$type' at " . $self->_loc($token) );
+    }
+
+    # Report a write through a folded constant before the lowerer can mistake it for an undeclared variable. The
+    # source spelling rides on the constant node precisely so this diagnostic can name what the programmer wrote.
+    method _assert_not_const_write( $expr, $what, $token = undef ) {
+        return unless $expr && $expr->isa('Brocken::Katsuro::AST::Expr::Const') && defined $expr->name;
+        Carp::croak(
+            "Cannot modify compile-time constant '" . $expr->name . "' with $what at " . $self->_loc($token)
         );
     }
 
@@ -1345,6 +1546,111 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return Brocken::Katsuro::AST::Expr::ListOp->new( $self->_pos_token($token), op => $op, block => $anon, list => $list );
     }
 
+    # Resolve a source spelling (`$name`, `$Pkg::name`, or a punctuation special) to either a folded `const` node or an
+    # ordinary variable node. Reads share this path with interpolation so a `const` is a literal in both places, and
+    # the Special registry still decides which punctuation names are reserved.
+    method _variable_node_from_spelling( $spelling, $token ) {
+        my $const = $self->_lookup_constant($spelling);
+        return $self->_const_node_at( $const, $token ) if $const;
+        my $sp = Brocken::Katsuro::Special::special_status($spelling);
+        if ($sp) {
+            Carp::croak( "The special variable '$spelling' is reserved but not implemented"
+                    . ( $sp->{note} ? " ($sp->{note})" : '' ) . " at " . $self->_loc($token) )
+                if $sp->{status} eq 'unsupported';
+            return Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => $sp->{sigil}, name => $sp->{name} );
+        }
+        Carp::croak( "Unknown special variable '$spelling' at " . $self->_loc($token) )
+            if ( $token->{type} // 'VAR' ) eq 'SPECIAL';
+        my $sigil = substr( $spelling, 0, 1 );
+        my $name  = substr( $spelling, 1 );
+        return Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => $sigil, name => $name );
+    }
+
+    # Expand `$name` and `${name}` in a double-quoted string (or `qq`) into a left-associated chain of `.` operations.
+    # Lexing keeps the raw body alongside the decoded value so `\$name` is unambiguously a literal dollar; everything
+    # else reuses the same escape table the lexer uses. A string with no interpolation stays one `Expr::Const`.
+    method _interpolate_string($token) {
+        my $raw   = exists $token->{raw} ? $token->{raw} : $token->{value};
+        my $close = $token->{quote_close};
+        my %esc   = ( 'n' => "\n", 't' => "\t", 'r' => "\r", '0' => "\0", '\\' => "\\", '"' => '"', "'" => "'" );
+        $esc{$close} = $close if defined $close && length $close;
+
+        my @parts;
+        my $literal = '';
+        my $uses_parts = 0;
+        my $flush = sub {
+            if ( length $literal ) {
+                push @parts,
+                    Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => $literal, type => 'String' );
+                $literal = '';
+            }
+        };
+
+        my $i   = 0;
+        my $len = length($raw);
+        while ( $i < $len ) {
+            my $ch = substr( $raw, $i, 1 );
+            if ( $ch eq '\\' && $i + 1 < $len ) {
+                my $next = substr( $raw, $i + 1, 1 );
+                if ( $next eq '$' ) {
+                    $literal   .= '$';
+                    $uses_parts = 1;
+                }
+                else {
+                    $literal .= exists $esc{$next} ? $esc{$next} : "\\$next";
+                }
+                $i += 2;
+                next;
+            }
+            if ( $ch ne '$' ) {
+                $literal .= $ch;
+                $i++;
+                next;
+            }
+
+            my $rest = substr( $raw, $i );
+            my ( $spelling, $consumed, $var_type );
+            if ( $rest =~ /^\$\{([^{}]*)\}/ ) {
+                my $inner = $1;
+                Carp::croak( 'Empty ${} in string at ' . $self->_loc($token) ) unless length $inner;
+                $spelling  = '$' . $inner;
+                $consumed  = length($&);
+                $var_type  = $inner =~ /^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*$/ ? 'VAR' : 'SPECIAL';
+            }
+            elsif ( $rest =~ /^\$([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)/ ) {
+                $spelling  = $&;
+                $consumed  = length($&);
+                $var_type  = 'VAR';
+            }
+            elsif ( $rest =~ /^(\$\^[A-Za-z]|\$[0-9]+|\$[^\w\s])/ ) {
+                $spelling  = $1;
+                $consumed  = length($1);
+                $var_type  = 'SPECIAL';
+            }
+            else {
+                $literal .= '$';
+                $i++;
+                next;
+            }
+
+            $flush->();
+            my $var_token = { %$token, type => $var_type, value => $spelling };
+            push @parts, $self->_variable_node_from_spelling( $spelling, $var_token );
+            $uses_parts = 1;
+            $i += $consumed;
+        }
+        $flush->();
+
+        my $expr = shift @parts;
+        for my $part (@parts) {
+            $expr = Brocken::Katsuro::AST::Expr::BinOp->new(
+                $self->_pos_token($token), op => '.', lhs => $expr, rhs => $part
+            );
+        }
+        return $expr if $expr && $uses_parts;
+        return Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => $token->{value}, type => 'String' );
+    }
+
     # === Expressions (Pratt Parser) ===
     method parse_expression($precedence) {
         my $token = $self->advance();
@@ -1364,26 +1670,20 @@ class Brocken::Katsuro::Parser v0.0.1 {
             return Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => $token->{value}, type => 'Int' );
         }
         if ( $token->{type} eq 'STRING' ) {
+            return $self->_interpolate_string($token) if ( $token->{quote} // 'single' ) eq 'double';
             return Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => $token->{value}, type => 'String' );
         }
+        if ( $token->{type} eq 'QW' ) {
+            return Brocken::Katsuro::AST::Expr::List->new(
+                $self->_pos_token($token),
+                elements => [
+                    map { Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => $_, type => 'String' ) }
+                        $token->{value}->@*
+                ]
+            );
+        }
         if ( $token->{type} eq 'VAR' || $token->{type} eq 'SPECIAL' ) {
-            my $spelling = $token->{value};
-
-            # Every reserved special variable goes through the registry (Brocken::Katsuro::Special). A supported one
-            # lowers under the ordinary variable name the registry assigns it (`$_` -> `_`, `$@` -> `@`); an
-            # unsupported one is a compile error naming what it stands for, so it can never quietly become `undef`.
-            # A `SPECIAL` token is punctuation, so it has no fall-through: it must be reserved.
-            my $sp = Brocken::Katsuro::Special::special_status($spelling);
-            if ($sp) {
-                Carp::croak( "The special variable '$spelling' is reserved but not implemented"
-                        . ( $sp->{note} ? " ($sp->{note})" : '' ) . " at " . $self->_loc($token) )
-                    if $sp->{status} eq 'unsupported';
-                return Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => $sp->{sigil}, name => $sp->{name} );
-            }
-            Carp::croak( "Unknown special variable '$spelling' at " . $self->_loc($token) ) if $token->{type} eq 'SPECIAL';
-            my $sigil = substr( $spelling, 0, 1 );
-            my $name  = substr( $spelling, 1 );
-            return Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => $sigil, name => $name );
+            return $self->_variable_node_from_spelling( $token->{value}, $token );
         }
         if ( $token->{type} eq 'IDENT' ) {
             my $name = $token->{value};
@@ -1525,14 +1825,17 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 $ok ||= $operand->isa('Brocken::Katsuro::AST::Expr::AnonSub');
                 Carp::croak( 'A reference needs a variable, string literal, list, hash literal, or anonymous sub at '
                     . $self->_loc($token) ) unless $ok;
+                $self->_assert_not_const_write( $operand, 'a reference', $token );
                 return Brocken::Katsuro::AST::Expr::Ref->new( $self->_pos_token($token), operand => $operand );
             }
             if ( $token->{value} eq '++' || $token->{value} eq '--' ) {
+                my $operand = $self->parse_expression(PREC_UNARY);
+                $self->_assert_not_const_write( $operand, $token->{value}, $token );
                 return Brocken::Katsuro::AST::Expr::IncDec->new(
                     $self->_pos_token($token),
                     op      => $token->{value},
                     prefix  => 1,
-                    operand => $self->parse_expression(PREC_UNARY)
+                    operand => $operand
                 );
             }
             if ( $token->{value} eq '-' ) {
@@ -1549,10 +1852,12 @@ class Brocken::Katsuro::Parser v0.0.1 {
         if ( $token->{type} eq 'OP' ) {
             my $op = $token->{value};
             if ( $ASSIGN_OPS{$op} ) {
+                $self->_assert_not_const_write( $left, $op, $token );
                 my $right = $self->parse_expression( PREC_ASSIGN - 1 );
                 return Brocken::Katsuro::AST::Stmt::Assign->new( $self->_pos_token($token), target => $left, expr => $right, op => $op );
             }
             if ( $op eq '++' || $op eq '--' ) {
+                $self->_assert_not_const_write( $left, $op, $token );
                 return Brocken::Katsuro::AST::Expr::IncDec->new( $self->_pos_token($token), op => $op, prefix => 0, operand => $left );
             }
             if ( $op =~ /^->(?:\$|@|%)/ ) {
