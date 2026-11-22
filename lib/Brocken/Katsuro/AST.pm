@@ -22,12 +22,17 @@ class Brocken::Katsuro::AST::Stmt::VarDecl v0.0.1 : isa(Brocken::Katsuro::AST::N
     field $init_op : param : reader = '=';      # '=', '//=', or '||=' (observable for `state`)
     field $storage : param : reader = 'my';     # 'my' or 'state'
     field $state_slot : param : reader = undef; # stable index into the persistent-state table
+    field $postfix : param : reader = undef;    # { cond => AST, unless => bool } for a postfix statement modifier
+    method set_postfix($unless, $cond) { $postfix = { cond => $cond, unless => $unless }; }
+    method set_state_slot($slot) { $state_slot = $slot; }
 };
 class Brocken::Katsuro::AST::Stmt::ArrayDecl v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $name      : param : reader;            # "arr" (without sigil)
     field $elem_type : param : reader;            # "i64"
     field $size_expr : param : reader;            # AST expression for size
     field $init      : param : reader = undef;    # optional array literal
+    field $postfix : param : reader = undef;      # { cond => AST, unless => bool }
+    method set_postfix($unless, $cond) { $postfix = { cond => $cond, unless => $unless }; }
 };
 class Brocken::Katsuro::AST::Stmt::Assign v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $target : param : reader;               # AST::Node
@@ -311,6 +316,8 @@ class Brocken::Katsuro::AST::Expr::Range v0.0.1 : isa(Brocken::Katsuro::AST::Nod
 class Brocken::Katsuro::AST::Stmt::ListVarDecl v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $targets : param : reader;                # Array of { sigil, name, type } (type optional, inferred)
     field $expr    : param : reader;                # AST::Node (RHS expression)
+    field $postfix : param : reader = undef;        # { cond => AST, unless => bool }
+    method set_postfix($unless, $cond) { $postfix = { cond => $cond, unless => $unless }; }
 };
 class Brocken::Katsuro::AST::Stmt::TryCatch v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $try_body     : param : reader;            # AST::Stmt::Block

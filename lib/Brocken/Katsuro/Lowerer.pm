@@ -3232,43 +3232,55 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $table = $self->_emit_state_table_ptr( $line, $col );
         my $guard   = $builder->build_add( $table, $self->_const_i64( 16 * $slot ), undef, $line, $col );
         my $value   = $builder->build_add( $table, $self->_const_i64( 16 * $slot + 8 ), undef, $line, $col );
-        $symbols->{ $ast->name } = Brocken::Lindsay::IR::CellRef->new(
+        my $cell = Brocken::Lindsay::IR::CellRef->new(
             type           => Brocken::Lindsay::IR::Type::ptr(),
             name           => $value->name,
             allocated_type => $ir_type
         );
+        $symbols->{ $ast->name } = $cell;
+        if ( $state_decls->{$slot}{global_key} ) {
+            my $key = $state_decls->{$slot}{global_key};
+            $symbols->{$key} = $cell if $key ne $ast->name;
+            $state_var->{$key} = 1;
+        }
         $state_var->{ $ast->name } = 1;
         $self->_note_rc( $ast->name ) if $ir_type->kind eq 'dynamic' && !$is_weak;
 
-        my $init_b  = $current_func->append_block( $self->unique_block_name('state_init') );
-        my $ready_b = $current_func->append_block( $self->unique_block_name('state_ready') );
-        if ( $op eq '=' ) {
-            my $guard_val = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $guard, undef, $line, $col );
-            my $is_init   = $builder->build_icmp( 'ne', $guard_val, $self->_const_i64(0), undef, $line, $col );
-            $builder->build_cond_br( $is_init, $ready_b, $init_b, $line, $col );
-        }
-        else {
-            my $existing = $builder->build_load( $ir_type, $value, undef, $line, $col );
-            my $should   = $self->_orassign_should_store( $existing, $ir_type, $op, $line, $col );
-            $builder->build_cond_br( $should, $init_b, $ready_b, $line, $col );
-        }
+        $self->_lower_conditional_init(
+            $ast,
+            sub {
+                my $init_b  = $current_func->append_block( $self->unique_block_name('state_init') );
+                my $ready_b = $current_func->append_block( $self->unique_block_name('state_ready') );
+                if ( $op eq '=' ) {
+                    my $guard_val = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $guard, undef, $line, $col );
+                    my $is_init   = $builder->build_icmp( 'ne', $guard_val, $self->_const_i64(0), undef, $line, $col );
+                    $builder->build_cond_br( $is_init, $ready_b, $init_b, $line, $col );
+                }
+                else {
+                    my $existing = $builder->build_load( $ir_type, $value, undef, $line, $col );
+                    my $should   = $self->_orassign_should_store( $existing, $ir_type, $op, $line, $col );
+                    $builder->build_cond_br( $should, $init_b, $ready_b, $line, $col );
+                }
 
-        $builder->position_at_end($init_b);
-        $current_block = $init_b;
-        $self->_emit_state_initial_value( $ast, $ir_type, $value, $op, $line, $col );
-        $builder->position_at_end($current_block) if $builder->insert_block != $current_block;
-        $builder->build_br( $ready_b, $line, $col );
+                $builder->position_at_end($init_b);
+                $current_block = $init_b;
+                $self->_emit_state_initial_value( $ast, $ir_type, $value, $op, $line, $col );
+                $builder->position_at_end($current_block) if $builder->insert_block != $current_block;
+                $builder->build_br( $ready_b, $line, $col );
 
-        $builder->position_at_end($ready_b);
-        $current_block = $ready_b;
-        $builder->build_store( $self->_const_i64(1), $guard, $line, $col );
+                $builder->position_at_end($ready_b);
+                $current_block = $ready_b;
+                $builder->build_store( $self->_const_i64(1), $guard, $line, $col );
+                return;
+            }
+        );
         return;
     }
 
     method lower_var_decl($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         return $self->_lower_hash_decl($ast) if $ast->sigil eq '%';
-        return $self->lower_state_decl($ast) if ( $ast->storage // 'my' ) eq 'state';
+        return $self->lower_state_decl($ast) if ( $ast->storage // 'my' ) eq 'state' || ( $ast->storage // 'my' ) eq 'our';
 
         # A native variable the promotion scan found to be handed a value its kind cannot hold is stored as a boxed
         # `Any` instead, so the value survives the assignment (see `_scan_promotions`). The warning names the
@@ -3306,80 +3318,90 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( ( $ast->type eq 'Any' || $promoted || ( $captured && $ir_type->kind eq 'dynamic' ) ) && !$is_weak ) {
             $self->_note_rc( $ast->name );
         }
-        if ( !defined $ast->init && ( $ir_type->kind eq 'dynamic' || $ir_type->kind eq 'ptr' ) ) {
+        if (
+            ( !defined $ast->init || $ast->postfix ) &&
+            ( $ir_type->kind eq 'dynamic' || $ir_type->kind eq 'ptr' || $ast->postfix )
+        ) {
 
             # A pointer-shaped slot starts out null, mirroring the Any box. That is what lets `//=`, `||=`, and the `//`
             # operator see an uninitialized `String` (or other ptr) as "undefined" instead of the garbage the fresh
-            # stack slot happened to hold.
+            # stack slot happened to hold. A postfix modifier also zeroes native slots: the name is bound whether or
+            # not the condition holds, so the skipped path must leave a deterministic value behind.
             my $zero = Brocken::Lindsay::IR::Constant->new( type => $ir_type, value => 0 );
             $builder->build_store( $zero, $alloca, $line, $col );
         }
-        if ( defined $ast->init ) {
-            my $fresh_class;
+        $self->_lower_conditional_init(
+            $ast,
+            sub {
+                return unless defined $ast->init;
+                my $fresh_class;
 
-            # A local declared with a class type names that class (a non-owning raw pointer unless the initialiser
-            # is a fresh construction), so later field/method access on it resolves.
-            if ( defined $ast->type && $ast->type ne 'Any' && $self->is_class_type_name( $ast->type ) ) {
-                $var_class->{ $ast->name } = $self->_resolve_class_ident( $ast->type );
-            }
-            if ( $ast->init->isa('Brocken::Katsuro::AST::Expr::MethodCall') &&
-                $ast->init->method eq 'new' &&
-                $ast->init->obj->isa('Brocken::Katsuro::AST::Expr::Ident') ) {
-                $var_class->{ $ast->name } = $self->_resolve_class_ident( $ast->init->obj->name );
-                $fresh_class = $var_class->{ $ast->name } if $ir_type->kind eq 'ptr';
-            }
-            elsif ( my $owned_class = $self->_owned_class_call( $ast->init ) ) {
-
-                # A call the callee classified as handing back an owned instance transfers the reference its
-                # constructor already wrote, exactly like an inlined `Class->new`: record the class so later
-                # field/method access on the local resolves, and let the scope-exit release finalize it.
-                $var_class->{ $ast->name } = $owned_class;
-                $fresh_class = $owned_class if $ir_type->kind eq 'ptr';
-            }
-            elsif ( $ast->init->isa('Brocken::Katsuro::AST::Expr::FieldAccess') ) {
-
-                # Reading a class-typed field borrows the instance the field owns; record the class so a chained
-                # method call or a further field access resolves, but take no ownership of the borrow.
-                my $field_class = eval { $self->_expr_class( $ast->init ) };
-                $var_class->{ $ast->name } = $field_class if defined $field_class;
-            }
-            my $raw_val = $self->lower_expression( $ast->init );
-            my $val     = $self->maybe_convert_type( $raw_val, $ir_type, $line, $col, 1 );
-
-            # A native slot handed a value whose static type is unknown (`Any`, a call, an element read) keeps its
-            # fast unboxed storage; if the box turns out to hold something the slot cannot represent, warn at
-            # runtime rather than silently truncating it (see `_emit_native_store_guard`).
-            if ( $ir_type->kind ne 'dynamic' && $raw_val->type->kind eq 'dynamic' ) {
-                $self->_emit_native_store_guard( $raw_val, $ir_type->kind, $ast->name, $ast->type, $line, $col );
-            }
-
-            # A fresh instance already carries the reference the slot needs -- the constructor wrote a refcount of 1.
-            # Track the local for release at scope exit only when nothing can reach it another way (the escape scan
-            # above leaves it off the escaped set); otherwise it stays owned, which leaks rather than dangles. A
-            # `:weak` local never takes that reference, so it is stored plainly and left untracked.
-            if ( $fresh_class && !$class_escaped->{ $ast->name } && !$is_weak ) {
-                $self->_note_class( $ast->name, $fresh_class );
-                $builder->build_store( $val, $alloca, $line, $col );
-            }
-            else {
-                # An owned dynamic call result already carries the reference the slot needs (F13); take a second one
-                # only for values that arrive borrowed (a local, a parameter, a fresh box). A `:weak` slot owns nothing
-                # and so never takes a reference.
-                if ( $needs_rc->{ $ast->name } && !$self->_owned_call_result($val) ) {
-                    $builder->build_incref( $val, $line, $col );
+                # A local declared with a class type names that class (a non-owning raw pointer unless the initialiser
+                # is a fresh construction), so later field/method access on it resolves.
+                if ( defined $ast->type && $ast->type ne 'Any' && $self->is_class_type_name( $ast->type ) ) {
+                    $var_class->{ $ast->name } = $self->_resolve_class_ident( $ast->type );
                 }
-                $builder->build_store( $val, $alloca, $line, $col );
-            }
+                if ( $ast->init->isa('Brocken::Katsuro::AST::Expr::MethodCall') &&
+                    $ast->init->method eq 'new' &&
+                    $ast->init->obj->isa('Brocken::Katsuro::AST::Expr::Ident') ) {
+                    $var_class->{ $ast->name } = $self->_resolve_class_ident( $ast->init->obj->name );
+                    $fresh_class = $var_class->{ $ast->name } if $ir_type->kind eq 'ptr';
+                }
+                elsif ( my $owned_class = $self->_owned_class_call( $ast->init ) ) {
 
-            # An owned call result converted into a non-dynamic slot was unboxed, so the box itself is not stored
-            # anywhere; drop its reference. A dynamic slot keeps the box (it consumed the reference above).
-            if ( $ir_type->kind ne 'dynamic' ) {
-                $self->_release_owned_call_temp( $raw_val, $line, $col );
+                    # A call the callee classified as handing back an owned instance transfers the reference its
+                    # constructor already wrote, exactly like an inlined `Class->new`: record the class so later
+                    # field/method access on the local resolves, and let the scope-exit release finalize it.
+                    $var_class->{ $ast->name } = $owned_class;
+                    $fresh_class = $owned_class if $ir_type->kind eq 'ptr';
+                }
+                elsif ( $ast->init->isa('Brocken::Katsuro::AST::Expr::FieldAccess') ) {
+
+                    # Reading a class-typed field borrows the instance the field owns; record the class so a chained
+                    # method call or a further field access resolves, but take no ownership of the borrow.
+                    my $field_class = eval { $self->_expr_class( $ast->init ) };
+                    $var_class->{ $ast->name } = $field_class if defined $field_class;
+                }
+                my $raw_val = $self->lower_expression( $ast->init );
+                my $val     = $self->maybe_convert_type( $raw_val, $ir_type, $line, $col, 1 );
+
+                # A native slot handed a value whose static type is unknown (`Any`, a call, an element read) keeps its
+                # fast unboxed storage; if the box turns out to hold something the slot cannot represent, warn at
+                # runtime rather than silently truncating it (see `_emit_native_store_guard`).
+                if ( $ir_type->kind ne 'dynamic' && $raw_val->type->kind eq 'dynamic' ) {
+                    $self->_emit_native_store_guard( $raw_val, $ir_type->kind, $ast->name, $ast->type, $line, $col );
+                }
+
+                # A fresh instance already carries the reference the slot needs -- the constructor wrote a refcount of 1.
+                # Track the local for release at scope exit only when nothing can reach it another way (the escape scan
+                # above leaves it off the escaped set); otherwise it stays owned, which leaks rather than dangles. A
+                # `:weak` local never takes that reference, so it is stored plainly and left untracked.
+                if ( $fresh_class && !$class_escaped->{ $ast->name } && !$is_weak ) {
+                    $self->_note_class( $ast->name, $fresh_class );
+                    $builder->build_store( $val, $alloca, $line, $col );
+                }
+                else {
+                    # An owned dynamic call result already carries the reference the slot needs (F13); take a second one
+                    # only for values that arrive borrowed (a local, a parameter, a fresh box). A `:weak` slot owns nothing
+                    # and so never takes a reference.
+                    if ( $needs_rc->{ $ast->name } && !$self->_owned_call_result($val) ) {
+                        $builder->build_incref( $val, $line, $col );
+                    }
+                    $builder->build_store( $val, $alloca, $line, $col );
+                }
+
+                # An owned call result converted into a non-dynamic slot was unboxed, so the box itself is not stored
+                # anywhere; drop its reference. A dynamic slot keeps the box (it consumed the reference above).
+                if ( $ir_type->kind ne 'dynamic' ) {
+                    $self->_release_owned_call_temp( $raw_val, $line, $col );
+                }
+                $ref_info->{ $ast->name } = $ast->init if $ast->init->isa('Brocken::Katsuro::AST::Expr::Ref');
+                $ref_info->{ $ast->name } = $ref_info->{ $ast->init->name }
+                    if $ast->init->isa('Brocken::Katsuro::AST::Expr::Var') && $ast->init->sigil eq '$' && $ref_info->{ $ast->init->name };
+                return;
             }
-            $ref_info->{ $ast->name } = $ast->init if $ast->init->isa('Brocken::Katsuro::AST::Expr::Ref');
-            $ref_info->{ $ast->name } = $ref_info->{ $ast->init->name }
-                if $ast->init->isa('Brocken::Katsuro::AST::Expr::Var') && $ast->init->sigil eq '$' && $ref_info->{ $ast->init->name };
-        }
+        );
+        return;
     }
 
     # Store a dynamic (`Any`) value into an owned slot, taking a reference to the new value and releasing whatever the
@@ -3937,6 +3959,32 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 0
             );
         }
+    }
+
+    # Run a declaration's initializer behind a postfix `if`/`unless` modifier. The declaration's storage and symbol
+    # are lowered by the caller before this point, so later statements can still see the name; only the runtime work
+    # in $body is conditional. The condition is always evaluated, even when the declaration has no initializer, so a
+    # modifier with a side-effecting condition keeps its Perl meaning.
+    method _lower_conditional_init( $ast, $body ) {
+        my $postfix = $ast->postfix;
+        return $body->() unless $postfix;
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my $cond       = $self->as_condition( $self->lower_expression( $postfix->{cond} ), $line, $col );
+        my $then_block = $current_func->append_block( $self->unique_block_name('postfix_init') );
+        my $merge      = $current_func->append_block( $self->unique_block_name('postfix_end') );
+        my ( $on_true, $on_false ) = $postfix->{unless} ? ( $merge, $then_block ) : ( $then_block, $merge );
+        $builder->position_at_end($current_block);
+        $builder->build_cond_br( $cond, $on_true, $on_false, $line, $col );
+        $builder->position_at_end($then_block);
+        $current_block = $then_block;
+        $body->();
+        $builder->position_at_end($current_block) if $builder->insert_block != $current_block;
+        unless ( $current_block->terminator ) {
+            $builder->build_br( $merge, $line, $col );
+        }
+        $builder->position_at_end($merge);
+        $current_block = $merge;
+        return;
     }
 
     method lower_if($ast) {
@@ -5594,17 +5642,30 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $hash_value_type->{ $ast->name } = Brocken::Lindsay::IR::Type::dynamic();
         $self->_note_rc( $ast->name );
         my $hb = $self->_hash_heap_base( $line, $col );
-        my $h;
 
-        if ( defined $ast->init ) {
+        if ( defined $ast->init && !$ast->postfix ) {
             Carp::croak( "A local \%hash initializer must be a hash literal at " . $self->_loc($ast) )
                 unless $ast->init->isa('Brocken::Katsuro::AST::Expr::Hash');
-            $h = $self->lower_hash_expr( $ast->init );
+            my $h = $self->lower_hash_expr( $ast->init );
+            $builder->build_store( $h, $alloca, $line, $col );
+            return;
         }
-        else {
-            $h = $builder->build_call( $self->_reflect_runtime( 'hash_new', $ast, $line, $col ), [$hb], undef, $line, $col );
-        }
-        $builder->build_store( $h, $alloca, $line, $col );
+
+        # A postfix modifier leaves the name bound to an empty table on the skipped path, so allocate that table
+        # unconditionally and only replace it with the source initializer when the condition holds.
+        my $empty = $builder->build_call( $self->_reflect_runtime( 'hash_new', $ast, $line, $col ), [$hb], undef, $line, $col );
+        $builder->build_store( $empty, $alloca, $line, $col );
+        $self->_lower_conditional_init(
+            $ast,
+            sub {
+                return unless defined $ast->init;
+                Carp::croak( "A local \%hash initializer must be a hash literal at " . $self->_loc($ast) )
+                    unless $ast->init->isa('Brocken::Katsuro::AST::Expr::Hash');
+                my $h = $self->lower_hash_expr( $ast->init );
+                $builder->build_store( $h, $alloca, $line, $col );
+                return;
+            }
+        );
         return;
     }
 
@@ -6289,6 +6350,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $alloca = $builder->build_alloca( $ir_type, $self->unique_value_name( '%' . $key . '.addr' ),
             $size_val, $ast->line, $ast->col, $ast->name, $ast->elem_type );
         $symbols->{$key} = $alloca;
+
+        # Array initializers are not lowered yet, so a modifier can only guard the condition's side effects. The
+        # storage itself is bound in the enclosing scope whether or not the modifier runs.
+        $self->_lower_conditional_init( $ast, sub { } );
     }
 
     # The RHS of `my (TYPE $x) = EXPR` must lower to a tag-7 list pointer. A single parenthesized operand parses as an
@@ -6305,35 +6370,50 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method lower_list_var_decl($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $i64_type     = Brocken::Lindsay::IR::Type::i64();
-        my $ptr_type     = Brocken::Lindsay::IR::Type::ptr();
         my $dynamic_type = Brocken::Lindsay::IR::Type::dynamic();
         my @targets      = $ast->targets->@*;
-        my $saved_ctx    = $_list_ctx;
-        $_list_ctx = 1;
-        my $list_ptr     = $self->lower_expression( $self->_list_rhs_expr( $ast->expr, $line, $col ) );
-        $_list_ctx = $saved_ctx;
-        for my $i ( 0 .. $#targets ) {
-            my $t       = $targets[$i];
+        my @slots;
+
+        # The names are bound in the enclosing scope even when a postfix modifier skips the initializer, so every
+        # target gets its slot (and its deterministic zero on the skipped path) before the conditional is emitted.
+        for my $t (@targets) {
             my $ir_type = $self->type_from_name( $t->{type} );
             my $alloca  = $builder->build_alloca( $ir_type, $self->unique_value_name( '%' . $t->{name} . '.addr' ), undef, $line, $col, $t->{name},
                 $t->{type} );
             $symbols->{ $t->{name} } = $alloca;
-            if ( $t->{type} eq 'Any' ) {
-                $self->_note_rc( $t->{name} );
+            $self->_note_rc( $t->{name} ) if $t->{type} eq 'Any';
+            if ( $ast->postfix ) {
+                $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => $ir_type, value => 0 ), $alloca, $line, $col );
             }
-            my $offset    = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 16 + $i * 8 );
-            my $elem_addr = $builder->build_add( $list_ptr, $offset, undef, $line, $col );
-
-            # The slot already holds a box pointer (see `lower_list_expr`), so it is read as a dynamic and not boxed
-            # again. Reading it as an i64 and converting to `Any` put a second box around the first, so every unbox
-            # downstream read a pointer where it expected a payload.
-            my $elem_dyn = $builder->build_load( $dynamic_type, $elem_addr, undef, $line, $col );
-            my $elem_val = $t->{type} eq 'Any' ? $elem_dyn : $self->maybe_convert_type( $elem_dyn, $ir_type, $line, $col, 1 );
-            if ( $t->{type} eq 'Any' ) {
-                $builder->build_incref( $elem_val, $line, $col );
-            }
-            $builder->build_store( $elem_val, $alloca, $line, $col );
+            push @slots, [ $t, $ir_type, $alloca ];
         }
+
+        $self->_lower_conditional_init(
+            $ast,
+            sub {
+                my $saved_ctx = $_list_ctx;
+                $_list_ctx = 1;
+                my $list_ptr = $self->lower_expression( $self->_list_rhs_expr( $ast->expr, $line, $col ) );
+                $_list_ctx = $saved_ctx;
+                for my $i ( 0 .. $#slots ) {
+                    my ( $t, $ir_type, $alloca ) = @{ $slots[$i] };
+                    my $offset    = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 16 + $i * 8 );
+                    my $elem_addr = $builder->build_add( $list_ptr, $offset, undef, $line, $col );
+
+                    # The slot already holds a box pointer (see `lower_list_expr`), so it is read as a dynamic and not
+                    # boxed again. Reading it as an i64 and converting to `Any` put a second box around the first, so
+                    # every unbox downstream read a pointer where it expected a payload.
+                    my $elem_dyn = $builder->build_load( $dynamic_type, $elem_addr, undef, $line, $col );
+                    my $elem_val = $t->{type} eq 'Any' ? $elem_dyn : $self->maybe_convert_type( $elem_dyn, $ir_type, $line, $col, 1 );
+                    if ( $t->{type} eq 'Any' ) {
+                        $builder->build_incref( $elem_val, $line, $col );
+                    }
+                    $builder->build_store( $elem_val, $alloca, $line, $col );
+                }
+                return;
+            }
+        );
+        return;
     }
 
     # `//` is defined-or: the left operand, unless it is undefined -- the null value of a pointer-shaped or boxed type

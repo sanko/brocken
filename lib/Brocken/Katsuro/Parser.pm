@@ -363,12 +363,25 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # `unless COND { BODY }` runs the body when COND is false, which is an `if` whose then-branch is empty and whose
     # else-branch is the statement. Only simple statements take a modifier -- a compound statement needs no `;`, so an
     # `if` after one is a new statement, not a modifier.
+    #
+    # Declarations are the exception to the wrapper shape. Wrapping a `my`/`state` declaration in a nested `if` block
+    # would make its storage sound as though it only existed on the taken path, while Perl binds the name in the
+    # enclosing scope and only makes the *initializer* conditional. The modifier is kept on the declaration node
+    # instead, and the lowerer branches around the initializer while allocating the slot unconditionally.
     method _end_statement( $stmt, $what ) {
         if ( $self->check( 'KEYWORD', 'if' ) || $self->check( 'KEYWORD', 'unless' ) ) {
             my $modifier = $self->advance();
             $stmt->set_package($current_package);
             my $cond = $self->parse_expression(0);
             $self->_semicolon("Expected ';' after postfix $modifier->{value}");
+            if (
+                $stmt->isa('Brocken::Katsuro::AST::Stmt::VarDecl') ||
+                $stmt->isa('Brocken::Katsuro::AST::Stmt::ArrayDecl') ||
+                $stmt->isa('Brocken::Katsuro::AST::Stmt::ListVarDecl')
+            ) {
+                $stmt->set_postfix( $modifier->{value} eq 'unless', $cond );
+                return $stmt;
+            }
             my $body = Brocken::Katsuro::AST::Stmt::Block->new( $self->_pos_token($modifier), statements => [$stmt] );
             if ( $modifier->{value} eq 'unless' ) {
                 my $empty = Brocken::Katsuro::AST::Stmt::Block->new( $self->_pos_token($modifier), statements => [] );
@@ -404,8 +417,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             $init_op = $self->advance()->{value};
             $init    = $self->parse_expression(0);
         }
-        $self->_semicolon("Expected ';' after variable declaration");
-        return Brocken::Katsuro::AST::Stmt::VarDecl->new(
+        my $stmt = Brocken::Katsuro::AST::Stmt::VarDecl->new(
             $self->_pos_token($var_token),
             sigil      => $sigil,
             name       => $name,
@@ -442,8 +454,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
             $self->advance();
             $expr = $self->parse_expression(0);
         }
-        $self->_semicolon("Expected ';' after list variable declaration");
-        return Brocken::Katsuro::AST::Stmt::ListVarDecl->new( $self->_pos_token(), targets => \@targets, expr => $expr );
+        my $stmt = Brocken::Katsuro::AST::Stmt::ListVarDecl->new( $self->_pos_token(), targets => \@targets, expr => $expr );
+        return $self->_end_statement( $stmt, "Expected ';' after list variable declaration" );
     }
 
     method parse_array_decl() {
@@ -466,14 +478,14 @@ class Brocken::Katsuro::Parser v0.0.1 {
             $self->advance();
             $init = $self->parse_expression(0);
         }
-        $self->_semicolon("Expected ';' after array declaration");
-        return Brocken::Katsuro::AST::Stmt::ArrayDecl->new(
+        my $stmt = Brocken::Katsuro::AST::Stmt::ArrayDecl->new(
             $self->_pos_token($var_token),
             name      => $name,
             elem_type => $elem_type,
             size_expr => $size_expr,
             init      => $init
         );
+        return $self->_end_statement( $stmt, "Expected ';' after array declaration" );
     }
 
     # `unless` is `if` with a negated condition. Keeping one parser for both means `elsif`/`else` clauses keep their
