@@ -466,7 +466,7 @@ class Brocken::Fuzz v0.0.1 {
         my %state;
         for ( 1 .. 6 ) {
             my $promoted = $self->_detect_promotions( $candidate->{source} );
-            my $same = keys(%$promoted) == keys(%state) && !grep { !$promoted->{$_} } keys %state;
+            my $same = keys(%$promoted) == keys(%state) && !grep { !$promoted->{$_} } sort keys %state;
             last if $same;
 
             %state        = %$promoted;
@@ -489,7 +489,7 @@ class Brocken::Fuzz v0.0.1 {
         return {} if $@ || !$lowerer;
         my $promoted = eval { $lowerer->_scan_promotions( $ast, {} ) };
         return {} if $@ || !$promoted;
-        return { map { $_ => 1 } keys %$promoted };
+        return { map { $_ => 1 } sort keys %$promoted };
     }
 
     method _generate_program_once( $max_ops = 15, $max_vars = 5 ) {
@@ -638,7 +638,7 @@ class Brocken::Fuzz v0.0.1 {
 
         # Compute whether we need 'brocken_native_types' for 128-bit types.
         # Check both top-level vars and sub body/param types.
-        my $uses_big = scalar( grep { $var_types->{$_}{bits} >= 128 } keys $var_types->%* );
+        my $uses_big = scalar( grep { $var_types->{$_}{bits} >= 128 } sort keys $var_types->%* );
         if ( !$uses_big ) {
             for my $sub (@subs_meta) {
                 if ( $sub->{return_type}{bits} >= 128 ) { $uses_big = 1; last }
@@ -1238,7 +1238,7 @@ BROCKEN
         # Snapshot the pre-loop state.  Body items are applied as they are generated so later items are chosen against
         # current values, then the snapshot is restored and the simulation below is the only thing that decides the
         # expected values.
-        my @saved_vars_keys = keys %$vars;
+        my @saved_vars_keys = sort keys %$vars;
         my %saved_vars;
         @saved_vars{@saved_vars_keys} = @$vars{@saved_vars_keys};
 
@@ -1499,7 +1499,7 @@ BROCKEN
         my $elems     = $arrays->{$aname};
         my $size      = scalar @$elems;
         my $idx       = $self->_rand_int( $size - 1 );
-        my @int_names = grep { $var_types->{$_}{signed} ne 'f' } keys $vars->%*;
+        my @int_names = grep { $var_types->{$_}{signed} ne 'f' } sort keys $vars->%*;
         my $val_code;
         my $val;
 
@@ -1578,7 +1578,7 @@ BROCKEN
         my $ivname      = $instance_names->[ $self->_rand_int($#$instance_names) ];
         my $inst        = $instances->{$ivname};
         my $fields      = $inst->{fields};
-        my @field_names = keys $fields->%*;
+        my @field_names = sort keys $fields->%*;
         return { code => undef } unless @field_names;
         my $fname = $field_names[ $self->_rand_int($#field_names) ];
         my $dst   = $var_names->[ $self->_rand_int($#$var_names) ];
@@ -1593,10 +1593,10 @@ BROCKEN
         my $ivname      = $instance_names->[ $self->_rand_int($#$instance_names) ];
         my $inst        = $instances->{$ivname};
         my $fields      = $inst->{fields};
-        my @field_names = keys $fields->%*;
+        my @field_names = sort keys $fields->%*;
         return { code => undef } unless @field_names;
         my $fname     = $field_names[ $self->_rand_int($#field_names) ];
-        my @int_names = grep { $var_types->{$_}{signed} ne 'f' } keys $vars->%*;
+        my @int_names = grep { $var_types->{$_}{signed} ne 'f' } sort keys $vars->%*;
         my $val;
         my $val_code;
 
@@ -1650,6 +1650,11 @@ BROCKEN
         return '0' unless defined $val;
         my $t = $var_types->{$name};
         return '' if $t && ( $t->{bits} // 0 ) == 1 && $t->{signed} ne 'f' && $val == 0;
+
+        # The runtime renders f64 through C `sprintf("%.1f")`, while Perl's plain stringification of the oracle's
+        # float marker would show every significant digit (`1.0` is fine, `0.33333333333333331` is not).
+        return sprintf( '%.1f', 0.0 + $val )
+            if !ref($val) && "$val" =~ /(?:\.|e[+-]?\d+|nan|inf)/i;
         return "$val";
     }
 
@@ -1777,7 +1782,9 @@ BROCKEN
             my $r = ref($rv) && $rv->isa('Math::BigInt') ? $rv->numify : 0.0 + $rv;
             my $result = $self->_eval_f64_binop( $op, $l, $r );
             if ( defined $result ) {
-                $self->_store_var( $vars, $var_types, $dst, $result, 1 );
+                # An integral-looking NV such as -3.236e18 stringifies without a dot or exponent. Keep the float marker
+                # so an integer destination takes fptosi/saturation rather than wrapping the decimal digits as an i128.
+                $self->_store_var( $vars, $var_types, $dst, $self->_f64_scalar($result), 1 );
             }
         }
         return { code => "\$$dst = \$$lhs $op \$$rhs;" };
@@ -1799,7 +1806,7 @@ BROCKEN
             if ( $op eq '/' && $rv == 0 ) { $op = '+' }
             my $result = $self->_eval_f64_binop( $op, $lv, $rv );
             if ( defined $result ) {
-                $vars->{$dst} = $self->_clamp_to_type( $result, 64, 'f' );
+                $vars->{$dst} = $self->_clamp_to_type( $self->_f64_scalar($result), 64, 'f' );
             }
         }
         return { code => "\$$dst = \$$lhs $op \$$rhs;" };
@@ -1880,12 +1887,15 @@ BROCKEN
         my $rbits = $rt->{bits}   // 64;
         my $lsig  = $lt->{signed} // 1;
         my $rsig  = $rt->{signed} // 1;
-        if ( ( $lsig eq 'f' || $rsig eq 'f' ) && scalar( grep { $op eq $_ } qw[+ - * /] ) ) {
-            # The lowerer promotes the integer operand to f64 for arithmetic ops, so a floating divisor stays a float:
-            # `my i16 $n = -79; my f64 $d = 9.86e37; $n / $d` is -8e-36, not an integer divide by zero.
+        my $boxed = ( ( $lt->{kind} // '' ) eq 'Any' || ( $rt->{kind} // '' ) eq 'Any' ) ? 1 : 0;
+        if ( ( $lsig eq 'f' || $rsig eq 'f' || $boxed ) && scalar( grep { $op eq $_ } qw[+ - * /] ) ) {
+            # A float operand keeps arithmetic in f64. The lowerer does the same for a boxed operand: `_emit_binop_ir`
+            # unboxes an `Any` to f64 for `+ - * /` (integer-only ops stay in i64), so `1 / $boxed_int` is 1.0 and not
+            # an integer quotient. Keep the float marker on the result so a boxed destination still prints "1.0".
             my $l = ref($lv) && $lv->isa('Math::BigInt') ? $lv->numify : 0.0 + $lv;
             my $r = ref($rv) && $rv->isa('Math::BigInt') ? $rv->numify : 0.0 + $rv;
-            return $self->_eval_f64_binop( $op, $l, $r );
+            my $result = $self->_eval_f64_binop( $op, $l, $r );
+            return defined $result ? $self->_f64_scalar($result) : undef;
         }
         if ( $lsig eq 'f' ) { $lv = $self->_fptosi_i64($lv); $lbits = 64; $lsig = 1 }
         if ( $rsig eq 'f' ) { $rv = $self->_fptosi_i64($rv); $rbits = 64; $rsig = 1 }
@@ -2119,11 +2129,21 @@ BROCKEN
                 my $raw = $bool_raw_store{$key}{$name};
                 $var_types->{$name} = { bits => 64, signed => 1, kind => 'Any', promoted => 1 };
                 $t = $var_types->{$name};
-                $vars->{$name} = $self->_clamp_to_type( $raw // 0, $t->{bits}, $t->{signed} );
+                $vars->{$name} = $self->_boxed_scalar( $raw, $t );
                 $restored = 1;
             }
         }
-        $vars->{$name} = $self->_clamp_to_type( $value // 0, $t->{bits}, $t->{signed} ) unless $restored;
+        $vars->{$name} = $self->_boxed_scalar( $value, $t ) unless $restored;
+    }
+
+    # A box keeps whatever kind the RHS produced: a float result becomes a float box, not an fptosi'd integer. Native
+    # slots still go through the normal clamp, which converts an f64 result to the destination's integer or float type.
+    method _boxed_scalar( $value, $type ) {
+        my $bits   = $type->{bits}   // 64;
+        my $signed = $type->{signed} // 1;
+        return $self->_f64_scalar($value)
+            if ( $type->{kind} // '' ) eq 'Any' && !ref($value) && "$value" =~ /(?:\.|e[+-]?\d+|nan|inf)/i;
+        return $self->_clamp_to_type( $value // 0, $bits, $signed );
     }
 
     # x86-64 `cvttsd2si` returns the i64 indefinite value for NaN and for anything outside the signed 64-bit range.
@@ -2631,11 +2651,24 @@ BROCKEN
             my $p = $sub_meta->{params}[$i];
             $body_vars->{ $p->{name} } = $self->_clamp_to_type( $args_av->[$i], $p->{bits}, $p->{signed} );
         }
+
+        # A divide by zero inside a callee aborts that call with a zero return value and sets err_code; it does not end
+        # the caller. Stop applying this body at the first fault, restore the fatal-division flag for the caller, and
+        # return zero. Top-level divides still stop generation and force exit zero.
+        my $saved_div_zero  = $div_zero_hit;
+        my $callee_div_zero = 0;
         for my $item ( $sub_meta->{body_items}->@* ) {
             $item->{apply}->();
+            if ( $div_zero_hit ) {
+                $callee_div_zero = 1;
+                last;
+            }
         }
-        my $result = $body_vars->{ $sub_meta->{return_var} };
-        @{$body_vars}{ keys %snapshot } = values %snapshot;
+        $div_zero_hit = $saved_div_zero;
+        my $result = $callee_div_zero ? 0 : $body_vars->{ $sub_meta->{return_var} };
+        for my $key ( sort keys %snapshot ) {
+            $body_vars->{$key} = $snapshot{$key};
+        }
         my $rt = $sub_meta->{return_type};
         return $rt ? $self->_clamp_to_type( $result, $rt->{bits}, $rt->{signed} ) : $result;
     }

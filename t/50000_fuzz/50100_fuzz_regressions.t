@@ -1487,4 +1487,105 @@ subtest 'float to 128 uses both words' => sub {
         "340282366920938463463374607431768211455\n-170141183460469231731687303715884105728\n" );
 };
 
+# Arithmetic with a boxed operand stays in f64 (integer-only operators stay in i64), and the runtime renders f64 with
+# C's "%.1f". The oracle used to take an integer quotient for `1 / $boxed_int` and then print Perl's full-precision
+# stringification of a float, so `say($v)` expected "1" or "0.33333333333333331" instead of "1.0" or "0.3".
+subtest 'boxed arithmetic and float text' => sub {
+    test_stdout( 'division with a boxed divisor is a float', <<'PROG', "1.0\n" );
+my bool $flag = true;
+my i64 $x = 1;
+$flag = $x / $flag;
+say($flag);
+exit 0;
+PROG
+    test_stdout( 'fractional f64 uses one decimal place', <<'PROG', "0.3\n" );
+my f64 $a = 1.0;
+my f64 $b = 3.0;
+say($a / $b);
+exit 0;
+PROG
+};
+
+# A declared `bool` parameter is promoted to a boxed `Any` for the whole function when a later assignment hands it a
+# value the logical type cannot hold. The parameter slot used to stay a native i1, so the assigned value was masked to
+# its low bit and folded to zero instead of surviving the round trip through the call.
+subtest 'bool parameter widened by assignment keeps its value' => sub {
+    my $fold = <<'PROG';
+use feature 'brocken_native_types';
+sub fold(bool $p1) :returns(i16) {
+    my i64 $l2 = -92;
+    $p1 = -$l2;
+    return $p1;
+}
+PROG
+    test_prog( 'wide integer assignment survives the call',
+        $fold . "exit fold(false);\n", 92 );
+    test_stdout( 'promoted parameter prints the assigned integer',
+        $fold . "say(fold(false));\nexit 0;\n", "92\n" );
+};
+
+# A division by zero in a callee sets err_code and returns zero from that call; only a top-level division by zero
+# exits the process. The oracle used to leak the callee's fatal-division flag into the caller and predict exit zero,
+# and it used to keep running the callee's remaining statements after the fault.
+subtest 'callee divide by zero does not end the caller' => sub {
+    my $callee = <<'PROG';
+sub callee() :returns(i64) {
+    my i64 $zero = 0;
+    my i64 $v = 7;
+    $v = $v / $zero;
+    return $v;
+}
+PROG
+    test_prog( 'caller keeps its own exit value',
+        $callee . "my u8 \$v1 = 12;\nmy i64 \$v2 = callee();\nexit \$v1;\n", 12 );
+    test_stdout( 'caller continues after the call',
+        $callee . "say('after');\nexit 0;\n", "after\n" );
+    test_prog( 'callee stops at the fault and returns zero', <<'PROG', 0 );
+sub aborts() :returns(i64) {
+    my i64 $zero = 0;
+    my i64 $v = 5;
+    $v = $v / $zero;
+    $v = 42;
+    return $v;
+}
+exit aborts();
+PROG
+};
+
+# An integral-looking f64 result must keep its float marker in the oracle. Otherwise storing -3.2e18 into a u128 wraps
+# the decimal digits into a huge count instead of saturating to zero, and the next shift gets an out-of-range count.
+subtest 'f64 binop into wide integer keeps float conversion' => sub {
+    my $native = "use feature 'brocken_native_types';\n";
+    test_stdout( 'negative f64 difference saturates to u128 zero',
+        $native . 'my f64 $f = -1.0; my u128 $n = 2; $n = $f - $n; say($n); exit 0;', "0\n" );
+    test_prog( 'saturated wide value is a valid shift count',
+        $native . "my f64 \$f = -1.0;\nmy u128 \$n = 2;\n\$n = \$f - \$n;\n\$n = 1 << \$n;\nexit \$n;\n", 1 );
+};
+
+# Replay IDs promise that (seed, case, max_ops, max_vars) names one program in every process. Hash-key order used to
+# change field and array-write choices between processes, so the same ID could generate different source and a batch
+# failure could not be replayed.
+subtest 'generator replay is independent of Perl hash order' => sub {
+    my $dump_case = q{
+        use strict;
+        use warnings;
+        use Brocken::Fuzz;
+        my $f = Brocken::Fuzz->new( seed => 20261123, profile => 'general' );
+        my $result = $f->run_case( 2, 20, 5 );
+        print $result->{source};
+    };
+    my @sources;
+    for my $hash_seed ( 1, 2 ) {
+        local %ENV            = %ENV;
+        $ENV{PERL_HASH_SEED}  = $hash_seed;
+        $ENV{PERL_PERTURB_KEYS} = '0';
+        open my $fh, '-|', $^X, '-Iblib/lib', '-Ilib', '-e', $dump_case
+            or die "cannot start generator child: $!";
+        local $/;
+        push @sources, <$fh>;
+        close $fh or die "generator child failed for hash seed $hash_seed";
+    }
+    is $sources[0], $sources[1], 'same case ID generates the same source under different hash seeds';
+};
+
 done_testing;

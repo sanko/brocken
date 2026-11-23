@@ -589,12 +589,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $saved_package = $current_package;
         $current_package = $ast->package;
 
-        # The promotion scan and the return walk must agree on which locals are `Any`: a variable widened by
+        # The promotion scan and the return walk must agree on which variables are `Any`: a variable widened by
         # `_scan_promotions` makes a `return $flag` dynamic, so the inferred return type has to be `Any` too.
-        # `_walk_return_types` applies the promotion when it reaches each declaration; a parameter has no declaration
-        # and is never rewritten, so it keeps its declared type here.
+        # `_walk_return_types` applies the promotion when it reaches each declaration; a promoted parameter has no
+        # declaration, so apply its promotion here as well.
         my $saved_promote = $promote_any;
         $promote_any = $self->_scan_promotions( $body, {%var_types} );
+        $var_types{$_} = 'Any' for grep { $promote_any->{$_} } keys %var_types;
         my @types = $self->_walk_return_types( $body, \%var_types );
 
         # The body's final expression is the function's value when it falls off the end (Perl's implicit return), so
@@ -2839,9 +2840,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $borrowed_params->{$pname} = 1 if $ptype eq 'Any';
                 next;
             }
-            my $alloca = $builder->build_alloca( $p->type, '%' . $pname . '.addr', undef, 0, 0, $pname, $ptype );
-            $builder->build_store( $p, $alloca );
+            # A parameter the promotion scan found to be handed a value its declared kind cannot hold is stored in a
+            # boxed slot from entry, exactly like a promoted local: the caller still passes the declared type, but the
+            # callee boxes that value once so a later widening assignment does not truncate it to the declared width.
+            my $promoted  = $promote_any->{$pname} && $p->type->kind ne 'dynamic' ? 1 : 0;
+            my $slot_type = $promoted ? Brocken::Lindsay::IR::Type::dynamic() : $p->type;
+            my $alloca    = $builder->build_alloca( $slot_type, '%' . $pname . '.addr', undef, 0, 0, $pname, $ptype );
+            my $initial   = $promoted ? $self->maybe_convert_type( $p, $slot_type, 0, 0 ) : $p;
+            $builder->build_store( $initial, $alloca );
             $symbols->{$pname} = $alloca;
+            $self->_note_rc($pname) if $promoted;
             if ( $ptype eq 'Any' ) {
 
                 # Caller-Borrows: an Any argument is not incref'd by the caller, so the callee must not decref it on

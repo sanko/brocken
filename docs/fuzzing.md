@@ -16,7 +16,9 @@ program later, without storing the source:
 | `wide` | 11 | the general layout plus one `C` profile byte (id `2`) |
 
 `Brocken::Fuzz::encode_case_id` and `Brocken::Fuzz::decode_case_id` are the canonical codec. A reported ID always
-includes the profile, so an EH or wide case can be replayed without remembering to pass its `--profile` flag.
+includes the profile, so an EH or wide case can be replayed without remembering to pass its `--profile` flag. The
+generator sorts every hash-derived name list, so the same tuple produces the same source in every process regardless of
+Perl's hash seed.
 
 ```perl
 use Brocken::Fuzz;
@@ -47,9 +49,10 @@ case passes and `1` when it fails. The failure report includes the full source a
 failure, codegen failure, link failure, or execution failure.
 
 An execution failure reported as `Exec: spawn failed: Inappropriate I/O control operation` is not automatically a host
-flake. Confirm it by running the emitted executable directly (or under a debugger) before dismissing it: case
-`02293501a20000001405` produced that diagnostic on Windows but was a deterministic access violation caused by a
-register-liveness interval ending before a post-label use in the entry epilogue.
+flake. Confirm it by running the emitted executable directly (or under a debugger) before dismissing it: a past Windows
+case produced that diagnostic but was a deterministic access violation caused by a register-liveness interval ending
+before a post-label use in the entry epilogue. Encoded IDs are tied to the generator that produced them, so replay the
+ID from the failure report instead of relying on an old example.
 
 ### Whole-function promotions
 
@@ -66,8 +69,11 @@ finally emits; generation is bounded to a small number of passes.
 
 The oracle also mirrors the compiler's numeric rules, including Perl-style stringification of native one-bit false values,
 truncation-toward-zero `fptosi`, exact IEEE-field float-to-128 conversion with saturation, ternary and short-circuit
-result widening, and cancellation-free signed 128-to-`f64` conversion. A mismatch from one of these paths is therefore
-treated as a compiler bug rather than an oracle drift.
+result widening, and cancellation-free signed 128-to-`f64` conversion. It keeps a float marker on integral-looking `f64`
+results so an integer destination still takes the float conversion path, and it renders boxed `f64` with the runtime's
+`%.1f`. A divide by zero inside a callee aborts that call with a zero return value while the caller continues; only a
+top-level divide by zero ends the generated program. A mismatch from one of these paths is therefore treated as a
+compiler bug rather than an oracle drift.
 
 ## Failure signatures
 
