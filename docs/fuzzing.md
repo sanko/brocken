@@ -65,8 +65,9 @@ source or expected value of the next case in the batch. The replay converges on 
 finally emits; generation is bounded to a small number of passes.
 
 The oracle also mirrors the compiler's numeric rules, including Perl-style stringification of native one-bit false values,
-truncation-toward-zero `fptosi`, ternary and short-circuit result widening, and cancellation-free signed 128-to-`f64`
-conversion. A mismatch from one of these paths is therefore treated as a compiler bug rather than an oracle drift.
+truncation-toward-zero `fptosi`, exact IEEE-field float-to-128 conversion with saturation, ternary and short-circuit
+result widening, and cancellation-free signed 128-to-`f64` conversion. A mismatch from one of these paths is therefore
+treated as a compiler bug rather than an oracle drift.
 
 ## Failure signatures
 

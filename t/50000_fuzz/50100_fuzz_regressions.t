@@ -1431,4 +1431,60 @@ subtest 'post-label uses stay live through the whole block' => sub {
         . '$v2 = $v2 < $v2 ? $v3 : $v3;', 0 );
 };
 
+# Mixed wide division and remainder follow the wider operand's signedness (left operand on a tie). The backends key
+# their signed abs/sign blocks from the IR opcode, so the frontend's width-unification choice must be observable at the
+# source level in both operand orders, including a narrow operand meeting a 128-bit one.
+subtest 'mixed 128-bit div/rem signedness' => sub {
+    my $gate = "use feature 'brocken_native_types';\n";
+    test_stdout( 'i128 / u128 stays signed',
+        $gate . 'my i128 $a = -5; my u128 $b = 3; say($a / $b); say($a % $b); exit 0;', "-1\n-2\n" );
+    test_stdout( 'u128 / i128 stays unsigned',
+        $gate . 'my u128 $a = 5; my i128 $b = -3; say($a / $b); say($a % $b); exit 0;', "0\n5\n" );
+    test_stdout( 'i64 / u128 uses the wider unsigned type',
+        $gate . 'my i64 $a = -5; my u128 $b = 3; say($a / $b); say($a % $b); exit 0;',
+        "113427455640312821154458202477256070483\n2\n" );
+    test_stdout( 'u64 / i128 uses the wider signed type',
+        $gate . 'my u64 $a = 5; my i128 $b = -3; say($a / $b); say($a % $b); exit 0;', "-1\n2\n" );
+};
+
+# A 128-bit destination used to get the i64 fptosi result with an uninitialized high word, so 2**64 printed as 2**63.
+# The conversion now splits at 2**64 and rebuilds both words, saturating outside the destination's range.
+subtest 'float to 128 uses both words' => sub {
+    my $gate = "use feature 'brocken_native_types';\n";
+    test_stdout( 'f64 2**64 to u128',
+        $gate . 'my f64 $f = 18446744073709551616.0; my u128 $v = $f; say($v); exit 0;',
+        "18446744073709551616\n" );
+    test_stdout( 'f64 -2**64 to i128',
+        $gate . 'my f64 $f = -18446744073709551616.0; my i128 $v = $f; say($v); exit 0;',
+        "-18446744073709551616\n" );
+    test_stdout( 'f64 above 2**64 with a high low-word bit',
+        $gate . 'my f64 $f = 27670116110564327424.0; my u128 $v = $f; say($v); exit 0;',
+        "27670116110564327424\n" );
+    test_stdout( 'negative f64 above 2**64 with a high low-word bit',
+        $gate . 'my f64 $f = -27670116110564327424.0; my i128 $v = $f; say($v); exit 0;',
+        "-27670116110564327424\n" );
+    test_stdout( 'f64 2**64 to i128 and u128 from the same value',
+        $gate . 'my f64 $f = 9223372036854775808.0; my i128 $i = $f; my u128 $u = $f; say($i); say($u); exit 0;',
+        "9223372036854775808\n9223372036854775808\n" );
+    test_stdout( 'f64 saturation to u128 max',
+        $gate . 'my f64 $f = 340282366920938463463374607431768211456.0; my u128 $v = $f; say($v); exit 0;',
+        "340282366920938463463374607431768211455\n" );
+    test_stdout( 'f64 saturation to i128 min',
+        $gate . 'my f64 $f = -340282366920938463463374607431768211456.0; my i128 $v = $f; say($v); exit 0;',
+        "-170141183460469231731687303715884105728\n" );
+    test_stdout( 'f32 2**64 to u128',
+        $gate . 'my f32 $f = 18446744073709551616.0; my u128 $v = $f; say($v); exit 0;',
+        "18446744073709551616\n" );
+    test_stdout( 'f64 literal constant folds into u128',
+        $gate . 'my u128 $v = 18446744073709551616.0; say($v); exit 0;', "18446744073709551616\n" );
+    test_stdout( 'negative fractional f64 truncates toward zero into i128',
+        $gate . 'my f64 $f = -0.9; my i128 $v = $f; say($v); exit 0;', "0\n" );
+    test_stdout( 'NaN becomes zero in wide slots',
+        $gate . 'my f64 $f = builtin::nan(); my i128 $i = $f; my u128 $u = $f; say($i); say($u); exit 0;',
+        "0\n0\n" );
+    test_stdout( 'infinities saturate wide slots',
+        $gate . 'my f64 $p = builtin::inf(); my f64 $n = builtin::inf(-1); my u128 $u = $p; my i128 $i = $n; say($u); say($i); exit 0;',
+        "340282366920938463463374607431768211455\n-170141183460469231731687303715884105728\n" );
+};
+
 done_testing;

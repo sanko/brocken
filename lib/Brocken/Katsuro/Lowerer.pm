@@ -9188,6 +9188,116 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         );
     }
 
+    # Truncate an IEEE float constant to an exact integer. `int()` on the NV loses both the sign and every word above
+    # 2**63, so a wide literal has to be taken apart into its exponent and significand instead.
+    method _float_trunc_bigint( $value, $bits = 64 ) {
+        require Math::BigInt;
+        return Math::BigInt->new(0) if $value != $value;
+        my $neg = $value < 0;
+        my $abs = abs($value);
+        my ( $exp, $mant, $bias, $fraction );
+        if ( $bits == 64 ) {
+            my $raw = unpack( 'Q>', pack( 'd>', $abs ) );
+            $exp       = ( $raw >> 52 ) & 0x7ff;
+            $mant      = $raw & ( ( 1 << 52 ) - 1 );
+            $bias      = 1023;
+            $fraction  = 52;
+        }
+        else {
+            my $raw = unpack( 'L>', pack( 'f>', $abs ) );
+            $exp       = ( $raw >> 23 ) & 0xff;
+            $mant      = $raw & 0x007fffff;
+            $bias      = 127;
+            $fraction  = 23;
+        }
+        return Math::BigInt->new( $neg ? '-1' : '1' )->blsft(256) if $exp == ( $bits == 64 ? 0x7ff : 0xff );
+        return Math::BigInt->new(0) if $exp == 0;
+
+        my $n     = Math::BigInt->new( $mant | ( 1 << $fraction ) );
+        my $shift = $exp - $bias - $fraction;
+        if ( $shift > 0 ) { $n->blsft($shift) }
+        else              { $n->brsft( -$shift ) }
+        $n->bneg if $neg;
+        return $n;
+    }
+
+    # Build a genuine 128-bit float-to-integer conversion. The backends' direct i128 FPToSI only extends a 64-bit
+    # truncation, which leaves the high word wrong for every value above 2**64. Split the float on a 2**64 boundary
+    # instead: the high word is the truncated quotient and the low word is the fractional remainder scaled back up.
+    # Word recombination uses the i64 operations the backends already have, with a 2**63 bias select for magnitudes
+    # that do not fit a signed i64. Out-of-range values saturate to the destination's limits; NaN becomes zero.
+    method _float_to_i128_ir( $val, $target_type, $line = 0, $col = 0 ) {
+        require Math::BigInt;
+        my $ft  = $val->type;
+        my $i64 = Brocken::Lindsay::IR::Type::i64();
+        my $cf  = sub { Brocken::Lindsay::IR::Constant->new( type => $ft, value => $_[0] ) };
+        my $ci  = sub { Brocken::Lindsay::IR::Constant->new( type => $i64, value => $_[0] ) };
+        my $zero_f  = $cf->(0.0);
+        my $two63_f = $cf->(9223372036854775808.0);
+        my $two64_f = $cf->(18446744073709551616.0);
+        my $zero_i  = $ci->(0);
+        my $one_i   = $ci->(1);
+        my $min_i   = $ci->( Math::BigInt->new('-9223372036854775808') );
+        my $neg_i   = $ci->(-1);
+        my $negf    = sub { $builder->build_sub( $zero_f, $_[0], undef, $line, $col ) };
+        my $negi    = sub { $builder->build_sub( $zero_i, $_[0], undef, $line, $col ) };
+        my $icmp    = sub { $builder->build_icmp( $_[0], $_[1], $_[2], undef, $line, $col ) };
+        my $sel     = sub { $builder->build_select( $_[0], $_[1], $_[2], undef, $line, $col ) };
+        my $f2i     = sub { $builder->build_fptosi( $_[0], $i64, undef, $line, $col ) };
+
+        my $signed    = $target_type->is_signed;
+        my $limit     = Math::BigInt->new(2)->bpow( $signed ? 127 : 128 );
+        my $nan       = $icmp->( 'ne', $val, $val );
+
+        my $hi_f     = $builder->build_mul( $val, $cf->( 2.0**-64 ), undef, $line, $col );
+        my $hi_neg   = $icmp->( 'lt', $hi_f, $zero_f );
+        my $abs_hi_f = $sel->( $hi_neg, $negf->($hi_f), $hi_f );
+        my $hi_big   = $icmp->( 'ge', $abs_hi_f, $two63_f );
+        my $hi_small = $sel->( $hi_big, $builder->build_sub( $abs_hi_f, $two63_f, undef, $line, $col ), $abs_hi_f );
+
+        # Select operands are evaluated eagerly, so an out-of-range value would still trap a checking backend's fptosi
+        # even though the saturation select discards it. At or above 2**64 in the scaled value (2**128 in the source),
+        # and for NaN, feed zero to the conversion path instead; the final saturation selects the real answer.
+        my $q_too_high = $icmp->( 'ge', $abs_hi_f, $two64_f );
+        my $skip_hi    = $builder->build_or( $nan, $q_too_high, undef, $line, $col );
+        $hi_small      = $sel->( $skip_hi, $zero_f, $hi_small );
+        my $hi_small_i = $f2i->($hi_small);
+        my $frac       = $builder->build_sub( $hi_small, $builder->build_sitofp( $hi_small_i, $ft, undef, $line, $col ),
+            undef, $line, $col );
+        my $lo_mag_f = $builder->build_mul( $frac, $two64_f, undef, $line, $col );
+        my $lo_f     = $sel->( $hi_neg, $negf->($lo_mag_f), $lo_mag_f );
+        my $abs_hi_i = $sel->( $hi_big, $builder->build_add( $hi_small_i, $min_i, undef, $line, $col ), $hi_small_i );
+        my $hi_i     = $sel->( $hi_neg, $negi->($abs_hi_i), $abs_hi_i );
+
+        my $lo_neg     = $icmp->( 'lt', $lo_f, $zero_f );
+        my $abs_lo_f   = $sel->( $lo_neg, $negf->($lo_f), $lo_f );
+        my $lo_big     = $icmp->( 'ge', $abs_lo_f, $two63_f );
+        my $lo_small   = $sel->( $lo_big, $builder->build_sub( $abs_lo_f, $two63_f, undef, $line, $col ), $abs_lo_f );
+        my $lo_ge_max  = $icmp->( 'ge', $abs_lo_f, $two64_f );
+        my $skip_lo    = $builder->build_or( $skip_hi, $lo_ge_max, undef, $line, $col );
+        $lo_small      = $sel->( $skip_lo, $zero_f, $lo_small );
+        my $abs_lo_i   = $f2i->($lo_small);
+        $abs_lo_i      = $sel->( $lo_big, $builder->build_add( $abs_lo_i, $min_i, undef, $line, $col ), $abs_lo_i );
+        # A negative fractional part needs a borrow from the high word only when its truncated magnitude is nonzero:
+        # -0.9 truncates to 0 and must leave the high word alone, while -5 borrows and stores the two's-complement bit
+        # pattern in the low word.
+        my $borrow      = $builder->build_and( $lo_neg, $icmp->( 'ne', $abs_lo_i, $zero_i ), undef, $line, $col );
+        my $lo_i        = $sel->( $lo_neg, $negi->($abs_lo_i), $abs_lo_i );
+        my $hi_adjusted = $sel->( $borrow, $builder->build_sub( $hi_i, $one_i, undef, $line, $col ), $hi_i );
+
+        my $too_high  = $icmp->( 'ge', $val, $cf->( $limit->numify ) );
+        my $too_low   = $icmp->( 'lt', $val, $cf->( $signed ? -$limit->numify : 0.0 ) );
+        my $max_hi    = $signed ? $ci->( Math::BigInt->new(2)->bpow(63)->bdec ) : $neg_i;
+        my $min_hi    = $signed ? $min_i : $zero_i;
+        my $sat_hi    = $sel->( $nan, $zero_i, $sel->( $too_high, $max_hi, $min_hi ) );
+        my $sat_lo    = $sel->( $nan, $zero_i, $sel->( $too_high, $neg_i, $zero_i ) );
+        my $out       = $builder->build_or( $builder->build_or( $nan, $too_high, undef, $line, $col ), $too_low,
+            undef, $line, $col );
+        my $result_hi = $sel->( $out, $sat_hi, $hi_adjusted );
+        my $result_lo = $sel->( $out, $sat_lo, $lo_i );
+        return $builder->build_i128( $result_lo, $result_hi, $target_type, undef, $line, $col );
+    }
+
     method maybe_convert_type( $val, $target_type, $line = 0, $col = 0, $unbox_ptr = 0 ) {
 
         # `undef` is the null box -- the only dynamic constant the lowerer builds. Converting it to a native type is
@@ -9385,6 +9495,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # the integer-narrowing path above.
         if ( $val->type->kind eq 'float' && $target_type->kind eq 'int' ) {
             my $bits = $target_type->bits;
+            if ( $bits == 128 && $val->isa('Brocken::Lindsay::IR::Constant') ) {
+                require Math::BigInt;
+                my $n   = $self->_float_trunc_bigint( $val->value, $val->type->bits );
+                my $max = $target_type->is_signed ? ( Math::BigInt->new(1) << 127 ) - 1 : ( Math::BigInt->new(1) << 128 ) - 1;
+                my $min = $target_type->is_signed ? -( Math::BigInt->new(1) << 127 ) : Math::BigInt->new(0);
+                $n = $min if $n < $min;
+                $n = $max if $n > $max;
+                return Brocken::Lindsay::IR::Constant->new( type => $target_type, value => $n );
+            }
+            if ( $bits == 128 ) {
+                return $self->_float_to_i128_ir( $val, $target_type, $line, $col );
+            }
             if ( $val->isa('Brocken::Lindsay::IR::Constant') ) {
                 require Math::BigInt;
                 my $cv = int( $val->value );

@@ -1084,4 +1084,18 @@ exit $q->y();
 BROCKEN
     ok( find_function( $mod2, 'Q::y' ), 'a forward declaration after the definition keeps the field' );
 };
+subtest 'A float assigned to a 128-bit slot builds both words' => sub {
+    my $c   = Brocken->new;
+    my $mod = $c->compile(<<'BROCKEN');
+use feature 'brocken_native_types';
+my f64 $f = 18446744073709551616.0;
+my u128 $v = $f;
+say($v);
+BROCKEN
+    my $f    = find_function( $mod, '_BROCKEN_ENTRY' );
+    ok( $f, 'found the top-level entry function' );
+    my $text = $f->as_string;
+    like( $text, qr/build_i128/, 'nonconstant float-to-u128 rebuilds a wide pair' );
+    like( $text, qr/fptosi/,     'the pair is built from truncated float words' );
+};
 done_testing;

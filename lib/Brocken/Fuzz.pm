@@ -1747,7 +1747,9 @@ BROCKEN
         my $dst = $int_vars[ $self->_rand_int($#int_vars) ];
         my $sv  = $vars->{$src};
         if ( defined $sv ) {
-            $self->_store_var( $vars, $var_types, $dst, $self->_fptosi_i64($sv), 1 );
+            # Let `_clamp_to_type` pick the conversion from the destination width: a 128-bit slot now gets the full
+            # truncated value instead of the 64-bit fptosi result the compiler used to write into its low word.
+            $self->_store_var( $vars, $var_types, $dst, $sv, 1 );
         }
         return { code => "\$$dst = \$$src;" };
     }
@@ -2082,7 +2084,7 @@ BROCKEN
             return $self->_f64_scalar($val);
         }
         if ( !ref($val) && "$val" =~ /(?:\.|e[+-]?\d+|nan|inf)/i ) {
-            $val = $self->_fptosi_i64($val);
+            $val = $bits >= 128 ? $self->_fptosi_i128( $val, $signed ) : $self->_fptosi_i64($val);
         }
         return $self->_clamp_i128( $val, $signed )                       if $bits >= 128;
         if ( $bits >= 64 ) {
@@ -2136,6 +2138,35 @@ BROCKEN
         # -2 in the oracle while the compiler correctly produced -1. `int()` on the forced NV does the truncation;
         # `%.0f` only renders it in decimal notation so Math::BigInt parses large integral doubles reliably.
         return Math::BigInt->new( sprintf( '%.0f', int($n) ) );
+    }
+
+    # Full-width float-to-128 conversion. The compiler splits the double at the 2**64 boundary and saturates outside
+    # the destination range, so the oracle must take the exact truncated value from the IEEE fields rather than going
+    # through the 64-bit fptosi sentinel first (2**64 used to predict -2**63 for a u128 destination).
+    method _fptosi_i128( $val, $signed ) {
+        require Math::BigInt;
+        my $n = ref($val) && $val->isa('Math::BigInt') ? $val->numify : 0.0 + $val;
+        return Math::BigInt->new(0) if $n != $n;
+        my $neg = $n < 0;
+        my $raw = unpack( 'Q>', pack( 'd>', abs($n) ) );
+        my $exp = ( $raw >> 52 ) & 0x7ff;
+        my $max = ( Math::BigInt->new(1) << 128 ) - 1;
+        my $min = Math::BigInt->new(0);
+        if ($signed) {
+            $max >>= 1;
+            $min = -( Math::BigInt->new(1) << 127 );
+        }
+        return $neg ? $min : $max if $exp == 0x7ff;
+        return Math::BigInt->new(0) if $exp == 0;
+
+        my $m     = Math::BigInt->new( ( $raw & ( ( 1 << 52 ) - 1 ) ) | ( 1 << 52 ) );
+        my $shift = $exp - 1023 - 52;
+        if ( $shift > 0 ) { $m->blsft($shift) }
+        else              { $m->brsft( -$shift ) }
+        $m->bneg if $neg;
+        return $min if $m < $min;
+        return $max if $m > $max;
+        return $m;
     }
 
     # Clamp a value to signed/unsigned 128-bit range using Math::BigInt.
