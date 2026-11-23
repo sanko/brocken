@@ -835,11 +835,12 @@ BROCKEN
         return { source => $src, expected => 255, expected_stderr => "$msg\n" };
     }
 
-    # Wide-stringification profile. This deliberately generates only literal declarations and `say` statements: the
-    # goal is to exercise full-width typed values and untyped tag-6 boxes without depending on any of the other
-    # outstanding 128-bit paths (wide div/rem, float conversion, or dynamic unboxing). Keeping this
-    # as a separate profile also leaves the general profile's rand() stream untouched, so existing case IDs still
-    # regenerate the same programs.
+    # Wide-stringification and float-conversion profile. Generates full-width typed values, untyped tag-6 boxes, and
+    # f64 values converted into i128/u128 slots, then stringifies the integers. The conversion cases cover the 2**64
+    # split, truncation toward zero, and saturation, from both literal and runtime f64 sources. Keeping this as a
+    # separate profile leaves the general profile's rand() stream untouched, so existing case IDs still regenerate the
+    # same programs. The f64 values themselves are never `say`ed: the runtime's software float formatter diverges from
+    # the oracle's %.1f at full width, so only their exact integer conversions are asserted.
     method generate_wide_stringify_program( $max_ops = 15, $max_vars = 5 ) {
         my $limit = 1 + $self->_rand_int( $max_ops > 8 ? 8 : $max_ops );
 
@@ -866,30 +867,67 @@ BROCKEN
             };
         }
 
+        # Each f64 case contributes a runtime source and i128/u128 conversions whose text is the exact fptosi result.
+        # Plain decimal literals also feed constant-folded conversions into wide destinations. Builtin calls are only
+        # used as runtime sources, since a compiler constant-fold would treat them differently from a decimal token.
+        my @f64_cases = $self->_rand_wide_f64_cases(2);
+        for my $i ( 0 .. $#f64_cases ) {
+            my $case  = $f64_cases[$i];
+            my $fname = 'wf' . ( $i + 1 );
+            push @values, { name => $fname, decl => 'my f64 $' . $fname . ' = ' . $case->{lit} . ';' };
+
+            my $iname = 'wi' . ( $i + 3 );
+            my $uname = 'wu' . ( $i + 3 );
+            push @values, {
+                name => $iname,
+                decl => 'my i128 $' . $iname . ' = $' . $fname . ';',
+                text => $case->{i128},
+            };
+            push @values, {
+                name => $uname,
+                decl => 'my u128 $' . $uname . ' = $' . $fname . ';',
+                text => $case->{u128},
+            };
+            next unless $case->{literal};
+            my $ciname = 'cwi' . ( $i + 1 );
+            my $cuname = 'cwu' . ( $i + 1 );
+            push @values, {
+                name => $ciname,
+                decl => 'my i128 $' . $ciname . ' = ' . $case->{lit} . ';',
+                text => $case->{i128},
+            };
+            push @values, {
+                name => $cuname,
+                decl => 'my u128 $' . $cuname . ' = ' . $case->{lit} . ';',
+                text => $case->{u128},
+            };
+        }
+
+        # Only values with oracle text are said; the f64 sources are conversion inputs, never printed directly.
+        my @sayable = grep { defined $_->{text} } @values;
         my @stmts   = map { $_->{decl} } @values;
         my $expected_stdout = '';
         for ( 1 .. $limit ) {
             my $pattern = $self->_rand_int(3);
+            my $v       = $self->_rand_int( $#sayable );
+            my $name    = $sayable[$v]{name};
+            my $text    = $sayable[$v]{text};
             if ( $pattern == 0 ) {
-                my $v = $self->_rand_int( $#values );
-                push @stmts, "say(\$" . $values[$v]{name} . ");";
-                $expected_stdout .= $values[$v]{text} . "\n";
+                push @stmts, "say(\$$name);";
+                $expected_stdout .= $text . "\n";
             }
             elsif ( $pattern == 1 ) {
-                my $v = $self->_rand_int( $#values );
-                push @stmts, 'say("p" . $' . $values[$v]{name} . ");";
-                $expected_stdout .= 'p' . $values[$v]{text} . "\n";
+                push @stmts, 'say("p" . $' . $name . ");";
+                $expected_stdout .= 'p' . $text . "\n";
             }
             elsif ( $pattern == 2 ) {
-                my $v = $self->_rand_int( $#values );
-                push @stmts, 'say($' . $values[$v]{name} . ' . "s");';
-                $expected_stdout .= $values[$v]{text} . "s\n";
+                push @stmts, 'say($' . $name . ' . "s");';
+                $expected_stdout .= $text . "s\n";
             }
             else {
-                my $a = $self->_rand_int( $#values );
-                my $b = ( $a + 1 + $self->_rand_int( $#values - 1 ) ) % scalar(@values);
-                push @stmts, 'say($' . $values[$a]{name} . ' . $' . $values[$b]{name} . ");";
-                $expected_stdout .= $values[$a]{text} . $values[$b]{text} . "\n";
+                my $b = ( $v + 1 + $self->_rand_int( $#sayable ) ) % scalar(@sayable);
+                push @stmts, 'say($' . $name . ' . $' . $sayable[$b]{name} . ");";
+                $expected_stdout .= $text . $sayable[$b]{text} . "\n";
             }
         }
         push @stmts, 'exit 0;';
@@ -2265,6 +2303,48 @@ BROCKEN
             $value = Math::BigInt->new('18446744073709551617');
         }
         return $value;
+    }
+
+    # A small library of f64 sources for the wide profile. `num` is the exact value the oracle converts; `literal` marks
+    # plain decimals that can also be folded directly into a wide destination. Builtin calls are runtime-only sources.
+    method _rand_wide_f64_cases( $n = 2 ) {
+        my @pool = (
+            { lit => '18446744073709551616.0',                    num => 18446744073709551616.0,                    literal => 1 },
+            { lit => '-18446744073709551616.0',                   num => -18446744073709551616.0,                   literal => 1 },
+            { lit => '9223372036854775808.0',                     num => 9223372036854775808.0,                     literal => 1 },
+            { lit => '27670116110564327424.0',                    num => 27670116110564327424.0,                    literal => 1 },
+            { lit => '-27670116110564327424.0',                   num => -27670116110564327424.0,                   literal => 1 },
+            { lit => '340282366920938463463374607431768211456.0', num => 3.4028236692093846e38,                    literal => 1 },
+            { lit => '-340282366920938463463374607431768211456.0', num => -3.4028236692093846e38,                   literal => 1 },
+            { lit => '0.9',  num => 0.9,  literal => 1 },
+            { lit => '-0.9', num => -0.9, literal => 1 },
+            { lit => 'builtin::nan()',   num => 'nan',  literal => 0 },
+            { lit => 'builtin::inf()',   num => 'inf',  literal => 0 },
+            { lit => 'builtin::inf(-1)', num => '-inf', literal => 0 },
+        );
+        my @picked;
+        for ( 1 .. $n ) {
+            my $c          = $pool[ $self->_rand_int($#pool) ];
+            my ( $i, $u )  = $self->_wide_f64_conversion_text( $c->{num} );
+            push @picked, {
+                lit     => $c->{lit},
+                literal => $c->{literal},
+                i128    => $i,
+                u128    => $u,
+            };
+        }
+        return @picked;
+    }
+
+    # Exact decimal text for the compiler's float-to-128 rule. NaN becomes zero, infinities saturate, and finite values
+    # use the same IEEE-field extraction as the compiler's 2**64 split (including truncation toward zero).
+    method _wide_f64_conversion_text( $num ) {
+        return ( '0', '0' ) if !ref($num) && $num eq 'nan';
+        return ( '170141183460469231731687303715884105727', '340282366920938463463374607431768211455' )
+            if !ref($num) && $num eq 'inf';
+        return ( '-170141183460469231731687303715884105728', '0' )
+            if !ref($num) && $num eq '-inf';
+        return ( '' . $self->_fptosi_i128( $num, 1 ), '' . $self->_fptosi_i128( $num, 0 ) );
     }
 
     # Generate a random f64-compatible value (non-negative integer stored as Perl float; avoids negative-literal parse

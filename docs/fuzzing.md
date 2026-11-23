@@ -37,7 +37,7 @@ perl bin/fuzz_runner.pl --count 200 --seed 20260713
 # Run the EH profile until a failure is found or the time limit expires.
 perl bin/fuzz_runner.pl --profile eh --time-limit 300
 
-# Run the wide profile to exercise full-width typed and boxed stringification.
+# Run the wide profile to exercise full-width stringification and f64-to-128 conversion.
 perl bin/fuzz_runner.pl --profile wide --count 200 --seed 20261122
 
 # Replay one reported case.
@@ -75,6 +75,12 @@ results so an integer destination still takes the float conversion path, and it 
 `%.1f`. A divide by zero inside a callee aborts that call with a zero return value while the caller continues; only a
 top-level divide by zero ends the generated program. A mismatch from one of these paths is therefore treated as a
 compiler bug rather than an oracle drift.
+
+The `wide` profile adds `f64` sources that are converted into `i128`/`u128` slots, from both decimal literals and runtime
+values (including `builtin::nan()` and `builtin::inf()`). Their expected text comes from the same IEEE-field conversion
+the compiler uses, so the 2**64 split, truncation toward zero, and saturation are all asserted. The `f64` values are not
+printed directly: the runtime's software float formatter diverges from the oracle's `%.1f` at full width, so only their
+exact integer conversions are compared.
 
 ## Failure signatures
 

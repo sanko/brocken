@@ -110,7 +110,9 @@ subtest 'wide profile generates replayable full-width stringification programs' 
     like $source, qr/my i128 \$wi = -?\d+;/, 'typed i128 declaration is present';
     like $source, qr/my u128 \$wu = \d+;/, 'typed u128 declaration is present';
     like $source, qr/my \$wb[12] = -?\d+;/, 'untyped wide box declarations are present';
-    unlike $source, qr{/|%|<<|>>|\bf64\b}, 'wide profile avoids other outstanding 128-bit paths';
+    unlike $source, qr{/|%|<<|>>}, 'wide profile avoids wide arithmetic paths';
+    like $source, qr/\bmy f64 \$wf\d+ = /, 'wide profile includes f64 conversion sources';
+    like $source, qr/\bmy (?:i128|u128) \$w[iu]\d+ = \$wf\d+;/, 'f64 sources feed wide integer conversions';
 
     my @lines = split /\n/, $program->{expected_stdout} // '';
     ok @lines >= 1, 'wide program records stdout expectations';
