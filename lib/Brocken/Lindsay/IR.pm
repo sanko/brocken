@@ -261,6 +261,17 @@ class Brocken::Lindsay::IR::Instruction::BuildI128 v0.0.1 : isa(Brocken::Lindsay
     }
 };
 
+# The mirror of BuildI128: expose one word of a wide SSA value as an ordinary i64 so it can be passed to a scalar runtime
+# helper. Word 0 is the low half, word 1 the high half. Like BuildI128 this is register plumbing, not arithmetic.
+class Brocken::Lindsay::IR::Instruction::I128Word v0.0.1 : isa(Brocken::Lindsay::IR::Instruction) {
+    field $word : reader : param;
+
+    method render() {
+        my ($wide) = $self->operands->@*;
+        return sprintf '  %s = i128_word %d, %s', ( $self->name // '%<anon>' ), $word, $wide->as_string;
+    }
+};
+
 class Brocken::Lindsay::IR::Instruction::Zext v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
     field $target_type : reader : param;
 

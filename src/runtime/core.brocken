@@ -2160,9 +2160,87 @@ package Brocken::Runtime {
         if ( $tag == 3 ) {
             return Brocken::load_f64($payload);
         }
+        if ( $tag == 6 ) {
+            # A tag-6 box stores two's-complement i64 halves. Converting only the low half made
+            # `my f64 $f = 18446744073709551617;` produce 1.0. Combine both halves in floating point; each half is
+            # converted as unsigned when its top bit is set, and the high half is signed unless the header says u128.
+            # A signed negative high word needs the two's-complement rewrite `(hi + 1) * 2**64 + (lo - 2**64)`:
+            # -19 is hi=-1, lo=2**64-19, and the direct formula rounds both terms to +/-2**64 and cancels to 0.0.
+            my i64 $header   = Brocken::load_i64($dyn);
+            my i64 $lo_word  = Brocken::load_i64($payload);
+            my i64 $hi_word  = Brocken::load_i64( Brocken::ptr_add( $dyn, 16 ) );
+            my i64 $unsigned = Brocken::band( $header, 4294967296 ) != 0 ? 1 : 0;
+            my f64 $base     = 18446744073709551616.0;
+            my f64 $lo_signed = $lo_word;
+            my f64 $hi_signed = $hi_word;
+            my f64 $lo = $lo_word < 0 ? $lo_signed + $base : $lo_signed;
+            if ( $unsigned == 0 && $hi_word < 0 ) {
+                my f64 $hi_adjusted = $hi_word + 1;
+                my f64 $lo_adjusted = $lo_word < 0 ? $lo_signed : $lo_signed - $base;
+                return $hi_adjusted * $base + $lo_adjusted;
+            }
+            my f64 $hi = $unsigned != 0 && $hi_word < 0 ? $hi_signed + $base : $hi_signed;
+            return $hi * $base + $lo;
+        }
         my i64 $n = unbox_i64($dyn);
         my f64 $f = $n;
         return $f;
+    }
+
+    # Shift one 128-bit value, split into its two i64 words. Counts are signed i64s and only [0,128) is in range: an
+    # out-of-range count gives zero, except an arithmetic right shift of a negative value, which gives all ones. The two
+    # output words travel through caller-owned stack slots because Brocken source cannot declare an i128 return value.
+    sub shift_i128_words( i64 $lo, i64 $hi, i64 $count, i64 $is_shl, i64 $is_signed, ptr $out_lo, ptr $out_hi ) : returns(i64) {
+        my i64 $nlo      = 0;
+        my i64 $nhi      = 0;
+        my i64 $negative = $hi < 0 ? 1 : 0;
+        my i64 $sign     = $is_signed != 0 && $negative != 0 ? -1 : 0;
+
+        if ( $count < 0 || $count >= 128 ) {
+            if ( $is_shl == 0 ) {
+                $nlo = $sign;
+                $nhi = $sign;
+            }
+            Brocken::store_i64( $out_lo, $nlo );
+            Brocken::store_i64( $out_hi, $nhi );
+            return 0;
+        }
+        if ( $count == 0 ) {
+            $nlo = $lo;
+            $nhi = $hi;
+        }
+        elsif ( $is_shl != 0 ) {
+            if ( $count < 64 ) {
+                $nlo = Brocken::shl( $lo, $count );
+                $nhi = Brocken::bor( Brocken::shl( $hi, $count ), Brocken::shr( $lo, 64 - $count ) );
+            }
+            elsif ( $count == 64 ) {
+                $nhi = $lo;
+            }
+            else {
+                $nhi = Brocken::shl( $lo, $count - 64 );
+            }
+        }
+        elsif ( $count < 64 ) {
+            $nhi = $is_signed != 0 ? ( $hi >> $count ) : Brocken::shr( $hi, $count );
+            $nlo = Brocken::bor( Brocken::shr( $lo, $count ), Brocken::shl( $hi, 64 - $count ) );
+        }
+        elsif ( $count == 64 ) {
+            $nlo = $hi;
+            $nhi = $sign;
+        }
+        else {
+            my i64 $k   = $count - 64;
+            my i64 $low = Brocken::shr( $hi, $k );
+            if ( $sign != 0 ) {
+                $low = Brocken::bor( $low, Brocken::shl( -1, 64 - $k ) );
+            }
+            $nlo = $low;
+            $nhi = $sign;
+        }
+        Brocken::store_i64( $out_lo, $nlo );
+        Brocken::store_i64( $out_hi, $nhi );
+        return 0;
     }
 
     # High word of a dynamic value unboxed into an explicit i128/u128 slot. `unbox_i64` already handles the tag-aware low

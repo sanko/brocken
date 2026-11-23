@@ -480,9 +480,10 @@ subtest 'clamp_to_type i1 bool range' => sub {
 #   Fix: return 0.0 + $val for f64 destinations to force float promotion.
 subtest 'clamp_to_type f64 forces float conversion' => sub {
     my $f = Brocken::Fuzz->new( seed => 1 );
-    is $f->_clamp_to_type(  13,  64, 'f' ),  13.0,  'f64 clamp: int 13 stays 13.0';
-    is $f->_clamp_to_type(  0,   64, 'f' ),  0.0,   'f64 clamp: int 0 stays 0.0';
-    is $f->_clamp_to_type( -123, 64, 'f' ), -123.0, 'f64 clamp: int -123 stays';
+    is 0.0 + $f->_clamp_to_type(  13,  64, 'f' ),  13.0,  'f64 clamp: int 13 stays 13.0';
+    is 0.0 + $f->_clamp_to_type(  0,   64, 'f' ),  0.0,   'f64 clamp: int 0 stays 0.0';
+    is 0.0 + $f->_clamp_to_type( -123, 64, 'f' ), -123.0, 'f64 clamp: int -123 stays';
+    like $f->_clamp_to_type( 13, 64, 'f' ), qr/[.e]/, 'f64 clamp keeps a float marker for later stores';
     test_prog( 'u64 OR to f64, returned via fptosi', <<'PROG', 13 );
 my f64 $v1 = 0.0;
 my u64 $v2 = 13;
@@ -1255,6 +1256,34 @@ subtest '128-bit stringification regressions' => sub {
         "1\n" );
 };
 
+subtest 'wide integer to f64 uses both words' => sub {
+    my $native = "use feature 'brocken_native_types';\n";
+
+    # `sitofp` sees only one register for a wide SSA value. The lowerer has to convert the low and high words separately,
+    # and the runtime has to do the same for a tag-6 box, or values above 2**64 become their low word.
+    test_stdout( 'typed i128 above 2**64 to f64',
+        $native . 'my i128 $v = 18446744073709551621; my f64 $f = $v; say($f); exit 0;',
+        "18446744073709552000.0\n" );
+    test_stdout( 'typed negative i128 below -2**64 to f64',
+        $native . 'my i128 $v = -18446744073709551621; my f64 $f = $v; say($f); exit 0;',
+        "-18446744073709552000.0\n" );
+    test_stdout( 'typed u128 max to f64',
+        $native . 'my u128 $v = 340282366920938463463374607431768211455; my f64 $f = $v; say($f); exit 0;',
+        "340282366920938460000000000000000000000.0\n" );
+    test_stdout( 'boxed wide value to f64',
+        $native . 'my $v = 18446744073709551621; my f64 $f = $v; say($f); exit 0;',
+        "18446744073709552000.0\n" );
+
+    # The direct formula cancels to 0.0 for hi=-1: -19 is stored as hi=-1, lo=2**64-19, and both terms round to
+    # +/-2**64. Rewrite negative pairs as (hi + 1) * 2**64 + (lo - 2**64) so the terms are both non-positive.
+    test_stdout( 'typed small negative i128 to f64',
+        $native . 'my i128 $v = -19; my f64 $f = $v; say($f); exit 0;', "-19.0\n" );
+    test_stdout( 'boxed small negative i128 to f64',
+        $native . 'my $v = -19; my i128 $w = $v; my f64 $f = $w; say($f); exit 0;', "-19.0\n" );
+    test_stdout( 'u64 negation promotes to signed i128 before f64 conversion',
+        'my u64 $v = 19; my f64 $f = -$v; say($f); exit 0;', "-19.0\n" );
+};
+
 subtest 'dynamic wide unbox keeps both words' => sub {
     my $native = "use feature 'brocken_native_types'; ";
     test_stdout( 'boxed value above 2**64 into i128',
@@ -1264,6 +1293,48 @@ subtest 'dynamic wide unbox keeps both words' => sub {
         "340282366920938463463374607431768211455\n" );
     test_stdout( 'boxed negative wide value into i128',
         $native . 'my $x = -18446744073709551617; my i128 $y = $x; say($y); exit 0;', "-18446744073709551617\n" );
+};
+
+subtest 'variable wide shifts normalize the count' => sub {
+    my $gate = "use feature 'brocken_native_types';\n";
+    test_stdout( 'variable shl crosses the word boundary',
+        $gate . 'my i128 $a = 1; my i64 $n = 100; say($a << $n); exit 0;',
+        "1267650600228229401496703205376\n" );
+    test_stdout( 'variable shl by 64 keeps the low word',
+        $gate . 'my i128 $a = 1; my i64 $n = 64; say($a << $n); exit 0;',
+        "18446744073709551616\n" );
+    test_stdout( 'variable shl by 65',
+        $gate . 'my i128 $a = 1; my i64 $n = 65; say($a << $n); exit 0;',
+        "36893488147419103232\n" );
+    test_stdout( 'variable shl at width is zero',
+        $gate . 'my i128 $a = 1; my i64 $n = 128; say($a << $n); exit 0;', "0\n" );
+    test_stdout( 'variable shl with negative count is zero',
+        $gate . 'my i128 $a = 1; my i64 $n = -1; say($a << $n); exit 0;', "0\n" );
+    test_stdout( 'variable ashr by 64',
+        $gate . 'my i128 $a = -170141183460469231731687303715884105728; my i64 $n = 64; say($a >> $n); exit 0;',
+        "-9223372036854775808\n" );
+    test_stdout( 'variable ashr at width sign-fills',
+        $gate . 'my i128 $a = -8; my i64 $n = 128; say($a >> $n); exit 0;', "-1\n" );
+    test_stdout( 'variable lshr at width is zero',
+        $gate . 'my u128 $a = 340282366920938463463374607431768211455; my i64 $n = 128; say($a >> $n); exit 0;',
+        "0\n" );
+    test_stdout( 'wide shift count is truncated to i64',
+        $gate . 'my i128 $a = 1; my i128 $n = 18446744073709551680; say($a << $n); exit 0;',
+        "18446744073709551616\n" );
+
+    # Narrow counts use the same rule; the backend's masked shift is computed but the guard selects the fill instead.
+    test_stdout( 'i64 shl at width is zero',
+        $gate . 'my i64 $a = -8; my i64 $n = 64; my i64 $r = ($a << $n); say($r); exit 0;', "0\n" );
+    test_stdout( 'i64 ashr at width sign-fills',
+        $gate . 'my i64 $a = -8; my i64 $n = 64; my i64 $r = ($a >> $n); say($r); exit 0;', "-1\n" );
+    test_stdout( 'i64 ashr with negative count sign-fills',
+        $gate . 'my i64 $a = -8; my i64 $n = -1; my i64 $r = ($a >> $n); say($r); exit 0;', "-1\n" );
+    test_stdout( 'u64 lshr at width is zero',
+        $gate . 'my u64 $a = 18446744073709551615; my i64 $n = 64; my i64 $r = ($a >> $n); say($r); exit 0;', "0\n" );
+    test_stdout( 'i32 ashr at width sign-fills',
+        $gate . 'my i32 $a = -8; my i64 $n = 32; my i64 $r = ($a >> $n); say($r); exit 0;', "-1\n" );
+    test_stdout( 'u32 lshr at width is zero',
+        $gate . 'my u32 $a = 4294967295; my i64 $n = 32; my i64 $r = ($a >> $n); say($r); exit 0;', "0\n" );
 };
 
 subtest 'dynamic wide negation regressions' => sub {
@@ -1279,6 +1350,85 @@ subtest 'dynamic wide negation regressions' => sub {
         'my $x = 170141183460469231731687303715884105728; my $r = -$x; say($r); exit 0;',
         "170141183460469231731687303715884105728\n" );
     test_stdout( 'dynamic neg zero', 'my $x = 0; my $r = -$x; say($r); exit 0;', "0\n" );
+};
+
+subtest 'fuzz oracle conversion regressions' => sub {
+    # `int()` on a scalar that still carries its original IV kept the decimal integer instead of the rounded value of
+    # the double the backend converts, so the expected low 32 bits disagreed with cvttsd2si.
+    test_stdout( 'f64 to i32 uses the exact double value',
+        'my f64 $f = 5330121539357227945.0; my i32 $v = $f; say($v); exit 0;', "-1022641152\n" );
+
+    # Integer binops compute raw bit patterns; storing one in an f64 must use the type's signed interpretation.
+    test_stdout( 'signed binop stored to f64 is not reinterpreted as unsigned',
+        'my i32 $a = 42; my i64 $b = -34; my f64 $c = $a | $b; say($c); exit 0;', "-2.0\n" );
+
+    # `fptosi` truncates toward zero. The oracle used to round to nearest, so 82.0 / -53 became -2 instead of -1.
+    test_prog( 'f64 to i64 truncates toward zero',
+        'my f64 $a = 82.0; my i64 $b = -53; my i64 $c = $a / $b; exit -$c;', 1 );
+
+    # A native one-bit false stringifies as the empty string, matching Perl, while a true value is "1".
+    test_stdout( 'false bool stringifies as empty in concatenation',
+        'my bool $b = false; say("x" . $b . "y"); exit 0;', "xy\n" );
+    test_stdout( 'false i1 stringifies as empty in concatenation',
+        'my i1 $b = 0; say("x" . $b . "y"); exit 0;', "xy\n" );
+
+    # A bool promoted to Any must keep a later f64 assignment, not truncate it back to the low bit.
+    test_prog( 'promoted bool keeps a full f64 assignment',
+        'my bool $v4 = false; my i32 $v1 = -457364571; my f64 $v2 = 0.0; $v4 = -$v1; $v2 = -$v1; $v4 = $v2; exit $v4;',
+        91 );
+
+    # Array and field reads have no static type. `_scan_promotions` leaves a declared bool native and the backend keeps
+    # only the low bit, so the oracle must do the same rather than promote from the runtime value.
+    test_prog( 'bool assigned an array read keeps the low bit',
+        'my [i64; 1] @a; @a[0] = 40; my bool $b = false; $b = @a[0]; exit $b;', 0 );
+    test_prog( 'bool assigned a field read keeps the low bit',
+        'class C { field i64 $f :param :reader; } my ptr $o = C->new(f => 193); my bool $b = false; $b = $o->f(); exit $b;', 1 );
+
+    # Calls are also untyped at the assignment site. A function returning i64 does not promote a bool destination.
+    test_prog( 'bool assigned a call result keeps the low bit',
+        'sub val(i64 $n) :returns(i64) { return $n; } my bool $b = false; $b = val(120); exit $b;', 0 );
+};
+
+# Bug: short-circuit result slots were always i64 when both operands were integers. A u64 left operand was narrowed
+# before its assignment to f64, so `$u64 || $i32` produced -33.0 instead of the full unsigned value.
+subtest 'short-circuit preserves wide operand values' => sub {
+    test_prog( 'u64 || i32 assigned to f64 keeps the unsigned value',
+        'my u64 $v = 18446744073709551583; my i32 $w = 170; my f64 $r = $v || $w; my i64 $i = $r; exit $i;', 0 );
+    test_stdout( 'i128 || i32 assigned to f64 keeps the wide value',
+        'use feature \'brocken_native_types\'; my i128 $v = 18446744073709551621; my i32 $w = 7; my f64 $r = $v || $w; say($r); exit 0;',
+        "18446744073709552000.0\n" );
+    test_stdout( 'u128 || i32 assigned to f64 keeps the wide value',
+        'use feature \'brocken_native_types\'; my u128 $v = 340282366920938463463374607431768211455; my i32 $w = 0; my f64 $r = $v || $w; say($r); exit 0;',
+        "340282366920938460000000000000000000000.0\n" );
+};
+
+# Bug: ternary arms were unified by converting one arm to the other's type. A bool/i8 pair collapsed to i1, so an i8
+# value of 37 printed as 1; a u64/i32 pair narrowed the unsigned value before an f64 assignment.
+subtest 'ternary preserves the widest arm value' => sub {
+    test_stdout( 'bool and i8 arms keep the i8 value',
+        'my i8 $a = 37; my bool $b = true; my i64 $x = 95 > 1 ? $a : $b; say($x); exit 0;', "37\n" );
+    test_stdout( 'u64 and i32 arms keep the unsigned value',
+        'my u64 $v = 18446744073709551583; my i32 $w = 170; my f64 $r = 1 ? $v : $w; say($r); exit 0;',
+        "18446744073709552000.0\n" );
+};
+
+# Bug: the lowerer promotes a declared bool for the whole function, but the oracle used to discover that only at the
+# widening assignment. An earlier array read was therefore clamped to one bit even though the compiler had boxed 200.
+subtest 'bool promotion is whole-function' => sub {
+    test_prog( 'early array read survives a later widening assignment',
+        'my [i64; 1] @a; @a[0] = 200; my bool $b = false; $b = @a[0]; my i64 $x = 7; $b = $x + $x; exit $b;', 14 );
+};
+
+# Bug: a block with an internal branch label was scanned as pre-label plus post-label instructions, but the block's USE
+# set only kept post-label names that were also defined before the label. A heap-base pointer read only after the label
+# therefore had a live interval that ended before the read. On the short-circuit/if/ternary shape below, a later
+# temporary reused its register and the implicit-return epilogue dereferenced that temporary (case 02293501a2...).
+subtest 'post-label uses stay live through the whole block' => sub {
+    test_prog( 'short-circuit if plus ternary keeps the heap base live',
+        "use feature 'brocken_native_types';\n"
+        . 'my i8 $v2 = -21; my i32 $v3 = 30; my i64 $v4 = 86; '
+        . 'if ($v4 != $v3 && $v4 > $v3) { } '
+        . '$v2 = $v2 < $v2 ? $v3 : $v3;', 0 );
 };
 
 done_testing;

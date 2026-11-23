@@ -46,12 +46,34 @@ perl bin/fuzz_runner.pl --id 0102030405060708090a
 case passes and `1` when it fails. The failure report includes the full source and the exact reason: mismatch, compile
 failure, codegen failure, link failure, or execution failure.
 
+An execution failure reported as `Exec: spawn failed: Inappropriate I/O control operation` is not automatically a host
+flake. Confirm it by running the emitted executable directly (or under a debugger) before dismissing it: case
+`02293501a20000001405` produced that diagnostic on Windows but was a deterministic access violation caused by a
+register-liveness interval ending before a post-label use in the entry epilogue.
+
+### Whole-function promotions
+
+The lowerer decides native-slot promotions from the whole function before lowering any statement. A `bool` that is widened
+by a later assignment is boxed from its declaration onward, so an earlier array, field, or call read keeps the full value.
+The oracle cannot discover that from the assignment it is currently simulating, so `generate_program` generates a
+candidate, parses it with the compiler's own front end, and asks `Brocken::Katsuro::Lowerer::_scan_promotions` which
+slots would be promoted. It then replays generation with those slots already promoted.
+
+Every generator `rand()` draw goes through `Brocken::Fuzz::_rand`, which counts draws. The replay starts from the saved
+draw count and the global stream is restored to the first pass's end, so discovering a promotion never changes the
+source or expected value of the next case in the batch. The replay converges on the promotion set of the source it
+finally emits; generation is bounded to a small number of passes.
+
+The oracle also mirrors the compiler's numeric rules, including Perl-style stringification of native one-bit false values,
+truncation-toward-zero `fptosi`, ternary and short-circuit result widening, and cancellation-free signed 128-to-`f64`
+conversion. A mismatch from one of these paths is therefore treated as a compiler bug rather than an oracle drift.
+
 ## Failure signatures
 
 Minimization must not "reduce" a bug into a different bug. Before reducing, the runner records a **failure signature**:
-the result's status, a normalized form of its reason, the observed result fields (`got`, `got_stdout`, and
-`got_stderr`) when present, and a source anchor listing the observable statements (`exit`, `return`, `say`, `print`,
-`die`, `warn`, `throw`) in the program.
+the result's status, a normalized form of its reason, both the expected and observed result fields (`expected`,
+`exp_stdout`, `exp_stderr`, `got`, `got_stdout`, and `got_stderr`) when present, and a source anchor listing the
+observable statements (`exit`, `return`, `say`, `print`, `die`, `warn`, `throw`) in the program.
 
 Normalization of the reason deliberately erases:
 
@@ -60,20 +82,25 @@ Normalization of the reason deliberately erases:
 - generated variable names (`$v1`, `$l2`, `@a`, `%h`),
 - source locations and file paths.
 
-The observed fields are kept exactly. Without them, an empty program that exits `0` would be accepted as a reduction
-of any wrong-exit-code mismatch, because both results would normalize to the same "Expected N, got N" wording. Keeping
-`got` pins the symptom, while still allowing reductions that leave the final observed value unchanged.
+The expected and observed fields are kept exactly. Without the expected side, a reducer could change the oracle's own
+expectation while keeping the observed value and return a "reproducer" that no longer exercises the original
+disagreement. Without the observed side, an empty program that exits `0` would be accepted as a reduction of any
+wrong-exit-code mismatch. Keeping both pins the exact disagreement.
+
+The anchor also keeps the expression of `exit` and `return`, not just the keyword. Otherwise `exit $wrong_value;` could
+shrink to `exit 0;` while preserving the observed code and destroying the mismatch. Output producers keep just the
+keyword because `exp_stdout`/`exp_stderr` already pin their payloads.
 
 Thus these two results share one signature:
 
 ```text
-fail|Expected 3 (masked 3), got 234|got="234"|anchor=exit
-fail|Expected 9 (masked 9), got 234|got="234"|anchor=exit
+fail|Expected 3 (masked 3), got 234|expected="3"|got="234"|anchor=exit $v
+fail|Expected 9 (masked 9), got 234|expected="9"|got="234"|anchor=exit $v
 ```
 
-but a result with `got="17"` does not, and neither does a candidate that deleted the `exit`. A `fail` result never
-matches a `compile_fail` result. The internal helper is `Brocken::Fuzz::_failure_signature($result, $source)`; passing
-the source is what adds the anchor.
+but a result with `got="17"`, a changed `expected`, or a deleted `exit` does not. A `fail` result never matches a
+`compile_fail` result. The internal helper is `Brocken::Fuzz::_failure_signature($result, $source)`; passing the source
+is what adds the anchor.
 
 ## Minimizing a failing case
 
@@ -150,10 +177,10 @@ during reduction. Only `source` changes.
 
 - The reducer is source-level and syntactic. It does not understand Brocken semantics; it relies on `test_program` to
   reject candidates that no longer reproduce the bug.
-- It preserves the failure **class, observed result, and observable statements**, not the exact diagnostic wording.
-  Constants and variable names in the final message may differ, but `got`, stdout, stderr, and the sequence of
-  `exit`/`say`/`die`-style statements must match. This is why a wrong-exit-code case with an observed code of `0`
-  cannot shrink to an empty program.
+- It preserves the failure **class, expected result, observed result, and observable statements**, not the exact
+  diagnostic wording. Constants and variable names in the final message may differ, but `expected`, `got`, stdout,
+  stderr, and the sequence of `exit`/`say`/`die`-style statements (including exit/return expressions) must match. This
+  is why a wrong-exit-code case with an observed code of `0` cannot shrink to an empty program.
 - A program whose failure depends on a large literal may keep that literal, because changing it changes the observed
   result and makes the case pass.
 - The reducer targets generated programs, which are small and flatly structured. Hand-written programs with macros or

@@ -2704,6 +2704,20 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                         )
                     );
                 }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::I128Word') ) {
+                    my ($wide)                  = $inst->operands->@*;
+                    my ( $lo_src, $hi_src )     = $self->_split_i128($wide);
+                    my $src                     = $inst->word == 0 ? $lo_src : $hi_src;
+                    $mbb->add_instruction( $self->_wasm_push_opnd( $src, 'i128_word ' . $inst->word ) );
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'local_set',
+                            operands => [Brocken::Jenny::MIR::MachineOperand->new(
+                                kind => 'virt_reg', value => $inst->name, type => Brocken::Lindsay::IR::Type::i64() )],
+                            comment  => 'i128_word store ' . $inst->word
+                        )
+                    );
+                }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Incref') || $inst->isa('Brocken::Lindsay::IR::Instruction::Decref') ) {
                     my $val       = $inst->operands->[0];
                     my $op_name   = $inst->opcode;

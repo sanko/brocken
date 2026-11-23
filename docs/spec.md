@@ -109,7 +109,9 @@ Enabled via `use feature 'brocken_native_types';`, these bypass Fat Scalar overh
 * a `ptr` destination accepts an `int`, another `ptr`, a `String`, or a class instance (a `ptr` holds a machine address, so `my ptr $p = 0;` is fine);
 * a `bool` destination accepts only a genuine boolean (`bool`, `Bool`, or `i1`), so any wider integer, float, or reference promotes it.
 
-Integers and floats interconvert at any width, so `my i8 $x = $some_i64;` and `my f64 $x = 5;` keep their slot. When the assigned value's kind cannot be pinned down at compile time -- a call result, a field or element read -- the native slot is kept and a runtime guard warns if the stored tag does not fit. Managed types (`Any`, `Int`, `String`, classes) are never promoted.
+Integers and floats interconvert at any width, so `my i8 $x = $some_i64;` and `my f64 $x = 5;` keep their slot. Narrow float-to-integer assignments convert through the full 64-bit integer result first and only then mask to the destination, so an out-of-range `f64 -> i32` follows the hardware `fptosi` result rather than a wrapped 32-bit conversion; `fptosi` truncates toward zero rather than rounding to nearest. Unsigned integer sources are zero-extended before an int-to-float conversion; for a `u64` source the compiler uses a `2**64` bias/select correction so values above `i64::MAX` keep the right floating-point value. A 128-bit integer is converted as `high * 2**64 + low`, with both words converted as unsigned magnitudes when their top bit is set and the high word kept signed for `i128`; tag-6 boxes use the same rule. A signed negative pair uses the algebraically equivalent `(high + 1) * 2**64 + (low - 2**64)` form so small negatives do not cancel to `0.0` (for example, unary negation promotes `u64 19` to `i128 -19`, which converts to `-19.0`).
+
+`bool` promotion is decided from the assignment's **static type**, not its observed runtime value. Arithmetic, comparisons, negation, ternary expressions, and numeric conversions whose result type is known to be non-boolean promote the destination; a statically boolean RHS does not. Read results whose type is not statically known -- array elements, object fields, and calls -- keep the native `bool` slot and truncate to its low bit, so an unknown box holding `2` still stores `0`. Managed types (`Any`, `Int`, `String`, classes) are never promoted.
 
 **Nullability:** Unboxed machine types **cannot be `undef`**. If uninitialized, they default to `0`, `0.0`, or `false`.
 
@@ -192,7 +194,7 @@ The `say()`, `print()`, and concatenation (`.`) operators automatically stringif
 - `i128` and `u128` invoke `i128_to_str` / `u128_to_str`. These operate on the full 128-bit register pair, so values above `2**64` and below `-2**64` keep their magnitude. `i128_to_str` negates the minimum value in unsigned arithmetic to avoid an overflowing negation.
 - A boxed `Any` selects at runtime: tag 3 goes through `unbox_f64`, tag 4 is the string pointer itself, tag 2 and narrower integer tags use `unbox_i64`, and tag 6 calls `i128_box_to_str`, which reads both payload words and honors the header's signedness bit.
 - `Float` and `f64` invoke runtime `sprintf("%f")`.
-- `Bool` stringifies to `"1"` or `""`.
+- Native `bool`/`i1` slots stringify to `"1"` or `""` (the promoted `Any` form of `bool` keeps its full numeric text).
 - Classes and Arrays stringify to `"ClassName=ptr:0x..."`.
 
 `say` and `print` are variadic: every argument is stringified and the pieces are concatenated, so `say('a', 'b')` prints `ab`. A `String` argument is passed through unchanged.
@@ -233,6 +235,8 @@ operand is reinterpreted at that width. Thus `my u128 $a = 5; my i128 $b = -82; 
 left operand makes the comparison unsigned and `-82` is read as `2**128 - 82`. Reversing the operands makes the
 comparison signed and prints `0`. The fuzzer oracle uses the same rule.
 
+**Shift counts:** `<<` and `>>` keep the left operand's width and signedness; the right operand is converted to a signed `i64` count and does not participate in width promotion. A count in `[0, width)` shifts normally (`>>` is arithmetic for signed left operands and logical for unsigned ones). A negative count or a count at least as large as the left width is out of range: `<<` and unsigned `>>` yield `0`, while signed `>>` sign-fills, yielding `-1` for a negative left operand and `0` otherwise. This is deterministic on every backend and is what the fuzzer oracle computes.
+
 #### Defined-or, Logical-or, and Logical-and (`//`, `||`, `&&`)
 
 - `//` yields its left operand when **defined** (non-null for pointers and `Any` boxes) and its right operand otherwise.
@@ -244,7 +248,7 @@ comparison signed and prints `0`. The fuzzer oracle uses the same rule.
 **Evaluation Semantics:**
 `//`, `||`, and `&&` all **short-circuit**: the right operand is not evaluated when the left already decides the result, so `false && $x` and `$x || $y` never read the side they do not need (a division by zero in the skipped operand is harmless).
 
-`||` and `&&` follow Perl's *value* semantics, not a boolean one: the expression yields whichever operand decides it. So `0 || -26` is `-26`, `3 && 4` is `4`, and `$b = false; $b || -26;` leaves `$b` holding `-26`. Truthiness is Perl's (§4.1) -- an integer is true when non-zero, a float when non-zero (not when it truncates), and a box through `is_truthy(ptr)`. The result type unifies the two operands: `i64` when both are integers, `f64` when either is a float, `ptr` when both are pointers, and a box otherwise. This is what lets a native `bool` (or any advisory native slot) that receives a `||`/`&&` result be promoted to `Any` rather than truncated (see §3.1).
+`||` and `&&` follow Perl's *value* semantics, not a boolean one: the expression yields whichever operand decides it. So `0 || -26` is `-26`, `3 && 4` is `4`, and `$b = false; $b || -26;` leaves `$b` holding `-26`. Truthiness is Perl's (§4.1) -- an integer is true when non-zero, a float when non-zero (not when it truncates), and a box through `is_truthy(ptr)`. The result type unifies the two operands: the widest integer type of the two (at least `i64`, unsigned when either operand is unsigned) when both are integers, `f64` when either is a float, `ptr` when both are pointers, and a box otherwise. This is what lets a native `bool` (or any advisory native slot) that receives a `||`/`&&` result be promoted to `Any` rather than truncated (see §3.1). The conditional operator `?:` uses the same value semantics and result unification; it never narrows a selected arm to the other arm's type. Two arms of the same float width keep that width (an `f32`/`f32` select stays `f32`), since the IR has no float widening or narrowing.
 
 ---
 

@@ -7091,7 +7091,25 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return Brocken::Lindsay::IR::Type::dynamic() if $res_kind eq 'dynamic';
         return Brocken::Lindsay::IR::Type::f64()     if $res_kind eq 'float';
         return Brocken::Lindsay::IR::Type::ptr()     if $res_kind eq 'ptr';
-        return Brocken::Lindsay::IR::Type::i64();
+
+        # Both operands are integers, but a fixed i64 result would silently narrow a `u64`/`i128` left operand before
+        # the assignment converts it: `my f64 $r = $u64 || $i32` produced -33.0 for 18446744073709551583. Pick the
+        # widest operand width (at least 64, matching the old narrow-integer behavior) and keep unsignedness when
+        # either side needs it, so the selected operand reaches the destination intact.
+        my $rhs_bits     = 64;
+        my $rhs_unsigned = 0;
+        if ( defined $rhs_name && $rhs_name =~ /^(?:bool|Bool|i1)$/ ) {
+            $rhs_bits = 1;
+        }
+        elsif ( defined $rhs_name && $rhs_name =~ /^([iu])(\d+)$/ ) {
+            $rhs_bits     = $2;
+            $rhs_unsigned = $1 eq 'u';
+        }
+        my $bits     = $lhs_type->bits || 64;
+        $bits        = $rhs_bits if $rhs_bits > $bits;
+        $bits        = 64 if $bits < 64;
+        my $unsigned = !$lhs_type->signed || $rhs_unsigned;
+        return Brocken::Lindsay::IR::Type->new( kind => 'int', bits => $bits, signed => $unsigned ? 0 : 1 );
     }
 
     method _emit_binop_ir( $lhs, $rhs, $op, $line, $col, $ast ) {
@@ -7108,6 +7126,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $lhs->type->kind eq 'float' ? $lhs->type :
                 $rhs->type->kind eq 'float' ? $rhs->type :
                 Brocken::Lindsay::IR::Type::f64();
+
+            # A box next to a 128-bit native operand has to be unboxed as that same wide integer. Converting it to f64
+            # first rounded a promoted bool holding `457364571` to `457364480`, so `i128 + Any` silently lost the low
+            # word. The two-word unbox preserves the payload (and its signedness key) before the arithmetic.
+            my $wide = $lhs->type->kind eq 'dynamic' ? $rhs : $lhs;
+            $target = $wide->type if $wide->type->kind eq 'int' && $wide->type->bits >= 128;
             $lhs = $self->maybe_convert_type( $lhs, $target );
             $rhs = $self->maybe_convert_type( $rhs, $target );
         }
@@ -7124,10 +7148,49 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $rhs = $self->maybe_convert_type( $rhs, $lhs->type );
             }
         }
-        return $builder->build_shl( $lhs, $rhs, undef, $line, $col ) if $op eq '<<';
-        if ( $op eq '>>' ) {
-            return $lhs->type->is_signed ? $builder->build_ashr( $lhs, $rhs, undef, $line, $col ) :
-                $builder->build_lshr( $lhs, $rhs, undef, $line, $col );
+        # A wide shift cannot go through the scalar backends' variable-count path: x86 masks the count to six bits, so a
+        # count of 64 or more wrapped to an identity shift and a negative count became a huge one. Hand both words and a
+        # signed i64 count to one runtime helper instead. It implements the documented zero/sign-fill rule for out-of-range
+        # counts and writes the two result words back through stack slots, so no 128-bit return ABI is involved.
+        if ( ( $op eq '<<' || $op eq '>>' ) && $lhs->type->kind eq 'int' && $lhs->type->bits == 128 ) {
+            my $helper = $self->_reflect_runtime( 'shift_i128_words', $ast, $line, $col );
+            my $count  = $self->maybe_convert_type( $rhs, Brocken::Lindsay::IR::Type::i64(), $line, $col );
+            my $lo_src = $builder->build_i128_word( $lhs, 0, undef, $line, $col );
+            my $hi_src = $builder->build_i128_word( $lhs, 1, undef, $line, $col );
+            my $lo_slot = $builder->build_alloca( Brocken::Lindsay::IR::Type::i64(), undef, undef, $line, $col );
+            my $hi_slot = $builder->build_alloca( Brocken::Lindsay::IR::Type::i64(), undef, undef, $line, $col );
+            my $is_shl = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $op eq '<<' ? 1 : 0 );
+            my $is_signed = Brocken::Lindsay::IR::Constant->new(
+                type  => Brocken::Lindsay::IR::Type::i64(),
+                value => $op eq '>>' && $lhs->type->is_signed ? 1 : 0
+            );
+            $builder->build_call(
+                $helper, [ $lo_src, $hi_src, $count, $is_shl, $is_signed, $lo_slot, $hi_slot ], undef, $line, $col );
+            my $new_lo = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $lo_slot, undef, $line, $col );
+            my $new_hi = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $hi_slot, undef, $line, $col );
+            return $builder->build_i128( $new_lo, $new_hi, $lhs->type, undef, $line, $col );
+        }
+        # Narrow shifts still use the backends' normal instructions, but those mask or wrap an out-of-range count. Guard
+        # them with the same rule the wide helper implements so every width follows the documented behavior. The shift
+        # itself still executes with the raw count; the select simply ignores its result when the count is out of range.
+        if ( $op eq '<<' || $op eq '>>' ) {
+            my $count     = $self->maybe_convert_type( $rhs, Brocken::Lindsay::IR::Type::i64(), $line, $col );
+            my $zero_i64  = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
+            my $width_i64 = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $lhs->type->bits );
+            my $too_low   = $builder->build_icmp( 'slt', $count, $zero_i64, undef, $line, $col );
+            my $too_high  = $builder->build_icmp( 'sge', $count, $width_i64, undef, $line, $col );
+            my $out       = $builder->build_or( $too_low, $too_high, undef, $line, $col );
+            my $shifted   = $op eq '<<'          ? $builder->build_shl( $lhs, $count, undef, $line, $col ) :
+                            $lhs->type->is_signed ? $builder->build_ashr( $lhs, $count, undef, $line, $col ) :
+                                                    $builder->build_lshr( $lhs, $count, undef, $line, $col );
+            my $zero      = Brocken::Lindsay::IR::Constant->new( type => $lhs->type, value => 0 );
+            my $fill      = $zero;
+            if ( $op eq '>>' && $lhs->type->is_signed ) {
+                my $neg  = $builder->build_icmp( 'slt', $lhs, $zero, undef, $line, $col );
+                my $ones = Brocken::Lindsay::IR::Constant->new( type => $lhs->type, value => -1 );
+                $fill = $builder->build_select( $neg, $ones, $zero, undef, $line, $col );
+            }
+            return $builder->build_select( $out, $fill, $shifted, undef, $line, $col );
         }
         if ( $lhs->type->kind eq $rhs->type->kind && $lhs->type->bits != $rhs->type->bits && $lhs->type->kind ne 'dynamic' ) {
             if ( $lhs->type->kind eq 'float' ) {
@@ -9071,6 +9134,60 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
 
     # Type conversion helper
+    # Convert the bit pattern of an i64 as an unsigned integer to f64. The backend only has a signed `sitofp`, so a set
+    # top bit becomes negative; adding 2**64 when it is set recovers the unsigned magnitude.
+    method _unsigned_i64_to_f64( $raw, $line = 0, $col = 0 ) {
+        my $f64  = Brocken::Lindsay::IR::Type::f64();
+        my $i64  = Brocken::Lindsay::IR::Type::i64();
+        my $f    = $builder->build_sitofp( $raw, $f64, undef, $line, $col );
+        my $neg  = $builder->build_icmp( 'slt', $raw, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ),
+            undef, $line, $col );
+        my $bias = Brocken::Lindsay::IR::Constant->new( type => $f64, value => 18446744073709551616.0 );
+        my $adjusted = $builder->build_add( $f, $bias, undef, $line, $col );
+        return $builder->build_select( $neg, $adjusted, $f, undef, $line, $col );
+    }
+
+    # Convert a signed 128-bit register pair to f64. The naive `hi * 2**64 + unsigned(lo)` loses every low bit when the
+    # high word is -1: `-19` is stored as hi=-1, lo=2**64-19, and both terms round to +/-2**64, cancelling to 0.0.
+    # Rewrite a negative value as `(hi + 1) * 2**64 + (lo - 2**64)`: both terms are now non-positive, so nothing cancels.
+    # `lo - 2**64` is the signed interpretation of the low word when its top bit is set, and a plain subtraction of
+    # 2**64 otherwise. Unsigned pairs keep the straightforward positive formula.
+    method _i128_words_to_f64( $lo, $hi, $is_signed, $line = 0, $col = 0 ) {
+        my $f64  = Brocken::Lindsay::IR::Type::f64();
+        my $i64  = Brocken::Lindsay::IR::Type::i64();
+        my $base = Brocken::Lindsay::IR::Constant->new( type => $f64, value => 18446744073709551616.0 );
+        my $zero = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 );
+
+        my $lo_f = $self->_unsigned_i64_to_f64( $lo, $line, $col );
+        if ( !$is_signed ) {
+            my $hi_f = $self->_unsigned_i64_to_f64( $hi, $line, $col );
+            return $builder->build_add( $builder->build_mul( $hi_f, $base, undef, $line, $col ), $lo_f, undef, $line, $col );
+        }
+
+        my $hi_f    = $builder->build_sitofp( $hi, $f64, undef, $line, $col );
+        my $positive
+            = $builder->build_add( $builder->build_mul( $hi_f, $base, undef, $line, $col ), $lo_f, undef, $line, $col );
+
+        my $hi_adjusted = $builder->build_sitofp(
+            $builder->build_add( $hi, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ), undef, $line, $col ),
+            $f64, undef, $line, $col
+        );
+        my $lo_signed = $builder->build_sitofp( $lo, $f64, undef, $line, $col );
+        my $lo_adjusted = $builder->build_select(
+            $builder->build_icmp( 'slt', $lo, $zero, undef, $line, $col ),
+            $lo_signed,
+            $builder->build_sub( $lo_signed, $base, undef, $line, $col ),
+            undef, $line, $col
+        );
+        my $negative = $builder->build_add(
+            $builder->build_mul( $hi_adjusted, $base, undef, $line, $col ), $lo_adjusted, undef, $line, $col
+        );
+        return $builder->build_select(
+            $builder->build_icmp( 'slt', $hi, $zero, undef, $line, $col ),
+            $negative, $positive, undef, $line, $col
+        );
+    }
+
     method maybe_convert_type( $val, $target_type, $line = 0, $col = 0, $unbox_ptr = 0 ) {
 
         # `undef` is the null box -- the only dynamic constant the lowerer builds. Converting it to a native type is
@@ -9224,33 +9341,70 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             }
         }
 
-        # Integer -> float (sitofp)
+        # Integer -> float (sitofp). A small unsigned source must be zero-extended before the signed convert, or
+        # `my u32 $v = 4294967294; my f64 $f = $v;` produced -2.0. A 64-bit unsigned source has the same bit pattern as a
+        # negative i64, so it additionally needs the biased correction: convert as signed, then add 2^64 when the sign bit
+        # was set. Constants go through BigInt's numify directly so large u64 literals keep their unsigned magnitude.
         if ( $val->type->kind eq 'int' && $target_type->kind eq 'float' ) {
             if ( $val->isa('Brocken::Lindsay::IR::Constant') ) {
-                return Brocken::Lindsay::IR::Constant->new( type => $target_type, value => 0.0 + $val->value );
+                require Math::BigInt;
+                my $cv = $val->value;
+                my $f  = ref($cv) && $cv->isa('Math::BigInt') ? 0.0 + sprintf( '%.0f', $cv->numify ) : 0.0 + $cv;
+                return Brocken::Lindsay::IR::Constant->new( type => $target_type, value => $f );
+            }
+            my $i64 = Brocken::Lindsay::IR::Type::i64();
+            if ( !$val->type->is_signed && $val->type->bits < 64 ) {
+                $val = $builder->build_zext( $val, $i64, undef, $line, $col );
+            }
+            elsif ( $val->type->bits >= 128 ) {
+                # A wide SSA value is a `%lo`/`%hi` pair. `sitofp` only sees one register, so converting it directly
+                # silently used the low word: `my i128 $v = 2**64 + 5; my f64 $f = $v;` produced 5.0. Combine the two
+                # words in floating point instead. The low word is always an unsigned magnitude; the high word is signed
+                # for i128 and unsigned for u128.
+                my $f64    = Brocken::Lindsay::IR::Type::f64();
+                my $lo     = $builder->build_i128_word( $val, 0, undef, $line, $col );
+                my $hi     = $builder->build_i128_word( $val, 1, undef, $line, $col );
+                my $result = $self->_i128_words_to_f64( $lo, $hi, $val->type->is_signed, $line, $col );
+                return $target_type->bits == 64 ? $result :
+                    $self->maybe_convert_type( $result, $target_type, $line, $col );
+            }
+            elsif ( !$val->type->is_signed && $val->type->bits == 64 ) {
+                my $raw = $builder->build_zext( $val, $i64, undef, $line, $col );
+                my $f   = $self->_unsigned_i64_to_f64( $raw, $line, $col );
+                return $target_type->bits == 64 ? $f :
+                    $self->maybe_convert_type( $f, $target_type, $line, $col );
             }
             return $builder->build_sitofp( $val, $target_type, undef, $line, $col );
         }
 
-        # Float -> integer (fptosi). The conversion is masked to the target width for the same reason the int->int case
-        # above is: an fptosi typed at a narrow destination still lowers to a full-width convert (a 32-bit cvttsd2si, an
-        # fcvtzs to w, a trunc_sat), so without the mask the leftover bits survive into a slot that is only a byte wide,
-        # and a bool target kept the whole value instead of one bit.
-        #
-        # Only a destination narrower than 32 bits needs it. A 32- or 64-bit one is already the width the conversion
-        # produces, so masking would be a no-op there -- and the 32-bit mask is not representable, since 0xFFFFFFFF is
-        # -1 as a signed i32 and emitting it as an i32 constant is rejected as too large.
+        # Float -> integer (fptosi). Always convert to a full 64-bit integer first and narrow afterwards. Letting the
+        # backend emit a destination-typed conversion made `my i32 $n = 5330121539357228000.0` use a 32-bit cvttsd2si,
+        # which returns the hardware's out-of-range sentinel (INT_MIN) instead of the low 32 bits of the truncated value.
+        # Narrowing separately gives every width the same modular result and keeps a single byte/bool destination to one
+        # bit. The mask is typed as the 64-bit conversion and the AND's result carries the destination type, matching
+        # the integer-narrowing path above.
         if ( $val->type->kind eq 'float' && $target_type->kind eq 'int' ) {
             my $bits = $target_type->bits;
-            my $mask = $bits < 32 ? ( 1 << $bits ) - 1 : undef;
             if ( $val->isa('Brocken::Lindsay::IR::Constant') ) {
+                require Math::BigInt;
                 my $cv = int( $val->value );
-                return Brocken::Lindsay::IR::Constant->new( type => $target_type, value => defined $mask ? $cv & $mask : $cv );
+                if ( $bits < 64 ) {
+                    my $mod = Math::BigInt->new(1) << $bits;
+                    my $raw = ref($cv) && $cv->isa('Math::BigInt') ? $cv->copy : Math::BigInt->new($cv);
+                    $raw %= $mod;
+                    $raw += $mod if $raw < 0;
+                    $raw -= $mod if $target_type->is_signed && $raw >= ( $mod >> 1 );
+                    return Brocken::Lindsay::IR::Constant->new( type => $target_type, value => $raw );
+                }
+                return Brocken::Lindsay::IR::Constant->new( type => $target_type, value => $cv );
             }
-            my $converted = $builder->build_fptosi( $val, $target_type, undef, $line, $col );
-            return $converted unless defined $mask;
-            my $mask_val = Brocken::Lindsay::IR::Constant->new( type => $target_type, value => $mask );
-            return $builder->build_and( $converted, $mask_val, undef, $line, $col );
+            my $i64 = Brocken::Lindsay::IR::Type::i64();
+            my $converted = $builder->build_fptosi( $val, $i64, undef, $line, $col );
+            return $converted if $bits >= 64;
+            require Math::BigInt;
+            my $mask = ( Math::BigInt->new(1) << $bits ) - 1;
+            my $mask_val = Brocken::Lindsay::IR::Constant->new( type => $i64, value => $mask );
+            return $builder->build_and( $converted, $mask_val, undef, $line, $col, $target_type );
         }
 
         # Float width, which is what a decimal literal runs into: it arrives as f64, and `my f32 $t = 1.5;` would
@@ -9673,13 +9827,38 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $call;
     }
 
+    # A ternary yields whichever arm is selected, so its result slot must hold either value. Converting one arm to the
+    # other's type narrowed `95 > 1 ? $i8_37 : $bool_true` to i1 and printed 1 instead of 37. Use the same widening as
+    # `_static_expr_type` and short-circuit operators: the widest integer type (at least i64), f64 for mixed float/int,
+    # ptr for two references, and a box otherwise. Two same-width float arms keep their width: the IR has no fpext or
+    # fptrunc, so widening an f32/f32 select to f64 makes the lowering croak.
+    method _ternary_result_type( $a, $b ) {
+        my ( $ak, $bk ) = ( $a->kind, $b->kind );
+        return Brocken::Lindsay::IR::Type::dynamic() if $ak eq 'dynamic' || $bk eq 'dynamic';
+        return $a if $ak eq 'float' && $bk eq 'float' && $a->bits == $b->bits;
+        return Brocken::Lindsay::IR::Type::f64() if $ak =~ /^(?:int|float)$/ && $bk =~ /^(?:int|float)$/ &&
+            ( $ak eq 'float' || $bk eq 'float' );
+        return Brocken::Lindsay::IR::Type::ptr() if $ak eq 'ptr' && $bk eq 'ptr';
+        if ( $ak eq 'int' && $bk eq 'int' ) {
+            my $bits     = $a->bits > $b->bits ? $a->bits : $b->bits;
+            my $unsigned = !$a->signed || !$b->signed;
+            $bits = 64 if $bits < 64;
+            return Brocken::Lindsay::IR::Type->new( kind => 'int', bits => $bits, signed => $unsigned ? 0 : 1 );
+        }
+        return Brocken::Lindsay::IR::Type::dynamic();
+    }
+
     method lower_ternary($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $cond = $self->as_condition( $self->lower_expression( $ast->cond ), $line, $col );
         my $then = $self->lower_expression( $ast->then );
         my $else = $self->lower_expression( $ast->else );
-        $then = $self->maybe_convert_type( $then, $else->type ) unless $then->type eq $else->type;
-        $else = $self->maybe_convert_type( $else, $then->type ) unless $else->type eq $then->type;
+        my $res_type = $self->_ternary_result_type( $then->type, $else->type );
+        for my $val ( \$then, \$else ) {
+            my $t = $$val->type;
+            next if $t->kind eq $res_type->kind && $t->bits == $res_type->bits && $t->signed == $res_type->signed;
+            $$val = $self->maybe_convert_type( $$val, $res_type, $line, $col );
+        }
         return $builder->build_select( $cond, $then, $else, undef, $line, $col );
     }
 

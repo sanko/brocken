@@ -804,5 +804,37 @@ $check->(
     is scalar( grep { $_->operands->[0]->value eq '%r_lo' } @local_sets ), 1, 'Wasm build_i128 stores the low word';
     is scalar( grep { $_->operands->[0]->value eq '%r_hi' } @local_sets ), 1, 'Wasm build_i128 stores the high word';
 }
+{
+    my $make = sub {
+        my $func    = Brocken::Lindsay::IR::Function->new( name => 'i128_word', return_type => Brocken::Lindsay::IR::Type::i64() );
+        my $builder = Brocken::Lindsay::IR::Builder->new();
+        $builder->position_at_end( $func->append_block('entry') );
+        my $wide = $builder->build_i128(
+            Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 1 ),
+            Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 2 ),
+            Brocken::Lindsay::IR::Type::i128(),
+            '%w'
+        );
+        $builder->build_ret( $builder->build_i128_word( $wide, 1, '%hi' ) );
+        return $func;
+    };
+    my %expect = (
+        $X => { opcode => 'mov',       label => 'x86_64 i128_word: copies the high word' },
+        $A => { opcode => 'mov',       label => 'ARM64 i128_word: copies the high word' },
+        $R => { opcode => 'mv',        label => 'RISCV64 i128_word: copies the high word' },
+        $W => { opcode => 'local_set', comment => qr/i128_word store 1/, label => 'Wasm i128_word: stores the high word' }
+    );
+    for my $class ( $X, $A, $R, $W ) {
+        my $platform = $class_to_triple{$class} ? Brocken::Katsuro::Platform::parse( $class_to_triple{$class} ) : undef;
+        builtin::load_module($class);
+        my $lowerer = $platform ? $class->new( platform => $platform ) : $class->new();
+        my $mf      = $lowerer->lower( $make->() );
+        my @insts   = $mf->blocks->[0]->instructions->@*;
+        my $comment = $expect{$class}{comment} // qr/i128_word 1/;
+        my @word    = grep { $_->opcode eq $expect{$class}{opcode} && $_->comment =~ $comment } @insts;
+        is scalar @word, 1, $expect{$class}{label};
+        is @word ? $word[0]->operands->[0]->value : undef, '%hi', $expect{$class}{label} . ' destination';
+    }
+}
 #
 done_testing;

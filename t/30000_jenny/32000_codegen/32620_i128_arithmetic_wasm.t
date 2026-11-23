@@ -7,7 +7,7 @@ use Brocken::Lindsay;
 use Brocken::Jenny;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature               qw[class];
-use Test2::Tools::Brocken qw[temp_path];
+use Test2::Tools::Brocken qw[temp_path answers];
 use Brocken::Jenny::Codegen::Wasm;
 use Brocken::Jenny::Linker::Wasm;
 #
@@ -17,7 +17,7 @@ my $null          = $host->is_windows ? 'NUL'                  : '/dev/null';
 my $wasmtime_path = $host->is_windows ? `where wasmtime 2>NUL` : `which wasmtime 2>/dev/null`;
 chomp $wasmtime_path if $wasmtime_path;
 SKIP: {
-    skip 'wasmtime not available', 40 unless $wasmtime_path && -f $wasmtime_path;
+    skip 'wasmtime not available', 42 unless $wasmtime_path && -f $wasmtime_path;
     subtest 'constant i128 return (42)' => sub {
         my $func    = Brocken::Lindsay::IR::Function->new( name => 'main', return_type => Brocken::Lindsay::IR::Type::i128() );
         my $builder = Brocken::Lindsay::IR::Builder->new();
@@ -312,7 +312,31 @@ SKIP: {
         is $vals[0] + 0, 1, 'Wasm i128 rem (21%10): lo = 1';
         is $vals[1] + 0, 0, 'Wasm i128 rem (21%10): hi = 0';
         unlink $output_file if -e $output_file;
-    }
+    };
+    subtest 'variable i128 shifts use the runtime helper' => sub {
+        answers(
+            <<'BROCKEN', 1, 'Wasm wide shift: 1 << 64 has high word 1',
+use feature 'brocken_native_types';
+my i128 $a = 1;
+my i128 $n = 64;
+my i128 $r = $a << $n;
+exit (($r >> 64) & 255);
+BROCKEN
+            targets => [ [ 'wasm32-unknown-wasi', $platform ] ],
+            basename => 'i128_shift_helper'
+        );
+        answers(
+            <<'BROCKEN', 0, 'Wasm wide shift: 1 << 128 is zero',
+use feature 'brocken_native_types';
+my i128 $a = 1;
+my i128 $n = 128;
+my i128 $r = $a << $n;
+exit ($r & 255);
+BROCKEN
+            targets => [ [ 'wasm32-unknown-wasi', $platform ] ],
+            basename => 'i128_shift_out_of_range'
+        );
+    };
 }
 #
 done_testing;

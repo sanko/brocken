@@ -2027,9 +2027,10 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                             value => $inst->name . '_tmp',
                             type  => Brocken::Lindsay::IR::Type::i64()
                         );
+                        my $src_bits = $val->type ? $val->type->bits : 64;
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new(
-                                opcode   => 'movzx',
+                                opcode   => $src_bits >= 64 ? 'mv' : 'movzx',
                                 operands => [ $tmp, $self->_materialize_ext_src( $mbb, $val, $inst->name . '_esrc' ) ],
                                 comment  => 'zext to 64'
                             )
@@ -2870,6 +2871,20 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                             opcode   => 'mv',
                             operands => [ $hi_dst, $self->_lower_opnd($hi) ],
                             comment  => 'build_i128 hi'
+                        )
+                    );
+                }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::I128Word') ) {
+                    my ($wide)                  = $inst->operands->@*;
+                    my ( $lo_src, $hi_src )     = $self->_split_i128($wide);
+                    my $src                     = $inst->word == 0 ? $lo_src : $hi_src;
+                    my $dst                     = Brocken::Jenny::MIR::MachineOperand->new(
+                        kind => 'virt_reg', value => $inst->name, type => Brocken::Lindsay::IR::Type::i64() );
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'mv',
+                            operands => [ $dst, $src ],
+                            comment  => 'i128_word ' . $inst->word
                         )
                     );
                 }

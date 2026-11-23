@@ -356,8 +356,11 @@ names. A class value is a `ptr`:
     my ptr $p = Point->new(x => 3, y => 4);
     ```
 
-- `i128` and `u128` are known to [Brocken::Layout](https://metacpan.org/pod/Brocken%3A%3ALayout) and rejected by the parser, and the register allocator has
-no notion of them, so 128-bit values do not work at all yet. Stick to 64-bit integers.
+- `i128` and `u128` are opt-in behind `use feature 'brocken_native_types';`. Typed wide locals, literals, ordering,
+  addition/subtraction, multiplication, shifts, unary negation, and full-width stringification work on the native
+  backends and in Wasm where the runtime supports them. Untyped `Any` values wider than 64 bits use 32-byte tag-6
+  boxes. 128-to-float conversion uses both words for native values and tag-6 boxes. Remaining gaps are mixed
+  signedness for wide division/remainder, float-to-128 conversion, and wide fiber/yield payloads; see `TODO.md`.
 - Array literals are parsed as a declaration form rather than as an expression, so
 `my [i64; 3] $a = [ 1, 2, 3 ]` is not accepted. Declare the array and assign to it instead.
 - There is no `for` loop, and `str` is not a usable parameter type, so a `str` signature does not parse.

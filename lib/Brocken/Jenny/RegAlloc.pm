@@ -263,13 +263,19 @@ class Brocken::Jenny::RegAlloc::LinearScan v0.0.1 {
                 my ( $pre_defd, $pre_used )   = $self->_scan_insts( \@pre_insts, $is_float, $platform );
                 my ( $post_defd, $post_used ) = $self->_scan_insts( \@post_insts, $is_float, $platform );
 
-                # use = pre_use U (pre_def ^ post_use)
+                # use = pre_use U post_use
                 # def = pre_def U post_def
+                #
+                # A name used after the internal label is upward-exposed unless this block defines it before that
+                # point.  Intersecting post_use with pre_def kept the loop-carried values but dropped names that are
+                # only read in the post section (for example the heap-base pointer in an implicit-return epilogue
+                # reached through a short-circuit merge).  Their intervals then ended before the read, so a later
+                # temporary could reuse the same register and the epilogue dereferenced the temporary's value.
                 for my $v ( sort keys %$pre_used ) {
                     $used{$v} = 1;
                 }
-                for my $v ( sort keys %$pre_defd ) {
-                    $used{$v} = 1 if $post_used->{$v};
+                for my $v ( sort keys %$post_used ) {
+                    $used{$v} = 1;
                 }
                 for my $v ( sort keys %$pre_defd ) {
                     $defd{$v} = 1;
