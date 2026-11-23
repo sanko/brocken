@@ -31,7 +31,7 @@ This is the design of record. Several items originally listed as future work hav
 - **Perceus (10.1):** Borrow annotations, RC-pair elision, and terminal affine moves are inferred in the middle end; general reuse analysis is still future work, and the Caller-Borrows contract remains enforced by the lowering conventions.
 - **Concurrency (11):** Isolates, the fiber scheduler, thread-local heaps, bounded channels, and inlined mutex/condvar synchronization are shipped. Channel aggregates are deep-copied across heap boundaries.
 - **Exceptions (9.2):** `try`/`catch`/`finally` use zero-cost unwinding on x86-64 ELF (DWARF `.eh_frame` through libgcc) and x86-64 PE (Windows SEH). Other native targets and WebAssembly retain the ICB SJLJ dispatcher. `finally` runs for `last`, `next`, and `return`.
-- **Language Surface:** Invariant postderef tokens (`->$*`, `->@*`, `->%*`) (5), anonymous closures (7.3), role flattening, and versioned packages are shipped. The special-variable registry covers the supported punctuation variables; other spellings are reserved with explicit diagnostics. The v5.4x compatibility track supports `use VERSION`/pragmas, `our`, `const`, string interpolation, and postfix modifiers on declarations. `local`, general filehandles, regular expressions, and string `eval` remain outside the current surface.
+- **Language Surface:** Invariant postderef tokens (`->$*`, `->@*`, `->%*`) (5), anonymous closures (7.3), role flattening, and versioned packages are shipped. The special-variable registry covers the supported punctuation variables; other spellings are reserved with explicit diagnostics. The v5.4x compatibility track supports `use VERSION`/pragmas, `our`, `local`, `const`, string interpolation, and postfix modifiers on declarations. General filehandles, regular expressions, and string `eval` remain outside the current surface.
 - **Backends:** x86_64 is the reference backend; ARM64 and RISC-V are fully supported. WebAssembly rodata and data segments are implemented and validated in CI. Native images still depend on OS imports, and a freestanding no-libc configuration remains open.
 
 [`TODO.md`](../TODO.md) is the authoritative tracker for work in progress.
@@ -57,6 +57,7 @@ The declaration sigil is fixed: `my @arr` and `my %map` always name an array and
 Variables are lexically scoped:
 - `my` - Lexical variable declaration.
 - `our` - Package-scoped global variable.
+- `local` - Temporarily save and replace a declared package global for the current dynamic extent. The restored value is shared with every callee and closure that reads the same package cell. The current subset accepts one scalar `our` global, restores on normal block exit, loop exit/back edge, `return`, `last`/`next`, and same-frame `try`/`catch`/`finally` exit, and rejects arrays, special variables, lexical targets, postfix modifiers, and compound initializers. Exception unwinding out of the function is not yet restored; that gap is tracked in `TODO.md`.
 - `state` - Persistent lexical variable. Each declaration has one cell in a lazily allocated table on its isolate's control block; a plain `=` initializer runs once per isolate, while `//=` and `||=` re-check the persistent value on every execution.
 - `const` - Compile-time constant (emitted into `.rodata`).
 

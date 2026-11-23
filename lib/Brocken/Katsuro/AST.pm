@@ -27,7 +27,7 @@ class Brocken::Katsuro::AST::Stmt::VarDecl v0.0.1 : isa(Brocken::Katsuro::AST::N
     field $attrs : param : reader = [];         # [{name,arg}, ...] e.g. :weak
     field $init  : param : reader = undef;      # Initial expression Node
     field $init_op : param : reader = '=';      # '=', '//=', or '||=' (observable for `state`)
-    field $storage : param : reader = 'my';     # 'my' or 'state'
+    field $storage : param : reader = 'my';     # 'my', 'state', 'our', or 'local'
     field $state_slot : param : reader = undef; # stable index into the persistent-state table
     field $postfix : param : reader = undef;    # { cond => AST, unless => bool } for a postfix statement modifier
     method set_postfix($unless, $cond) { $postfix = { cond => $cond, unless => $unless }; }

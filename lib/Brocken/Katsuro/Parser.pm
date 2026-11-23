@@ -352,6 +352,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $self->parse_var_decl()     if $self->check( 'KEYWORD', 'my' );
         return $self->parse_var_decl('state') if $self->check( 'KEYWORD', 'state' );
         return $self->parse_var_decl('our') if $self->check( 'KEYWORD', 'our' );
+        return $self->parse_var_decl('local') if $self->check( 'KEYWORD', 'local' );
         return $self->parse_const_decl()   if $self->check( 'KEYWORD', 'const' );
         return $self->parse_if()           if $self->check( 'KEYWORD', 'if' );
         return $self->parse_unless()       if $self->check( 'KEYWORD', 'unless' );
@@ -531,18 +532,25 @@ class Brocken::Katsuro::Parser v0.0.1 {
         $self->advance();
         if ( $self->check('[') || $self->check('(') ) {
             Carp::croak("'$keyword' arrays and list declarations are not supported; use a scalar '$keyword \$x'")
-                if $keyword eq 'state' || $keyword eq 'our';
+                if $keyword eq 'state' || $keyword eq 'our' || $keyword eq 'local';
             return $self->check('[') ? $self->parse_array_decl() : $self->parse_list_var_decl();
         }
         my $type = 'Any';
         if ( $self->is_type( $self->peek() ) ) {
             $type = $self->advance()->{value};
         }
+        if ( $keyword eq 'local' ) {
+            my $next = $self->peek();
+            my $spelling = $next->{type} eq 'SPECIAL' || $next->{type} eq 'VAR' ? $next->{value} : '';
+            if ( length $spelling && Brocken::Katsuro::Special::special_status($spelling) ) {
+                Carp::croak( "localizing special variable '$spelling' is not supported at " . $self->_loc($next) );
+            }
+        }
         my $var_token = $self->consume( 'VAR', undef, "Expected variable name after '$keyword'" );
         my $sigil     = substr( $var_token->{value}, 0, 1 );
         my $name      = substr( $var_token->{value}, 1 );
         Carp::croak("'$keyword' currently supports scalar variables only at " . $self->_loc())
-            if ( $keyword eq 'state' || $keyword eq 'our' ) && $sigil ne '$';
+            if ( $keyword eq 'state' || $keyword eq 'our' || $keyword eq 'local' ) && $sigil ne '$';
         my $attrs   = $self->parse_attrs();
         my $init    = undef;
         my $init_op = '=';

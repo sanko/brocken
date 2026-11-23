@@ -366,8 +366,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return unless $block;
         for my $stmt ( $block->statements->@* ) {
             if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::VarDecl') ) {
-                $locals->{ $stmt->name } = 1;
-                $fresh->{ $stmt->name }  = 1 if $fresh && $self->_is_fresh_construction( $stmt->init );
+
+                # A `local` names the package cell for its dynamic extent; it is not a frame-owned temporary that the
+                # scope-exit RC pass will release, so it must not be mistaken for an owned local here.
+                unless ( ( $stmt->storage // 'my' ) eq 'local' ) {
+                    $locals->{ $stmt->name } = 1;
+                    $fresh->{ $stmt->name }  = 1 if $fresh && $self->_is_fresh_construction( $stmt->init );
+                }
             }
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::ListVarDecl') ) {
                 $locals->{ $_->{name} } = 1 for $stmt->targets->@*;
@@ -1268,7 +1273,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # An `our` name is a package slot, not a lexical the enclosing function owns. Leaving it out of the
             # available set keeps a closure from capturing it through an environment cell; the hidden function binds
             # the same state-table cell through the global fallback instead.
-            $set->{ $node->name } = $node->type // 'Any' unless ( $node->storage // 'my' ) eq 'our';
+            my $storage = $node->storage // 'my';
+            $set->{ $node->name } = $node->type // 'Any' unless $storage eq 'our' || $storage eq 'local';
         }
         elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::ListVarDecl') ) {
             for my $t ( $node->targets->@* ) {
@@ -2692,6 +2698,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # (`sub f() {}`) is a real function and must still get a definition, or every call to it fails at link time
         # with an undefined symbol (F16); it falls through and emits the default return below.
         return if $ast->prototype;
+
+        # A function's dynamic saves cannot outlive its body. Clearing here also keeps a stale entry from a terminated
+        # branch in one function from being visible while the next function is lowered.
+        $_try_cleanup_stack = [];
         my $name = $self->_qualify( $ast->name, $ast->package );
         $current_package = $ast->package;
 
@@ -2912,8 +2922,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         $builder->position_at_end($body_block);
         $current_block = $body_block;
+        my $function_local_base = scalar @$_try_cleanup_stack;
         $self->_lower_function_body( $ast->body );
+        my @function_local_cleanups = $self->_take_local_cleanups($function_local_base);
         unless ( $current_block && $current_block->terminator ) {
+            $self->_emit_local_cleanups( $ast->line, $ast->col, @function_local_cleanups );
             my $decref_hb = $symbols->{'__heap_base'} ? $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'} ) : undef;
             for my $name ( sort keys %$needs_rc ) {
                 $self->_emit_rc_release( $name, $decref_hb );
@@ -3104,20 +3117,63 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # last, or next from inside the block bypasses this cleanup; those paths rely on the function-scoped decref loop.
     method lower_block($block_ast) {
         my @saved_keys = sort keys %$needs_rc;
+        my $cleanup_base = scalar @$_try_cleanup_stack;
         $self->lower_block_body($block_ast);
+
+        # Drop this block's saves even when the block terminates. A `return`/`last`/`next` already emitted its own
+        # restore through `_emit_cleanup_chain`; leaving the entry behind would let a sibling branch restore a saving
+        # whose alloca was never executed on that path.
+        my @local_cleanups = $self->_take_local_cleanups($cleanup_base);
         my %saved;
         @saved{@saved_keys} = (1) x @saved_keys;
         my @to_clean;
         for my $name ( sort keys %$needs_rc ) {
             push @to_clean, $name unless exists $saved{$name};
         }
-        return unless @to_clean;
         return if $current_block->terminator;
-        my $decref_hb = $symbols->{'__heap_base'} ? $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'} ) : undef;
-        for my $name (@to_clean) {
-            $self->_emit_rc_release( $name, $decref_hb );
-            $self->_forget_rc($name);
+        if (@to_clean) {
+            my $decref_hb = $symbols->{'__heap_base'} ? $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'} ) : undef;
+            for my $name (@to_clean) {
+                $self->_emit_rc_release( $name, $decref_hb );
+                $self->_forget_rc($name);
+            }
         }
+        $self->_emit_local_cleanups( $block_ast->line, $block_ast->col, @local_cleanups );
+    }
+
+    # Remove and return the `local` restoration entries added after `$base`, innermost last. The caller decides which
+    # control-flow paths emit them; a single source-level `local` may have both a normal and an exception path.
+    method _take_local_cleanups($base) {
+        my @indexes = grep {
+            $_ >= $base && $_ < @$_try_cleanup_stack && ( $_try_cleanup_stack->[$_]->{kind} // '' ) eq 'local';
+        } 0 .. $#$_try_cleanup_stack;
+        my @entries;
+        for my $idx ( reverse @indexes ) {
+            unshift @entries, splice @$_try_cleanup_stack, $idx, 1;
+        }
+        return @entries;
+    }
+
+    # Emit a chain of restoration blocks for the supplied entries. Each entry gets its own block so a restoration that
+    # splits the current block cannot confuse the branch that follows it.
+    method _emit_local_cleanups( $line, $col, @entries ) {
+        for my $entry ( reverse @entries ) {
+            my $block = $current_func->append_block( $self->unique_block_name('local_restore') );
+            $builder->build_br( $block, $line, $col ) unless $current_block->terminator;
+            $builder->position_at_end($block);
+            $current_block = $block;
+            $entry->{restore}->();
+        }
+        return;
+    }
+
+    # Run and drop the `local` restoration entries this scope added. Return/last/next paths run them through
+    # `_emit_cleanup_chain` instead and terminate the block, so a terminated block only discards the entries.
+    method _finish_block_local_cleanups( $base, $line, $col ) {
+        my @entries = $self->_take_local_cleanups($base);
+        return if $current_block && $current_block->terminator;
+        $self->_emit_local_cleanups( $line, $col, @entries );
+        return;
     }
 
     # Statement lowering
@@ -3348,6 +3404,117 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return;
     }
 
+    # Lower `local $global [= EXPR]`. Perl's `local` does not create a lexical: it saves the package global's current
+    # value, writes the new one into the same cell so every caller sees it, and restores the saving when the enclosing
+    # block is left. The global cell is the same state-table slot used by `our`, so a `local` in one function is visible
+    # to every other function and closure. A boxed value gets its own reference in the hidden saving; the restore
+    # transfers that reference back into the cell instead of taking a second one.
+    #
+    # Same-frame `try` exits are covered by the cleanup chain. An exception that unwinds out of this function cannot
+    # reach the hidden saving in this frame, so that case remains a tracked compatibility gap.
+    method lower_local_decl($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        Carp::croak( "'local' currently supports scalar variables only at " . $self->_loc($ast) ) if $ast->sigil ne '$';
+        Carp::croak( "postfix modifiers on 'local' declarations are not supported at " . $self->_loc($ast) ) if $ast->postfix;
+        Carp::croak( "compound initializer operators on 'local' are not supported at " . $self->_loc($ast) )
+            if defined $ast->init_op && $ast->init_op ne '=';
+        for my $a ( $ast->attrs->@* ) {
+            Carp::croak( "Variable attribute ':" . $a->{name} . "' is not supported on 'local' at " . $self->_loc($ast) );
+        }
+
+        my $key = $self->_global_key_for( $ast->name )
+            or Carp::croak( "'local \$" . $ast->name . "' requires a declared 'our' package global at " . $self->_loc($ast) );
+        my $slot = $global_slots->{$key};
+        my $decl = $state_decls->{$slot}
+            or Carp::croak( "Unknown package slot for '\$$key' at " . $self->_loc($ast) );
+        my $decl_type_name = $decl->{type} // 'Any';
+        if ( defined $ast->type && $ast->type ne 'Any' && $ast->type ne $decl_type_name ) {
+            Carp::croak(
+                "'local \$" . $ast->name . "' is declared '" . $ast->type
+                    . "' but the package global is '$decl_type_name' at " . $self->_loc($ast)
+            );
+        }
+
+        my $type = eval { $self->type_from_name($decl_type_name) } // Brocken::Lindsay::IR::Type::dynamic();
+        my $table = $self->_emit_state_table_ptr( $line, $col );
+        my $value = $builder->build_add( $table, $self->_const_i64( 16 * $slot + 8 ), undef, $line, $col );
+        my $cell = Brocken::Lindsay::IR::CellRef->new(
+            type           => Brocken::Lindsay::IR::Type::ptr(),
+            name           => $value->name,
+            allocated_type => $type
+        );
+
+        if ( my $existing = $symbols->{ $ast->name } ) {
+            my $same_global = ref($existing)
+                && $existing->isa('Brocken::Lindsay::IR::CellRef')
+                && !$captured_cell->{ $ast->name };
+            Carp::croak( "Cannot localize lexical variable '\$" . $ast->name . "' at " . $self->_loc($ast) )
+                unless $same_global;
+        }
+        $symbols->{ $ast->name } = $cell;
+        $symbols->{$key}         = $cell;
+        $state_var->{ $ast->name } = 1;
+        $state_var->{$key}         = 1;
+        $self->_note_rc( $ast->name ) if $type->kind eq 'dynamic';
+
+        my $saved = $builder->build_alloca( $type, $self->unique_value_name( '%local.' . $ast->name . '.saved' ), undef, $line, $col );
+        my $old   = $builder->build_load( $type, $cell, undef, $line, $col );
+        $builder->build_incref( $old, $line, $col ) if $type->kind eq 'dynamic';
+        $builder->build_store( $old, $saved, $line, $col );
+
+        # Register the restoration before evaluating the initializer: a throw from the initializer must still put the
+        # saved value back when this frame's try/catch unwinds.
+        push $_try_cleanup_stack->@*, {
+            kind    => 'local',
+            line    => $line,
+            col     => $col,
+            restore => sub { $self->_emit_local_restore( $cell, $saved, $type, $line, $col ) },
+        };
+
+        if ( defined $ast->init ) {
+            my $raw = $self->lower_expression( $ast->init );
+            my $val = $self->maybe_convert_type( $raw, $type, $line, $col, 1 );
+            if ( $type->kind eq 'dynamic' ) {
+                $self->_emit_owned_store( $val, $cell, $type, $line, $col );
+            }
+            else {
+                $self->_emit_native_store_guard( $raw, $type->kind, $ast->name, $decl_type_name, $line, $col )
+                    if $raw->type->kind eq 'dynamic';
+                $builder->build_store( $val, $cell, $line, $col );
+            }
+        }
+        else {
+            my $zero = Brocken::Lindsay::IR::Constant->new( type => $type, value => 0 );
+            if ( $type->kind eq 'dynamic' ) {
+                $self->_emit_owned_store( $zero, $cell, $type, $line, $col );
+            }
+            else {
+                $builder->build_store( $zero, $cell, $line, $col );
+            }
+        }
+
+        return;
+    }
+
+    # Restore one saved package-global value. A dynamic saving already owns one reference: the cell takes that reference
+    # over, so only the displaced value is released here. Taking a fresh reference for the saved value would leak it.
+    method _emit_local_restore( $cell, $saved, $type, $line, $col ) {
+        my $saved_val = $builder->build_load( $type, $saved, undef, $line, $col );
+        if ( $type->kind eq 'dynamic' ) {
+            my $current = $builder->build_load( $type, $cell, undef, $line, $col );
+            $builder->build_store( $saved_val, $cell, $line, $col );
+            my $hb = $symbols->{'__heap_base'}
+                ? $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col )
+                : undef;
+            $builder->build_decref( $current, $line, $col, $hb ) if $hb;
+            $builder->build_decref( $current, $line, $col ) unless $hb;
+        }
+        else {
+            $builder->build_store( $saved_val, $cell, $line, $col );
+        }
+        return;
+    }
+
     # Lower a persistent scalar declaration: `state TYPE $x [op EXPR]` or `our TYPE $x [op EXPR]`. Each declaration owns
     # one 16-byte cell in the isolate's state table: an i64 "initialized" guard at offset 0 and the typed value at
     # offset 8. The value slot is a CellRef so ordinary loads, stores, field access and owned `Any` assignment all use
@@ -3431,6 +3598,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method lower_var_decl($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         return $self->_lower_hash_decl($ast) if $ast->sigil eq '%';
+        return $self->lower_local_decl($ast) if ( $ast->storage // 'my' ) eq 'local';
         return $self->lower_state_decl($ast) if ( $ast->storage // 'my' ) eq 'state' || ( $ast->storage // 'my' ) eq 'our';
 
         # A native variable the promotion scan found to be handed a value its kind cannot hold is stored as a boxed
@@ -3935,7 +4103,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $next;
         $next = sub {
             my $entry = shift @entries;
-            unless ($entry && $entry->{finally}) {
+            unless ( $entry && ( $entry->{finally} || $entry->{restore} ) ) {
                 $final_cb->();
                 return;
             }
@@ -3952,7 +4120,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my @stack_before = @$_try_cleanup_stack;
             @$_try_cleanup_stack = @saved_stack[ 0 .. $active_count - 1 ];
             $_try_handler_depth = $handler_depth;
-            $self->lower_block_body( $entry->{finally} );
+            if ( $entry->{finally} ) {
+                $self->lower_block_body( $entry->{finally} );
+            }
+            else {
+                $entry->{restore}->();
+            }
             $_try_handler_depth = $handler_depth_before;
             @$_try_cleanup_stack = @stack_before;
             $next->() unless $current_block->terminator;
@@ -4279,6 +4452,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->lower_block_statements( $ast->body );
         pop $_loop_body_scopes->@*;
         pop $_dyn_scope_stack->@*;
+        $self->_finish_block_local_cleanups( $_loop_cleanup_depths->[-1], $line, $col );
 
         # Free RC-tracked values the body created this iteration (arrays and Any) so a loop that re-declares a heap
         # array each pass reuses the freed slab instead of growing the arena.
@@ -4426,6 +4600,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->lower_block_statements( $ast->body );
         pop $_loop_body_scopes->@*;
         pop $_dyn_scope_stack->@*;
+        $self->_finish_block_local_cleanups( $_loop_cleanup_depths->[-1], $line, $col );
         $self->_emit_loop_back_edge_rc_cleanup($loop_scope) unless $current_block->terminator;
         $builder->build_br( $incr, $line, $col )            unless $current_block->terminator;
 
@@ -4547,6 +4722,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->lower_block_statements( $ast->body );
         pop $_loop_body_scopes->@*;
         pop $_dyn_scope_stack->@*;
+        $self->_finish_block_local_cleanups( $_loop_cleanup_depths->[-1], $line, $col );
         $self->_emit_loop_back_edge_rc_cleanup($loop_scope) unless $current_block->terminator;
         $builder->build_br( $cond, $line, $col )            unless $current_block->terminator;
         pop $_loop_header_blocks->@*;
@@ -4629,6 +4805,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->lower_block_statements( $ast->body );
         pop $_loop_body_scopes->@*;
         pop $_dyn_scope_stack->@*;
+        $self->_finish_block_local_cleanups( $_loop_cleanup_depths->[-1], $line, $col );
         $self->_emit_loop_back_edge_rc_cleanup($loop_scope) unless $current_block->terminator;
         $builder->build_br( $incr, $line, $col )            unless $current_block->terminator;
         $builder->position_at_end($incr);
@@ -4810,9 +4987,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # must pop it (F4). The zero-cost dispatcher has no handler stack. A finalizer is active for non-local exits in
         # both modes, so record it while lowering the body.
         my %blocks_before_body = map { $_->name => 1 } $func->blocks->@*;
+        my $local_base = scalar @$_try_cleanup_stack;
         $_try_handler_depth++ unless $native;
         push $_try_cleanup_stack->@*, { finally => $ast->finally_body } if $finally_block;
         $self->lower_block_body( $ast->try_body );
+        my @body_local_cleanups = $self->_take_local_cleanups($local_base);
         $_try_handler_depth-- unless $native;
         pop $_try_cleanup_stack->@* if $finally_block && !$catch_block;
 
@@ -4825,6 +5004,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         # Normal exit: pop handler from ICB
         unless ( $current_block->terminator ) {
+            $self->_emit_local_cleanups( $line, $col, @body_local_cleanups );
 
             # A successful try clears `$@` (spec 2.3), exactly as a successful `eval` clears it in Perl: the runtime's
             # `rt_clear_thrown` releases whatever the ICB slot was holding and parks 0, which `lower_special_var` reads
@@ -4847,6 +5027,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # this is the canonical `longjmp` rule; under zero-cost EH the unwinder restores the register file from CFI,
         # which has the same effect for a value spilled to an alloca.
         $hb = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
+
+        # A `local` declared in the try body is out of scope before the catch/finally body runs, so restore it on the
+        # exception path too. Locals from enclosing scopes are restored by those scopes' own unwinding paths.
+        $self->_emit_local_cleanups( $line, $col, @body_local_cleanups );
 
         my ( $catch_name, $saved_catch_sym );
         if ($native) {
@@ -4886,11 +5070,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
                 $builder->position_at_end($cleanup_block);
                 $current_block = $cleanup_block;
+                my $cleanup_local_base = scalar @$_try_cleanup_stack;
                 $self->lower_block_body( $ast->finally_body );
+                my @cleanup_local_cleanups = $self->_take_local_cleanups($cleanup_local_base);
                 my $exc    = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $exception_slot, undef, $line, $col );
                 my $resume = $self->_reflect_runtime( $self->_native_resume_helper, $ast, $line, $col );
                 my $cont   = $func->append_block( $self->unique_block_name('eh_resume_cont') );
-                $builder->build_call( $resume, [$exc], undef, $line, $col ) unless $current_block->terminator;
+                unless ( $current_block->terminator ) {
+                    $self->_emit_local_cleanups( $line, $col, @cleanup_local_cleanups );
+                    $builder->build_call( $resume, [$exc], undef, $line, $col );
+                }
                 $builder->build_br( $cont, $line, $col ) unless $current_block->terminator;
                 $builder->position_at_end($cont);
                 $current_block = $cont;
@@ -4967,9 +5156,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # own scope). That makes the catch variable's owner this block, so a `return`/`last`/`next` out of the body
             # releases it through the same paths as any other block-local, and the fall-through release below balances
             # the reference the binding took at the landing pad.
+            my $catch_local_base = scalar @$_try_cleanup_stack;
             push $_dyn_scope_stack->@*, {};
             $self->_note_rc($catch_name) if defined $catch_name;
             $self->lower_block_statements( $ast->catch_body );
+            my @catch_local_cleanups = $self->_take_local_cleanups($catch_local_base);
             if ( defined $catch_name ) {
                 unless ( $current_block->terminator ) {
                     my $decref_hb
@@ -4988,6 +5179,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 else                            { delete $symbols->{$catch_name} }
             }
             unless ( $current_block->terminator ) {
+                $self->_emit_local_cleanups( $line, $col, @catch_local_cleanups );
                 $builder->build_br( $finally_block // $merge_block, $line, $col );
             }
         }
@@ -4996,8 +5188,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ($finally_block) {
             $builder->position_at_end($finally_block);
             $current_block = $finally_block;
+            my $finally_local_base = scalar @$_try_cleanup_stack;
             $self->lower_block_body( $ast->finally_body );
+            my @finally_local_cleanups = $self->_take_local_cleanups($finally_local_base);
             unless ( $current_block->terminator ) {
+                $self->_emit_local_cleanups( $line, $col, @finally_local_cleanups );
                 $builder->build_br( $merge_block, $line, $col );
             }
         }

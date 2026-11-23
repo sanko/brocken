@@ -291,6 +291,8 @@ These tasks are deliberate compatibility extensions for compiling historical Per
 - [x] **Quote-Like Operators:** Recognize `q`, `qq`, and `qw` before the identifier rule; map `q`/`qq` to `STRING` and `qw` to a list of string constants.
 - [x] **`__END__` / `__DATA__` / POD Skipping:** Stop tokenizing at a line-start data marker and skip line-start POD blocks through `=cut`.
 - [x] **`our` Package Globals:** Parse `our` declarations and lower them to an explicit package slot instead of rejecting the keyword.
+- [x] **`local` Dynamic Scope:** Parse `local $global [= EXPR]`, save and replace the declared `our` cell for the current dynamic extent, and restore it in reverse order on normal block exit, loop exit/back edge, `return`, `last`/`next`, and same-frame `try`/`catch`/`finally` exit. Arrays, special variables, lexical targets, postfix modifiers, and compound initializers are explicit compile errors. Pinned by `t/10000_katsuro/11358_local_scoping.t`.
+- [ ] **Exception-Safe `local` Restore:** The current saves live in frame allocas and are restored by compiler-generated blocks. An exception that unwinds out of the declaring function (a callee's `throw`/`die` reaching a caller's `catch`) cannot reach that frame's restore blocks. Add a runtime guard stack or compiler-generated cleanup landing records so cross-frame unwinding restores LIFO saves without double-restoring on same-frame exits.
 - [x] **`const` Compile-Time Constants:** Parse `const TYPE $NAME = EXPR;` and reject non-constant initializers before lowering.
 - [x] **String Interpolation:** Stamp quote style on `STRING` tokens and expand simple `$name`/`${name}` in double-quoted strings through existing concatenation lowering.
 
