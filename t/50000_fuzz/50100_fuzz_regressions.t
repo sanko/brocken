@@ -1524,6 +1524,28 @@ PROG
         $fold . "say(fold(false));\nexit 0;\n", "92\n" );
 };
 
+# The same whole-function promotion has to cover method parameters. The method prologue used to allocate every explicit
+# parameter at its declared type before scanning the body, so a later widening assignment truncated the value to one bit.
+subtest 'method parameter widened by assignment keeps its value' => sub {
+    my $fold = <<'PROG';
+class C {
+    method fold(bool $p1) :returns(i64) {
+        my i64 $l2 = -92;
+        $p1 = -$l2;
+        return $p1;
+    }
+}
+my ptr $c = C->new();
+PROG
+    test_prog( 'wide integer assignment survives the method call', $fold . "exit \$c->fold(false);\n", 92 );
+    test_stdout( 'promoted method parameter prints the assigned integer',
+        $fold . "say(\$c->fold(false));\nexit 0;\n", "92\n" );
+    my $inferred = $fold;
+    $inferred =~ s/:returns\(i64\)//;
+    test_stdout( 'inferred return type sees the promoted method parameter',
+        $inferred . "say(\$c->fold(false));\nexit 0;\n", "92\n" );
+};
+
 # A division by zero in a callee sets err_code and returns zero from that call; only a top-level division by zero
 # exits the process. The oracle used to leak the callee's fatal-division flag into the caller and predict exit zero,
 # and it used to keep running the callee's remaining statements after the fault.

@@ -10170,14 +10170,26 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # Pre-populate symbol table with field GEPs for direct field name access
         $self->populate_field_geps( $class_name, $self_val );
 
+        # The promotion scan has to run before explicit parameters are allocated: a parameter widened by a later
+        # assignment needs a boxed slot from entry, exactly like a promoted local or a free-sub parameter. The caller
+        # still passes the declared type; boxing it here keeps the widening assignment from truncating it to one bit.
+        $promote_any = $self->_scan_promotions(
+            $method_ast->body,
+            { map { $_->{name} => ( $_->{ref} ? 'ptr' : ( $_->{type} // 'Any' ) ) } $method_ast->params->@* }
+        );
+
         # Lower explicit method params (params start at index 3)
         for my $i ( 0 .. $method_ast->params->@* - 1 ) {
             my $p      = $current_func->params->[ $i + 3 ];
             my $pname  = $method_ast->params->[$i]{name};
             my $ptype  = $self->_param_ir_type_name( $method_ast->params->[$i] ) // 'Any';
-            my $alloca = $builder->build_alloca( $p->type, '%' . $pname . '.addr', undef, 0, 0, $pname, $ptype );
-            $builder->build_store( $p, $alloca );
+            my $promoted  = $promote_any->{$pname} && $p->type->kind ne 'dynamic' ? 1 : 0;
+            my $slot_type = $promoted ? Brocken::Lindsay::IR::Type::dynamic() : $p->type;
+            my $alloca    = $builder->build_alloca( $slot_type, '%' . $pname . '.addr', undef, 0, 0, $pname, $ptype );
+            my $initial   = $promoted ? $self->maybe_convert_type( $p, $slot_type, 0, 0 ) : $p;
+            $builder->build_store( $initial, $alloca );
             $symbols->{$pname} = $alloca;
+            $self->_note_rc($pname) if $promoted;
             if ( $ptype eq 'Any' ) {
 
                 # Caller-Borrows: an Any argument is not incref'd by the caller, so the callee must not decref it on
@@ -10191,7 +10203,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $method_ast->variadic ) {
             $self->_bind_variadic_args( $current_func->params->[3] );
         }
-        $promote_any = $self->_scan_promotions( $method_ast->body, { map { $_->{name} => ( $_->{ref} ? 'ptr' : ( $_->{type} // 'Any' ) ) } $method_ast->params->@* } );
         $self->_scan_escapes( $method_ast->body );
         $self->_lower_function_body( $method_ast->body );
         unless ( $current_block && $current_block->terminator ) {

@@ -57,7 +57,8 @@ ID from the failure report instead of relying on an old example.
 ### Whole-function promotions
 
 The lowerer decides native-slot promotions from the whole function before lowering any statement. A `bool` that is widened
-by a later assignment is boxed from its declaration onward, so an earlier array, field, or call read keeps the full value.
+by a later assignment is boxed from its declaration or parameter entry onward, in free subroutines and methods alike, so
+an earlier array, field, or call read keeps the full value.
 The oracle cannot discover that from the assignment it is currently simulating, so `generate_program` generates a
 candidate, parses it with the compiler's own front end, and asks `Brocken::Katsuro::Lowerer::_scan_promotions` which
 slots would be promoted. It then replays generation with those slots already promoted.
