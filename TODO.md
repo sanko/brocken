@@ -247,7 +247,7 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
   - [x] F4/F5: Automated delta-debugging minimizer (`Brocken::Fuzz::minimize` / `minimize_case_id`, `bin/fuzz_runner.pl --minimize`). Failure signatures pin status, observed result fields, and observable statements; reduction passes delete chunks and simplify assignments/literals. Documented in `docs/fuzzing.md`.
   - [x] Fuzz runner `--count` now runs the full batch and reports a pass/fail summary; only `--time-limit` uses bail-on-first-failure.
   - [x] Added a replay-safe `wide` profile (`--profile wide`) that generates full-width typed `i128`/`u128` locals and untyped tag-6 boxes with exact `Math::BigInt` decimal oracles. It leaves the general profile's random stream unchanged.
-- [ ] **Fuzzer-Discovered Spec/Compiler Gaps:** Reproducers found by the seeded 100-case survey; decide whether the language or the oracle is wrong for each.
+- [x] **Fuzzer-Discovered Spec/Compiler Gaps:** Reproducers found by the seeded 100-case survey; decide whether the language or the oracle is wrong for each.
   - [x] `my u8 $a = 71; my i16 $b = -$a; say($b);` now prints `-71`: unary neg converts the operand to the destination width first, keeps tag-6 unsigned/signed type, and Wasm writes both 128-bit words.
   - [x] Mixed 128-bit ordering (`u128 5 < i128 -82`) is true because both operands take the left operand's signedness; the compiler and fuzzer oracle agree, and `docs/spec.md` now documents the left-operand-driven promotion rule (A4.6).
   - [x] `my f64 $f = 4276294188515211903.0; my i64 $x = $f; exit $x;` now follows the hardware `fptosi` out-of-range result: the oracle models `cvttsd2si`'s i64 indefinite value instead of wrapping modulo 2^64.
@@ -255,19 +255,20 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
   - [x] The fuzz oracle now mirrors `_scan_promotions`: a declared `bool` is promoted only by an RHS with a statically known non-boolean type. Array/field/call reads stay native and truncate to the low bit; arithmetic, comparisons, ternary, and negated operands promote. Failure signatures pin expected as well as observed values and `exit`/`return` expressions so the minimizer cannot hide a mismatch.
   - [x] Ternary result slots now widen to the widest arm (at least i64) instead of converting one arm to the other's type, so `95 > 1 ? $i8_37 : $bool_true` yields 37 and a u64 arm survives an f64 assignment. Same-width float arms keep their width, avoiding an unsupported f32-to-f64 conversion. Native false `bool`/`i1` values stringify as the empty string, matching Perl and the fuzz oracle.
   - [x] Float-to-int assignments convert through full i64 first in all backends, including zext-to-128 paths, and the oracle uses hardware `fptosi` truncation toward zero, clamping, and out-of-range behavior. Unsigned int-to-float sources are zero-extended, with a `2**64` correction for u64 sources; negative wide-to-float pairs no longer cancel to `0.0`.
+  - [x] The fuzz oracle keeps boxed arithmetic in f64 except beside a native 128-bit operand, where `_emit_binop_ir` unboxes the box to the wide integer. Without that exception the oracle numified a huge i128, hit fptosi's i64 indefinite value, and predicted a zero low word that the compiler never produced (case `02293501010000001405`).
 - [x] **128-bit Runtime Stringification & Wide Boxes:** Full-width `u128_to_str`/`i128_to_str` cover min/max, shifts, multiplication, and ordering. Tag-6 boxes are 32 bytes (low word at `+8`, high word at `+16`, size key at `+24`, signedness in header bit 32), recycle through `free_big`, and are read by `i128_box_to_str`. A freed tag-6 box zeroes `+16` so array/hash recyclers skip it without a branch in their hot loops. Untyped `Any` locals assigned an out-of-`i64` literal now promote to tag 6 instead of keeping only the low word.
   - [x] Fixed x86-64 `sext` for 64-bit sources, `_split_i128` materialization of wide immediate halves, and large negative literal folding before `sext`.
   - [x] Fixed the `bump_alloc` free-list scan that boxed boolean subexpressions when `&&` received raw `ptr_cmp_*` results; the recursive `bump_alloc` call it emitted caused a stack overflow on `say 1`.
   - [x] Fixed the eager wide stringify helper dereferencing null `Any` boxes, and the Wasm `i128` parameter/local valtype mismatch in the new decimal helpers.
   - [x] Added surface-level regressions for typed/untyped wide values, concatenation, multiplication, shifts, high/low words, and comparisons in `t/50000_fuzz/50100_fuzz_regressions.t`.
-- [ ] **Remaining 128-bit Audit Gaps:** The stringification/boxing work above is complete, but a read-only audit found other 128-bit paths that still need dedicated fixes and tests:
+- [x] **Remaining 128-bit Audit Gaps:** The stringification/boxing work above is complete, and the read-only audit's other 128-bit paths now have dedicated fixes and tests:
   - [x] Dynamic-to-`i128`/`u128` unbox now reads both words with `unbox_i128_hi` and rebuilds the wide value with `BuildI128`, preserving the destination signedness for non-wide boxes.
   - [x] Wasm wide `neg` and variable shifts are correct; all native backends use one runtime `shift_i128_words` helper with both words, a signed `i64` count, and caller-owned result slots. Narrow shifts use a guard/select so backend count masking cannot change the documented out-of-range behavior.
   - [x] Mixed `i128`/`u128` div/rem now documents and follows one rule: the wider operand decides signedness and the left operand wins a tie, with the narrower operand extended before the operation. Surface-level `/` and `%` regressions cover both orderings, and `docs/spec.md` records the rule. Shifts no longer bypass width unification.
   - [x] 128-to-float conversions now use both wide words for native SSA values and tag-6 boxes (with a `2**64` unsigned correction per word). Negative signed pairs use the cancellation-free `(hi + 1) * 2**64 + (lo - 2**64)` form, so `u64 19` negated to `i128 -19` converts to `-19.0` instead of `0.0`. Narrow float-to-int conversions go through full i64 first, and unsigned int-to-float sources use the same correction for u64. Float-to-128 conversions now split the float at the `2**64` boundary and rebuild both words with `BuildI128`; out-of-range values saturate and NaN becomes zero. The fuzz oracle mirrors the exact IEEE truncation and saturation.
   - [x] Tag-6 `inc_dyn`/`dec_dyn` and `chan_deep_copy` now preserve the 32-byte box; unary neg keeps the unsigned bit and stores both wide words.
-  - Wide fiber/yield payloads are still latent.
-  - [x] `README.md` now reflects native/tag-6 128-bit support, full-width float conversion, mixed div/rem signedness, and the remaining wide fiber/yield gap.
+  - [x] Wide fiber/yield payloads now survive the public `fiber_create`/`fiber_call`/`fiber_yield`/`fiber_await` API, including `i128::MIN` and `u128::MAX`, via tag-6 boxes and typed unboxing.
+  - [x] `README.md` now reflects native/tag-6 128-bit support, full-width float conversion, mixed div/rem signedness, and wide fiber payloads.
 - [x] **Fuzz Minimizer Output Handling:** `expected_stdout`/`expected_stderr` keys with undefined values are treated as empty expectations; minimisation of a stdout mismatch keeps a non-empty source with its observable `say`.
 - [x] **Unified `bkn` CLI Tool:** `bin/bkn` dispatches `build`, `run`, `check`, `test`, `clean`, `init|new`, `fmt`, `lint`, `doc`, `lsp`, and `repl` from a portable shebang.
   - [x] Package `bkn` with a shebang/install rule and pin its command surface with tests.
@@ -352,3 +353,54 @@ Track the read-only tooling layer that consumes attached Pod6 documentation. Thi
 - [x] **`bkn lsp` Command:** Wire an explicit `lsp` command into `bin/bkn`, including help text and a narrow method set (`initialize`, `didOpen`, `didChange`, `didClose`, `hover`, `publishDiagnostics`, `shutdown`, `exit`).
 - [x] **Protocol Tests:** Pin framing, initialize/shutdown, hover responses, published diagnostics, and malformed-message handling without writing files or executing programs.
 - [x] **Tooling Guardrails:** Keep compiler error strings unchanged, leave `11354_data_pod.t` untouched, do not update the stale `MANIFEST`, do not activate meta annotations implicitly, and add no runtime tables or IR extensions to the tooling layer itself. The separate opt-in runtime-table track in section 12 does not change tooling output or default compilation.
+
+---
+
+## 14. Shared-Memory OS Threads (Post-v0.1.0)
+
+Goal: add explicit, race-free OS threads without importing Perl ithreads' implicit interpreter cloning, shared-scalar locking, or signal-based cancellation. Keep the share-nothing `Isolate` model from §8 as the default; add a distinct `Thread` model where sharing is always explicit.
+
+- [ ] **Design contract & terminology**
+  - [ ] Document `Isolate` vs `Thread` vs `Fiber`: an isolate owns a heap and ICB; a thread shares the process and may opt into a shared arena; a fiber stays thread-local.
+  - [ ] State non-goals: no implicit variable cloning, no automatic shared state, no implicit rethrow of thread exceptions at `join`, and no migrating suspended fiber stacks in v1.
+  - [ ] Add ICB capability gates such as `CAP_THREAD_CREATE` and `CAP_SHARED_MEMORY`.
+
+- [ ] **Thread lifecycle API**
+  - [ ] Add `Brocken::thread_create(sub { ... }, @args)`, `thread_join`, `thread_detach`, `thread_id`, `thread_yield`, `thread_sleep`, and `thread_is_alive`.
+  - [ ] Start with static/capture-free bodies, like the current fiber restriction; later allow captures only of explicitly shared or deep-copied values.
+  - [ ] `join` returns one boxed value plus an optional exception object; exceptions never cross thread boundaries implicitly.
+
+- [ ] **Memory model**
+  - [ ] Keep per-isolate Immix heaps private. Add a shared arena only for objects explicitly marked `shared`.
+  - [ ] Use atomic refcounts and a shared-object header bit/tag; Perceus borrow cancellation must not cross ownership domains.
+  - [ ] Decide cycle collection for shared objects: forbid shared cycles in v1 or use a locked trial-deletion ring; document the choice.
+  - [ ] Add typed `Atomic<T>` slots for `i64`/`u64`/`bool`/`ptr` with explicit memory orderings; never make `Any` implicitly atomic.
+
+- [ ] **Synchronization**
+  - [ ] Runtime `Mutex`, `RwLock`, `Condvar`, `Barrier`, `Once`, and `Semaphore` objects allocated in the shared arena.
+  - [ ] `lock ($mu) { ... }` sugar that releases on `return`/exception and rejects or warns on holding a lock across a fiber yield.
+  - [ ] Atomic intrinsics: `load`, `store`, `fetch_add`, `compare_exchange`, with documented ordering names.
+
+- [ ] **Channels and share-nothing interop**
+  - [ ] Reuse the deep-copy CCB channel path for safe handoff into a new thread's isolate.
+  - [ ] Add zero-copy ownership transfer only for explicitly moved shared boxes, with ownership checked in the lowerer.
+
+- [ ] **Scheduler and fiber interaction**
+  - [ ] Each OS thread owns its ICB, heap, and fiber scheduler; fiber stacks never migrate in v1.
+  - [ ] Keep `ctx_swap`, stack guards, and ICB register pinning thread-local.
+  - [ ] Defer work stealing: steal only runnable closures with owned arguments, never suspended FCBs.
+
+- [ ] **Cancellation and failure**
+  - [ ] Cooperative cancellation tokens checked at safepoints (loop back-edges, calls, channel operations); no forced thread kill.
+  - [ ] Deadlock diagnostics with deterministic lock-order tracking in tooling builds.
+  - [ ] Include thread IDs in backtraces and diagnostics without changing existing single-thread message text.
+
+- [ ] **Backends and platforms**
+  - [ ] Hosted pthread path for x86_64, ARM64, and RISC-V; unify it with the freestanding `clone` item in §9.
+  - [ ] Wasm returns an explicit unsupported diagnostic until a worker/SharedArrayBuffer design exists.
+  - [ ] Extend the ICB with thread id, shared-arena root, and cancellation flags.
+
+- [ ] **Testing and tooling**
+  - [ ] Add a `t/80000_threads/` band: lifecycle, join values, atomic counter, mutex contention, channel handoff, cancellation, and exception containment.
+  - [ ] Stress tests under TSAN/ASAN where available, plus a deterministic scheduler mode for reproducible interleavings.
+  - [ ] Guardrails: existing isolate/channel tests stay unchanged, no implicit sharing is introduced, and default Brocken programs remain single-threaded.

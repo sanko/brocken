@@ -1925,7 +1925,14 @@ BROCKEN
         my $rbits = $rt->{bits}   // 64;
         my $lsig  = $lt->{signed} // 1;
         my $rsig  = $rt->{signed} // 1;
+        my $lwide = ( $lt->{kind} // '' ) ne 'Any' && $lbits >= 128 && $lsig ne 'f';
+        my $rwide = ( $rt->{kind} // '' ) ne 'Any' && $rbits >= 128 && $rsig ne 'f';
         my $boxed = ( ( $lt->{kind} // '' ) eq 'Any' || ( $rt->{kind} // '' ) eq 'Any' ) ? 1 : 0;
+        # `_emit_binop_ir` normally unboxes an `Any` to f64 for `+ - * /`, but a native 128-bit operand overrides that:
+        # the box is unboxed to the wide integer's width so the low payload bits survive. Without the same exception the
+        # oracle numified a huge i128, hit fptosi's i64 indefinite value, and predicted a zero low word that the compiler
+        # never produced (case 02293501010000001405).
+        $boxed = 0 if $lwide || $rwide;
         if ( ( $lsig eq 'f' || $rsig eq 'f' || $boxed ) && scalar( grep { $op eq $_ } qw[+ - * /] ) ) {
             # A float operand keeps arithmetic in f64. The lowerer does the same for a boxed operand: `_emit_binop_ir`
             # unboxes an `Any` to f64 for `+ - * /` (integer-only ops stay in i64), so `1 / $boxed_int` is 1.0 and not

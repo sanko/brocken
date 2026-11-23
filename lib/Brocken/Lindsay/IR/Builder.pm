@@ -504,6 +504,34 @@ class Brocken::Lindsay::IR::Builder v0.0.1 {
         return $insert_block->append_inst($inst);
     }
 
+    method build_fiber_return( $val, $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::FiberReturn->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::dynamic(),
+            opcode   => 'fiber_return',
+            operands => [$val],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_fiber_done( $fiber, $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::FiberDone->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::i64(),
+            opcode   => 'fiber_done',
+            operands => [$fiber],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
     method build_fiber_id( $name = undef, $line = 0, $col = 0 ) {
         my $inst = Brocken::Lindsay::IR::Instruction::FiberId->new(
             name     => $name // $self->_next_id(),

@@ -41,6 +41,24 @@ my $dyn  = Brocken::Lindsay::IR::Type::dynamic();
     pass 'All fiber IR instructions built successfully';
 }
 
+# 1b. Termination IR instructions
+{
+    my $b    = Brocken::Lindsay::IR::Builder->new();
+    my $func = Brocken::Lindsay::IR::Function->new( name => 'terminating', return_type => $i32 );
+    $b->position_at_end( $func->append_block('entry') );
+    my $ret = $b->build_fiber_return(
+        Brocken::Lindsay::IR::Constant->new( type => $dyn, value => 42 ), '%fret'
+    );
+    like $ret->render, qr/fiber_return/, 'fiber_return renders';
+    like $ret->render, qr/dynamic 42/,   'fiber_return includes its boxed value';
+    my $done = $b->build_fiber_done(
+        Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 ), '%fdone'
+    );
+    like $done->render, qr/fiber_done/, 'fiber_done renders';
+    $b->build_ret( Brocken::Lindsay::IR::Constant->new( type => $i32, value => 0 ) );
+    pass 'Fiber termination IR built successfully';
+}
+
 # 2. Instruction type checks
 {
     my $b    = Brocken::Lindsay::IR::Builder->new();
@@ -53,6 +71,10 @@ my $dyn  = Brocken::Lindsay::IR::Type::dynamic();
     is $fc->type->kind, 'ptr', 'fiber_create returns ptr';
     my $y = $b->build_fiber_yield( Brocken::Lindsay::IR::Constant->new( type => $i32, value => 0 ), '%t' );
     is $y->type->kind, 'dynamic', 'fiber_yield returns dynamic';
+    my $ret = $b->build_fiber_return( Brocken::Lindsay::IR::Constant->new( type => $i32, value => 0 ), '%t' );
+    is $ret->type->kind, 'dynamic', 'fiber_return returns dynamic';
+    my $done = $b->build_fiber_done( Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 ), '%t' );
+    is $done->type->bits, 64, 'fiber_done returns an i64 flag';
     $b->build_ret();
     pass 'Fiber IR instruction types correct';
 }

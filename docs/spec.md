@@ -31,7 +31,7 @@ This is the design of record. Several items originally listed as future work hav
 - **Perceus (10.1):** Borrow annotations, RC-pair elision, and terminal affine moves are inferred in the middle end; general reuse analysis is still future work, and the Caller-Borrows contract remains enforced by the lowering conventions.
 - **Concurrency (11):** Isolates, the fiber scheduler, thread-local heaps, bounded channels, and inlined mutex/condvar synchronization are shipped. Channel aggregates are deep-copied across heap boundaries.
 - **Exceptions (9.2):** `try`/`catch`/`finally` use zero-cost unwinding on x86-64 ELF (DWARF `.eh_frame` through libgcc) and x86-64 PE (Windows SEH). Other native targets and WebAssembly retain the ICB SJLJ dispatcher. `finally` runs for `last`, `next`, and `return`.
-- **Language Surface:** Invariant postderef tokens (`->$*`, `->@*`, `->%*`) (5), anonymous closures (7.3), role flattening, and versioned packages are shipped. The special-variable registry covers the supported punctuation variables; other spellings are reserved with explicit diagnostics. String interpolation, `our`, `const`, and postfix modifiers on declarations remain specified but unimplemented.
+- **Language Surface:** Invariant postderef tokens (`->$*`, `->@*`, `->%*`) (5), anonymous closures (7.3), role flattening, and versioned packages are shipped. The special-variable registry covers the supported punctuation variables; other spellings are reserved with explicit diagnostics. The v5.4x compatibility track supports `use VERSION`/pragmas, `our`, `const`, string interpolation, and postfix modifiers on declarations. `local`, general filehandles, regular expressions, and string `eval` remain outside the current surface.
 - **Backends:** x86_64 is the reference backend; ARM64 and RISC-V are fully supported. WebAssembly rodata and data segments are implemented and validated in CI. Native images still depend on OS imports, and a freestanding no-libc configuration remains open.
 
 [`TODO.md`](../TODO.md) is the authoritative tracker for work in progress.
@@ -673,6 +673,49 @@ An Isolate is a share-nothing OS thread with an independent Immix heap and Isola
 
 Fibers are cooperative coroutines multiplexed inside an Isolate. Each fiber maintains a 64 KiB stack and a Fiber Control Block (FCB) swapped via assembly `ctx_swap`.[^ctxswitch]
 
+#### 11.2.1 Public fiber API
+
+The supported source-level surface is four `Brocken::*` intrinsics on native targets. Wasm rejects them with an explicit diagnostic because it has no native stack-switching primitive.
+
+| Intrinsic | Result | Behavior |
+|---|---|---|
+| `Brocken::fiber_create(sub { ... })` | Opaque fiber handle | Compiles an inline anonymous sub into a static wrapper and initializes its FCB. The body must have no captures and no parameters; both restrictions are compile-time errors. |
+| `Brocken::fiber_call($fiber, $value)` | Boxed `Any` | Starts a new fiber or resumes a suspended one, transferring exactly one value. The result is the value yielded by the fiber, or its return value on the final transfer. |
+| `Brocken::fiber_yield($value)` | Boxed `Any` | Suspends the running fiber, hands one value to its parent, and later returns the value supplied by the call that resumes it. |
+| `Brocken::fiber_await($fiber)` | Boxed `Any` | Transfers `undef` repeatedly until `FCB.done` is set, then returns the fiber's final value. |
+
+Every switch carries one boxed `Any` payload. Typed `i128`/`u128` values are promoted to 32-byte tag-6 boxes on the way in and unboxed by typed assignment on the way out, so full-width values such as `i128::MIN` and `u128::MAX` survive calls, yields, returns, and `await`. Applications that need multiple values pass a list or hash aggregate; the switch ABI deliberately has one payload register. The lower-level `fiber_transfer` remains the primitive underneath `fiber_call` and `fiber_await`, but it is not part of the stable surface.
+
+Returning from a fiber body lowers to `FiberReturn`: it publishes the boxed result, sets `FCB.done`, and switches back to the parent. The synthesized wrapper then loops, yielding `undef`; a later `fiber_call` therefore sees `undef` rather than re-running the body. `fiber_await` observes the done flag and returns the `FiberReturn` value without consuming an extra undefined yield.
+
+```perl
+use feature 'brocken_native_types';
+my $worker = Brocken::fiber_create(sub {
+    my i128 $w = -170141183460469231731687303715884105728;
+    my $reply  = Brocken::fiber_yield($w);
+    return $reply;
+});
+my $yielded = Brocken::fiber_call($worker, 0);
+my $replied = Brocken::fiber_call($worker, 7);
+my $final   = Brocken::fiber_await($worker);   # already done; returns undef
+```
+
+#### 11.2.2 How Brocken differs from Acme::Parataxis
+
+Brocken borrows the semantic shape of Acme::Parataxis[^parataxis] -- a stackful `yield($value)`, a call/transfer distinction, and `await` as a convenience -- but not its hosted runtime. The differences are deliberate:
+
+| Concern | Acme::Parataxis | Brocken | Why |
+|---|---|---|---|
+| Scheduling | `fiber`/`spawn` creates a fiber and enqueues it on a scheduler with an event loop and native worker pool. | `fiber_create` creates a fiber but does not schedule it; `fiber_call` is an explicit parent-to-child switch and `fiber_yield` returns to the parent. | Brocken compiles to standalone code with no interpreter or ambient scheduler. AOT code needs an explicit transfer edge so ownership and stack-limit swaps are visible at the call site. |
+| `await` | Awaits any fiber, `Future`, or `Monitor`; may suspend across timers, I/O, and thread-pool work, and rethrows target exceptions. | `fiber_await($fiber)` loops on one handle's `FCB.done` bit and returns its boxed final value. | There is no generic completion object, event loop, or cross-fiber exception cargo in the native ABI. The loop is lowered to a few `fiber_transfer`/`fiber_done` instructions. |
+| Values | Perl scalars and list context pass arbitrary arguments and return values. | One boxed `Any` value in and one out, with tag-6 wide boxes for `i128`/`u128`. | The context switch has one payload register. A fixed-size box is also what lets typed assignments recover native wide values without a runtime interpreter. |
+| Lifecycle | Fibers are scheduler objects with futures, cancellation tokens, `nursery`, timeouts, and async I/O helpers. | A fiber is a static wrapper plus FCB; there is no nursery, cancellation token, timer, or I/O integration in the intrinsic API. | Those are policies that can be built in Brocken or an embedder. The compiler contract stops at creation, handoff, yield, and completion so the runtime stays share-nothing and deterministic. |
+| Fiber bodies | Any callable Perl code, including closures and parameter lists. | Inline, capture-free, parameterless anonymous subs only. Hidden entry arguments are synthesized and reloaded on every switch. | Native `ctx_swap` must save ABI-saved registers and hidden entry state explicitly; keeping the entry a known static wrapper avoids passing a heap closure box as the C-level fiber entry. |
+| Stack protection | Guard pages are allocated with `mmap` around each C stack. | Fixed 64 KiB fiber stacks with compiled stack-limit checks seeded into the FCB and swapped with the ICB limit on each switch. | Brocken owns its stack bounds in generated code; it does not depend on host `mmap` guard pages or a C-level fiber library. |
+| Exceptions | A fiber's death is stored and rethrown by `await`. | `throw`/unwind operates in the current fiber; completion carries a value, not an exception object. | The done bit and payload are single native words. Exception policy remains part of Brocken's existing SJLJ/DWARF/SEH machinery rather than the fiber ABI. |
+
+Both projects trace their stackful-coroutine shape to Wren's concurrency model; Brocken implements only the primitive context-switch layer and leaves scheduling, cancellation, and I/O policy to higher layers.
+
 ### 11.3 CSP Channels
 
 Channels provide synchronized communication between Isolates, deep-copying aggregate structures across boundaries to preserve thread-local heap invariants.
@@ -702,6 +745,10 @@ Channels provide synchronized communication between Isolates, deep-copying aggre
 | `Brocken::syscall_by_name(name, ...)` | Platform-resolved syscall by string name |
 | `Brocken::libc(name, ...)` | Dynamic C ABI import invocation |
 | `Brocken::heap_base()` | Load of the isolate's `%__heap_base` pointer |
+| `Brocken::fiber_create(sub { ... })` | `fiber_create` of a synthesized static wrapper (11.2.1) |
+| `Brocken::fiber_call($f, $value)` | `fiber_transfer` with one boxed payload |
+| `Brocken::fiber_yield($value)` | `fiber_yield` with one boxed payload |
+| `Brocken::fiber_await($f)` | `fiber_transfer`/`fiber_done` loop (11.2.1) |
 | `Brocken::icb_size()` | Compiled byte size of the ICB structure (184) |
 | `Brocken::block_size()` | Size of an Immix memory block (32768) |
 
@@ -818,6 +865,7 @@ The Isolate Control Block is pinned to a hardware register (`r14` on x86_64, `x2
 [^linearscan]: M. Poletto, V. Sarkar, "Linear Scan Register Allocation", TOPLAS 21(5), 1999 <https://www.cs.ucla.edu/~palsberg/course/cs132/linearscan.pdf>.
 [^linker]: J. R. Levine, "Linkers and Loaders" <https://linker.iecc.com/>.
 [^macho]: OS X ABI Mach-O File Format Reference <https://github.com/aidansteele/osx-abi-macho-file-format-reference>.
+[^parataxis]: Acme::Parataxis, "Lightweight Cooperative Fibers" <https://metacpan.org/pod/Acme::Parataxis>.
 [^pe]: Microsoft Portable Executable and COFF Specification <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format>.
 [^perldocs]: `perlclass` <https://perldoc.perl.org/perlclass> · `perlop` <https://perldoc.perl.org/perlop>.
 [^rcgc]: G. E. Collins, "A Method for Overlapping and Erasure of Lists", CACM 3(12), 1960 <https://doi.org/10.1145/367390.367400>.

@@ -151,4 +151,46 @@ my $dyn  = Brocken::Lindsay::IR::Type::dynamic();
     my $mf      = $lowerer->lower($func);
     ok $mf, 'fiber_pin lowered successfully';
 }
+
+# 9. fiber_return stores FCB.done and switches back to the parent
+{
+    my $b    = Brocken::Lindsay::IR::Builder->new();
+    my $func = Brocken::Lindsay::IR::Function->new( name => 'returning', return_type => $dyn );
+    $b->position_at_end( $func->append_block('entry') );
+    $b->build_fiber_return( Brocken::Lindsay::IR::Constant->new( type => $dyn, value => 42 ), '%ret' );
+    $b->build_ret( Brocken::Lindsay::IR::Constant->new( type => $dyn, value => 0 ) );
+    my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => Brocken::Katsuro::Platform::parse('x86_64-unknown-linux-gnu') );
+    my $mf      = $lowerer->lower($func);
+    my %opcodes;
+    for my $mbb ( $mf->blocks->@* ) {
+        for my $inst ( $mbb->instructions->@* ) {
+            $opcodes{ $inst->opcode }++;
+        }
+    }
+    ok $opcodes{store_imm}, 'fiber_return stores the done flag';
+    ok $opcodes{ctx_swap},  'fiber_return switches back to the parent';
+}
+
+# 10. fiber_done loads the flag without switching contexts
+{
+    my $b    = Brocken::Lindsay::IR::Builder->new();
+    my $func = Brocken::Lindsay::IR::Function->new(
+        name        => 'done_probe',
+        return_type => $i64,
+        params      => [ Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%fiber' ) ]
+    );
+    $b->position_at_end( $func->append_block('entry') );
+    my $done = $b->build_fiber_done( $func->params->[0], '%done' );
+    $b->build_ret($done);
+    my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => Brocken::Katsuro::Platform::parse('x86_64-unknown-linux-gnu') );
+    my $mf      = $lowerer->lower($func);
+    my %opcodes;
+    for my $mbb ( $mf->blocks->@* ) {
+        for my $inst ( $mbb->instructions->@* ) {
+            $opcodes{ $inst->opcode }++;
+        }
+    }
+    ok $opcodes{load},     'fiber_done loads FCB.done';
+    ok !$opcodes{ctx_swap}, 'fiber_done does not switch fibers';
+}
 done_testing;

@@ -43,6 +43,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $package_versions : reader = {};    # "Package::Name" -> declared version, from `package NAME VERSION`
     field $block_id                  = 0;
     field $value_id                  = 0;     # monotonic counter making local SSA storage names unique
+    field $fiber_wrapper_id          = 0;     # monotonic counter for synthesized static fiber entry functions
     field $var_class                 = {};    # var_name -> class_name (for ptr vars from constructors)
     field $function_return_class     = {};    # func_name -> class_name (for functions returning a class ptr)
     field $function_tuple_returns    = {};    # func_name -> [ IR type, ... ] for a multi-value `:returns(...)`
@@ -400,7 +401,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # A call that returns a dynamic (`Any`) value whose callee was classified as owned hands back a reference the
     # callee already owns. The caller consumes it instead of taking a second reference (F13).
     method _owned_call_result($val) {
-        return 0 unless ref $val   && $val->isa('Brocken::Lindsay::IR::Instruction::Call');
+        return 0 unless ref $val;
+        # A fiber transfer/yield hands the caller a box the resumed side deposited in the payload slot. Treat it as an
+        # owned reference so storing it into an `Any` local consumes it instead of taking a second reference.
+        return 1 if $val->isa('Brocken::Lindsay::IR::Instruction::FiberTransfer')
+            || $val->isa('Brocken::Lindsay::IR::Instruction::FiberYield')
+            || $val->isa('Brocken::Lindsay::IR::Instruction::FiberReturn');
+        return 0 unless $val->isa('Brocken::Lindsay::IR::Instruction::Call');
         return 0 unless $val->type && $val->type->kind eq 'dynamic';
         return 0 unless $val->callee;
         return $returns_owned->{ $val->callee->name } ? 1 : 0;
@@ -661,17 +668,19 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # return-type walk rather than widening the function to `Any`.
         return 'void' if $self->_expr_is_void($expr);
 
-        # A `Brocken::*` intrinsic yields an unboxed scalar or address, never an owned box. Without this the fallback
-        # below would call every intrinsic `Any`, and a runtime helper whose body ends in one (`rt_write_stderr`'s
-        # trailing `Brocken::libc("write", ...)`) would be inferred `Any` and classified as handing back an owned
-        # reference -- the bug that made a discarded `warn` emit a malformed `decref`.
+        # Most `Brocken::*` intrinsics yield an unboxed scalar or address, never an owned box. Without this the
+        # fallback below would call every intrinsic `Any`, and a runtime helper whose body ends in one
+        # (`rt_write_stderr`'s trailing `Brocken::libc("write", ...)`) would be inferred `Any` and classified as
+        # handing back an owned reference -- the bug that made a discarded `warn` emit a malformed `decref`.
+        # Fiber transfers are the exception: their payload is one boxed `Any` value in both directions.
         # (`builtin::` helpers are excluded: some of them yield a string or a list, so they keep the conservative
         # fallback rather than being mistaken for an integer.)
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $expr->name !~ /^builtin::/ ) {
             my $name = $expr->name;
             return 'f64' if $name eq 'load_f64';
             return 'ptr' if $name eq 'ptr_add' || $name eq 'ptr_sub' || $name eq 'heap_base' || $name eq 'frame_addr'
-                || $name eq 'chan_create';
+                || $name eq 'chan_create' || $name eq 'fiber_create';
+            return 'Any' if $name eq 'fiber_call' || $name eq 'fiber_yield' || $name eq 'fiber_await';
             return 'i64';
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Const') ) {
@@ -8422,14 +8431,143 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Unknown string builtin '$name' at " . $self->_loc($ast) );
     }
 
+    # The anonymous-sub expression behind `fiber_create`, accepting both `sub { ... }` and `\(sub { ... })`.
+    method _fiber_body_anon($expr) {
+        return $expr if $expr->isa('Brocken::Katsuro::AST::Expr::AnonSub');
+        return $expr->operand
+            if $expr->isa('Brocken::Katsuro::AST::Expr::Ref')
+            && $expr->operand->isa('Brocken::Katsuro::AST::Expr::AnonSub');
+        return undef;
+    }
+
+    method _fiber_require_native($ast) {
+        return unless $target_is_wasm;
+        Carp::croak( "Fibers are not supported on Wasm targets at " . $self->_loc($ast) );
+    }
+
+    # Build a static fiber entry for an inline anonymous sub. The wrapper carries the hidden closure ABI so the
+    # backend can seed its fixed arguments in the FCB, calls the hoisted body, then hands that result to the parent
+    # and loops yielding undef. `FiberReturn` marks the FCB done before the first switch, which is what `fiber_await`
+    # observes.
+    method _lower_fiber_create($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_fiber_require_native($ast);
+        my $arg_ast = $ast->args;
+        Carp::croak( "Brocken::fiber_create expects one anonymous sub at " . $self->_loc($ast) )
+            unless $arg_ast->@* == 1;
+        my $anon = $self->_fiber_body_anon( $arg_ast->[0] );
+        Carp::croak( "Brocken::fiber_create expects an inline 'sub { ... }' body at " . $self->_loc($ast) )
+            unless $anon;
+        Carp::croak( "Captured variables in a fiber body are not supported yet at " . $self->_loc($ast) )
+            if @{ $anon->captures // [] };
+        Carp::croak( "Fiber body parameters are not supported yet at " . $self->_loc($ast) )
+            if @{ $anon->params // [] };
+        my $hidden = $anon->hidden_name;
+        Carp::croak( "Fiber body was not hoisted at " . $self->_loc($ast) ) unless defined $hidden;
+        my $callee = $functions->{$hidden};
+        Carp::croak( "Unknown fiber body '$hidden' at " . $self->_loc($ast) ) unless $callee;
+
+        my $wrapper_name = '__fiber_' . $fiber_wrapper_id++;
+        my $ptr          = Brocken::Lindsay::IR::Type::ptr();
+        my $i64          = Brocken::Lindsay::IR::Type::i64();
+        my $dyn          = Brocken::Lindsay::IR::Type::dynamic();
+        my @params       = (
+            Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__heap_base' ),
+            Brocken::Lindsay::IR::Value->new( type => $i64, name => '%__want' ),
+            Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__env' ),
+        );
+        my $wrapper = Brocken::Lindsay::IR::Function->new(
+            name        => $wrapper_name,
+            return_type => $dyn,
+            params      => \@params
+        );
+        $module->add_function($wrapper);
+        $functions->{$wrapper_name} = $wrapper;
+
+        my $wb    = Brocken::Lindsay::IR::Builder->new();
+        my $entry = $wrapper->append_block('entry');
+        $wb->position_at_end($entry);
+        my ( $hb, $want, $env ) = $wrapper->params->@*;
+        my $result = $wb->build_call( $callee, [ $hb, $want, $env ], undef, $line, $col );
+        $wb->build_incref( $result, $line, $col ) unless $returns_owned->{$hidden};
+        $wb->build_fiber_return( $result, '%fiber.return', $line, $col );
+
+        my $done_block = $wrapper->append_block('fiber.done');
+        $wb->build_br( $done_block, $line, $col );
+        $wb->position_at_end($done_block);
+        my $undef = Brocken::Lindsay::IR::Constant->new( type => $dyn, value => 0 );
+        $wb->build_fiber_yield( $undef, '%fiber.done.yield', $line, $col );
+        $wb->build_br( $done_block, $line, $col );
+
+        return $builder->build_fiber_create(
+            $wrapper,
+            [
+                Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ),
+                Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 ),
+            ],
+            undef, $line, $col
+        );
+    }
+
+    method _lower_fiber_call($ast, $args) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_fiber_require_native($ast);
+        Carp::croak( "Brocken::fiber_call expects a fiber and a value at " . $self->_loc($ast) )
+            unless @$args == 2;
+        # The FCB handle is an `Any` at source level, so unbox its payload rather than handing the tagged box pointer to
+        # the backend's context-switch code.
+        my $fiber = $self->maybe_convert_type( $args->[0], Brocken::Lindsay::IR::Type::ptr(), $line, $col, 1 );
+        my $value = $self->_box_owned_value( $args->[1], $line, $col );
+        return $builder->build_fiber_transfer( $fiber, $value, undef, $line, $col );
+    }
+
+    method _lower_fiber_yield($ast, $args) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_fiber_require_native($ast);
+        Carp::croak( "Brocken::fiber_yield expects one value at " . $self->_loc($ast) )
+            unless @$args == 1;
+        my $value = $self->_box_owned_value( $args->[0], $line, $col );
+        return $builder->build_fiber_yield( $value, undef, $line, $col );
+    }
+
+    method _lower_fiber_await($ast, $args) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_fiber_require_native($ast);
+        Carp::croak( "Brocken::fiber_await expects one fiber at " . $self->_loc($ast) )
+            unless @$args == 1;
+        my $fiber = $self->maybe_convert_type( $args->[0], Brocken::Lindsay::IR::Type::ptr(), $line, $col, 1 );
+        my $undef = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::dynamic(), value => 0 );
+
+        my $resume_block = $current_func->append_block( $self->unique_block_name('fiber.await.resume') );
+        my $check_block  = $current_func->append_block( $self->unique_block_name('fiber.await.check') );
+        my $done_block   = $current_func->append_block( $self->unique_block_name('fiber.await.done') );
+
+        $builder->build_br( $resume_block, $line, $col );
+        $builder->position_at_end($resume_block);
+        my $value = $builder->build_fiber_transfer( $fiber, $undef, undef, $line, $col );
+        $builder->build_br( $check_block, $line, $col );
+
+        $builder->position_at_end($check_block);
+        my $done = $builder->build_fiber_done( $fiber, undef, $line, $col );
+        $builder->build_cond_br( $done, $done_block, $resume_block, $line, $col );
+
+        $builder->position_at_end($done_block);
+        $current_block = $done_block;
+        return $value;
+    }
+
     method lower_intrinsic($ast) {
         my $name = $ast->name;
         my @args;
         my ( $line, $col ) = ( $ast->line, $ast->col );
         return $self->lower_builtin( substr( $name, length('builtin::') ), $ast ) if $name =~ /^builtin::/;
+        return $self->_lower_fiber_create($ast) if $name eq 'fiber_create';
         for my $arg ( $ast->args->@* ) {
             push @args, $self->lower_expression($arg);
         }
+        return $self->_lower_fiber_call( $ast, \@args )  if $name eq 'fiber_call';
+        return $self->_lower_fiber_yield( $ast, \@args ) if $name eq 'fiber_yield';
+        return $self->_lower_fiber_await( $ast, \@args ) if $name eq 'fiber_await';
 
         # Pointer arithmetic is typed `ptr` regardless of its operands: the result is an address, not the untagged fat
         # scalar the left operand's `dynamic` type would otherwise make it. Without the explicit result type,

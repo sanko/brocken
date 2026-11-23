@@ -194,10 +194,11 @@ package Brocken::Jenny::StackGuard v0.0.1 {
         return ( $fail, $grace );
     }
 
-    # Seed the main fiber's stack limit inside the fiber init wrapper. The wrapper owns the per-thread ICB and the main
-    # fiber's FCB, so both get the same margin below the current stack pointer and the first context switch can hand the
-    # ICB to a child fiber without losing the main thread's limit. Also load the ICB into the first argument register,
-    # because the wrapper calls the real main function which takes %__heap_base (the ICB) as its register parameter.
+    # Seed the main fiber's stack limit inside the fiber init wrapper. The wrapper owns the main fiber's FCB and forwards
+    # the incoming per-thread ICB, so both get the same margin below the current stack pointer and the first context
+    # switch can hand the ICB to a child fiber without losing the main thread's limit. Also load the ICB into the first
+    # argument register, because the wrapper calls the real main function which takes %__heap_base (the ICB) as its
+    # register parameter.
     sub seed_main_fiber_limit ( $mbb, $platform, $fcb_vreg, $icb_vreg ) {
         my $ptr = _ptr();
         my $lim = _vreg( '%stk.mf.lim', $ptr );
@@ -235,8 +236,18 @@ package Brocken::Jenny::StackGuard v0.0.1 {
         # that value in the return register across ctx_swap: they route it through the target FCB's transfer slot, which
         # the resumed side reads back after the switch. That leaves arg0 free to carry the ICB into a fresh fiber without
         # ambiguity. x86-64 puts arg0 in rcx/rdi, distinct from rax, so the handoff never collided there.
-        my ($arg0) = $platform->abi->argument_locations( ['int'] )->@*;
+        my ( $arg0, $arg1, $arg2 ) = $platform->abi->argument_locations( [qw[int int int]] )->@*;
         $mbb->add_instruction( _mi( 'mov', [ _phys($arg0), $icb ], 'stk: param0 = ICB' ) );
+
+        # The other two fixed closure parameters are static for a fiber and were stored in its FCB at creation.
+        # They are reloaded on every switch so a resumed hidden function sees the same `%__want`/`%__env` it was
+        # created with, even though the argument registers are caller-saved across the context switch.
+        my $want = _vreg( "%stk.$tag.want", $ptr );
+        my $env  = _vreg( "%stk.$tag.env",  $ptr );
+        $mbb->add_instruction( _mi( 'load', [ $want, _mem( $target, $fcb->{entry_want}, $ptr ) ], 'stk: param1 = entry want' ) );
+        $mbb->add_instruction( _mi( 'load', [ $env,  _mem( $target, $fcb->{entry_env},  $ptr ) ], 'stk: param2 = entry env' ) );
+        $mbb->add_instruction( _mi( 'mov',  [ _phys($arg1), $want ], 'stk: param1 = want' ) );
+        $mbb->add_instruction( _mi( 'mov',  [ _phys($arg2), $env ],  'stk: param2 = env' ) );
         return 1;
     }
 }

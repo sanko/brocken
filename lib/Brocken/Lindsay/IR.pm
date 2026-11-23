@@ -374,6 +374,25 @@ class Brocken::Lindsay::IR::Instruction::FiberYield v0.0.1: isa(Brocken::Lindsay
     }
 };
 
+# Return from a fiber body. The operand is the boxed result handed to the parent; after the switch the instruction
+# yields the next value the parent transfers in, which lets a generated wrapper loop on `fiber_yield undef`.
+class Brocken::Lindsay::IR::Instruction::FiberReturn v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+
+    method render() {
+        my $val = $self->operands->[0];
+        return sprintf '  %s = fiber_return %s %s', ( $self->name // '%<anon>' ), $val->type->as_string, $val->as_string;
+    }
+};
+
+# Read the completion bit of a fiber. Used by the generated implementation of Brocken::fiber_await.
+class Brocken::Lindsay::IR::Instruction::FiberDone v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+
+    method render() {
+        my $fiber = $self->operands->[0];
+        return sprintf '  %s = fiber_done %s %s', ( $self->name // '%<anon>' ), $fiber->type->as_string, $fiber->as_string;
+    }
+};
+
 class Brocken::Lindsay::IR::Instruction::FiberId v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
 
     method render() {

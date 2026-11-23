@@ -4433,6 +4433,40 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                             comment => 'FCB.transfer_value = 0'
                         )
                     );
+                    my @entry_args = $inst->operands->@*;
+                    my $zero       = Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0, type => Brocken::Lindsay::IR::Type::i64() );
+                    for my $i ( 0 .. 1 ) {
+                        my $field = $i == 0 ? 'entry_want' : 'entry_env';
+                        my $src   = $entry_args[$i] ? $self->_lower_opnd( $entry_args[$i] ) : $zero;
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => ( $src->kind eq 'imm' ? 'store_imm' : 'store' ),
+                                operands => [
+                                    Brocken::Jenny::MIR::MachineOperand->new(
+                                        kind  => 'mem',
+                                        value => { base => $inst->name . '.fcb', disp => $fcl->{$field} },
+                                        type  => Brocken::Lindsay::IR::Type::i64()
+                                    ),
+                                    $src
+                                ],
+                                comment => "FCB.$field"
+                            )
+                        );
+                    }
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'store_imm',
+                            operands => [
+                                Brocken::Jenny::MIR::MachineOperand->new(
+                                    kind  => 'mem',
+                                    value => { base => $inst->name . '.fcb', disp => $fcl->{done} },
+                                    type  => Brocken::Lindsay::IR::Type::i64()
+                                ),
+                                $zero
+                            ],
+                            comment => 'FCB.done = 0'
+                        )
+                    );
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
@@ -4560,6 +4594,98 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                             )
                         );
                     }
+                }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::FiberReturn') ) {
+                    my ($val)      = $inst->operands->@*;
+                    my $fiber_reg  = Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => 'x28' );
+                    my $i64        = Brocken::Lindsay::IR::Type::i64();
+                    my $parent_tmp = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name . '.parent', type => Brocken::Lindsay::IR::Type::ptr() );
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'store_imm',
+                            operands => [
+                                Brocken::Jenny::MIR::MachineOperand->new(
+                                    kind  => 'mem',
+                                    value => { base => 'x28', disp => $fcl->{done} },
+                                    type  => $i64
+                                ),
+                                Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 1, type => $i64 )
+                            ],
+                            comment => 'FCB.done = 1'
+                        )
+                    );
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'load',
+                            operands => [
+                                $parent_tmp,
+                                Brocken::Jenny::MIR::MachineOperand->new(
+                                    kind  => 'mem',
+                                    value => { base => 'x28', disp => $fcl->{parent} },
+                                    type  => $i64
+                                )
+                            ],
+                            comment => 'load parent FCB from current FCB'
+                        )
+                    );
+                    my $lowered_val = $self->_lower_opnd($val);
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => ( $lowered_val->kind eq 'imm' ? 'store_imm' : 'store' ),
+                            operands => [
+                                Brocken::Jenny::MIR::MachineOperand->new(
+                                    kind  => 'mem',
+                                    value => { base => $parent_tmp->value, disp => $fcl->{transfer_value} },
+                                    type  => $i64
+                                ),
+                                $lowered_val
+                            ],
+                            comment => 'fiber return value -> parent FCB'
+                        )
+                    );
+                    Brocken::Jenny::StackGuard::swap_stack_limit( $mbb, $platform, $inst->name // 'fret', 'x28', $parent_tmp );
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'ctx_swap',
+                            operands => [ $fiber_reg, $parent_tmp ],
+                            comment  => 'return to parent FCB'
+                        )
+                    );
+                    if ( defined $inst->name ) {
+                        my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'load',
+                                operands => [
+                                    $dst,
+                                    Brocken::Jenny::MIR::MachineOperand->new(
+                                        kind  => 'mem',
+                                        value => { base => 'x28', disp => $fcl->{transfer_value} },
+                                        type  => $i64
+                                    )
+                                ],
+                                comment => 'next transfer value after fiber return'
+                            )
+                        );
+                    }
+                }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::FiberDone') ) {
+                    my ($fiber) = $inst->operands->@*;
+                    my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'load',
+                            operands => [
+                                $dst,
+                                Brocken::Jenny::MIR::MachineOperand->new(
+                                    kind  => 'mem',
+                                    value => { base => $self->_lower_opnd($fiber)->value, disp => $fcl->{done} },
+                                    type  => Brocken::Lindsay::IR::Type::i64()
+                                )
+                            ],
+                            comment => 'fiber done bit'
+                        )
+                    );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::FiberId') ) {
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );

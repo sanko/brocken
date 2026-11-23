@@ -1506,6 +1506,28 @@ exit 0;
 PROG
 };
 
+# The f64 rule above stops at a native 128-bit operand: `_emit_binop_ir` unboxes the box to that wide integer instead of
+# converting both sides to f64. The oracle used to numify the i128, hit fptosi's i64 indefinite value, and predict a zero
+# low word for the narrowed result (case 02293501010000001405).
+subtest 'boxed operand beside a wide integer stays integer' => sub {
+    test_prog( 'i128 plus promoted bool keeps its low word', <<'PROG', 91 );
+use feature 'brocken_native_types';
+my i32 $v1 = 23;
+my f64 $v2 = 97.0;
+my i128 $v3 = -122214831650283783710420212531354326107;
+my bool $v4 = false;
+$v1 = $v3 + $v4;
+$v1 = $v4 ^ $v1;
+$v2 = -$v1;
+$v1 = $v2;
+$v4 = $v2;
+exit $v4;
+PROG
+    my $replay = Brocken::Fuzz::run_case_id('02293501010000001405');
+    is $replay->{status}, 'pass', 'generated wide-plus-boxed case replays cleanly'
+        or diag "FAIL: $replay->{reason}\nSource:\n$replay->{source}";
+};
+
 # A declared `bool` parameter is promoted to a boxed `Any` for the whole function when a later assignment hands it a
 # value the logical type cannot hold. The parameter slot used to stay a native i1, so the assigned value was masked to
 # its low bit and folded to zero instead of surviving the round trip through the call.

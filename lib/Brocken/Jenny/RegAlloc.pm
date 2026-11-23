@@ -437,6 +437,18 @@ class Brocken::Jenny::RegAlloc::LinearScan v0.0.1 {
             $defined_phys{$_} = 1 for $platform->ctx_swap_scratch->@*;
         }
 
+        # A context switch is not an ordinary call: `ctx_swap` restores the ABI callee-saved registers on the way back
+        # into this fiber, overwriting any value live across the switch that happens to be held in one of them. Those
+        # values are restricted to caller registers below (where the caller-save spill code protects them around the
+        # switch). Win64 additionally omits rdi/rsi from the FCB save list, so even a callee register that is not
+        # restored by `ctx_swap` still loses its value; mark those unusable everywhere in the function.
+        if ( $has_ctx_swap && !$is_float && $platform->can('arch') ) {
+            require Brocken::Jenny::FCB;
+            my $fcb   = Brocken::Jenny::FCB::fcb_layout($platform);
+            my %saved = map { $_ => 1 } $fcb->{saved}->@*;
+            $defined_phys{$_} = 1 for grep { !$saved{$_} } @callee_regs;
+        }
+
         # Exclude every caller-saved register when the function calls setjmp.
         if ( $has_setjmp && !$is_float ) {
             $defined_phys{$_} = 1 for @caller_regs;

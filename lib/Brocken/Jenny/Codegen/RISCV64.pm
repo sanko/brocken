@@ -451,25 +451,16 @@ class Brocken::Jenny::Codegen::RISCV64 v0.0.1 {
             )
         );
 
-        # Allocate main Isolate Control Block (ICB) - thread-local state holder
+        # Forward the ICB the entry received from _start. _real_main's own prologue calls _init on this ICB, so the
+        # wrapper must not substitute a fresh stack-allocated one: it would leave the heap cursor and every other ICB
+        # field uninitialized, and bump_alloc would carve objects out of the entry stack over the return address.
         my $icb = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => '%init.icb', type => $ptr );
+        my ($arg0) = $platform->abi->argument_locations( ['int'] )->@*;
         $mbb->add_instruction(
             Brocken::Jenny::MIR::MachineInstruction->new(
-                opcode   => 'alloca',
-                operands => [ $icb, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => Brocken::ICB::SIZE, type => $i64 ) ],
-                comment  => 'main thread ICB'
-            )
-        );
-
-        # Zero ICB.heap_cursor (offset 0) - marks "not yet initialized"
-        $mbb->add_instruction(
-            Brocken::Jenny::MIR::MachineInstruction->new(
-                opcode   => 'store_imm',
-                operands => [
-                    Brocken::Jenny::MIR::MachineOperand->new( kind => 'mem', value => { base => '%init.icb', disp => 0 }, type => $i64 ),
-                    Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0,                                  type => $i64 )
-                ],
-                comment => 'ICB.heap_cursor = NULL'
+                opcode   => 'mov',
+                operands => [ $icb, Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $arg0 ) ],
+                comment  => 'main thread ICB = incoming heap base'
             )
         );
 

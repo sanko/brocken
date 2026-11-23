@@ -10,9 +10,9 @@
 #   * the register region -- one 8-byte slot per register `ctx_swap` spills, in save order. The fiber
 #     register is always in this list and its slot doubles as FCB.self.
 #
-#   * the named fields after it -- saved_sp, parent, resume_pc, os_thread, stack_limit and, on the
-#     backends that route a transfer value through the FCB rather than the return register,
-#     transfer_value.
+#   * the named fields after it -- saved_sp, parent, resume_pc, os_thread, stack_limit, the transfer value on
+#     backends that need one, the hidden closure entry arguments (entry_want/entry_env; the heap base already
+#     arrives in arg0 via StackGuard), and the fiber completion bit (done).
 #
 # ARM64 and RISC-V list the stack pointer among the registers they spill, so FCB.saved_sp reuses that
 # slot; x86-64 has no link register and saves rsp on its own, so saved_sp gets the first slot after
@@ -75,6 +75,13 @@ sub arch_layout ($arch) {
     }
     if ( $TRANSFER{$arch} ) {
         $off{transfer_value} = $cursor;
+        $cursor += 8;
+    }
+
+    # Hidden entry arguments for a static fiber callee. StackGuard already puts the ICB (the hidden %__heap_base)
+    # in arg0 on every switch, so only the want flag and closure environment need FCB slots.
+    for my $field (qw[entry_want entry_env done]) {
+        $off{$field} = $cursor;
         $cursor += 8;
     }
     $off{size} = $cursor;
