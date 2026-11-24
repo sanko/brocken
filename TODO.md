@@ -295,6 +295,15 @@ These tasks are deliberate compatibility extensions for compiling historical Per
 - [x] **Exception-Safe `local` Restore:** Saves are tracked with per-declaration active flags and a hidden cleanup landing. Native x86-64 registers a cleanup-only unwind region that restores live saves in LIFO order and resumes the exception; user `try` scopes push a dispatch marker so a bare throw with no active handler still falls through instead of entering that cleanup. SJLJ targets push a cleanup-kind handler that `rt_throw` skips when no catch-capable handler exists, then restores and rethrows through the remaining handler chain. Same-frame exits clear the flags so cleanup blocks cannot double-restore. Pinned by cross-frame `throw`/`die`, nested-callee, boxed-global, and unexecuted-save cases in `t/10000_katsuro/11358_local_scoping.t`.
 - [x] **`const` Compile-Time Constants:** Parse `const TYPE $NAME = EXPR;` and reject non-constant initializers before lowering.
 - [x] **String Interpolation:** Stamp quote style on `STRING` tokens and expand simple `$name`/`${name}` in double-quoted strings through existing concatenation lowering.
+- [ ] **Brocken I/O (Internal Filehandle Layer):** Build a small fd-backed I/O abstraction instead of importing PerlIO wholesale. It owns handle selection, buffering discipline, and backend dispatch (libc today, raw platform syscalls and WASI later); value formatting stays in the lowerer. PerlIO-style user layers are not exposed by the first slices.
+  - [x] **Standard Output/Error Handles:** `say`/`print` accept `STDOUT` and `STDERR` bareword handles. `STDOUT` keeps the existing `puts` path; `STDERR` routes through the existing `rt_write_stderr` runtime helper with a trailing newline, preserving Brocken's current `print` semantics. `STDIN` as an output handle is a compile error. Pinned by `t/10000_katsuro/11359_filehandle_io.t`.
+  - [ ] **Opaque Handle Values:** Introduce a managed handle value with explicit fd, mode, and error state; standard handles become constants backed by it.
+  - [ ] **Filehandle Builtins:** `open`, `close`, `<$fh>`, `readline`, `eof`, `print $fh`, and `say $fh`.
+  - [ ] **Buffering and Text Mode:** Buffered read/write, flush at exit/`die`, `binmode`, `:raw`/`:crlf`, and `seek`/`tell`.
+  - [ ] **Backend Adapters:** Switch from libc to platform syscalls for the no-libc track and to WASI `fd_read`/`fd_write` for Wasm without changing lowering.
+  - [ ] **In-Memory and Encoding Layers:** Scalar handles and `:encoding(UTF-8)` only after the fd layer is stable.
+  - [ ] **Perl Semantics Reconciliation:** Decide whether Brocken's newline-adding `print` should become Perl's newline-free `print`, with a deliberate migration and test update.
+  - [ ] **Runtime Helper Accounting:** Each new Brocken I/O runtime helper must update the function-count expectation in `t/10000_katsuro/10400_lowerer.t` in the same commit.
 
 ---
 

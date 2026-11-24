@@ -264,6 +264,9 @@ class Brocken::Katsuro::AST::Expr::Want v0.0.1 : isa(Brocken::Katsuro::AST::Node
 class Brocken::Katsuro::AST::Expr::Call v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $func_name : param : reader;
     field $args : param : reader = [];
+
+    # Optional bareword output handle on `say`/`print` (`STDOUT` or `STDERR`). Ordinary calls leave it undef.
+    field $handle : param : reader = undef;
 };
 
 # `sub (params) :returns(T) { body }` -- an anonymous subroutine expression. The closure pre-pass fills in

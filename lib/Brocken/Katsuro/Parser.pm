@@ -1150,6 +1150,20 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $tok  = $self->advance();
         my $name = $tok->{value};
 
+        # Perl's indirect-object form selects an output handle before the list: `print STDERR "oops"`. Only the two
+        # standard output streams are recognised in the first Brocken I/O slice. A parenthesised argument list after
+        # the handle is still parsed normally, so `print STDOUT("x")` selects STDOUT and prints `x`.
+        my $handle;
+        if ( !$self->check('(') && $self->check('IDENT') ) {
+            my $candidate = $self->peek();
+            if ( $candidate->{value} =~ /^(?:STDOUT|STDERR|STDIN)$/ ) {
+                $self->advance();
+                Carp::croak( "Brocken I/O: STDIN is not an output handle at " . $self->_loc($candidate) )
+                    if $candidate->{value} eq 'STDIN';
+                $handle = $candidate->{value};
+            }
+        }
+
         # `say`/`print` take either the parenthesised form or a bare list that runs to the end of the statement:
         # `say 'hi', 'there'`. The bare form is the same list-operator parsing a paren-less sub call uses.
         my $args;
@@ -1160,8 +1174,15 @@ class Brocken::Katsuro::Parser v0.0.1 {
         else {
             $args = $self->parse_parenless_args;
         }
-        return $self->_end_statement( Brocken::Katsuro::AST::Expr::Call->new( $self->_pos_token($tok), func_name => $name, args => $args ),
-            "Expected ';' after $name()" );
+        return $self->_end_statement(
+            Brocken::Katsuro::AST::Expr::Call->new(
+                $self->_pos_token($tok),
+                func_name => $name,
+                args      => $args,
+                handle    => $handle,
+            ),
+            "Expected ';' after $name()"
+        );
     }
 
     method parse_block() {

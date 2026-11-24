@@ -5625,6 +5625,37 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $msg;
     }
 
+    # Lower `say`/`print` with an explicit standard handle. `STDOUT` still takes the ordinary `puts` path (handled by
+    # `lower_call_expr`), so this is only reached for `STDERR`. The runtime already owns an fd-2 writer used by `warn`
+    # and `die`; reusing it keeps this slice free of new IR/runtime functions. `fflush(NULL)` preserves the ordering
+    # those diagnostics already guarantee, and the trailing newline keeps the current Brocken `print` behavior.
+    method _lower_io_print( $name, $ast, $line, $col ) {
+        my $handle = $ast->handle;
+        Carp::croak( "Brocken I/O: '$handle' is not an output handle at " . $self->_loc($ast) )
+            unless $handle eq 'STDERR';
+
+        my $ptr    = Brocken::Lindsay::IR::Type::ptr();
+        my $i64    = Brocken::Lindsay::IR::Type::i64();
+        my $msg    = $self->_concat_stringified( $ast->args, $ast, $line, $col );
+        my $fflush = $self->_ensure_extern( 'fflush', $i64, [$ptr] );
+        my $null   = Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 );
+        $builder->build_call( $fflush, [$null], undef, $line, $col );
+
+        my $strlen = $self->_ensure_extern( $self->_crt_name('strlen'), $i64, [$ptr] );
+        my $len    = $builder->build_call( $strlen, [$msg], undef, $line, $col );
+        my $writer = $self->_reflect_runtime( 'rt_write_stderr', $ast, $line, $col );
+
+        $self->_emit_fuel_check( $line, $col );
+        my $ok = $builder->build_call( $writer, [ $msg, $len ], undef, $line, $col );
+
+        my $nl  = $self->_reflect_rodata("\n");
+        my $one = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 );
+        $self->_emit_fuel_check( $line, $col );
+        my $nl_ok = $builder->build_call( $writer, [ $nl, $one ], undef, $line, $col );
+
+        return $builder->build_select( $ok, $nl_ok, $ok, undef, $line, $col );
+    }
+
     # Write a NUL-terminated string plus a newline to stderr. libc `write(2, ...)` is used rather than `fputs(stderr,
     # ...)`: stderr is a macro, not an importable symbol, on Windows. stdout is flushed first (`fflush(NULL)`) so a
     # buffered `say` does not appear after the diagnostic; `strlen` supplies the byte count.
@@ -8636,6 +8667,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # Preserve the old literal-only diagnostic when a Pod6 document exists but no table was requested.
             return $self->_lower_pod_read( $name, $ast, $line, $col ) if $pod_document && $name ne 'pod_for';
         }
+
+        # Brocken I/O's first slice only changes the sink for an explicit bareword handle. `STDOUT` stays on the
+        # ordinary `puts` path below; `STDERR` needs the runtime's fd-2 writer instead.
+        if ( ( $name eq 'say' || $name eq 'print' ) && ( $ast->handle // '' ) eq 'STDERR' ) {
+            return $self->_lower_io_print( $name, $ast, $line, $col );
+        }
+
         my $callee   = $functions->{$name};
         my $resolved = $name;
         if ( !$callee && defined $current_package && length $current_package ) {
