@@ -77,7 +77,9 @@ class Brocken::Katsuro::AST::Expr::BinOp v0.0.1 : isa(Brocken::Katsuro::AST::Nod
     field $rhs : param : reader;                  # AST::Node
 };
 class Brocken::Katsuro::AST::Expr::Regex v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
-    field $pattern        : param : reader;        # compile-time literal pattern bytes, anchors removed
+    field $pattern        : param : reader;        # display form of the compile-time literal pattern, anchors removed
+    field $program        : param : reader = '';   # printable byte program interpreted by the runtime matcher
+    field $needs_matcher  : param : reader = 0;    # true when the pattern uses a quantifier, dot, or character class
     field $flags          : param : reader = '';   # empty in the literal slice
     field $anchored_start : param : reader = 0;    # leading ^ matched at offset 0
     field $anchored_end   : param : reader = 0;    # trailing $ matched at the end of the subject

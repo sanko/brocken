@@ -2565,6 +2565,104 @@ package Brocken::Runtime {
         return str_rindex( $haystack, $needle, str_len($haystack) );
     }
 
+    # Interpret the printable regex byte program emitted by the compiler. Each atom record is seven characters:
+    # opcode, two hex digits of argument, two of minimum repetitions, and two of maximum (FF is unbounded). A `B`
+    # record is followed by a 256-character '0'/'1' bitmap. `$pos` starts at -1, which asks the helper to try every
+    # subject offset; recursive calls pass a real subject offset and program position. The edge anchors are carried in
+    # as flags so the same helper covers anchored and unanchored patterns.
+    sub regex_match( ptr $s, ptr $program, i64 $start_anchor, i64 $end_anchor, i64 $pos, i64 $pp ) : returns(i64) {
+        if ( Brocken::ptr_cmp_eq( $s, 0 ) ) { return 0; }
+        if ( Brocken::ptr_cmp_eq( $program, 0 ) ) { return 0; }
+        my i64 $slen = str_len($s);
+
+        if ( $pos < 0 ) {
+            my i64 $start = 0;
+            while ( $start <= $slen ) {
+                if ( $start_anchor == 0 || $start == 0 ) {
+                    if ( regex_match( $s, $program, $start_anchor, $end_anchor, $start, 0 ) != 0 ) {
+                        return 1;
+                    }
+                }
+                if ( $start_anchor != 0 ) { return 0; }
+                $start = $start + 1;
+            }
+            return 0;
+        }
+
+        my i64 $at = $pp;
+        while (1) {
+            my u8 $op = Brocken::load_u8( Brocken::ptr_add( $program, $at ) );
+
+            if ( $op == 69 ) {    # E -- end of program
+                if ( $end_anchor != 0 && $pos != $slen ) { return 0; }
+                return 1;
+            }
+            if ( $pos >= $slen ) { return 0; }
+            if ( $op != 76 && $op != 68 && $op != 66 ) { return 0; }
+
+            my u8 $arg_hi_c = Brocken::load_u8( Brocken::ptr_add( $program, $at + 1 ) );
+            my i64 $arg_hi = 0;
+            if ( $arg_hi_c >= 65 ) { $arg_hi = $arg_hi_c - 55; } else { $arg_hi = $arg_hi_c - 48; }
+            my u8 $arg_lo_c = Brocken::load_u8( Brocken::ptr_add( $program, $at + 2 ) );
+            my i64 $arg_lo = 0;
+            if ( $arg_lo_c >= 65 ) { $arg_lo = $arg_lo_c - 55; } else { $arg_lo = $arg_lo_c - 48; }
+            my i64 $arg = $arg_hi * 16 + $arg_lo;
+
+            my u8 $min_hi_c = Brocken::load_u8( Brocken::ptr_add( $program, $at + 3 ) );
+            my i64 $min_hi = 0;
+            if ( $min_hi_c >= 65 ) { $min_hi = $min_hi_c - 55; } else { $min_hi = $min_hi_c - 48; }
+            my u8 $min_lo_c = Brocken::load_u8( Brocken::ptr_add( $program, $at + 4 ) );
+            my i64 $min_lo = 0;
+            if ( $min_lo_c >= 65 ) { $min_lo = $min_lo_c - 55; } else { $min_lo = $min_lo_c - 48; }
+            my i64 $min = $min_hi * 16 + $min_lo;
+
+            my u8 $max_hi_c = Brocken::load_u8( Brocken::ptr_add( $program, $at + 5 ) );
+            my i64 $max_hi = 0;
+            if ( $max_hi_c >= 65 ) { $max_hi = $max_hi_c - 55; } else { $max_hi = $max_hi_c - 48; }
+            my u8 $max_lo_c = Brocken::load_u8( Brocken::ptr_add( $program, $at + 6 ) );
+            my i64 $max_lo = 0;
+            if ( $max_lo_c >= 65 ) { $max_lo = $max_lo_c - 55; } else { $max_lo = $max_lo_c - 48; }
+            my i64 $max = $max_hi * 16 + $max_lo;
+
+            my i64 $remaining = $slen - $pos;
+            my i64 $limit = $max;
+            if ( $limit == 255 ) { $limit = $remaining; }
+            if ( $limit > $remaining ) { $limit = $remaining; }
+
+            my i64 $next_at = $at + 7;
+            if ( $op == 66 ) { $next_at = $next_at + 256; }
+
+            my i64 $count = 0;
+            while ( $count < $limit ) {
+                my u8 $c = Brocken::load_u8( Brocken::ptr_add( $s, $pos + $count ) );
+                if ( $c == 0 ) { last; }
+                my i64 $matches = 0;
+                if ( $op == 76 ) {
+                    if ( $c == $arg ) { $matches = 1; }
+                }
+                elsif ( $op == 68 ) {
+                    if ( $c != 10 ) { $matches = 1; }
+                }
+                else {
+                    my u8 $bit = Brocken::load_u8( Brocken::ptr_add( $program, $at + 7 + $c ) );
+                    if ( $bit == 49 ) { $matches = 1; }
+                }
+                if ( $matches == 0 ) { last; }
+                $count = $count + 1;
+            }
+            if ( $count < $min ) { return 0; }
+
+            my i64 $try = $count;
+            while ( $try >= $min ) {
+                if ( regex_match( $s, $program, $start_anchor, $end_anchor, $pos + $try, $next_at ) != 0 ) {
+                    return 1;
+                }
+                $try = $try - 1;
+            }
+            return 0;
+        }
+    }
+
     sub str_lc( ptr $hb, ptr $s ) : returns(ptr) {
         if ( Brocken::ptr_cmp_eq( $s, 0 ) ) { return _empty_str($hb); }
         my i64 $len = str_len($s);

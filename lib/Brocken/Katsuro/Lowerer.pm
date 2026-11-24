@@ -8566,11 +8566,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Unknown string comparison '$op' at " . $self->_loc($node) );
     }
 
-    # Literal `=~`/`!~`: stringify the left operand exactly as string comparisons do, then search the interned pattern
-    # bytes with existing runtime helpers. `^pattern` is an index at offset zero, `pattern$` is a rightmost match ending
-    # at the subject's length, and `^pattern$` is whole-string equality. Reusing those helpers leaves the runtime helper
-    # count unchanged, so the 307-function fixture still passes. The pattern is a compile-time String in rodata, so no
-    # interpolation or dynamic pattern is possible here.
+    # Literal `=~`/`!~`: stringify the left operand exactly as string comparisons do. Plain literal patterns keep the
+    # fast path through the existing string helpers (`str_index`, `str_rindex_end`, `str_cmp`); a pattern using a
+    # quantifier, dot, or character class is compiled by the lexer into a printable byte program interpreted by the one
+    # new `regex_match` runtime helper. `^pattern`, `pattern$`, and `^pattern$` remain anchors in both paths. Everything
+    # is compile-time text, so no interpolation or dynamic pattern is possible here.
     method lower_match($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $regex  = $ast->regex;
@@ -8579,40 +8579,57 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         my $raw      = $self->lower_expression( $ast->expr );
         my $haystack = $self->_stringify_value( $raw, $ast, $line, $col );
-        my $needle   = $self->_reflect_rodata( $regex->pattern );
         my $zero_i64 = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
         $self->_emit_fuel_check( $line, $col );
 
         my $found;
-        if ( $regex->anchored_start && $regex->anchored_end ) {
-            my $cmp = $builder->build_call(
-                $self->_reflect_runtime( 'str_cmp', $ast, $line, $col ),
-                [ $haystack, $needle ], undef, $line, $col
+        if ( $regex->needs_matcher ) {
+            my $program   = $self->_reflect_rodata( $regex->program );
+            my $start_anchor = Brocken::Lindsay::IR::Constant->new(
+                type => Brocken::Lindsay::IR::Type::i64(), value => ( $regex->anchored_start ? 1 : 0 )
             );
-            $found = $builder->build_icmp( 'eq', $cmp, $zero_i64, undef, $line, $col );
-        }
-        elsif ( $regex->anchored_start ) {
-            my $index = $builder->build_call(
-                $self->_reflect_runtime( 'str_index', $ast, $line, $col ),
-                [ $haystack, $needle, $zero_i64 ], undef, $line, $col
+            my $end_anchor = Brocken::Lindsay::IR::Constant->new(
+                type => Brocken::Lindsay::IR::Type::i64(), value => ( $regex->anchored_end ? 1 : 0 )
             );
-            $found = $builder->build_icmp( 'eq', $index, $zero_i64, undef, $line, $col );
-        }
-        elsif ( $regex->anchored_end ) {
-            my $hlen     = $builder->build_call( $self->_reflect_runtime( 'str_len', $ast, $line, $col ), [$haystack], undef, $line, $col );
-            my $nlen     = $builder->build_call( $self->_reflect_runtime( 'str_len', $ast, $line, $col ), [$needle],   undef, $line, $col );
-            my $last     = $builder->build_call( $self->_reflect_runtime( 'str_rindex_end', $ast, $line, $col ), [ $haystack, $needle ], undef, $line, $col );
-            my $expected = $builder->build_sub( $hlen, $nlen, undef, $line, $col );
-            my $nonnegative = $builder->build_icmp( 'sge', $last, $zero_i64, undef, $line, $col );
-            my $at_end      = $builder->build_icmp( 'eq', $last, $expected, undef, $line, $col );
-            $found = $builder->build_and( $nonnegative, $at_end, undef, $line, $col );
+            my $minus_one = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => -1 );
+            my $matched = $builder->build_call(
+                $self->_reflect_runtime( 'regex_match', $ast, $line, $col ),
+                [ $haystack, $program, $start_anchor, $end_anchor, $minus_one, $zero_i64 ], undef, $line, $col
+            );
+            $found = $builder->build_icmp( 'ne', $matched, $zero_i64, undef, $line, $col );
         }
         else {
-            my $index = $builder->build_call(
-                $self->_reflect_runtime( 'str_index', $ast, $line, $col ),
-                [ $haystack, $needle, $zero_i64 ], undef, $line, $col
-            );
-            $found = $builder->build_icmp( 'sge', $index, $zero_i64, undef, $line, $col );
+            my $needle = $self->_reflect_rodata( $regex->pattern );
+            if ( $regex->anchored_start && $regex->anchored_end ) {
+                my $cmp = $builder->build_call(
+                    $self->_reflect_runtime( 'str_cmp', $ast, $line, $col ),
+                    [ $haystack, $needle ], undef, $line, $col
+                );
+                $found = $builder->build_icmp( 'eq', $cmp, $zero_i64, undef, $line, $col );
+            }
+            elsif ( $regex->anchored_start ) {
+                my $index = $builder->build_call(
+                    $self->_reflect_runtime( 'str_index', $ast, $line, $col ),
+                    [ $haystack, $needle, $zero_i64 ], undef, $line, $col
+                );
+                $found = $builder->build_icmp( 'eq', $index, $zero_i64, undef, $line, $col );
+            }
+            elsif ( $regex->anchored_end ) {
+                my $hlen     = $builder->build_call( $self->_reflect_runtime( 'str_len', $ast, $line, $col ), [$haystack], undef, $line, $col );
+                my $nlen     = $builder->build_call( $self->_reflect_runtime( 'str_len', $ast, $line, $col ), [$needle],   undef, $line, $col );
+                my $last     = $builder->build_call( $self->_reflect_runtime( 'str_rindex_end', $ast, $line, $col ), [ $haystack, $needle ], undef, $line, $col );
+                my $expected = $builder->build_sub( $hlen, $nlen, undef, $line, $col );
+                my $nonnegative = $builder->build_icmp( 'sge', $last, $zero_i64, undef, $line, $col );
+                my $at_end      = $builder->build_icmp( 'eq', $last, $expected, undef, $line, $col );
+                $found = $builder->build_and( $nonnegative, $at_end, undef, $line, $col );
+            }
+            else {
+                my $index = $builder->build_call(
+                    $self->_reflect_runtime( 'str_index', $ast, $line, $col ),
+                    [ $haystack, $needle, $zero_i64 ], undef, $line, $col
+                );
+                $found = $builder->build_icmp( 'sge', $index, $zero_i64, undef, $line, $col );
+            }
         }
         $self->_release_owned_call_temp( $raw, $line, $col );
 

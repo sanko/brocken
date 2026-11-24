@@ -438,9 +438,12 @@ class Brocken::Katsuro::Lexer v0.0.1 {
 
         my $token = $quoted->{token};
         my ( $body, $anchored_start, $anchored_end ) = $self->_split_regex_anchors( $token->{raw} );
-        my $pattern = $self->_decode_regex_body( $body, $token->{delim}, $token->{quote_close} );
+        my ( $pattern, $program, $needs_matcher )
+            = $self->_compile_regex_body( $body, $token->{delim}, $token->{quote_close} );
         $token->{value}          = $pattern;
         $token->{pattern}        = $pattern;
+        $token->{program}        = $program;
+        $token->{needs_matcher}  = $needs_matcher;
         $token->{anchored_start} = $anchored_start;
         $token->{anchored_end}   = $anchored_end;
         $token->{flags}          = '';
@@ -471,46 +474,223 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         return ( $body, $anchored_start, $anchored_end );
     }
 
-    # Decode a literal regex body. Metacharacters are not implemented yet, so an unescaped one is a compile error rather
-    # than being silently treated as literal text. An escaped metacharacter, delimiter, or backslash means its literal
-    # byte; the small control escapes match the string-literal spellings Brocken already accepts.
-    method _decode_regex_body( $raw, $delim, $close ) {
-        my %control = ( n => "\n", t => "\t", r => "\r", f => "\f" );
-        my %meta    = map { $_ => 1 } split //, '.^$*+?()[]{}|';
-        my @out;
+    # Compile a regex body into a display form and a printable byte program. The program uses one record per atom:
+    # `L` literal, `D` dot, `B` class plus a 256-byte '0'/'1' bitmap, and `E` end. Each header is seven characters --
+    # opcode, two hex digits of argument, two of minimum repetitions, two of maximum (FF means unbounded). The runtime
+    # helper interprets that program, so all parsing and diagnostics stay compile-time and no interpolation is possible.
+    method _compile_regex_body( $raw, $delim, $close ) {
+        my @atoms;
+        my $needs_matcher = 0;
         my $i   = 0;
         my $len = length $raw;
         while ( $i < $len ) {
-            my $ch = substr( $raw, $i, 1 );
+            my $ch   = substr( $raw, $i, 1 );
+            my $atom;
             if ( $ch eq '\\' ) {
                 croak "A regex pattern cannot end with a backslash at $filename line $line, col $col"
                     if $i + 1 >= $len;
-                my $esc = substr( $raw, $i + 1, 1 );
+                my $esc  = substr( $raw, $i + 1, 1 );
+                my $item = $self->_regex_escape_item( $esc, $delim, $close );
+                $atom = $item->{kind} eq 'class'
+                    ? { type => 'B', bitmap => $item->{bits}, display => $item->{display} }
+                    : { type => 'L', byte => $item->{byte}, display => $item->{display} };
                 $i += 2;
-                if ( $esc eq $delim || $esc eq $close || $esc eq '\\' || $esc eq '/' || $meta{$esc} ) {
-                    push @out, $esc;
-                    next;
-                }
-                if ( exists $control{$esc} ) {
-                    push @out, $control{$esc};
-                    next;
-                }
-                if ( $esc eq '0' ) {
-                    croak "NUL bytes are not supported in regex patterns at $filename line $line, col $col";
-                }
-                croak "Unsupported regex escape '\\$esc' at $filename line $line, col $col";
             }
-            if ( $meta{$ch} ) {
-                croak "Brocken regular expressions support literal patterns only; unsupported metacharacter '$ch' at "
-                    . "$filename line $line, col $col";
+            elsif ( $ch eq '[' ) {
+                my ( $bits, $next, $display ) = $self->_parse_regex_class( $raw, $i, $delim, $close );
+                $atom = { type => 'B', bitmap => $bits, display => $display };
+                $i = $next;
             }
-            if ( $ch eq "\0" ) {
+            elsif ( $ch eq '.' ) {
+                $atom = { type => 'D', display => '.' };
+                $i++;
+            }
+            elsif ( $ch =~ /^[*+?]$/ ) {
+                croak "Regex quantifier '$ch' has nothing to repeat at $filename line $line, col $col";
+            }
+            elsif ( $ch eq '{' ) {
+                croak "Regex quantifier has nothing to repeat at $filename line $line, col $col";
+            }
+            elsif ( $ch =~ /^[\^$|()]$/ ) {
+                croak "Brocken regular expressions do not support '$ch' yet at $filename line $line, col $col";
+            }
+            elsif ( $ch eq "\0" ) {
                 croak "NUL bytes are not supported in regex patterns at $filename line $line, col $col";
             }
-            push @out, $ch;
+            else {
+                croak "Regex patterns accept bytes only at $filename line $line, col $col" if ord($ch) > 255;
+                $atom = { type => 'L', byte => ord($ch), display => $ch };
+                $i++;
+            }
+
+            my ( $min, $max, $quantifier, $next ) = ( 1, 1, '', $i );
+            if ( $next < $len ) {
+                my $q = substr( $raw, $next, 1 );
+                if ( $q eq '*' ) {
+                    ( $min, $max, $quantifier, $next ) = ( 0, 255, '*', $next + 1 );
+                }
+                elsif ( $q eq '+' ) {
+                    ( $min, $max, $quantifier, $next ) = ( 1, 255, '+', $next + 1 );
+                }
+                elsif ( $q eq '?' ) {
+                    ( $min, $max, $quantifier, $next ) = ( 0, 1, '?', $next + 1 );
+                }
+                elsif ( $q eq '{' ) {
+                    my $end = index( $raw, '}', $next + 1 );
+                    croak "Unterminated regex quantifier at $filename line $line, col $col" if $end < 0;
+                    my $spec = substr( $raw, $next + 1, $end - $next - 1 );
+                    croak "Invalid regex quantifier '{$spec}' at $filename line $line, col $col"
+                        unless $spec =~ /^\d+(?:,(?:\d*)?)?$/;
+                    my ( $lo, $hi ) = split /,/, $spec, 2;
+                    $min = 0 + $lo;
+                    $max = !defined $hi ? $min : ( $hi eq '' ? 255 : 0 + $hi );
+                    croak "Regex repetition counts are limited to 254 in this slice at $filename line $line, col $col"
+                        if $min > 254 || ( defined $hi && $hi ne '' && $max > 254 );
+                    croak "Regex quantifier maximum $max is below minimum $min at $filename line $line, col $col"
+                        if $max != 255 && $max < $min;
+                    ( $quantifier, $next ) = ( '{' . $spec . '}', $end + 1 );
+                }
+                croak "Regex quantifiers cannot be stacked at $filename line $line, col $col"
+                    if length $quantifier && $next < $len && substr( $raw, $next, 1 ) =~ /^[*+?{]$/;
+            }
+            $atom->{min}     = $min;
+            $atom->{max}     = $max;
+            $atom->{display} .= $quantifier;
+            push @atoms, $atom;
+            $needs_matcher = 1 if $atom->{type} ne 'L' || $min != 1 || $max != 1;
+            $i = $next;
+        }
+
+        my $program = '';
+        for my $atom (@atoms) {
+            my $arg = $atom->{type} eq 'L' ? $atom->{byte} : 0;
+            $program .= sprintf( '%s%02X%02X%02X', $atom->{type}, $arg, $atom->{min}, $atom->{max} );
+            $program .= $atom->{bitmap} if $atom->{type} eq 'B';
+        }
+        return ( join( '', map { $_->{display} } @atoms ), $program . 'E', $needs_matcher );
+    }
+
+    # Decode one backslash escape as either a literal byte or a character-class bitmap. Escaped metacharacters, the
+    # current delimiter, slash, and backslash mean their literal byte; \d/\D, \w/\W, \s/\S are the ASCII class shorthands.
+    method _regex_escape_item( $esc, $delim, $close ) {
+        my %control = ( n => "\n", t => "\t", r => "\r", f => "\f" );
+        my %meta    = map { $_ => 1 } split //, '.^$*+?()[]{}|-\\/';
+        if ( $esc eq $delim || $esc eq $close || $esc eq '\\' || $esc eq '/' || $meta{$esc} ) {
+            return { kind => 'literal', byte => ord($esc), display => $esc };
+        }
+        if ( exists $control{$esc} ) {
+            return { kind => 'literal', byte => ord( $control{$esc} ), display => $control{$esc} };
+        }
+        if ( $esc eq '0' ) {
+            croak "NUL bytes are not supported in regex patterns at $filename line $line, col $col";
+        }
+        my %class = ( d => [ 'd', 0 ], D => [ 'd', 1 ], w => [ 'w', 0 ], W => [ 'w', 1 ], s => [ 's', 0 ], S => [ 's', 1 ] );
+        if ( exists $class{$esc} ) {
+            my ( $kind, $negate ) = $class{$esc}->@*;
+            return { kind => 'class', bits => $self->_regex_class_shorthand( $kind, $negate ), display => '\\' . $esc };
+        }
+        croak "Unsupported regex escape '\\$esc' at $filename line $line, col $col";
+    }
+
+    method _regex_class_shorthand( $kind, $negate ) {
+        my @ranges = $kind eq 'd' ? ( [ 48, 57 ] ) :
+            $kind eq 'w' ? ( [ 48, 57 ], [ 65, 90 ], [ 95, 95 ], [ 97, 122 ] ) :
+            ( [ 9, 13 ], [ 32, 32 ] );
+        my $bits = '0' x 256;
+        for my $range (@ranges) {
+            substr( $bits, $range->[0], $range->[1] - $range->[0] + 1 ) = '1' x ( $range->[1] - $range->[0] + 1 );
+        }
+        $bits =~ tr/01/10/ if $negate;
+        return $bits;
+    }
+
+    # Parse one `[...]` class starting at the opening bracket. Ranges, negated classes, and the shorthand escapes are
+    # folded into a 256-bit bitmap at compile time, so the runtime helper only has to test one byte.
+    method _parse_regex_class( $raw, $start, $delim, $close ) {
+        my $i       = $start + 1;
+        my $len     = length $raw;
+        my $negated = 0;
+        if ( $i < $len && substr( $raw, $i, 1 ) eq '^' ) {
+            $negated = 1;
             $i++;
         }
-        return join '', @out;
+        my $bits    = '0' x 256;
+        my $display = '';
+        my $have    = 0;
+        my $closed  = 0;
+        while ( $i < $len ) {
+            my $ch = substr( $raw, $i, 1 );
+            if ( $ch eq ']' && $have ) {
+                $closed = 1;
+                $i++;
+                last;
+            }
+            my ( $lo, $hi, $class_bits, $part, $next ) = ( 0, 0, undef, '', $i );
+            if ( $ch eq '\\' ) {
+                croak "A regex character class cannot end with a backslash at $filename line $line, col $col"
+                    if $i + 1 >= $len;
+                my $esc  = substr( $raw, $i + 1, 1 );
+                my $item = $self->_regex_escape_item( $esc, $delim, $close );
+                if ( $item->{kind} eq 'class' ) {
+                    $class_bits = $item->{bits};
+                    $part       = $item->{display};
+                }
+                else {
+                    ( $lo, $hi ) = ( $item->{byte}, $item->{byte} );
+                    $part = '\\' . $esc;
+                }
+                $next = $i + 2;
+            }
+            else {
+                croak "Regex patterns accept bytes only at $filename line $line, col $col" if ord($ch) > 255;
+                ( $lo, $hi ) = ( ord($ch), ord($ch) );
+                $part = $ch;
+                $next = $i + 1;
+            }
+            if ( defined $class_bits ) {
+                croak "Regex character ranges need literal endpoints at $filename line $line, col $col"
+                    if $next < $len && substr( $raw, $next, 1 ) eq '-' && $next + 1 < $len
+                    && substr( $raw, $next + 1, 1 ) ne ']';
+                # Fold the class shorthand into the class bitmap one byte at a time.
+                for my $byte ( 0 .. 255 ) {
+                    if ( substr( $class_bits, $byte, 1 ) eq '1' ) { substr( $bits, $byte, 1 ) = '1'; }
+                }
+                $display .= $part;
+            }
+            else {
+                if ( $next < $len && substr( $raw, $next, 1 ) eq '-' && $next + 1 < $len
+                    && substr( $raw, $next + 1, 1 ) ne ']' ) {
+                    my $end_ch = substr( $raw, $next + 1, 1 );
+                    my $end_part;
+                    if ( $end_ch eq '\\' ) {
+                        croak "A regex character class cannot end with a backslash at $filename line $line, col $col"
+                            if $next + 2 >= $len;
+                        my $esc  = substr( $raw, $next + 2, 1 );
+                        my $item = $self->_regex_escape_item( $esc, $delim, $close );
+                        croak "Regex character ranges need literal endpoints at $filename line $line, col $col"
+                            if $item->{kind} ne 'literal';
+                        ( $hi, $end_part ) = ( $item->{byte}, '\\' . $esc );
+                        $next += 3;
+                    }
+                    else {
+                        croak "Regex patterns accept bytes only at $filename line $line, col $col" if ord($end_ch) > 255;
+                        ( $hi, $end_part ) = ( ord($end_ch), $end_ch );
+                        $next += 2;
+                    }
+                    croak "Invalid reversed regex character range '$part-$end_part' at $filename line $line, col $col"
+                        if $hi < $lo;
+                    $part .= '-' . $end_part;
+                }
+                for my $byte ( $lo .. $hi ) { substr( $bits, $byte, 1 ) = '1'; }
+                $display .= $part;
+            }
+            $have = 1;
+            $i    = $next;
+        }
+        croak "Unterminated regex character class at $filename line $line, col $col" unless $closed;
+        croak "Empty regex character class at $filename line $line, col $col" unless $have;
+        $bits =~ tr/01/10/ if $negated;
+        return ( $bits, $i, '[' . ( $negated ? '^' : '' ) . $display . ']' );
     }
 
     # Decode the backslash escapes inside a string body. Extra mappings let a quote-like delimiter escape itself.

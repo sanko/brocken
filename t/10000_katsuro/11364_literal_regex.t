@@ -20,6 +20,12 @@ subtest 'binding operators and regex literals lex as single tokens' => sub {
     my @regex = grep { $_->{type} eq 'REGEX' } @$tokens;
     is scalar @regex, 3, 'three regex literals';
     is( [ map { $_->{value} } @regex ], [ 'abc', 'x.y', 'a!b' ], 'bodies are decoded with literal escapes' );
+    is(
+        [ map { $_->{program} } @regex ],
+        [ 'L610101L620101L630101E', 'L780101L2E0101L790101E', 'L610101L210101L620101E' ],
+        'plain literals compile to printable byte programs'
+    );
+    is( [ map { $_->{needs_matcher} } @regex ], [ 0, 0, 0 ], 'plain literals keep the string-helper fast path' );
     is( [ map { $_->{flags} } @regex ], [ '', '', '' ], 'no modifiers were consumed' );
 };
 
@@ -32,15 +38,41 @@ subtest 'edge anchors are split from regex tokens' => sub {
     is( [ map { $_->{value} } @regex ], [ 'abc', '', '', '^a$', 'a$' ], 'anchor bytes are removed from the pattern' );
     is( [ map { $_->{anchored_start} } @regex ], [ 1, 1, 0, 1, 0 ], 'leading anchors are recognized' );
     is( [ map { $_->{anchored_end} } @regex ], [ 1, 0, 1, 1, 0 ], 'trailing anchors are recognized' );
+    is( [ map { $_->{needs_matcher} } @regex ], [ 0, 0, 0, 0, 0 ], 'anchors alone stay on the fast path' );
+    is( [ map { $_->{program} } @regex ]->[1], 'E', 'a bare anchor compiles to an empty program' );
+};
+
+subtest 'quantifiers and classes compile into byte programs' => sub {
+    my $tokens = Brocken::Katsuro::Lexer->new(
+        source => 'm/a+/ m/a{2,4}/ m/[0-9]/ m/\d/ m/a.c/'
+    )->lex();
+
+    my @regex = grep { $_->{type} eq 'REGEX' } @$tokens;
+    is( [ map { $_->{value} } @regex ], [ 'a+', 'a{2,4}', '[0-9]', '\\d', 'a.c' ], 'display forms preserve the new syntax' );
+    is( [ map { $_->{needs_matcher} } @regex ], [ (1) x 5 ], 'every new atom selects the runtime matcher' );
+    is( $regex[0]{program}, 'L6101FFE', '* and + use the FF unbounded sentinel' );
+    is( $regex[1]{program}, 'L610204E', 'bounded repetition is encoded in the atom header' );
+    like( $regex[2]{program}, qr/^B000101[01]{256}E$/, 'a class carries its 256-byte bitmap' );
+    like( $regex[3]{program}, qr/^B000101[01]{256}E$/, 'escape shorthands compile to class records' );
+    is( $regex[4]{program}, 'L610101D000101L630101E', 'dot compiles to a D record' );
 };
 
 subtest 'unsupported regex syntax has named diagnostics' => sub {
     for my $case (
-        [ 'my $s = "a"; exit($s =~ m/a+/);',          qr/unsupported metacharacter '\+'/ ],
-        [ 'my $s = "a"; exit($s =~ m/a^b/);',         qr/unsupported metacharacter '\^'/ ],
-        [ 'my $s = "a"; exit($s =~ m/a$b/);',         qr/unsupported metacharacter '\$'/ ],
-        [ 'my $s = "a"; exit($s =~ m/^^a/);',         qr/unsupported metacharacter '\^'/ ],
-        [ 'my $s = "a"; exit($s =~ m/a$$/);',         qr/unsupported metacharacter '\$'/ ],
+        [ 'my $s = "a"; exit($s =~ m/a^b/);',         qr/do not support '\^' yet/ ],
+        [ 'my $s = "a"; exit($s =~ m/a$b/);',         qr/do not support '\$' yet/ ],
+        [ 'my $s = "a"; exit($s =~ m/^^a/);',         qr/do not support '\^' yet/ ],
+        [ 'my $s = "a"; exit($s =~ m/a$$/);',         qr/do not support '\$' yet/ ],
+        [ 'my $s = "a"; exit($s =~ m/(a)/);',         qr/do not support '\(' yet/ ],
+        [ 'my $s = "a"; exit($s =~ m/a|b/);',         qr/do not support '\|' yet/ ],
+        [ 'my $s = "a"; exit($s =~ m/*a/);',          qr/quantifier '\*' has nothing to repeat/ ],
+        [ 'my $s = "a"; exit($s =~ m/a**/);',         qr/quantifiers cannot be stacked/ ],
+        [ 'my $s = "a"; exit($s =~ m/a{2,1}/);',      qr/maximum 1 is below minimum 2/ ],
+        [ 'my $s = "a"; exit($s =~ m/a{0,255}/);',    qr/repetition counts are limited to 254/ ],
+        [ 'my $s = "a"; exit($s =~ m/a{2/);',         qr/Unterminated regex quantifier/ ],
+        [ 'my $s = "a"; exit($s =~ m/[z-a]/);',       qr/Invalid reversed regex character range/ ],
+        [ 'my $s = "a"; exit($s =~ m/[]/);',          qr/Unterminated regex character class/ ],
+        [ 'my $s = "a"; exit($s =~ m/[\\d-z]/);',     qr/ranges need literal endpoints/ ],
         [ 'my $s = "a"; exit($s =~ m/a/i);',          qr/Regex modifiers are not supported yet/ ],
         [ 'my $s = "a"; exit($s =~ $s);',             qr/right operand of =~ must be a regex literal/ ],
         [ 'exit(m/abc/);',                           qr/regex literal must be used with =~ or !~/ ],
@@ -67,6 +99,8 @@ BROCKEN
     is( $match->op, '=~', 'operator is =~' );
     isa_ok( $match->regex, ['Brocken::Katsuro::AST::Expr::Regex'] );
     is( $match->regex->pattern, 'b', 'pattern is the decoded literal bytes' );
+    is( $match->regex->program, 'L620101E', 'the byte program is carried on the regex node' );
+    is( $match->regex->needs_matcher, 0, 'a plain literal does not need the runtime matcher' );
     is( $match->regex->anchored_start, 0, 'no start anchor' );
     is( $match->regex->anchored_end, 0, 'no end anchor' );
 
@@ -98,7 +132,7 @@ BROCKEN
         }
     }
     ok( $found, 'str_index call is present in the IR' );
-    is scalar $module->functions->@*, 306, '305 runtime helpers + entry; no runtime helper was added';
+    is scalar $module->functions->@*, 307, '306 runtime helpers + entry; the matcher helper is included in the core snapshot';
 };
 
 subtest 'anchors lower through existing runtime helpers' => sub {
@@ -122,7 +156,29 @@ BROCKEN
     for my $helper (qw[str_index str_len str_rindex_end str_cmp]) {
         ok( $called{"Brocken::Runtime::$helper"}, "$helper is reused by anchored matching" );
     }
-    is scalar $module->functions->@*, 306, 'no runtime helper was added for anchors';
+    is scalar $module->functions->@*, 307, 'the new matcher helper does not add a second helper';
+};
+
+subtest 'quantifiers and classes lower through regex_match' => sub {
+    my $module = Brocken->new->compile(<<'BROCKEN');
+my String $s = "aaab";
+my $plus = $s =~ m/^a+b$/;
+my $class = $s =~ m/[a-c]+b/;
+my $dot = $s =~ m/a.b/;
+exit $plus;
+BROCKEN
+    my %called;
+    for my $fn ( $module->functions->@* ) {
+        for my $block ( $fn->blocks->@* ) {
+            for my $inst ( $block->instructions->@* ) {
+                $called{ $inst->callee->name } = 1
+                    if $inst->isa('Brocken::Lindsay::IR::Instruction::Call')
+                    && $inst->callee;
+            }
+        }
+    }
+    ok( $called{'Brocken::Runtime::regex_match'}, 'the byte-program helper is called' );
+    is scalar $module->functions->@*, 307, 'one runtime helper serves all new pattern atoms';
 };
 
 subtest 'literal matching executes natively' => sub {
@@ -239,6 +295,131 @@ BROCKEN
     native_case(<<'BROCKEN', 0, 'an escaped caret is literal');
 my String $s = 'a^b';
 if ($s =~ m/a\^b/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '+ matches one or more repetitions');
+my String $s = "aaab";
+if ($s =~ m/^a+b$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '+ rejects zero repetitions');
+my String $s = "";
+if ($s =~ m/^a+$/) { exit 1; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '* matches zero repetitions');
+my String $s = "b";
+if ($s =~ m/^a*b$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '? makes one atom optional');
+my String $s = "color";
+if ($s =~ m/^colou?r$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'bounded repetition matches');
+my String $s = "aaaab";
+if ($s =~ m/^a{2,4}b$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'bounded repetition rejects too many');
+my String $s = "aaaaab";
+if ($s =~ m/^a{2,4}b$/) { exit 1; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'exact repetition matches');
+my String $s = "aaab";
+if ($s =~ m/^a{3}b$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'open-ended repetition matches');
+my String $s = "aaaab";
+if ($s =~ m/^a{2,}b$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'greedy repetition backtracks for the remainder');
+my String $s = "aaab";
+if ($s =~ m/^a+ab$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'dot matches a non-newline byte');
+my String $s = "aXc";
+if ($s =~ m/^a.c$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'dot does not match a newline');
+my String $s = "a\nc";
+if ($s =~ m/^a.c$/) { exit 1; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a character range matches');
+my String $s = "b";
+if ($s =~ m/^[a-c]$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a character range rejects an outside byte');
+my String $s = "z";
+if ($s =~ m/^[a-c]$/) { exit 1; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a negated class rejects a listed byte');
+my String $s = "5";
+if ($s =~ m/^[^0-9]$/) { exit 1; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a negated class matches an unlisted byte');
+my String $s = "x";
+if ($s =~ m/^[^0-9]$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '\d matches an ASCII digit');
+my String $s = "a7";
+if ($s =~ m/^a\d$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '\D matches a non-digit');
+my String $s = "ax";
+if ($s =~ m/^a\D$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '\D rejects a digit');
+my String $s = "a7";
+if ($s =~ m/^a\D$/) { exit 1; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '\w matches word bytes');
+my String $s = "a_9";
+if ($s =~ m/^a\w\w$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '\W matches a non-word byte');
+my String $s = "a-";
+if ($s =~ m/^a\W$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '\s matches ASCII whitespace');
+my String $s = "a b";
+if ($s =~ m/^a\sb$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '\S rejects ASCII whitespace');
+my String $s = "a b";
+if ($s =~ m/^a\Sb$/) { exit 1; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'classes and quantifiers compose with anchors');
+my String $s = "abc123";
+if ($s =~ m/^[a-z]+\d+$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '!~ negates a quantified match');
+my String $s = "bbb";
+if ($s !~ m/^a+$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'escaped metacharacters remain literal alongside quantifiers');
+my String $s = "a.b.c";
+if ($s =~ m/^a\.b\.c$/) { exit 0; }
 exit 1;
 BROCKEN
 };
