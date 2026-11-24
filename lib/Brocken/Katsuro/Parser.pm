@@ -1940,8 +1940,10 @@ class Brocken::Katsuro::Parser v0.0.1 {
         if ( $token->{type} eq 'REGEX' ) {
             return Brocken::Katsuro::AST::Expr::Regex->new(
                 $self->_pos_token($token),
-                pattern => $token->{value},
-                flags   => $token->{flags} // ''
+                pattern        => $token->{value},
+                flags          => $token->{flags} // '',
+                anchored_start => $token->{anchored_start} // 0,
+                anchored_end   => $token->{anchored_end} // 0
             );
         }
         if ( $token->{type} eq 'VAR' || $token->{type} eq 'SPECIAL' ) {

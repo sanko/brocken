@@ -415,12 +415,13 @@ class Brocken::Katsuro::Lexer v0.0.1 {
 
     # Lex the first regex-like literal at the current position. `m//` produces a REGEX token whose value is the literal
     # pattern; `qr//` and `s///` are recognized but rejected immediately so historical source gets a named diagnostic.
+    # The raw body is kept until the optional edge anchors are split off, so `^` and `$` are anchors only at those edges.
     method _lex_regex_like( $op, $remaining ) {
         my $quoted = $self->_lex_quote_like(
             $op, $remaining,
             token_type => $op eq 'm' ? 'REGEX' : 'REGEX_UNSUPPORTED',
             label      => $op eq 's' ? 'substitution pattern' : 'regex literal',
-            decode     => $op eq 'm' ? sub { $self->_decode_regex_body( @_ ) } : undef
+            decode     => $op eq 'm' ? sub { $_[0] } : undef
         );
         return undef unless $quoted;
 
@@ -435,8 +436,39 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         croak "Regex modifiers are not supported yet (found '$flags') at $filename line $line, col $col"
             if defined $flags && length $flags;
 
-        $quoted->{token}->{flags} = '';
-        return { token => $quoted->{token}, length => $cursor };
+        my $token = $quoted->{token};
+        my ( $body, $anchored_start, $anchored_end ) = $self->_split_regex_anchors( $token->{raw} );
+        my $pattern = $self->_decode_regex_body( $body, $token->{delim}, $token->{quote_close} );
+        $token->{value}          = $pattern;
+        $token->{pattern}        = $pattern;
+        $token->{anchored_start} = $anchored_start;
+        $token->{anchored_end}   = $anchored_end;
+        $token->{flags}          = '';
+        return { token => $token, length => $cursor };
+    }
+
+    # Split the supported edge anchors from a raw regex body. Only a leading `^` and a trailing `$` are structural;
+    # escaped anchors stay literal bytes, and any other anchor is left for the decoder's explicit diagnostic. Counting
+    # preceding backslashes keeps `\$` literal while `\\$` ends with a real anchor.
+    method _split_regex_anchors($raw) {
+        my $body           = $raw;
+        my $anchored_start = 0;
+        my $anchored_end   = 0;
+        if ( length $body && substr( $body, 0, 1 ) eq '^' ) {
+            $anchored_start = 1;
+            $body = substr( $body, 1 );
+        }
+        if ( length $body && substr( $body, -1, 1 ) eq '$' ) {
+            my $backslashes = 0;
+            for ( my $i = length($body) - 2; $i >= 0 && substr( $body, $i, 1 ) eq '\\'; $i-- ) {
+                $backslashes++;
+            }
+            if ( $backslashes % 2 == 0 ) {
+                $anchored_end = 1;
+                $body = substr( $body, 0, -1 );
+            }
+        }
+        return ( $body, $anchored_start, $anchored_end );
     }
 
     # Decode a literal regex body. Metacharacters are not implemented yet, so an unescaped one is a compile error rather
