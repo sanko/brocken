@@ -21,6 +21,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     field $_sub_names;                 # cache: { subname => 1 } for every `sub NAME` in the token stream
     field $state_counter = 0;           # stable slot index for each `state` declaration in this parse
     field $constants     = {};          # source spelling (`$NAME`) -> folded Expr::Const for each `const` declaration
+    field $io_builtins;                  # cached builtin-name set, with user `sub` declarations removed
 
     # Precedence constants
     use constant {
@@ -53,9 +54,10 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # counting. The target sub-expressions are re-evaluated once (a `%map{key}` key is computed twice).
     my %ASSIGN_OPS      = map { $_ => 1 } qw[= += -= *= /= %= &= |= ^= <<= >>= .= //= ||=];
     my %COMPOUND_ASSIGN = map { $_ => 1 } qw[+= -= *= /= %= &= |= ^= <<= >>= .=];
-    method peek()    { $tokens->[$pos] }
-    method prev()    { $tokens->[ $pos - 1 ] }
-    method advance() { $tokens->[ $pos++ ] }
+    method peek()       { $tokens->[$pos] }
+    method peek_at($n)  { $tokens->[ $pos + $n ] }
+    method prev()       { $tokens->[ $pos - 1 ] }
+    method advance()    { $tokens->[ $pos++ ] }
 
     method _pos_token( $token = undef ) {
         $token //= $self->prev();
@@ -187,6 +189,25 @@ class Brocken::Katsuro::Parser v0.0.1 {
             \%names;
         };
         return $_sub_names;
+    }
+
+    # Builtin I/O names are recognised at statement level. A user `sub open` (or `close`) wins over the builtin, so this
+    # flat scan mirrors `_sub_names` and keeps existing programs with those sub names compiling unchanged.
+    method _io_builtin_names() {
+        $io_builtins //= do {
+            my %names = map { $_ => 1 } qw[open close];
+            my $i = 0;
+            while ( $i < $tokens->@* ) {
+                my $t = $tokens->[$i];
+                if ( $t && $t->{type} eq 'KEYWORD' && $t->{value} eq 'sub' ) {
+                    my $n = $tokens->[ $i + 1 ];
+                    delete $names{ $n->{value} } if $n && $n->{type} eq 'IDENT';
+                }
+                $i++;
+            }
+            \%names;
+        };
+        return $io_builtins;
     }
 
     # Keywords that can begin an argument expression. `if`/`unless` are deliberately absent: after a bareword they are
@@ -1146,6 +1167,26 @@ class Brocken::Katsuro::Parser v0.0.1 {
         );
     }
 
+    # `open`/`close` are source-level builtins that compile to opaque I/O descriptors. They remain plain identifiers in
+    # the lexer; recognising them here avoids breaking barewords elsewhere. Parenthesised and list-operator forms both
+    # produce Expr::Call, which the lowerer dispatches on func_name.
+    method parse_builtin_io( $name, $token ) {
+        my @args;
+        if ( $self->check('(') ) {
+            $self->advance();
+            @args = $self->parse_call_args_after_paren()->@*;
+        }
+        else {
+            @args = $self->parse_parenless_args()->@*;
+        }
+        return Brocken::Katsuro::AST::Expr::Call->new(
+            $self->_pos_token($token),
+            func_name  => $name,
+            args       => \@args,
+            builtin_io => 1,
+        );
+    }
+
     method parse_builtin_print() {
         my $tok  = $self->advance();
         my $name = $tok->{value};
@@ -1154,13 +1195,24 @@ class Brocken::Katsuro::Parser v0.0.1 {
         # standard output streams are recognised in the first Brocken I/O slice. A parenthesised argument list after
         # the handle is still parsed normally, so `print STDOUT("x")` selects STDOUT and prints `x`.
         my $handle;
-        if ( !$self->check('(') && $self->check('IDENT') ) {
-            my $candidate = $self->peek();
-            if ( $candidate->{value} =~ /^(?:STDOUT|STDERR|STDIN)$/ ) {
+        my $handle_expr;
+        if ( !$self->check('(') ) {
+            if ( $self->check('IDENT') ) {
+                my $candidate = $self->peek();
+                if ( $candidate->{value} =~ /^(?:STDOUT|STDERR|STDIN)$/ ) {
+                    $self->advance();
+                    Carp::croak( "Brocken I/O: STDIN is not an output handle at " . $self->_loc($candidate) )
+                        if $candidate->{value} eq 'STDIN';
+                    $handle = $candidate->{value};
+                }
+            }
+            elsif ( $self->check('VAR') && $self->_starts_argument( $self->peek_at(1) ) ) {
+                # Brocken I/O filehandles are opaque `ptr` values returned by `open`. `print $fh ...` selects one
+                # without disturbing the existing bareword STDOUT/STDERR path. A lone `say $e` (or a comma after the
+                # variable) keeps the Perl reading: the variable is data, not a handle.
+                my $candidate = $self->peek();
                 $self->advance();
-                Carp::croak( "Brocken I/O: STDIN is not an output handle at " . $self->_loc($candidate) )
-                    if $candidate->{value} eq 'STDIN';
-                $handle = $candidate->{value};
+                $handle_expr = $self->_variable_node_from_spelling( $candidate->{value}, $candidate );
             }
         }
 
@@ -1177,9 +1229,10 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $self->_end_statement(
             Brocken::Katsuro::AST::Expr::Call->new(
                 $self->_pos_token($tok),
-                func_name => $name,
-                args      => $args,
-                handle    => $handle,
+                func_name    => $name,
+                args         => $args,
+                handle       => $handle,
+                handle_expr  => $handle_expr,
             ),
             "Expected ';' after $name()"
         );
@@ -1858,6 +1911,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             # A known sub may be called without parentheses: `render2 'Alex'`. The name is left a bareword when a
             # parenthesised call, a method/field access, or a subscript follows (see `_is_parenless_call`).
             return $self->parse_parenless_call( $name, $token ) if $self->_sub_names->{$name} && $self->_is_parenless_call( $self->peek() );
+            return $self->parse_builtin_io( $name, $token ) if $self->_io_builtin_names->{$name};
             return Brocken::Katsuro::AST::Expr::Ident->new( $self->_pos_token($token), name => $name );
         }
         if ( $token->{type} eq '(' ) {

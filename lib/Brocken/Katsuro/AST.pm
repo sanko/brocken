@@ -267,6 +267,13 @@ class Brocken::Katsuro::AST::Expr::Call v0.0.1 : isa(Brocken::Katsuro::AST::Node
 
     # Optional bareword output handle on `say`/`print` (`STDOUT` or `STDERR`). Ordinary calls leave it undef.
     field $handle : param : reader = undef;
+
+    # Optional filehandle expression on `say`/`print` (`print $fh "text"`). Kept separate from the bareword string so
+    # the standard-handle surface and its existing diagnostics stay unchanged.
+    field $handle_expr : param : reader = undef;
+
+    # Set by the parser for `open`/`close` so the lowerer does not hijack a user sub with the same name.
+    field $builtin_io : param : reader = 0;
 };
 
 # `sub (params) :returns(T) { body }` -- an anonymous subroutine expression. The closure pre-pass fills in

@@ -411,10 +411,17 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
         my %kernel32_imports = map { $_ => 1 } @kernel32_imports;
 
         # The IR names a CRT call the way a POSIX linker sees it, and this table spells the few that msvcrt exposes
-        # under a leading underscore. The standard C names Brocken also emits -- puts, strlen, sprintf, strcmp,
-        # strtod, fflush, exit -- are exported unprefixed and so are absent here. The English name stays the fixup
-        # target; only the hint/name entry the loader resolves is rewritten.
-        my %msvcrt_import_alias = ( write => '_write', read => '_read' );
+        # under a leading underscore. The stdio `fopen` family is deliberately absent: msvcrt's unprefixed `fopen`
+        # cannot be relied on in every Windows image, so Brocken file handles use the `_open`/`_write`/`_close` fd
+        # family instead. The standard C names Brocken also emits -- puts, strlen, sprintf, strcmp, strtod,
+        # fflush, exit -- are exported unprefixed and so are absent here. The English name stays the fixup target;
+        # only the hint/name entry the loader resolves is rewritten.
+        my %msvcrt_import_alias = (
+            write => '_write',
+            read  => '_read',
+            open  => '_open',
+            close => '_close',
+        );
         my %import_names;
         my ( %kernel32_names, %msvcrt_names );
         for my $name (@extern_funcs) {

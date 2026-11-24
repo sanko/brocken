@@ -1279,7 +1279,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::IncDec') )     { push @kids, $node->operand }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Paren') )      { push @kids, $node->expr }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Ref') )        { push @kids, $node->operand }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Call') )       { push @kids, $node->args->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Call') )       {
+            push @kids, $node->handle_expr if defined $node->handle_expr;
+            push @kids, $node->args->@*;
+        }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') ) { push @kids, $node->args->@* }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::FieldAccess') ){ push @kids, $node->obj }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::ArrayIndex') ) { push @kids, $node->array, $node->index }
@@ -3435,6 +3438,38 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_load( $ptr_t, $state_table_slot, undef, $line, $col );
     }
 
+    # Allocate a 32-byte Brocken I/O descriptor and fill its four words. The first word is a leaf tag-4 box header, so
+    # the collector already knows the object owns no references. The native fd is stored separately by the caller
+    # (zero here, then overwritten for standard handles and `open`). No new runtime helper is involved.
+    method _emit_io_handle_skeleton( $mode, $line, $col ) {
+        my $hb = $self->_hash_heap_base( $line, $col );
+        my $bump = $functions->{'Brocken::Runtime::bump_alloc'}
+            or Carp::croak("Runtime function bump_alloc not found while creating an I/O handle at line $line, col $col");
+        $self->_emit_fuel_check( $line, $col );
+        my $obj = $builder->build_call( $bump, [ $hb, $self->_const_i64(32) ], undef, $line, $col );
+
+        my $header = 1 | ( 4 << 16 ) | ( 4 << 24 );
+        $builder->build_store( $self->_const_i64($header), $obj, $line, $col );
+        $builder->build_store(
+            $self->_const_i64(0), $builder->build_add( $obj, $self->_const_i64(8), undef, $line, $col ), $line, $col
+        );
+        $builder->build_store(
+            $mode, $builder->build_add( $obj, $self->_const_i64(16), undef, $line, $col ), $line, $col
+        );
+        $builder->build_store(
+            $self->_const_i64(0), $builder->build_add( $obj, $self->_const_i64(24), undef, $line, $col ), $line, $col
+        );
+        return $obj;
+    }
+
+    method _emit_io_handle_object( $native, $mode, $line, $col ) {
+        my $obj = $self->_emit_io_handle_skeleton( $mode, $line, $col );
+        $builder->build_store(
+            $native, $builder->build_add( $obj, $self->_const_i64(8), undef, $line, $col ), $line, $col
+        );
+        return $obj;
+    }
+
     # Materialise a standard-handle singleton. The object is a 32-byte leaf box:
     #
     #   +0  header: RC 1, GC Leaf bit 2, tag 4 (ptr), aux 0 (no owned references)
@@ -3466,25 +3501,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         $builder->position_at_end($init_b);
         $current_block = $init_b;
-        my $hb = $self->_hash_heap_base( $line, $col );
-        my $bump = $functions->{'Brocken::Runtime::bump_alloc'}
-            or Carp::croak("Runtime function bump_alloc not found while creating '$handle' at line $line, col $col");
-        $self->_emit_fuel_check( $line, $col );
-        my $obj = $builder->build_call( $bump, [ $hb, $self->_const_i64(32) ], undef, $line, $col );
-
-        my $header = 1 | ( 4 << 16 ) | ( 4 << 24 );
-        $builder->build_store( $self->_const_i64($header), $obj, $line, $col );
-        $builder->build_store(
-            $self->_const_i64( $layout->{fd} ),
-            $builder->build_add( $obj, $self->_const_i64(8), undef, $line, $col ), $line, $col
-        );
-        $builder->build_store(
-            $self->_const_i64( $layout->{mode} ),
-            $builder->build_add( $obj, $self->_const_i64(16), undef, $line, $col ), $line, $col
-        );
-        $builder->build_store(
-            $self->_const_i64(0),
-            $builder->build_add( $obj, $self->_const_i64(24), undef, $line, $col ), $line, $col
+        my $obj = $self->_emit_io_handle_object(
+            $self->_const_i64( $layout->{fd} ), $self->_const_i64( $layout->{mode} ), $line, $col
         );
         $builder->build_store( $obj, $value, $line, $col );
         $builder->build_store( $self->_const_i64(1), $guard, $line, $col );
@@ -5713,6 +5731,87 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $msg;
     }
 
+    # Write one buffer through the fd stored in a handle descriptor. This is shared by standard streams and file handles
+    # returned by `open`, so both stay on the same small fd-backed I/O layer. A failed write latches the error word.
+    method _emit_fd_write_call( $handle_ptr, $buf, $len, $line, $col ) {
+        my $ptr = Brocken::Lindsay::IR::Type::ptr();
+        my $i64 = Brocken::Lindsay::IR::Type::i64();
+        my $fd = $builder->build_load(
+            $i64, $builder->build_add( $handle_ptr, $self->_const_i64(8), undef, $line, $col ), undef, $line, $col
+        );
+        my $write = $self->_ensure_extern( $self->_crt_name('write'), $i64, [ $i64, $ptr, $i64 ] );
+        $self->_emit_fuel_check( $line, $col );
+        my $written = $builder->build_call( $write, [ $fd, $buf, $len ], undef, $line, $col );
+        my $zero = $self->_const_i64(0);
+        my $failed = $builder->build_icmp( 'slt', $written, $zero, undef, $line, $col );
+        $self->_record_handle_error( $handle_ptr, $failed, $line, $col );
+        my $false = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i1(), value => 0 );
+        return $builder->build_icmp( 'eq', $failed, $false, undef, $line, $col );
+    }
+
+    # `open(mode, path)` returns an opaque fd-backed descriptor. The mode is a compile-time literal so its access bits
+    # and libc flags can both be folded without runtime string work. Wasm has no file IO imports yet.
+    method _lower_io_open( $ast, $line, $col ) {
+        Carp::croak( "Brocken I/O: file-backed handles are not supported on Wasm yet at " . $self->_loc($ast) )
+            if $target_is_wasm;
+        my $args = $ast->args;
+        Carp::croak( "Brocken I/O: open expects (mode, path) at " . $self->_loc($ast) ) unless @$args == 2;
+        my $mode_arg = $args->[0];
+        Carp::croak( "Brocken I/O: open expects a literal mode string at " . $self->_loc($mode_arg) )
+            unless $mode_arg->isa('Brocken::Katsuro::AST::Expr::Const') && $mode_arg->type eq 'String';
+
+        # Flags are the common POSIX/CRT values: RDONLY 0, WRONLY 1, RDWR 2, CREAT 0x40, EXCL 0x80, TRUNC 0x200,
+        # APPEND 0x400. The descriptor's mode word keeps the simpler read/write bits for output validation.
+        my $mode_str = $mode_arg->value;
+        my ( $flags, $mode_bits ) = $mode_str eq 'r'   ? ( 0x000, 1 ) :
+                                    $mode_str eq 'r+'  ? ( 0x002, 3 ) :
+                                    $mode_str eq 'w'   ? ( 0x241, 2 ) :
+                                    $mode_str eq 'w+'  ? ( 0x242, 3 ) :
+                                    $mode_str eq 'a'   ? ( 0x441, 2 ) :
+                                    $mode_str eq 'a+'  ? ( 0x442, 3 ) :
+                                    $mode_str eq 'x'   ? ( 0x0c1, 2 ) :
+                                    $mode_str eq 'x+'  ? ( 0x0c2, 3 ) :
+                                    Carp::croak( "Brocken I/O: unsupported open mode '$mode_str' at " . $self->_loc($mode_arg) );
+
+        my $i64  = Brocken::Lindsay::IR::Type::i64();
+        my $path = $self->_stringify_value( $self->_lower_in_list_context($args->[1]), $ast, $line, $col );
+        my $obj  = $self->_emit_io_handle_skeleton( $self->_const_i64($mode_bits), $line, $col );
+        my $open = $self->_ensure_extern( $self->_crt_name('open'), $i64, [ $i64, $i64, $i64 ] );
+        $self->_emit_fuel_check( $line, $col );
+        my $fd = $builder->build_call(
+            $open, [ $path, $self->_const_i64($flags), $self->_const_i64(0666) ], undef, $line, $col
+        );
+        # CRT `open` returns a 32-bit int; a failed call can leave the high half of RAX zero, so test the low word
+        # rather than the full i64 value before latching the descriptor error.
+        my $fd32 = $builder->build_and( $fd, $self->_const_i64(0xffffffff), undef, $line, $col );
+        $self->_record_handle_error( $obj, $builder->build_icmp( 'eq', $fd32, $self->_const_i64(0xffffffff), undef, $line, $col ), $line, $col );
+        $builder->build_store(
+            $fd, $builder->build_add( $obj, $self->_const_i64(8), undef, $line, $col ), $line, $col
+        );
+        return $obj;
+    }
+
+    # `close($fh)` closes a handle's fd and latches a failure in the descriptor. Only handles returned by `open` are
+    # accepted in this slice; standard handles are process-owned and must not be closed by generated code.
+    method _lower_io_close( $ast, $line, $col ) {
+        Carp::croak( "Brocken I/O: file-backed handles are not supported on Wasm yet at " . $self->_loc($ast) )
+            if $target_is_wasm;
+        my $args = $ast->args;
+        Carp::croak( "Brocken I/O: close expects one handle at " . $self->_loc($ast) ) unless @$args == 1;
+        my $h = $self->lower_expression( $args->[0] );
+        Carp::croak( "Brocken I/O: close expects a ptr handle at " . $self->_loc($args->[0]) )
+            unless $h->type->kind eq 'ptr';
+        my $i64 = Brocken::Lindsay::IR::Type::i64();
+        my $fd  = $builder->build_load(
+            $i64, $builder->build_add( $h, $self->_const_i64(8), undef, $line, $col ), undef, $line, $col
+        );
+        my $close = $self->_ensure_extern( $self->_crt_name('close'), $i64, [$i64] );
+        $self->_emit_fuel_check( $line, $col );
+        my $result = $builder->build_call( $close, [$fd], undef, $line, $col );
+        $self->_record_handle_error( $h, $builder->build_icmp( 'ne', $result, $self->_const_i64(0), undef, $line, $col ), $line, $col );
+        return $builder->build_icmp( 'eq', $result, $self->_const_i64(0), undef, $line, $col );
+    }
+
     # Latch a write failure into the handle's error word without losing an earlier error. The select keeps the branch
     #-free path: success stores the old value, failure stores 1. No runtime helper is involved.
     method _record_handle_error( $handle_ptr, $failed, $line, $col ) {
@@ -5723,38 +5822,45 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $builder->build_store( $updated, $err_slot, $line, $col );
     }
 
-    # Lower `say`/`print` with an explicit standard handle. `STDOUT` continues on the ordinary `puts` path in
-    # `lower_call_expr`; this method is reached only for `STDERR`. The handle object supplies the fd on native targets,
-    # while Wasm keeps the runtime's libc-backed writer until a WASI fd_write adapter exists. `fflush(NULL)` preserves
-    # the ordering diagnostics already guarantee, and the trailing newline keeps the current Brocken `print` behavior.
+    # Lower `say`/`print` with an explicit handle. `STDOUT` continues on the ordinary `puts` path in `lower_call_expr`;
+    # this method handles `STDERR` and filehandles returned by `open`. Every descriptor stores an fd, so both share the
+    # same write path. Wasm keeps the runtime writer for standard streams and rejects file-backed handles until the WASI
+    # adapter exists. The trailing newline keeps current Brocken print behavior.
     method _lower_io_print( $name, $ast, $line, $col ) {
+        my $ptr    = Brocken::Lindsay::IR::Type::ptr();
+        my $i64    = Brocken::Lindsay::IR::Type::i64();
         my $handle = $ast->handle // '';
+        my $msg    = $self->_concat_stringified( $ast->args, $ast, $line, $col );
+        my $nl     = $self->_reflect_rodata("\n");
+        my $one    = $self->_const_i64(1);
+
+        # A filehandle from `open` stores its fd in the same descriptor layout as the standard streams. Wasm has no
+        # file IO imports yet, so reject it at compile time instead of emitting an unresolved libc call.
+        if ( my $handle_expr = $ast->handle_expr ) {
+            Carp::croak( "Brocken I/O: file-backed handles are not supported on Wasm yet at " . $self->_loc($ast) )
+                if $target_is_wasm;
+            my $h = $self->lower_expression($handle_expr);
+            Carp::croak( "Brocken I/O: print expects a ptr handle at " . $self->_loc($handle_expr) )
+                unless $h->type->kind eq 'ptr';
+            my $ok    = $self->_emit_fd_write_call( $h, $msg, $self->_stringified_length( $msg, $ast, $line, $col ), $line, $col );
+            my $nl_ok = $self->_emit_fd_write_call( $h, $nl, $one, $line, $col );
+            return $builder->build_select( $ok, $nl_ok, $ok, undef, $line, $col );
+        }
+
         my $layout = $IO_HANDLE_LAYOUT{$handle};
         Carp::croak( "Brocken I/O: '$handle' is not an output handle at " . $self->_loc($ast) )
             unless $layout && ( $layout->{mode} & 2 );
-
-        my $ptr   = Brocken::Lindsay::IR::Type::ptr();
-        my $i64   = Brocken::Lindsay::IR::Type::i64();
-        my $h     = $self->_emit_handle_ptr( $handle, $line, $col );
-        my $fd    = $builder->build_load(
+        my $h  = $self->_emit_handle_ptr( $handle, $line, $col );
+        my $fd = $builder->build_load(
             $i64, $builder->build_add( $h, $self->_const_i64(8), undef, $line, $col ), undef, $line, $col
         );
-        my $msg   = $self->_concat_stringified( $ast->args, $ast, $line, $col );
-        my $fflush = $self->_ensure_extern( 'fflush', $i64, [$ptr] );
-        my $null  = Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 );
-        $builder->build_call( $fflush, [$null], undef, $line, $col );
-
-        my $strlen = $self->_ensure_extern( $self->_crt_name('strlen'), $i64, [$ptr] );
-        my $len    = $builder->build_call( $strlen, [$msg], undef, $line, $col );
-        my $nl     = $self->_reflect_rodata("\n");
-        my $one    = $self->_const_i64(1);
-        my $zero   = $self->_const_i64(0);
-        my $false  = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i1(), value => 0 );
+        my $false = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i1(), value => 0 );
 
         my ( $ok, $nl_ok );
         if ($target_is_wasm) {
-            # The Wasm libc shim has no fd-2 writer yet; keep the runtime helper so this slice does not make Wasm
-            # programs fail to link. It still uses fd 2, which is the same fd the STDERR handle descriptor carries.
+            # Keep the runtime writer: the Wasm link has no libc strlen/fflush imports. `str_len` is already part of
+            # the core snapshot, so the byte count stays inside the module.
+            my $len    = $builder->build_call( $self->_reflect_runtime( 'str_len', $ast, $line, $col ), [$msg], undef, $line, $col );
             my $writer = $self->_reflect_runtime( 'rt_write_stderr', $ast, $line, $col );
             $self->_emit_fuel_check( $line, $col );
             $ok = $builder->build_call( $writer, [ $msg, $len ], undef, $line, $col );
@@ -5763,9 +5869,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $nl_ok = $builder->build_call( $writer, [ $nl, $one ], undef, $line, $col );
         }
         else {
+            # `fflush(NULL)` preserves the ordering diagnostics already guarantee. `strlen` supplies the byte count.
+            my $fflush = $self->_ensure_extern( 'fflush', $i64, [$ptr] );
+            my $null   = Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 );
+            $builder->build_call( $fflush, [$null], undef, $line, $col );
+            my $len = $self->_stringified_length( $msg, $ast, $line, $col );
+
             my $write = $self->_ensure_extern( $self->_crt_name('write'), $i64, [ $i64, $ptr, $i64 ] );
             $self->_emit_fuel_check( $line, $col );
             my $n1 = $builder->build_call( $write, [ $fd, $msg, $len ], undef, $line, $col );
+            my $zero = $self->_const_i64(0);
             $ok = $builder->build_icmp( 'sge', $n1, $zero, undef, $line, $col );
             $self->_record_handle_error( $h, $builder->build_icmp( 'slt', $n1, $zero, undef, $line, $col ), $line, $col );
 
@@ -5776,6 +5889,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
 
         return $builder->build_select( $ok, $nl_ok, $ok, undef, $line, $col );
+    }
+
+    # Byte length of a NUL-terminated string: libc `strlen` on native targets, the managed runtime helper on Wasm.
+    method _stringified_length( $msg, $ast, $line, $col ) {
+        if ($target_is_wasm) {
+            return $builder->build_call( $self->_reflect_runtime( 'str_len', $ast, $line, $col ), [$msg], undef, $line, $col );
+        }
+        my $strlen = $self->_ensure_extern( $self->_crt_name('strlen'), Brocken::Lindsay::IR::Type::i64(), [Brocken::Lindsay::IR::Type::ptr()] );
+        return $builder->build_call( $strlen, [$msg], undef, $line, $col );
     }
 
     # Write a NUL-terminated string plus a newline to stderr. libc `write(2, ...)` is used rather than `fputs(stderr,
@@ -8790,12 +8912,19 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $self->_lower_pod_read( $name, $ast, $line, $col ) if $pod_document && $name ne 'pod_for';
         }
 
+        # File-backed handles use the fd-backed layer instead of an ordinary function call. The parser stamps these
+        # nodes so a user-defined `sub open` or `sub close` still resolves normally.
+        return $self->_lower_io_open( $ast, $line, $col )  if $ast->builtin_io && $name eq 'open';
+        return $self->_lower_io_close( $ast, $line, $col ) if $ast->builtin_io && $name eq 'close';
+
         # An explicit bareword handle materialises its opaque singleton even when the write itself stays on the old
-        # path. `STDOUT` keeps `puts` (and its trailing newline); `STDERR` uses the fd from the handle object.
+        # path. `STDOUT` keeps `puts` (and its trailing newline); `STDERR` uses the fd from the handle object. A file
+        # handle expression (`print $fh ...`) goes through the same fd/writer selection as `STDERR`.
         if ( $name eq 'say' || $name eq 'print' ) {
             my $handle = $ast->handle // '';
             $self->_emit_handle_ptr( $handle, $line, $col ) if $handle eq 'STDOUT';
-            return $self->_lower_io_print( $name, $ast, $line, $col ) if $handle eq 'STDERR';
+            return $self->_lower_io_print( $name, $ast, $line, $col )
+                if $handle eq 'STDERR' || $ast->handle_expr;
         }
 
         my $callee   = $functions->{$name};
