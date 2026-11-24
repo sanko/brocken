@@ -82,7 +82,7 @@ class Brocken::Katsuro::Formatter v0.0.1 {
 
             # Quote-like operators must be recognized before the identifier rule, exactly as in the lexer. The whole
             # literal (delimiters included) becomes one opaque token.
-            if ( $rest =~ /^(q|qq|qw)(?![\w])/ ) {
+            if ( $rest =~ /^(q|qq|qw)(?![\w])/ || $rest =~ /^(m)(?![\w])(?![ \t]*\()/ ) {
                 my $op = $1;
                 my $cursor = length($op);
                 $cursor++ while substr( $rest, $cursor, 1 ) =~ /[ \t]/;
@@ -147,7 +147,7 @@ class Brocken::Katsuro::Formatter v0.0.1 {
                 next;
             }
 
-            if ( $rest =~ /^(->\$\*|->@\*|->%\*|->@\[|->@\{|<<=|>>=|<<|>>|<=>|==|!=|<=|>=|=>|->|\+\+|\-\-|\&\&|\|\||\|\|=|\/\/=|\/\/|\+=|-=|\*=|\/=|%=|\&=|\|=|\^=|\.=|\.\.\.?)/ ) {
+            if ( $rest =~ /^(->\$\*|->@\*|->%\*|->@\[|->@\{|<<=|>>=|<<|>>|<=>|==|!=|=~|!~|<=|>=|=>|->|\+\+|\-\-|\&\&|\|\||\|\|=|\/\/=|\/\/|\+=|-=|\*=|\/=|%=|\&=|\|=|\^=|\.=|\.\.\.?)/ ) {
                 my $raw = $1;
                 $self->_push_token( 'OP', $raw );
                 $self->_advance(length $raw);

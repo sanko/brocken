@@ -76,6 +76,15 @@ class Brocken::Katsuro::AST::Expr::BinOp v0.0.1 : isa(Brocken::Katsuro::AST::Nod
     field $lhs : param : reader;                  # AST::Node
     field $rhs : param : reader;                  # AST::Node
 };
+class Brocken::Katsuro::AST::Expr::Regex v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $pattern : param : reader;              # compile-time literal pattern bytes
+    field $flags   : param : reader = '';         # empty in the literal slice
+};
+class Brocken::Katsuro::AST::Expr::Match v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $op      : param : reader;              # '=~' or '!~'
+    field $expr    : param : reader;              # stringified left operand
+    field $regex   : param : reader;              # Expr::Regex
+};
 class Brocken::Katsuro::AST::Expr::UnOp v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $op   : param : reader;                 # '-', '!', 'not'
     field $expr : param : reader;                 # AST::Node

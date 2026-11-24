@@ -6652,6 +6652,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::BinOp') ) {
             return $self->lower_binop($expr);
         }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::Match') ) {
+            return $self->lower_match($expr);
+        }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::Regex') ) {
+            Carp::croak( 'A regex literal must be used with =~ or !~ at ' . $self->_loc($expr) );
+        }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::UnOp') ) {
             return $self->lower_unop($expr);
         }
@@ -8558,6 +8564,35 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $builder->build_icmp( 'sge', $cmp_i64, $zero, undef, $line, $col );
         }
         Carp::croak( "Unknown string comparison '$op' at " . $self->_loc($node) );
+    }
+
+    # Literal `=~`/`!~`: stringify the left operand exactly as string comparisons do, then search it for the interned
+    # pattern bytes with the existing `str_index` helper. Reusing that helper leaves the runtime helper count unchanged,
+    # so the 307-function fixture still passes. The pattern is a compile-time String in rodata, so no interpolation or
+    # dynamic pattern is possible here.
+    method lower_match($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my $regex  = $ast->regex;
+        my $flags  = $regex->flags // '';
+        Carp::croak( 'Regex modifiers are not supported yet at ' . $self->_loc($ast) ) if length $flags;
+
+        my $raw       = $self->lower_expression( $ast->expr );
+        my $haystack  = $self->_stringify_value( $raw, $ast, $line, $col );
+        my $needle    = $self->_reflect_rodata( $regex->pattern );
+        my $zero_i64  = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
+        $self->_emit_fuel_check( $line, $col );
+        my $index = $builder->build_call(
+            $self->_reflect_runtime( 'str_index', $ast, $line, $col ),
+            [ $haystack, $needle, $zero_i64 ], undef, $line, $col
+        );
+        $self->_release_owned_call_temp( $raw, $line, $col );
+
+        my $found = $builder->build_icmp( 'sge', $index, $zero_i64, undef, $line, $col );
+        if ( $ast->op eq '!~' ) {
+            my $false_i1 = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i1(), value => 0 );
+            return $builder->build_icmp( 'eq', $found, $false_i1, undef, $line, $col );
+        }
+        return $found;
     }
 
     # Concatenate two operands as strings. `_stringify_value` reads a dynamic box's tag at runtime, so a box holding a

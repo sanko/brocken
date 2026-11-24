@@ -1937,6 +1937,13 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 ]
             );
         }
+        if ( $token->{type} eq 'REGEX' ) {
+            return Brocken::Katsuro::AST::Expr::Regex->new(
+                $self->_pos_token($token),
+                pattern => $token->{value},
+                flags   => $token->{flags} // ''
+            );
+        }
         if ( $token->{type} eq 'VAR' || $token->{type} eq 'SPECIAL' ) {
             return $self->_variable_node_from_spelling( $token->{value}, $token );
         }
@@ -2114,6 +2121,17 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 $self->_assert_not_const_write( $left, $op, $token );
                 my $right = $self->parse_expression( PREC_ASSIGN - 1 );
                 return Brocken::Katsuro::AST::Stmt::Assign->new( $self->_pos_token($token), target => $left, expr => $right, op => $op );
+            }
+            if ( $op eq '=~' || $op eq '!~' ) {
+                my $rhs = $self->parse_expression(PREC_COMPARE);
+                Carp::croak( "The right operand of $op must be a regex literal at " . $self->_loc($token) )
+                    unless $rhs->isa('Brocken::Katsuro::AST::Expr::Regex');
+                return Brocken::Katsuro::AST::Expr::Match->new(
+                    $self->_pos_token($token),
+                    op    => $op,
+                    expr  => $left,
+                    regex => $rhs
+                );
             }
             if ( $op eq '++' || $op eq '--' ) {
                 $self->_assert_not_const_write( $left, $op, $token );
@@ -2472,7 +2490,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             return PREC_BITOR   if $op eq '|';
             return PREC_BITXOR  if $op eq '^';
             return PREC_BITAND  if $op eq '&';
-            return PREC_COMPARE if $op eq '==' || $op eq '!=' || $op eq '<' || $op eq '>' || $op eq '<=' || $op eq '>=' || $op eq '<=>';
+            return PREC_COMPARE if $op eq '==' || $op eq '!=' || $op eq '<' || $op eq '>' || $op eq '<=' || $op eq '>=' || $op eq '<=>' || $op eq '=~' || $op eq '!~';
             return PREC_SHIFT   if $op eq '<<' || $op eq '>>';
             return PREC_SUM     if $op eq '+'  || $op eq '-' || $op eq '.';
             return PREC_PRODUCT if $op eq '*'  || $op eq '/' || $op eq '%';

@@ -104,6 +104,20 @@ class Brocken::Katsuro::Lexer v0.0.1 {
                     next;
                 }
             }
+
+            # `m//` is the first regex spelling: a compile-time literal pattern used by `=~`/`!~`. `qr//` and `s///` are
+            # recognized only so they can report an explicit "not supported yet" diagnostic instead of degrading into
+            # a confusing sequence of ordinary operators. A parenthesized spelling stays an ordinary identifier:
+            # existing Brocken source uses `sub m()` / `method m()` extensively, and `m(...)` is not needed by the
+            # literal slice.
+            if ( $remaining =~ /^(m|qr|s)(?![\w])(?![ \t]*\()/ ) {
+                my $quoted = $self->_lex_regex_like( $1, $remaining );
+                if ($quoted) {
+                    push @tokens, $quoted->{token};
+                    $self->_advance_pos( $quoted->{length} );
+                    next;
+                }
+            }
             if ( $remaining =~ /^([\$@%]?[a-zA-Z_]\w*(?:::[a-zA-Z_]\w*)*)/ ) {
                 my $val  = $1;
                 my $type = 'IDENT';
@@ -205,7 +219,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             # Postfix dereference tokens come before `->` so `->@*` is one operator rather than `->` followed by a
             # sigil the general rules cannot lex (`@*` and `%*` have no identifier after the sigil).
             if ( $remaining
-                =~ /^(->\$\*|->@\*|->%\*|->@\[|->@\{|<<=|>>=|<<|>>|<=>|==|!=|<=|>=|=>|->|\+\+|\-\-|\&\&|\|\|=|\|\||\/\/=|\/\/|\+=|-=|\*=|\/=|%=|\&=|\|=|\^=|\.=|\.\.\.?)/ ) {
+                =~ /^(->\$\*|->@\*|->%\*|->@\[|->@\{|<<=|>>=|<<|>>|<=>|==|!=|=~|!~|<=|>=|=>|->|\+\+|\-\-|\&\&|\|\|=|\|\||\/\/=|\/\/|\+=|-=|\*=|\/=|%=|\&=|\|=|\^=|\.=|\.\.\.?)/ ) {
                 my $val = $1;
                 push @tokens, $self->_token( 'OP', $val );
                 $self->_advance_pos( length($val) );
@@ -325,7 +339,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
     # Lex one of Perl's quote-like operators at the current position. Returns the token and how many characters of
     # $remaining it consumed, or undef when the next character is not a supported delimiter. Balanced delimiters nest,
     # and an escaped delimiter never closes the literal.
-    method _lex_quote_like( $op, $remaining ) {
+    method _lex_quote_like( $op, $remaining, %opt ) {
         my $cursor = length($op);
         $cursor++ while substr( $remaining, $cursor, 1 ) =~ /[ \t]/;
         return undef if substr( $remaining, $cursor, 2 ) eq '=>';
@@ -362,11 +376,27 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             push @body, $ch;
             $i++;
         }
-        croak "Unterminated '$op' quote-like literal at $filename line $line, col $col" if $i >= $len;
+        croak "Unterminated " . ( $opt{label} // "'$op' quote-like literal" ) . " at $filename line $line, col $col"
+            if $i >= $len;
 
-        my $raw     = join '', @body;
-        my $decoded = $self->_decode_string_body( $raw, { $delim => $delim, $close => $close } );
+        my $raw = join '', @body;
+        my $decoded = $opt{decode}
+            ? $opt{decode}->( $raw, $delim, $close )
+            : $self->_decode_string_body( $raw, { $delim => $delim, $close => $close } );
         my $consumed = $i + 1;
+        if ( $opt{token_type} ) {
+            return {
+                token => $self->_token(
+                    $opt{token_type}, $decoded,
+                    op          => $op,
+                    pattern     => $decoded,
+                    raw         => $raw,
+                    delim       => $delim,
+                    quote_close => $close
+                ),
+                length => $consumed
+            };
+        }
         if ( $op eq 'qw' ) {
             ( my $words = $decoded ) =~ s/\\(\s)/$1/g;
             my @words = grep { length } split /\s+/, $words;
@@ -381,6 +411,74 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             ),
             length => $consumed
         };
+    }
+
+    # Lex the first regex-like literal at the current position. `m//` produces a REGEX token whose value is the literal
+    # pattern; `qr//` and `s///` are recognized but rejected immediately so historical source gets a named diagnostic.
+    method _lex_regex_like( $op, $remaining ) {
+        my $quoted = $self->_lex_quote_like(
+            $op, $remaining,
+            token_type => $op eq 'm' ? 'REGEX' : 'REGEX_UNSUPPORTED',
+            label      => $op eq 's' ? 'substitution pattern' : 'regex literal',
+            decode     => $op eq 'm' ? sub { $self->_decode_regex_body( @_ ) } : undef
+        );
+        return undef unless $quoted;
+
+        my $cursor = $quoted->{length};
+        my ($flags) = substr( $remaining, $cursor ) =~ /^([A-Za-z]+)/;
+        $cursor += length($flags) if defined $flags;
+
+        if ( $op eq 'qr' || $op eq 's' ) {
+            my $spelling = $op eq 'qr' ? 'qr//' : 's///';
+            croak "The '$spelling' operator is not supported yet at $filename line $line, col $col";
+        }
+        croak "Regex modifiers are not supported yet (found '$flags') at $filename line $line, col $col"
+            if defined $flags && length $flags;
+
+        $quoted->{token}->{flags} = '';
+        return { token => $quoted->{token}, length => $cursor };
+    }
+
+    # Decode a literal regex body. Metacharacters are not implemented yet, so an unescaped one is a compile error rather
+    # than being silently treated as literal text. An escaped metacharacter, delimiter, or backslash means its literal
+    # byte; the small control escapes match the string-literal spellings Brocken already accepts.
+    method _decode_regex_body( $raw, $delim, $close ) {
+        my %control = ( n => "\n", t => "\t", r => "\r", f => "\f" );
+        my %meta    = map { $_ => 1 } split //, '.^$*+?()[]{}|';
+        my @out;
+        my $i   = 0;
+        my $len = length $raw;
+        while ( $i < $len ) {
+            my $ch = substr( $raw, $i, 1 );
+            if ( $ch eq '\\' ) {
+                croak "A regex pattern cannot end with a backslash at $filename line $line, col $col"
+                    if $i + 1 >= $len;
+                my $esc = substr( $raw, $i + 1, 1 );
+                $i += 2;
+                if ( $esc eq $delim || $esc eq $close || $esc eq '\\' || $esc eq '/' || $meta{$esc} ) {
+                    push @out, $esc;
+                    next;
+                }
+                if ( exists $control{$esc} ) {
+                    push @out, $control{$esc};
+                    next;
+                }
+                if ( $esc eq '0' ) {
+                    croak "NUL bytes are not supported in regex patterns at $filename line $line, col $col";
+                }
+                croak "Unsupported regex escape '\\$esc' at $filename line $line, col $col";
+            }
+            if ( $meta{$ch} ) {
+                croak "Brocken regular expressions support literal patterns only; unsupported metacharacter '$ch' at "
+                    . "$filename line $line, col $col";
+            }
+            if ( $ch eq "\0" ) {
+                croak "NUL bytes are not supported in regex patterns at $filename line $line, col $col";
+            }
+            push @out, $ch;
+            $i++;
+        }
+        return join '', @out;
     }
 
     # Decode the backslash escapes inside a string body. Extra mappings let a quote-like delimiter escape itself.
