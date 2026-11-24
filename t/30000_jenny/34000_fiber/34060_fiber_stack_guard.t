@@ -90,7 +90,7 @@ SKIP: {
     subtest 'guard longjmps to a live try/catch handler on the fiber' => sub {
         my $recurse = $build_recurse->();
 
-        # worker(%__heap_base): push a [next, jmp_buf] handler and setjmp before
+        # worker(%__heap_base): push a [next, jmp_buf, has_catch] handler and setjmp before
         # recursing; the guard (deep on the fiber stack) sees the live handler and
         # longjmps here instead of returning 0.  The catch path reloads the ICB
         # from a frame slot (stable across longjmp) and reports err_code.
@@ -103,7 +103,7 @@ SKIP: {
         $wb->position_at_end( $worker->append_block('entry') );
         my $hb_slot = $wb->build_alloca( $ptr, '%hb.slot' );
         $wb->build_store( $worker->params->[0], $hb_slot );
-        my $handler = $wb->build_alloca( $i64, '%handler', 2 );     # 16 bytes: [next, jmp_buf]
+        my $handler = $wb->build_alloca( $i64, '%handler', 3 );     # 24 bytes: [next, jmp_buf, has_catch]
         my $jbuf    = $wb->build_alloca( $i64, '%jbuf',    32 );    # 256 bytes, generous for all ABIs
         my $ehp     = $wb->build_add( $worker->params->[0],
             Brocken::Lindsay::IR::Constant->new( type => $i64, value => Brocken::ICB::EXCEPTION_HANDLER_STACK ), '%ehp' );
@@ -111,6 +111,8 @@ SKIP: {
         $wb->build_store( $old, $handler );                         # handler[0] = prev head
         my $jbs = $wb->build_add( $handler, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 8 ), '%jbs' );
         $wb->build_store( $jbuf,    $jbs );                         # handler[8] = jmp_buf
+        my $hcs = $wb->build_add( $handler, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 16 ), '%hcs' );
+        $wb->build_store( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ), $hcs ); # handler[16] = has_catch
         $wb->build_store( $handler, $ehp );                         # push handler
         my $setjmp = Brocken::Lindsay::IR::Function->new(
             name        => 'setjmp',

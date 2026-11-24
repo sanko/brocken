@@ -160,6 +160,100 @@ subtest 'local restores around try/catch/finally' => sub {
     );
 };
 
+subtest 'local restores when an exception unwinds out of the declaring frame' => sub {
+    native_case(
+        'our i64 $x = 1;'
+            . ' sub boom() :returns(i64) { throw 9; return 0; }'
+            . ' sub with_local() :returns(i64) { local $x = 2; return boom(); }'
+            . ' try { with_local(); } catch { } exit $x;',
+        1,
+        'a caller local is restored before an outer catch'
+    );
+    native_case(
+        'our i64 $x = 1;'
+            . ' sub boom() :returns(i64) { throw 9; return 0; }'
+            . ' sub with_local() :returns(i64) { local $x = 2; local $x = 3; return boom(); }'
+            . ' try { with_local(); } catch { } exit $x;',
+        1,
+        'nested caller locals restore in LIFO order during unwinding'
+    );
+    native_case(
+        'our Any $x = 1;'
+            . ' sub boom() :returns(i64) { throw 9; return 0; }'
+            . ' sub with_local() :returns(i64) { local $x = 2; return boom(); }'
+            . ' try { with_local(); } catch { } exit $x;',
+        1,
+        'a boxed caller local is restored during unwinding'
+    );
+    native_case(
+        'our i64 $x = 1;'
+            . ' sub boom() :returns(i64) { local $x = 2; throw 9; return 0; }'
+            . ' try { boom(); } catch { } exit $x;',
+        1,
+        'a callee local restores before the caller catch runs'
+    );
+    native_case(
+        'our i64 $x = 1;'
+            . ' sub boom() :returns(i64) { local $x = 2; die "boom"; return 0; }'
+            . ' try { boom(); } catch { } exit $x;',
+        1,
+        'a callee local restores when die unwinds into the caller'
+    );
+    native_case(
+        'our i64 $x = 1;'
+            . ' sub f() :returns(i64) { local $x = 2; try { throw 9; } catch { } return $x; }'
+            . ' exit f() * 10 + $x;',
+        21,
+        'a same-frame catch does not restore an outer local early'
+    );
+    native_case(
+        'our i64 $x = 1;'
+            . ' sub f() :returns(i64) { try { throw 9; } catch { } local $x = 2; return $x; }'
+            . ' exit f() * 10 + $x;',
+        21,
+        'a throw before a local declaration skips its uninitialized save'
+    );
+    native_case(
+        'our i64 $x = 1;'
+            . ' sub boom() :returns(i64) { local $x = 2; throw 9; return 0; }'
+            . ' sub f() :returns(i64) { local $x = 3; try { boom(); } catch { } return $x; }'
+            . ' exit f() * 10 + $x;',
+        31,
+        'a callee local restores to the caller local while a same-frame catch runs'
+    );
+    native_case(
+        'our i64 $x = 1;'
+            . ' sub boom() :returns(i64) { throw 9; return 0; }'
+            . ' sub f() :returns(i64) { local $x = 2; return boom(); }'
+            . ' try { local $x = 3; f(); } catch { } exit $x;',
+        1,
+        'a local inside an unwound try is restored by the hidden landing'
+    );
+    native_case(
+        'our i64 $x = 1;'
+            . ' sub f() :returns(i64) { local $x = 2; throw 9; return $x; }'
+            . ' exit f() * 10 + $x;',
+        21,
+        'a bare unhandled throw falls through without forcing an early restore'
+    );
+    native_case(
+        'our i64 $x = 1;'
+            . ' sub boom() :returns(i64) { throw 9; return 0; }'
+            . ' sub f() :returns(i64) { local $x = 2; try { boom(); } finally { } return $x; }'
+            . ' try { f(); } catch { } exit $x;',
+        1,
+        'an outer local is restored when an inner finally unwinds past the frame'
+    );
+    native_case(
+        'our i64 $x = 1;'
+            . ' sub inner() :returns(i64) { local $x = 2; throw 9; return 0; }'
+            . ' sub middle() :returns(i64) { local $x = 3; return inner(); }'
+            . ' try { middle(); } catch { } exit $x;',
+        1,
+        'nested callee locals restore LIFO across two frames'
+    );
+};
+
 subtest 'invalid local declarations have explicit diagnostics' => sub {
     my @cases = (
         [ 'local @a;',                                         qr/'local' currently supports scalar variables only/, 'array localization is rejected' ],

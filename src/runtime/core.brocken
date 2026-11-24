@@ -217,17 +217,22 @@ package Brocken::Runtime {
     # ==============================================================================
     # SJLJ exception handler stack
     # ==============================================================================
-    # A handler node is a 16-byte record: [next, jmp_buf]. `setjmp` itself stays at the call site that owns the frame
-    # -- a `longjmp` can only return to the function that called `setjmp` -- so these helpers own only the node/jmp_buf
-    # layout, the stack linking, and the throw/unwind mechanics. ERR_THROW is 5 (see Brocken::ICB::ERR_THROW).
+    # A handler node is a 24-byte record: [next, jmp_buf, has_catch]. `setjmp` itself stays at the call site that owns
+    # the frame -- a `longjmp` can only return to the function that called `setjmp` -- so these helpers own only the
+    # node/jmp_buf layout, the stack linking, and the throw/unwind mechanics. The has_catch word is 1 for an ordinary
+    # `try` handler and 0 for a cleanup-only handler installed by a frame that localized a package global; `rt_throw`
+    # uses it to keep an unhandled throw falling through instead of jumping into a cleanup frame. ERR_THROW is 5 (see
+    # Brocken::ICB::ERR_THROW).
 
-    # Push a new handler and return the jmp_buf the caller must `setjmp` into. Both the node and the buffer come from
-    # the managed heap; the previous head becomes the node's `next`.
+    # Push a new catch-capable handler and return the jmp_buf the caller must `setjmp` into. A cleanup-only handler is
+    # pushed by generated code, which clears the node's has_catch word through the ICB head returned here. Both the
+    # node and the buffer come from the managed heap; the previous head becomes the node's `next`.
     sub rt_push_handler( ptr $hb ) : returns(ptr) {
-        my ptr $handler = bump_alloc( $hb, 16 );
+        my ptr $handler = bump_alloc( $hb, 24 );
         my ptr $jmp_buf = bump_alloc( $hb, 256 );
         Brocken::store_i64( $handler, get_exception_handler_stack($hb) );
         Brocken::store_i64( Brocken::ptr_add( $handler, 8 ), $jmp_buf );
+        Brocken::store_i64( Brocken::ptr_add( $handler, 16 ), 1 );
         set_exception_handler_stack( $hb, $handler );
         return $jmp_buf;
     }
@@ -276,20 +281,32 @@ package Brocken::Runtime {
         return;
     }
 
-    # Raise `$val`: release whatever the ICB slot held, park `$val`, and longjmp to the innermost handler. Returns only
-    # when no handler is installed, after recording ERR_THROW, so a bare `throw` outside a `try` falls through to its
-    # continuation. The caller has already taken the slot's own reference to a boxed `$val` (`_emit_throw_dispatch`
-    # increfs before this call), so `$val` is parked as-is and `$@` survives the catch binding's release.
-    sub rt_throw( ptr $hb, i64 $val ) {
+    # Raise `$val`: release whatever the ICB slot held, park `$val`, and longjmp to the innermost handler when some
+    # handler in the chain can actually catch. Cleanup-only handlers stay on the target path: the first landing runs
+    # its LIFO local restores and rethrows to the next handler. With no catch-capable handler anywhere in the chain,
+    # this returns 1 after recording ERR_THROW, so a bare `throw` outside a `try` still falls through to its
+    # continuation even when a caller frame merely localized a global. The caller has already taken the slot's own
+    # reference to a boxed `$val` (`_emit_throw_dispatch` increfs before this call), so `$val` is parked as-is and
+    # `$@` survives the catch binding's release.
+    sub rt_throw( ptr $hb, i64 $val ) : returns(i64) {
         _release_thrown($hb);
         set_thrown_value( $hb, $val );
-        my ptr $handler = get_exception_handler_stack($hb);
-        if ( Brocken::ptr_cmp_eq( $handler, 0 ) ) {
-            set_err_code( $hb, 5 );
-            return;
+        my ptr $head = get_exception_handler_stack($hb);
+        my ptr $scan = $head;
+        my i64 $has_catch = 0;
+        while ( Brocken::ptr_cmp_eq( $scan, 0 ) == 0 ) {
+            if ( Brocken::load_i64( Brocken::ptr_add( $scan, 16 ) ) != 0 ) {
+                $has_catch = 1;
+                last;
+            }
+            $scan = Brocken::load_i64($scan);
         }
-        Brocken::libc( "longjmp", Brocken::load_i64( Brocken::ptr_add( $handler, 8 ) ), 1 );
-        return;
+        if ( $has_catch == 0 ) {
+            set_err_code( $hb, 5 );
+            return 1;
+        }
+        Brocken::libc( "longjmp", Brocken::load_i64( Brocken::ptr_add( $head, 8 ) ), 1 );
+        return 0;
     }
 
     # ==============================================================================
@@ -552,6 +569,7 @@ package Brocken::Runtime {
 
     # The search pass claims the innermost action site that has not already run. A finally landing re-raises the
     # exception from its own block, so a later search sees only the enclosing sites and naturally walks outwards.
+    # `rt_native_throw` keeps bare throws with no active catch out of this path entirely.
     sub __seh_find_target_site( ptr $lsda, i64 $pc, ptr $state, i64 $frame ) : returns(ptr) {
         if ( Brocken::load_u32($lsda) != seh_scope_magic() ) { return 0; }
         my i64 $count = Brocken::load_u32( Brocken::ptr_add( $lsda, 4 ) );
@@ -720,10 +738,27 @@ package Brocken::Runtime {
         return 0;
     }
 
-    # Native counterpart to rt_throw. The payload is already parked in ICB.thrown_value by the throw site.
+    # Native counterpart to rt_throw. The payload is already parked in ICB.thrown_value by the throw site. Native EH
+    # has no jmp_buf to longjmp into, but every user `try` scope pushes a dispatch marker onto the same handler stack.
+    # This preserves the SJLJ fall-through rule: with no active `try`, a bare `throw` records ERR_THROW and returns
+    # without asking the platform unwinder to run hidden local-cleanup regions (which would consume the exception).
+    # Finally-only `try` scopes count as active, so SEH still reaches their cleanup landings on an unhandled throw.
     sub rt_native_throw( ptr $hb, i64 $val ) : returns(i64) {
         _release_thrown($hb);
         set_thrown_value( $hb, $val );
+        my ptr $scan = get_exception_handler_stack($hb);
+        my i64 $has_catch = 0;
+        while ( Brocken::ptr_cmp_eq( $scan, 0 ) == 0 ) {
+            if ( Brocken::load_i64( Brocken::ptr_add( $scan, 16 ) ) != 0 ) {
+                $has_catch = 1;
+                last;
+            }
+            $scan = Brocken::load_i64($scan);
+        }
+        if ( $has_catch == 0 ) {
+            set_err_code( $hb, 5 );
+            return 1;
+        }
         my i64 $status = Brocken::unwind_raise($hb);
         if ( $status != 0 ) {
             set_err_code( $hb, 5 );

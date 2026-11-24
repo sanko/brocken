@@ -17,9 +17,10 @@ sub answers ( $source, $want, $label ) {
 # pointing at that try's handler, whose jmp_buf belongs to a frame the jump abandons. A later `throw` then longjmps
 # into the stale handler. The lowerer now pops the handlers a jump abandons: `return` pops every try body it is
 # inside, and `last`/`next` pop the ones opened inside the loop they target. The pop is the runtime's
-# `rt_pop_handler`, the same call try/catch emits on its normal and exceptional exits. Native-EH targets have no SJLJ
-# handler stack at all, so their IR must return directly instead of calling the pop helper.
-subtest 'a return from a try body pops the handler before returning' => sub {
+# `rt_pop_handler`, the same call try/catch emits on its normal and exceptional exits. Native-EH targets do not dispatch
+# through that stack, but they push a marker node so a bare throw can tell an active user `try` from a hidden local
+# cleanup region; the marker must be popped too.
+subtest 'a return from a try body pops the handler or marker before returning' => sub {
     my $brocken = Brocken->new;
     my $mod = $brocken->compile(<<'BROCKEN');
 sub f() :returns(i64) {
@@ -37,16 +38,13 @@ BROCKEN
     my $ir  = $f->as_string;
     my $eh  = Brocken::Jenny::Codegen::_native_eh_kind( $brocken->platform );
     if ($eh) {
-        unlike( $ir, qr/rt_pop_handler/, 'native EH does not push or pop an SJLJ handler' );
-        like( $ir, qr/try_body_\d+:\n\s+ret i64 7/, 'the try body returns 7 directly' );
+        like( $ir, qr/call ptr \@Brocken::Runtime::rt_push_handler\(ptr %\d+\)/, 'native EH pushes a dispatch marker' );
     }
-    else {
-        like(
-            $ir,
-            qr/load ptr, ptr %\S+\n\s+call void \@Brocken::Runtime::rt_pop_handler\(ptr %\d+\)\n\s+ret i64 7/,
-            'the try body drops the handler before it returns 7'
-        );
-    }
+    like(
+        $ir,
+        qr/load ptr, ptr %\S+\n\s+call void \@Brocken::Runtime::rt_pop_handler\(ptr %\d+\)\n\s+ret i64 7/,
+        'the try body drops the handler or marker before it returns 7'
+    );
 };
 
 # A `next` inside the loop's try leaves the handler pushed. Only the stale-handler path returning 99 can terminate the
