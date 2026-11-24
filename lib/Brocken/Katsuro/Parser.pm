@@ -191,11 +191,12 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $_sub_names;
     }
 
-    # Builtin I/O names are recognised at statement level. A user `sub open` (or `close`) wins over the builtin, so this
-    # flat scan mirrors `_sub_names` and keeps existing programs with those sub names compiling unchanged.
+    # Builtin I/O names are recognised in expression position. A user `sub open` (or `readline`, ...) wins over the
+    # builtin, so this flat scan mirrors `_sub_names` and keeps existing programs with those sub names compiling
+    # unchanged. The `<$fh>` operator always builds the readline builtin directly; it is syntax, not a sub call.
     method _io_builtin_names() {
         $io_builtins //= do {
-            my %names = map { $_ => 1 } qw[open close];
+            my %names = map { $_ => 1 } qw[open close readline eof];
             my $i = 0;
             while ( $i < $tokens->@* ) {
                 my $t = $tokens->[$i];
@@ -1167,9 +1168,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
         );
     }
 
-    # `open`/`close` are source-level builtins that compile to opaque I/O descriptors. They remain plain identifiers in
-    # the lexer; recognising them here avoids breaking barewords elsewhere. Parenthesised and list-operator forms both
-    # produce Expr::Call, which the lowerer dispatches on func_name.
+    # `open`/`close`/`readline`/`eof` are source-level builtins that compile to opaque I/O descriptors. They remain
+    # plain identifiers in the lexer; recognising them here avoids breaking barewords elsewhere. Parenthesised and
+    # list-operator forms both produce Expr::Call, which the lowerer dispatches on func_name.
     method parse_builtin_io( $name, $token ) {
         my @args;
         if ( $self->check('(') ) {
@@ -1184,6 +1185,40 @@ class Brocken::Katsuro::Parser v0.0.1 {
             func_name  => $name,
             args       => \@args,
             builtin_io => 1,
+        );
+    }
+
+    # Perl's diamond read operator. `<$fh>` and `<STDIN>` are syntax, so they always lower to the readline builtin even
+    # when the source also declares `sub readline`. `<>` defaults to STDIN. Only the simple variable and standard-handle
+    # spellings are accepted here; a longer expression before `>` stays an ordinary comparison rather than being
+    # silently reinterpreted.
+    method parse_readline_operator($token) {
+        my $handle;
+        my $handle_expr;
+        my $next = $self->peek();
+        if ( $next && $next->{type} eq 'OP' && $next->{value} eq '>' ) {
+            $handle = 'STDIN';
+        }
+        elsif ( $next && $next->{type} eq 'VAR' ) {
+            $self->advance();
+            $handle_expr = $self->_variable_node_from_spelling( $next->{value}, $next );
+        }
+        elsif ( $next && $next->{type} eq 'IDENT' ) {
+            $self->advance();
+            $handle = $next->{value};
+        }
+        else {
+            Carp::croak( "Expected a handle or '>' after '<' at " . $self->_loc($next) );
+        }
+        $self->consume( 'OP', '>', "Expected '>' after input handle at " . $self->_loc() );
+
+        return Brocken::Katsuro::AST::Expr::Call->new(
+            $self->_pos_token($token),
+            func_name    => 'readline',
+            args         => [],
+            handle       => $handle,
+            handle_expr  => $handle_expr,
+            builtin_io   => 1,
         );
     }
 
@@ -2036,6 +2071,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
             Carp::croak( "Unexpected keyword '$token->{value}' in expression at " . $self->_loc($token) );
         }
         if ( $token->{type} eq 'OP' ) {
+            # A leading `<` is the diamond read operator. Infix `$a < $b` still reaches `led` with `$a` as its left
+            # operand, so this prefix case cannot steal a comparison.
+            return $self->parse_readline_operator($token) if $token->{value} eq '<';
             if ( $token->{value} eq '\\' ) {
                 my $operand = $self->parse_expression(PREC_UNARY);
                 $operand = $operand->expr while $operand->isa('Brocken::Katsuro::AST::Expr::Paren');

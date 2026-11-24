@@ -206,12 +206,19 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     );
 
     # Internal Brocken I/O handle descriptors. These are not source-level values yet; the bareword standard handles
-    # lower to 32-byte leaf objects with these fields. Mode bit 1 is read, bit 2 is write.
+    # lower to 32-byte leaf objects with these fields. Mode bit 1 is read, bit 2 is write. Read-capable handles pack a
+    # pointer to a separate raw input buffer into the upper bits of the error word: malloc pointers are at least 8-byte
+    # aligned, so the low byte stays free for the latched error flag. The side buffer is deliberately outside the
+    # managed heap because the leaf descriptor's aux word (which would mark scanned pointers) is reserved for the GC tag.
     my %IO_HANDLE_LAYOUT = (
         STDIN  => { fd => 0, mode => 1 },
         STDOUT => { fd => 1, mode => 2 },
         STDERR => { fd => 2, mode => 2 },
     );
+    my $IO_MODE_MASK      = 0xff;      # low byte of the descriptor's error word
+    my $IO_STATE_SHIFT    = 8;         # input side-buffer pointer lives above the error byte
+    my $IO_STATE_HEADER   = 40;        # buffer ptr, capacity, start, end, eof
+    my $IO_BUFFER_SIZE    = 4096;      # raw read-ahead chunk
 
     # The `Brocken::*` intrinsics that yield no value -- the stores write through a pointer and hand back nothing.
     # They are what a bare expression statement in `core.brocken` most often is (`sub set_x { Brocken::store_i64(...) }`),
@@ -620,6 +627,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # `say`/`print` yield a bool (true on success) exactly as Perl's do. Their `puts` callee is registered lazily
         # on first lowering, so answer from the name rather than waiting for it.
         return 'bool' if $name eq 'say' || $name eq 'print';
+        return 'bool' if $expr->builtin_io && $name eq 'eof';
+        return 'Any'  if $expr->builtin_io && $name eq 'readline';
         my $callee = $self->_resolve_callee_function($name);
         return undef unless $callee && $callee->return_type;
         my $kind = $callee->return_type->kind;
@@ -3440,8 +3449,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     # Allocate a 32-byte Brocken I/O descriptor and fill its four words. The first word is a leaf tag-4 box header, so
     # the collector already knows the object owns no references. The native fd is stored separately by the caller
-    # (zero here, then overwritten for standard handles and `open`). No new runtime helper is involved.
-    method _emit_io_handle_skeleton( $mode, $line, $col ) {
+    # (zero here, then overwritten for standard handles and `open`). The mode and error words are built by the caller;
+    # a read handle packs its raw input-buffer pointer into the error word's upper bits so the mode word stays a plain
+    # integer and the existing output IR shape is unchanged.
+    method _emit_io_handle_skeleton( $mode_word, $error_word, $line, $col ) {
         my $hb = $self->_hash_heap_base( $line, $col );
         my $bump = $functions->{'Brocken::Runtime::bump_alloc'}
             or Carp::croak("Runtime function bump_alloc not found while creating an I/O handle at line $line, col $col");
@@ -3454,20 +3465,85 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $self->_const_i64(0), $builder->build_add( $obj, $self->_const_i64(8), undef, $line, $col ), $line, $col
         );
         $builder->build_store(
-            $mode, $builder->build_add( $obj, $self->_const_i64(16), undef, $line, $col ), $line, $col
+            $mode_word, $builder->build_add( $obj, $self->_const_i64(16), undef, $line, $col ), $line, $col
         );
         $builder->build_store(
-            $self->_const_i64(0), $builder->build_add( $obj, $self->_const_i64(24), undef, $line, $col ), $line, $col
+            $error_word, $builder->build_add( $obj, $self->_const_i64(24), undef, $line, $col ), $line, $col
         );
         return $obj;
     }
 
-    method _emit_io_handle_object( $native, $mode, $line, $col ) {
-        my $obj = $self->_emit_io_handle_skeleton( $mode, $line, $col );
+    method _emit_io_handle_object( $native, $mode_word, $error_word, $line, $col ) {
+        my $obj = $self->_emit_io_handle_skeleton( $mode_word, $error_word, $line, $col );
         $builder->build_store(
             $native, $builder->build_add( $obj, $self->_const_i64(8), undef, $line, $col ), $line, $col
         );
         return $obj;
+    }
+
+    # The mode word stays a plain integer for every handle, preserving the output IR tests. Read-capable handles get a
+    # raw side buffer allocated once with the descriptor; its pointer is shifted above the error byte, so the 32-byte
+    # descriptor still has exactly four words and the error latch keeps its low bit.
+    method _io_error_word( $mode_bits, $line, $col ) {
+        return $self->_const_i64(0) unless $mode_bits & 1;
+        my $state = $self->_emit_io_input_state( $line, $col );
+        return $builder->build_shl( $state, $self->_const_i64($IO_STATE_SHIFT), undef, $line, $col );
+    }
+
+    # One malloc covers the state header and the read-ahead bytes. The buffer is raw rather than managed: the leaf
+    # descriptor cannot be made to scan it, and a managed allocation could be collected while a handle still points at
+    # it. `close` releases the whole block through the pointer stored in the descriptor's error word.
+    method _emit_io_input_state( $line, $col ) {
+        my $i64 = Brocken::Lindsay::IR::Type::i64();
+        # The runtime helpers already import `malloc` with an i64 return, so keep that signature and widen the bits to
+        # a pointer where the side record is addressed. The raw i64 is what gets packed into the error word.
+        my $malloc = $self->_ensure_extern( 'malloc', $i64, [$i64] );
+        $self->_emit_fuel_check( $line, $col );
+        my $raw = $builder->build_call( $malloc, [ $self->_const_i64( $IO_STATE_HEADER + $IO_BUFFER_SIZE ) ], undef, $line, $col );
+        my $state = $self->_io_raw_to_ptr( $raw, $line, $col );
+        my $buffer = $builder->build_add( $state, $self->_const_i64($IO_STATE_HEADER), undef, $line, $col );
+
+        $builder->build_store( $buffer, $state, $line, $col );
+        $builder->build_store(
+            $self->_const_i64($IO_BUFFER_SIZE),
+            $builder->build_add( $state, $self->_const_i64(8), undef, $line, $col ), $line, $col
+        );
+        for my $offset ( 16, 24, 32 ) {
+            $builder->build_store(
+                $self->_const_i64(0),
+                $builder->build_add( $state, $self->_const_i64($offset), undef, $line, $col ), $line, $col
+            );
+        }
+        return $raw;
+    }
+
+    # Split the descriptor's error word back into the raw input-buffer pointer and the latched error bit.
+    method _io_input_state_ptr( $handle, $line, $col ) {
+        my $i64  = Brocken::Lindsay::IR::Type::i64();
+        my $word = $builder->build_load(
+            $i64, $builder->build_add( $handle, $self->_const_i64(24), undef, $line, $col ), undef, $line, $col
+        );
+        my $shifted = $builder->build_and( $word, $self->_const_i64(-256), undef, $line, $col );
+        my $raw = $builder->build_lshr( $shifted, $self->_const_i64($IO_STATE_SHIFT), undef, $line, $col );
+        return $self->_io_raw_to_ptr( $raw, $line, $col );
+    }
+
+    # Reinterpret the i64 malloc/word bits as a native pointer. The runtime helpers use the same alloca-and-reload
+    # pattern because the IR has no ptrtoint/inttoptr op for these 64-bit targets; codegen moves the bits verbatim.
+    method _io_raw_to_ptr( $raw, $line, $col ) {
+        my $slot = $builder->build_alloca(
+            Brocken::Lindsay::IR::Type::ptr(), $self->unique_value_name('%io_ptr.bits'), undef, $line, $col
+        );
+        $builder->build_store( $raw, $slot, $line, $col );
+        return $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $slot, undef, $line, $col );
+    }
+
+    # Addresses of the five side-buffer fields. They are re-loaded on every use so branches and loops always see the
+    # current values without needing phi nodes.
+    method _io_input_fields( $state, $line, $col ) {
+        return map {
+            $builder->build_add( $state, $self->_const_i64($_), undef, $line, $col )
+        } ( 0, 8, 16, 24, 32 );
     }
 
     # Materialise a standard-handle singleton. The object is a 32-byte leaf box:
@@ -3475,7 +3551,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     #   +0  header: RC 1, GC Leaf bit 2, tag 4 (ptr), aux 0 (no owned references)
     #   +8  fd
     #   +16 mode flags (1 = read, 2 = write)
-    #   +24 error state (0 until an I/O operation fails)
+    #   +24 error state (low byte 0 until an I/O operation fails; read handles pack their input buffer pointer above it)
     #
     # It lives in the isolate's state table, so every isolate owns its handles and the allocation guard makes repeated
     # uses of the same bareword share one object. Tag 4/aux 0 needs no new GC dispatch: the collector already treats it
@@ -3502,7 +3578,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $builder->position_at_end($init_b);
         $current_block = $init_b;
         my $obj = $self->_emit_io_handle_object(
-            $self->_const_i64( $layout->{fd} ), $self->_const_i64( $layout->{mode} ), $line, $col
+            $self->_const_i64( $layout->{fd} ),
+            $self->_const_i64( $layout->{mode} ),
+            $self->_io_error_word( $layout->{mode}, $line, $col ),
+            $line, $col
         );
         $builder->build_store( $obj, $value, $line, $col );
         $builder->build_store( $self->_const_i64(1), $guard, $line, $col );
@@ -5775,7 +5854,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         my $i64  = Brocken::Lindsay::IR::Type::i64();
         my $path = $self->_stringify_value( $self->_lower_in_list_context($args->[1]), $ast, $line, $col );
-        my $obj  = $self->_emit_io_handle_skeleton( $self->_const_i64($mode_bits), $line, $col );
+        my $obj  = $self->_emit_io_handle_skeleton(
+            $self->_const_i64($mode_bits),
+            $self->_io_error_word( $mode_bits, $line, $col ),
+            $line, $col
+        );
         my $open = $self->_ensure_extern( $self->_crt_name('open'), $i64, [ $i64, $i64, $i64 ] );
         $self->_emit_fuel_check( $line, $col );
         my $fd = $builder->build_call(
@@ -5792,7 +5875,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
 
     # `close($fh)` closes a handle's fd and latches a failure in the descriptor. Only handles returned by `open` are
-    # accepted in this slice; standard handles are process-owned and must not be closed by generated code.
+    # accepted in this slice; standard handles are process-owned and must not be closed by generated code. A read
+    # handle's side buffer is released here through the pointer packed into its error word.
     method _lower_io_close( $ast, $line, $col ) {
         Carp::croak( "Brocken I/O: file-backed handles are not supported on Wasm yet at " . $self->_loc($ast) )
             if $target_is_wasm;
@@ -5809,17 +5893,422 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_emit_fuel_check( $line, $col );
         my $result = $builder->build_call( $close, [$fd], undef, $line, $col );
         $self->_record_handle_error( $h, $builder->build_icmp( 'ne', $result, $self->_const_i64(0), undef, $line, $col ), $line, $col );
-        return $builder->build_icmp( 'eq', $result, $self->_const_i64(0), undef, $line, $col );
+        my $ok = $builder->build_icmp( 'eq', $result, $self->_const_i64(0), undef, $line, $col );
+
+        my $state = $self->_io_input_state_ptr( $h, $line, $col );
+        my $null = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 );
+        my $has_state = $builder->build_icmp( 'ne', $state, $null, undef, $line, $col );
+        my $free_b  = $current_func->append_block( $self->unique_block_name('io_close_free') );
+        my $done_b  = $current_func->append_block( $self->unique_block_name('io_close_done') );
+        $builder->build_cond_br( $has_state, $free_b, $done_b, $line, $col );
+
+        $builder->position_at_end($free_b);
+        $current_block = $free_b;
+        my $free = $self->_ensure_extern( 'free', Brocken::Lindsay::IR::Type::i64(), [ Brocken::Lindsay::IR::Type::ptr() ] );
+        $self->_emit_fuel_check( $line, $col );
+        $builder->build_call( $free, [$state], undef, $line, $col );
+        # The error word still carries the stale pointer, so clear the packed bits to avoid a double free if a source
+        # program closes the same descriptor twice. The low error bit stays intact.
+        my $err_slot = $builder->build_add( $h, $self->_const_i64(24), undef, $line, $col );
+        my $err_word = $builder->build_load( $i64, $err_slot, undef, $line, $col );
+        $builder->build_store(
+            $builder->build_and( $err_word, $self->_const_i64($IO_MODE_MASK), undef, $line, $col ),
+            $err_slot, $line, $col
+        );
+        $builder->build_br( $done_b, $line, $col );
+
+        $builder->position_at_end($done_b);
+        $current_block = $done_b;
+        return $ok;
     }
 
-    # Latch a write failure into the handle's error word without losing an earlier error. The select keeps the branch
-    #-free path: success stores the old value, failure stores 1. No runtime helper is involved.
+    # Latch an I/O failure into the handle's error word without losing an earlier error or a packed input-buffer
+    # pointer. The select keeps the branch-free path: success keeps the old low byte, failure sets its error bit.
     method _record_handle_error( $handle_ptr, $failed, $line, $col ) {
         my $i64_t    = Brocken::Lindsay::IR::Type::i64();
         my $err_slot = $builder->build_add( $handle_ptr, $self->_const_i64(24), undef, $line, $col );
         my $previous = $builder->build_load( $i64_t, $err_slot, undef, $line, $col );
-        my $updated  = $builder->build_select( $failed, $self->_const_i64(1), $previous, undef, $line, $col );
+        my $pointer_bits = $builder->build_and( $previous, $self->_const_i64(-256), undef, $line, $col );
+        my $old_error    = $builder->build_and( $previous, $self->_const_i64($IO_MODE_MASK), undef, $line, $col );
+        my $new_error    = $builder->build_select( $failed, $self->_const_i64(1), $old_error, undef, $line, $col );
+        my $updated      = $builder->build_or( $pointer_bits, $new_error, undef, $line, $col );
         $builder->build_store( $updated, $err_slot, $line, $col );
+    }
+
+    # Resolve the handle operand shared by `readline`/`eof`. `<$fh>` and `<STDIN>` arrive with handle_expr/handle already
+    # stamped; the named builtins take an optional single argument and default to STDIN, as Perl does.
+    method _io_resolve_input_handle( $ast, $name, $line, $col ) {
+        my $handle_expr = $ast->handle_expr;
+        if ($handle_expr) {
+            my $h = $self->lower_expression($handle_expr);
+            Carp::croak( "Brocken I/O: $name expects a ptr handle at " . $self->_loc($handle_expr) )
+                unless $h->type->kind eq 'ptr';
+            return $h;
+        }
+
+        if ( my $handle = $ast->handle ) {
+            my $layout = $IO_HANDLE_LAYOUT{$handle}
+                or Carp::croak( "Brocken I/O: unknown input handle '$handle' at " . $self->_loc($ast) );
+            Carp::croak( "Brocken I/O: '$handle' is not an input handle at " . $self->_loc($ast) )
+                unless $layout->{mode} & 1;
+            return $self->_emit_handle_ptr( $handle, $line, $col );
+        }
+
+        my @args = $ast->args->@*;
+        Carp::croak( "Brocken I/O: $name expects at most one handle at " . $self->_loc($ast) ) if @args > 1;
+        return $self->_emit_handle_ptr( 'STDIN', $line, $col ) unless @args;
+
+        my $arg = $args[0];
+        if ( $arg->isa('Brocken::Katsuro::AST::Expr::Ident') && $IO_HANDLE_LAYOUT{ $arg->name } ) {
+            return $self->_io_resolve_input_handle(
+                Brocken::Katsuro::AST::Expr::Call->new(
+                    $self->_pos_token($arg), func_name => $name, handle => $arg->name, builtin_io => 1
+                ),
+                $name, $line, $col
+            );
+        }
+        my $h = $self->lower_expression($arg);
+        Carp::croak( "Brocken I/O: $name expects a ptr handle at " . $self->_loc($arg) )
+            unless $h->type->kind eq 'ptr';
+        return $h;
+    }
+
+    # Refill the raw read-ahead buffer from the descriptor's fd. A failed or empty read is EOF for these purposes and
+    # latches the error word on failure; a successful read leaves the whole chunk unconsumed.
+    method _io_fill_input_buffer( $handle, $buffer_slot, $cap_slot, $start_slot, $end_slot, $eof_slot, $line, $col ) {
+        my $ptr = Brocken::Lindsay::IR::Type::ptr();
+        my $i64 = Brocken::Lindsay::IR::Type::i64();
+        my $fd  = $builder->build_load(
+            $i64, $builder->build_add( $handle, $self->_const_i64(8), undef, $line, $col ), undef, $line, $col
+        );
+        my $buf = $builder->build_load( $ptr, $buffer_slot, undef, $line, $col );
+        my $cap = $builder->build_load( $i64, $cap_slot, undef, $line, $col );
+        my $read = $self->_ensure_extern( $self->_crt_name('read'), $i64, [ $i64, $ptr, $i64 ] );
+        $self->_emit_fuel_check( $line, $col );
+        my $n = $builder->build_call( $read, [ $fd, $buf, $cap ], undef, $line, $col );
+
+        $builder->build_store( $self->_const_i64(0), $start_slot, $line, $col );
+        $builder->build_store( $self->_const_i64(0), $end_slot, $line, $col );
+        my $failed = $builder->build_icmp( 'slt', $n, $self->_const_i64(0), undef, $line, $col );
+        $self->_record_handle_error( $handle, $failed, $line, $col );
+        my $count = $builder->build_select( $failed, $self->_const_i64(0), $n, undef, $line, $col );
+        $builder->build_store( $count, $end_slot, $line, $col );
+        my $at_eof = $builder->build_icmp( 'sle', $n, $self->_const_i64(0), undef, $line, $col );
+        $builder->build_store(
+            $builder->build_select( $at_eof, $self->_const_i64(1), $self->_const_i64(0), undef, $line, $col ),
+            $eof_slot, $line, $col
+        );
+        return $n;
+    }
+
+    # Copy a byte range out of the raw buffer into a managed, NUL-terminated String. Managed bytes are allocated directly
+    # through bump_alloc, the same way `str_concat` builds its result; no box header is needed for a String value.
+    method _io_byte_string( $src, $len, $hb, $line, $col ) {
+        my $i64  = Brocken::Lindsay::IR::Type::i64();
+        my $i8   = Brocken::Lindsay::IR::Type::i8();
+        my $bump = $functions->{'Brocken::Runtime::bump_alloc'}
+            or Carp::croak("Runtime function bump_alloc not found while reading a line at line $line, col $col");
+        $self->_emit_fuel_check( $line, $col );
+        my $dest = $builder->build_call(
+            $bump, [ $hb, $builder->build_add( $len, $self->_const_i64(1), undef, $line, $col ) ], undef, $line, $col
+        );
+
+        my $i_slot = $builder->build_alloca( $i64, $self->unique_value_name('%io_line.i'), undef, $line, $col );
+        $builder->build_store( $self->_const_i64(0), $i_slot, $line, $col );
+        my $cond_b = $current_func->append_block( $self->unique_block_name('io_line_copy_cond') );
+        my $body_b = $current_func->append_block( $self->unique_block_name('io_line_copy_body') );
+        my $done_b = $current_func->append_block( $self->unique_block_name('io_line_copy_done') );
+        $builder->build_br( $cond_b, $line, $col );
+
+        $builder->position_at_end($cond_b);
+        $current_block = $cond_b;
+        my $i        = $builder->build_load( $i64, $i_slot, undef, $line, $col );
+        my $has_byte = $builder->build_icmp( 'slt', $i, $len, undef, $line, $col );
+        $builder->build_cond_br( $has_byte, $body_b, $done_b, $line, $col );
+
+        $builder->position_at_end($body_b);
+        $current_block = $body_b;
+        my $src_addr = $builder->build_add( $src, $i, undef, $line, $col );
+        my $dst_addr = $builder->build_add( $dest, $i, undef, $line, $col );
+        my $byte = $builder->build_load( $i8, $src_addr, undef, $line, $col );
+        $builder->build_store( $byte, $dst_addr, $line, $col, $i8 );
+        $builder->build_store(
+            $builder->build_add( $i, $self->_const_i64(1), undef, $line, $col ), $i_slot, $line, $col
+        );
+        $builder->build_br( $cond_b, $line, $col );
+
+        $builder->position_at_end($done_b);
+        $current_block = $done_b;
+        $builder->build_store(
+            Brocken::Lindsay::IR::Constant->new( type => $i8, value => 0 ),
+            $builder->build_add( $dest, $len, undef, $line, $col ), $line, $col, $i8
+        );
+        return $dest;
+    }
+
+    # `<$fh>` and `readline($fh)` yield one line including its newline as a String box, or the null box (undef) at EOF.
+    # The raw buffer's start cursor advances past every consumed byte, so `eof` sees buffered data as not-yet-EOF like
+    # Perl. Long lines are accumulated through the managed `str_concat` helper across as many raw refills as needed.
+    method _lower_io_readline( $ast, $line, $col ) {
+        Carp::croak( "Brocken I/O: file-backed handles are not supported on Wasm yet at " . $self->_loc($ast) )
+            if $target_is_wasm;
+        my $h     = $self->_io_resolve_input_handle( $ast, 'readline', $line, $col );
+        my $state = $self->_io_input_state_ptr( $h, $line, $col );
+        my ( $buffer_slot, $cap_slot, $start_slot, $end_slot, $eof_slot ) = $self->_io_input_fields( $state, $line, $col );
+
+        my $ptr  = Brocken::Lindsay::IR::Type::ptr();
+        my $dyn  = Brocken::Lindsay::IR::Type::dynamic();
+        my $i64  = Brocken::Lindsay::IR::Type::i64();
+        my $null = Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 );
+        my $null_any = Brocken::Lindsay::IR::Constant->new( type => $dyn, value => 0 );
+        my $hb   = $self->_hash_heap_base( $line, $col );
+        my $concat = $self->_reflect_runtime( 'str_concat', $ast, $line, $col );
+
+        my $acc_slot    = $builder->build_alloca( $ptr, $self->unique_value_name('%io_line.acc'), undef, $line, $col );
+        my $result_slot = $builder->build_alloca( $ptr, $self->unique_value_name('%io_line.result'), undef, $line, $col );
+        my $any_result_slot = $builder->build_alloca( $dyn, $self->unique_value_name('%io_line.value'), undef, $line, $col );
+        my $any_slot    = $builder->build_alloca( $i64, $self->unique_value_name('%io_line.any'), undef, $line, $col );
+        my $i_slot      = $builder->build_alloca( $i64, $self->unique_value_name('%io_line.scan'), undef, $line, $col );
+        my $found_slot  = $builder->build_alloca( $i64, $self->unique_value_name('%io_line.found'), undef, $line, $col );
+        $builder->build_store( $self->_reflect_rodata(''), $acc_slot, $line, $col );
+        $builder->build_store( $null, $result_slot, $line, $col );
+        $builder->build_store( $null_any, $any_result_slot, $line, $col );
+        $builder->build_store( $self->_const_i64(0), $any_slot, $line, $col );
+
+        my $no_state_b = $current_func->append_block( $self->unique_block_name('io_readline_no_state') );
+        my $scan_b     = $current_func->append_block( $self->unique_block_name('io_readline_scan') );
+        my $scan_loop_b= $current_func->append_block( $self->unique_block_name('io_readline_loop') );
+        my $scan_cond_b= $current_func->append_block( $self->unique_block_name('io_readline_cond') );
+        my $scan_char_b= $current_func->append_block( $self->unique_block_name('io_readline_char') );
+        my $scan_next_b= $current_func->append_block( $self->unique_block_name('io_readline_next') );
+        my $found_b    = $current_func->append_block( $self->unique_block_name('io_readline_found') );
+        my $emit_b     = $current_func->append_block( $self->unique_block_name('io_readline_emit') );
+        my $miss_b     = $current_func->append_block( $self->unique_block_name('io_readline_miss') );
+        my $drain_b    = $current_func->append_block( $self->unique_block_name('io_readline_drain') );
+        my $choose_b   = $current_func->append_block( $self->unique_block_name('io_readline_choose') );
+        my $fill_b     = $current_func->append_block( $self->unique_block_name('io_readline_fill') );
+        my $save_b     = $current_func->append_block( $self->unique_block_name('io_readline_save') );
+        my $do_fill_b  = $current_func->append_block( $self->unique_block_name('io_readline_refill') );
+        my $done_b     = $current_func->append_block( $self->unique_block_name('io_readline_done') );
+        my $null_b     = $current_func->append_block( $self->unique_block_name('io_readline_null') );
+        my $final_b    = $current_func->append_block( $self->unique_block_name('io_readline_final') );
+        my $box_b      = $current_func->append_block( $self->unique_block_name('io_readline_box') );
+        my $undef_b    = $current_func->append_block( $self->unique_block_name('io_readline_undef') );
+        my $value_b    = $current_func->append_block( $self->unique_block_name('io_readline_value') );
+
+        my $has_state = $builder->build_icmp( 'ne', $state, $null, undef, $line, $col );
+        $builder->build_cond_br( $has_state, $scan_b, $no_state_b, $line, $col );
+
+        $builder->position_at_end($no_state_b);
+        $current_block = $no_state_b;
+        $builder->build_br( $final_b, $line, $col );
+
+        $builder->position_at_end($scan_b);
+        $current_block = $scan_b;
+        my $start = $builder->build_load( $i64, $start_slot, undef, $line, $col );
+        my $end   = $builder->build_load( $i64, $end_slot, undef, $line, $col );
+        my $buffered = $builder->build_icmp( 'slt', $start, $end, undef, $line, $col );
+        $builder->build_cond_br( $buffered, $scan_loop_b, $miss_b, $line, $col );
+
+        $builder->position_at_end($scan_loop_b);
+        $current_block = $scan_loop_b;
+        $builder->build_store( $start, $i_slot, $line, $col );
+        $builder->build_br( $scan_cond_b, $line, $col );
+
+        $builder->position_at_end($scan_cond_b);
+        $current_block = $scan_cond_b;
+        my $i = $builder->build_load( $i64, $i_slot, undef, $line, $col );
+        my $end_now = $builder->build_load( $i64, $end_slot, undef, $line, $col );
+        my $more = $builder->build_icmp( 'slt', $i, $end_now, undef, $line, $col );
+        $builder->build_cond_br( $more, $scan_char_b, $miss_b, $line, $col );
+
+        $builder->position_at_end($scan_char_b);
+        $current_block = $scan_char_b;
+        my $buf = $builder->build_load( $ptr, $buffer_slot, undef, $line, $col );
+        my $byte = $builder->build_load(
+            Brocken::Lindsay::IR::Type::i8(), $builder->build_add( $buf, $i, undef, $line, $col ), undef, $line, $col
+        );
+        my $is_newline = $builder->build_icmp(
+            'eq', $byte, Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i8(), value => 10 ),
+            undef, $line, $col
+        );
+        $builder->build_cond_br( $is_newline, $found_b, $scan_next_b, $line, $col );
+
+        $builder->position_at_end($scan_next_b);
+        $current_block = $scan_next_b;
+        $builder->build_store( $builder->build_add( $i, $self->_const_i64(1), undef, $line, $col ), $i_slot, $line, $col );
+        $builder->build_br( $scan_cond_b, $line, $col );
+
+        $builder->position_at_end($found_b);
+        $current_block = $found_b;
+        $builder->build_store( $i, $found_slot, $line, $col );
+        $builder->build_br( $emit_b, $line, $col );
+
+        $builder->position_at_end($emit_b);
+        $current_block = $emit_b;
+        my $found_at = $builder->build_load( $i64, $found_slot, undef, $line, $col );
+        my $from = $builder->build_load( $i64, $start_slot, undef, $line, $col );
+        my $len = $builder->build_add(
+            $builder->build_sub( $found_at, $from, undef, $line, $col ), $self->_const_i64(1), undef, $line, $col
+        );
+        my $chunk_buf = $builder->build_load( $ptr, $buffer_slot, undef, $line, $col );
+        my $chunk = $self->_io_byte_string(
+            $builder->build_add( $chunk_buf, $from, undef, $line, $col ), $len, $hb, $line, $col
+        );
+        my $acc = $builder->build_load( $ptr, $acc_slot, undef, $line, $col );
+        $builder->build_store( $builder->build_call( $concat, [ $hb, $acc, $chunk ], undef, $line, $col ), $acc_slot, $line, $col );
+        $builder->build_store( $self->_const_i64(1), $any_slot, $line, $col );
+        $builder->build_store(
+            $builder->build_add( $found_at, $self->_const_i64(1), undef, $line, $col ), $start_slot, $line, $col
+        );
+        $builder->build_br( $done_b, $line, $col );
+
+        $builder->position_at_end($miss_b);
+        $current_block = $miss_b;
+        my $at_eof = $builder->build_load( $i64, $eof_slot, undef, $line, $col );
+        $builder->build_cond_br(
+            $builder->build_icmp( 'ne', $at_eof, $self->_const_i64(0), undef, $line, $col ), $choose_b, $fill_b, $line, $col
+        );
+
+        $builder->position_at_end($drain_b);
+        $current_block = $drain_b;
+        my $d_start = $builder->build_load( $i64, $start_slot, undef, $line, $col );
+        my $d_end   = $builder->build_load( $i64, $end_slot, undef, $line, $col );
+        my $d_len   = $builder->build_sub( $d_end, $d_start, undef, $line, $col );
+        my $d_buf = $builder->build_load( $ptr, $buffer_slot, undef, $line, $col );
+        my $d_chunk = $self->_io_byte_string(
+            $builder->build_add( $d_buf, $d_start, undef, $line, $col ), $d_len, $hb, $line, $col
+        );
+        my $d_acc   = $builder->build_load( $ptr, $acc_slot, undef, $line, $col );
+        $builder->build_store( $builder->build_call( $concat, [ $hb, $d_acc, $d_chunk ], undef, $line, $col ), $acc_slot, $line, $col );
+        $builder->build_store( $self->_const_i64(1), $any_slot, $line, $col );
+        $builder->build_store( $d_end, $start_slot, $line, $col );
+        $builder->build_br( $done_b, $line, $col );
+
+        $builder->position_at_end($choose_b);
+        $current_block = $choose_b;
+        my $any = $builder->build_load( $i64, $any_slot, undef, $line, $col );
+        $builder->build_cond_br(
+            $builder->build_icmp( 'ne', $any, $self->_const_i64(0), undef, $line, $col ), $done_b, $null_b, $line, $col
+        );
+
+        $builder->position_at_end($fill_b);
+        $current_block = $fill_b;
+        my $f_start = $builder->build_load( $i64, $start_slot, undef, $line, $col );
+        my $f_end   = $builder->build_load( $i64, $end_slot, undef, $line, $col );
+        my $f_len   = $builder->build_sub( $f_end, $f_start, undef, $line, $col );
+        $builder->build_cond_br(
+            $builder->build_icmp( 'sgt', $f_len, $self->_const_i64(0), undef, $line, $col ), $save_b, $do_fill_b, $line, $col
+        );
+
+        $builder->position_at_end($save_b);
+        $current_block = $save_b;
+        my $s_buf = $builder->build_load( $ptr, $buffer_slot, undef, $line, $col );
+        my $s_chunk = $self->_io_byte_string(
+            $builder->build_add( $s_buf, $f_start, undef, $line, $col ), $f_len, $hb, $line, $col
+        );
+        my $s_acc = $builder->build_load( $ptr, $acc_slot, undef, $line, $col );
+        $builder->build_store( $builder->build_call( $concat, [ $hb, $s_acc, $s_chunk ], undef, $line, $col ), $acc_slot, $line, $col );
+        $builder->build_store( $self->_const_i64(1), $any_slot, $line, $col );
+        $builder->build_br( $do_fill_b, $line, $col );
+
+        $builder->position_at_end($do_fill_b);
+        $current_block = $do_fill_b;
+        $self->_io_fill_input_buffer( $h, $buffer_slot, $cap_slot, $start_slot, $end_slot, $eof_slot, $line, $col );
+        $builder->build_br( $scan_b, $line, $col );
+
+        $builder->position_at_end($done_b);
+        $current_block = $done_b;
+        $builder->build_store( $builder->build_load( $ptr, $acc_slot, undef, $line, $col ), $result_slot, $line, $col );
+        $builder->build_br( $final_b, $line, $col );
+
+        $builder->position_at_end($null_b);
+        $current_block = $null_b;
+        $builder->build_br( $final_b, $line, $col );
+
+        $builder->position_at_end($final_b);
+        $current_block = $final_b;
+        my $line_ptr = $builder->build_load( $ptr, $result_slot, undef, $line, $col );
+        my $got_line = $builder->build_icmp( 'ne', $line_ptr, $null, undef, $line, $col );
+        $builder->build_cond_br( $got_line, $box_b, $undef_b, $line, $col );
+
+        $builder->position_at_end($box_b);
+        $current_block = $box_b;
+        # Raw line bytes are the payload of a tag-4 String box. Box only on the non-EOF path so the null box itself is
+        # the undef value that `defined` checks for; an untyped `my $line = <$fh>` stores this value directly.
+        $builder->build_store( $builder->build_box( $line_ptr, undef, $line, $col, $hb ), $any_result_slot, $line, $col );
+        $builder->build_br( $value_b, $line, $col );
+
+        $builder->position_at_end($undef_b);
+        $current_block = $undef_b;
+        $builder->build_store( $null_any, $any_result_slot, $line, $col );
+        $builder->build_br( $value_b, $line, $col );
+
+        $builder->position_at_end($value_b);
+        $current_block = $value_b;
+        return $builder->build_load( $dyn, $any_result_slot, undef, $line, $col );
+    }
+
+    # `eof($fh)` reports true only after every buffered byte has been consumed and a refill has returned no data. It
+    # shares the descriptor's side buffer with `readline`, so a final line without a trailing newline is not hidden.
+    method _lower_io_eof( $ast, $line, $col ) {
+        Carp::croak( "Brocken I/O: file-backed handles are not supported on Wasm yet at " . $self->_loc($ast) )
+            if $target_is_wasm;
+        my $h     = $self->_io_resolve_input_handle( $ast, 'eof', $line, $col );
+        my $state = $self->_io_input_state_ptr( $h, $line, $col );
+        my ( $buffer_slot, $cap_slot, $start_slot, $end_slot, $eof_slot ) = $self->_io_input_fields( $state, $line, $col );
+
+        my $i64  = Brocken::Lindsay::IR::Type::i64();
+        my $i1   = Brocken::Lindsay::IR::Type::i1();
+        my $true = Brocken::Lindsay::IR::Constant->new( type => $i1, value => 1 );
+        my $false= Brocken::Lindsay::IR::Constant->new( type => $i1, value => 0 );
+
+        my $check_b = $current_func->append_block( $self->unique_block_name('io_eof_check') );
+        my $fill_b  = $current_func->append_block( $self->unique_block_name('io_eof_fill') );
+        my $true_b  = $current_func->append_block( $self->unique_block_name('io_eof_true') );
+        my $false_b = $current_func->append_block( $self->unique_block_name('io_eof_false') );
+        my $final_b = $current_func->append_block( $self->unique_block_name('io_eof_final') );
+        my $result_slot = $builder->build_alloca( $i1, $self->unique_value_name('%io_eof.result'), undef, $line, $col );
+        $builder->build_store( $false, $result_slot, $line, $col );
+        my $null = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 );
+        my $has_state = $builder->build_icmp( 'ne', $state, $null, undef, $line, $col );
+        $builder->build_cond_br( $has_state, $check_b, $true_b, $line, $col );
+
+        $builder->position_at_end($check_b);
+        $current_block = $check_b;
+        my $start = $builder->build_load( $i64, $start_slot, undef, $line, $col );
+        my $end   = $builder->build_load( $i64, $end_slot, undef, $line, $col );
+        my $buffered = $builder->build_icmp( 'slt', $start, $end, undef, $line, $col );
+        $builder->build_cond_br( $buffered, $false_b, $fill_b, $line, $col );
+
+        $builder->position_at_end($fill_b);
+        $current_block = $fill_b;
+        my $eof = $builder->build_load( $i64, $eof_slot, undef, $line, $col );
+        my $seen_eof = $builder->build_icmp( 'ne', $eof, $self->_const_i64(0), undef, $line, $col );
+        my $after_fill = $current_func->append_block( $self->unique_block_name('io_eof_after_fill') );
+        $builder->build_cond_br( $seen_eof, $true_b, $after_fill, $line, $col );
+
+        $builder->position_at_end($after_fill);
+        $current_block = $after_fill;
+        $self->_io_fill_input_buffer( $h, $buffer_slot, $cap_slot, $start_slot, $end_slot, $eof_slot, $line, $col );
+        my $now_eof = $builder->build_load( $i64, $eof_slot, undef, $line, $col );
+        $builder->build_cond_br(
+            $builder->build_icmp( 'ne', $now_eof, $self->_const_i64(0), undef, $line, $col ), $true_b, $false_b, $line, $col
+        );
+
+        $builder->position_at_end($false_b);
+        $current_block = $false_b;
+        $builder->build_store( $false, $result_slot, $line, $col );
+        $builder->build_br( $final_b, $line, $col );
+
+        $builder->position_at_end($true_b);
+        $current_block = $true_b;
+        $builder->build_store( $true, $result_slot, $line, $col );
+        $builder->build_br( $final_b, $line, $col );
+
+        $builder->position_at_end($final_b);
+        $current_block = $final_b;
+        return $builder->build_load( $i1, $result_slot, undef, $line, $col );
     }
 
     # Lower `say`/`print` with an explicit handle. `STDOUT` continues on the ordinary `puts` path in `lower_call_expr`;
@@ -8913,9 +9402,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
 
         # File-backed handles use the fd-backed layer instead of an ordinary function call. The parser stamps these
-        # nodes so a user-defined `sub open` or `sub close` still resolves normally.
-        return $self->_lower_io_open( $ast, $line, $col )  if $ast->builtin_io && $name eq 'open';
-        return $self->_lower_io_close( $ast, $line, $col ) if $ast->builtin_io && $name eq 'close';
+        # nodes so a user-defined sub with the same name still resolves normally. `<$fh>` is always stamped, even if
+        # `sub readline` exists, because it is operator syntax rather than a call.
+        return $self->_lower_io_open( $ast, $line, $col )     if $ast->builtin_io && $name eq 'open';
+        return $self->_lower_io_close( $ast, $line, $col )    if $ast->builtin_io && $name eq 'close';
+        return $self->_lower_io_readline( $ast, $line, $col ) if $ast->builtin_io && $name eq 'readline';
+        return $self->_lower_io_eof( $ast, $line, $col )      if $ast->builtin_io && $name eq 'eof';
 
         # An explicit bareword handle materialises its opaque singleton even when the write itself stays on the old
         # path. `STDOUT` keeps `puts` (and its trailing newline); `STDERR` uses the fd from the handle object. A file
