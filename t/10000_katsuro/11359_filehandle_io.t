@@ -10,9 +10,10 @@ use Test2::Tools::Brocken qw[temp_path];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 
-# Brocken I/O starts with the two standard output streams. `STDOUT` stays on the existing `puts` path; `STDERR` reuses
-# the runtime's fd-2 writer so no new IR/runtime functions are needed. Both keep Brocken's current print behavior of
-# appending a newline. Wasm's libc shim has no fd-2 writer, so these stream captures are host-only.
+# Brocken I/O starts with the two standard output streams. `STDOUT` stays on the existing `puts` path; `STDERR` takes
+# the fd from an opaque handle object. Both keep Brocken's current print behavior of appending a newline. Wasm's libc
+# shim has no fd-2 writer, so stream captures are host-only and Wasm keeps the runtime's writer until the WASI adapter
+# lands. The handle objects are internal: no new source-level type or syntax is introduced by this slice.
 
 sub link_host ($src) {
     my $brocken = Brocken->new;
@@ -58,6 +59,29 @@ subtest 'the parser records an explicit standard handle on say/print' => sub {
     my $paren = Brocken->new->parse('print STDOUT("x");')->statements->[0];
     is( $paren->handle, 'STDOUT', 'a handle still works with a parenthesised list' );
     is( $paren->args->[0]->value, 'x', 'the parenthesised argument is not the handle' );
+};
+
+subtest 'standard handles lower to opaque singleton objects' => sub {
+    # Each bareword use materialises its descriptor through a lazy guard in the shared state table. The guard means two
+    # STDERR uses still create only one object at runtime, even though the compiler emits a site at each use. Scope the
+    # assertions to the entry body so unrelated runtime helpers do not contribute their own 32-byte allocations.
+    my $mod = Brocken->new->compile('print STDOUT "a"; print STDERR "b"; print STDERR "c"; exit 0;');
+    my ($text) = $mod->as_string() =~ /(define i64 \@_BROCKEN_ENTRY\b.*?\n\})/s;
+    ok( $text, 'found the entry body' );
+
+    my @allocs = $text =~ /call\s+ptr\s+\@Brocken::Runtime::bump_alloc\([^,]+,\s*i64\s+32\)/g;
+    is( scalar @allocs, 3, 'one 32-byte descriptor site per bareword use' );
+
+    my @headers = $text =~ /store\s+i64\s+67371009\b/g;
+    is( scalar @headers, 3, 'each descriptor starts with a leaf tag-4, aux-0 header' );
+
+    is( scalar( $text =~ /bump_alloc\([^,]+,\s*i64\s+48\)/g ), 1,
+        'the three hidden slots share one 48-byte state table' );
+
+    like( $text, qr/store\s+i64\s+1,\s+ptr\s+/, 'STDOUT descriptor stores fd 1' );
+    like( $text, qr/store\s+i64\s+2,\s+ptr\s+/, 'STDERR descriptor stores fd 2' );
+    like( $text, qr/call\s+i64\s+\@write\(i64\s+%/, 'STDERR write takes the fd from the descriptor' );
+    like( $text, qr/select\s+i1\s+%\S+,\s*i64\s+1,\s*i64\s+%/, 'a failed write latches the descriptor error word' );
 };
 
 subtest 'STDIN is rejected as an output handle' => sub {

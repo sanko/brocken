@@ -198,7 +198,7 @@ The `say()`, `print()`, and concatenation (`.`) operators automatically stringif
 - Native `bool`/`i1` slots stringify to `"1"` or `""` (the promoted `Any` form of `bool` keeps its full numeric text).
 - Classes and Arrays stringify to `"ClassName=ptr:0x..."`.
 
-`say` and `print` are variadic: every argument is stringified and the pieces are concatenated, so `say('a', 'b')` prints `ab`. A `String` argument is passed through unchanged. A bare `STDOUT` or `STDERR` handle may select the output stream (`print STDERR "oops";`); `STDIN` is rejected for output. Both streams currently follow Brocken's existing `puts`-based print behavior, including the trailing newline; general filehandles are tracked under Brocken I/O in [`TODO.md`](../TODO.md).
+`say` and `print` are variadic: every argument is stringified and the pieces are concatenated, so `say('a', 'b')` prints `ab`. A `String` argument is passed through unchanged. A bare `STDOUT` or `STDERR` handle may select the output stream (`print STDERR "oops";`); `STDIN` is rejected for output. Internally each standard handle is a lazily allocated 32-byte descriptor holding fd, mode flags, and a latched error word; `STDOUT` keeps the portable `puts` path while native `STDERR` writes through the descriptor's fd. Both retain Brocken's trailing newline. The descriptors are not source-level values yet; general filehandles are tracked under Brocken I/O in [`TODO.md`](../TODO.md).
 
 The string comparison operators `eq`, `ne`, `lt`, `gt`, `le`, `ge`, and `cmp` stringify both operands and compare the bytes with the runtime helper `str_cmp` (unsigned order, so a proper prefix sorts first and a null `String` compares equal to `""`); `cmp` yields `-1`, `0`, or `1`.
 
