@@ -22,9 +22,14 @@ subtest 'binding operators and regex literals lex as single tokens' => sub {
     is( [ map { $_->{value} } @regex ], [ 'abc', 'x.y', 'a!b' ], 'bodies are decoded with literal escapes' );
     is(
         [ map { $_->{program} } @regex ],
-        [ 'L610101L620101L630101E', 'L780101L2E0101L790101E', 'L610101L210101L620101E' ],
+        [
+            'F000000000000E000000000000L63010100000DL62010100001AL610101000027',
+            'F000000000000E000000000000L79010100000DL2E010100001AL780101000027',
+            'F000000000000E000000000000L62010100000DL21010100001AL610101000027',
+        ],
         'plain literals compile to printable byte programs'
     );
+    is( [ map { $_->{start} } @regex ], [ 52, 52, 52 ], 'each program carries its entry offset' );
     is( [ map { $_->{needs_matcher} } @regex ], [ 0, 0, 0 ], 'plain literals keep the string-helper fast path' );
     is( [ map { $_->{flags} } @regex ], [ '', '', '' ], 'no modifiers were consumed' );
 };
@@ -39,7 +44,7 @@ subtest 'edge anchors are split from regex tokens' => sub {
     is( [ map { $_->{anchored_start} } @regex ], [ 1, 1, 0, 1, 0 ], 'leading anchors are recognized' );
     is( [ map { $_->{anchored_end} } @regex ], [ 1, 0, 1, 1, 0 ], 'trailing anchors are recognized' );
     is( [ map { $_->{needs_matcher} } @regex ], [ 0, 0, 0, 0, 0 ], 'anchors alone stay on the fast path' );
-    is( [ map { $_->{program} } @regex ]->[1], 'E', 'a bare anchor compiles to an empty program' );
+    is( [ map { $_->{program} } @regex ]->[1], 'F000000000000E000000000000', 'a bare anchor compiles to an empty program' );
 };
 
 subtest 'quantifiers and classes compile into byte programs' => sub {
@@ -50,11 +55,36 @@ subtest 'quantifiers and classes compile into byte programs' => sub {
     my @regex = grep { $_->{type} eq 'REGEX' } @$tokens;
     is( [ map { $_->{value} } @regex ], [ 'a+', 'a{2,4}', '[0-9]', '\\d', 'a.c' ], 'display forms preserve the new syntax' );
     is( [ map { $_->{needs_matcher} } @regex ], [ (1) x 5 ], 'every new atom selects the runtime matcher' );
-    is( $regex[0]{program}, 'L6101FFE', '* and + use the FF unbounded sentinel' );
-    is( $regex[1]{program}, 'L610204E', 'bounded repetition is encoded in the atom header' );
-    like( $regex[2]{program}, qr/^B000101[01]{256}E$/, 'a class carries its 256-byte bitmap' );
-    like( $regex[3]{program}, qr/^B000101[01]{256}E$/, 'escape shorthands compile to class records' );
-    is( $regex[4]{program}, 'L610101D000101L630101E', 'dot compiles to a D record' );
+    is(
+        $regex[0]{program},
+        'F000000000000E000000000000S00002700000DL61010100001AL61010100001A',
+        'unbounded repetition compiles to a split loop with one mandatory atom'
+    );
+    is(
+        $regex[1]{program},
+        'F000000000000E000000000000S00002700000DL61010100000DS00004100001AL61010100001AL610101000034L61010100004E',
+        'bounded repetition compiles to optional split records'
+    );
+    like( $regex[2]{program}, qr/^F000000000000E000000000000B00010100000D[01]{256}$/, 'a class carries its bitmap after a 13-byte header' );
+    like( $regex[3]{program}, qr/^F000000000000E000000000000B00010100000D[01]{256}$/, 'escape shorthands compile to class records' );
+    is( $regex[4]{program}, 'F000000000000E000000000000L63010100000DD00010100001AL610101000027', 'dot compiles to a D record' );
+};
+
+subtest 'alternation and groups compile into branch programs' => sub {
+    my $tokens = Brocken::Katsuro::Lexer->new(
+        source => 'm/a|b/ m/(?:ab|cd)+/ m/a\|b/'
+    )->lex();
+
+    my @regex = grep { $_->{type} eq 'REGEX' } @$tokens;
+    is( [ map { $_->{value} } @regex ], [ 'a|b', '(?:ab|cd)+', 'a|b' ], 'display preserves groups and alternation while escapes stay decoded' );
+    is( [ map { $_->{needs_matcher} } @regex ], [ 1, 1, 0 ], 'alternation and grouped repetition need the matcher' );
+    is(
+        $regex[0]{program},
+        'F000000000000E000000000000S000027000000L62010100000DS00004100001AL61010100000D',
+        'alternation chains split records and falls through to F'
+    );
+    like( $regex[1]{program}, qr/^F000000000000E000000000000S[0-9A-F]{12}S[0-9A-F]{12}/, 'a repeated group reuses the branch program' );
+    is( $regex[2]{program}, 'F000000000000E000000000000L62010100000DL7C010100001AL610101000027', 'an escaped bar stays a literal atom' );
 };
 
 subtest 'unsupported regex syntax has named diagnostics' => sub {
@@ -63,8 +93,11 @@ subtest 'unsupported regex syntax has named diagnostics' => sub {
         [ 'my $s = "a"; exit($s =~ m/a$b/);',         qr/do not support '\$' yet/ ],
         [ 'my $s = "a"; exit($s =~ m/^^a/);',         qr/do not support '\^' yet/ ],
         [ 'my $s = "a"; exit($s =~ m/a$$/);',         qr/do not support '\$' yet/ ],
-        [ 'my $s = "a"; exit($s =~ m/(a)/);',         qr/do not support '\(' yet/ ],
-        [ 'my $s = "a"; exit($s =~ m/a|b/);',         qr/do not support '\|' yet/ ],
+        [ 'my $s = "a"; exit($s =~ m/(a)/);',         qr/do not support captures yet; use \(\?:\.\.\.\)/ ],
+        [ 'my $s = "a"; exit($s =~ m/(?=a)/);',       qr/captures or group modifiers yet/ ],
+        [ 'my $s = "a"; exit($s =~ m/(?:a/);',       qr/Unterminated regex group/ ],
+        [ 'my $s = "a"; exit($s =~ m/a)/);',         qr/Unmatched '\)'/ ],
+        [ 'my $s = "a"; exit($s =~ m/(?:)*)/);',     qr/cannot repeat a pattern that matches the empty string/ ],
         [ 'my $s = "a"; exit($s =~ m/*a/);',          qr/quantifier '\*' has nothing to repeat/ ],
         [ 'my $s = "a"; exit($s =~ m/a**/);',         qr/quantifiers cannot be stacked/ ],
         [ 'my $s = "a"; exit($s =~ m/a{2,1}/);',      qr/maximum 1 is below minimum 2/ ],
@@ -99,7 +132,7 @@ BROCKEN
     is( $match->op, '=~', 'operator is =~' );
     isa_ok( $match->regex, ['Brocken::Katsuro::AST::Expr::Regex'] );
     is( $match->regex->pattern, 'b', 'pattern is the decoded literal bytes' );
-    is( $match->regex->program, 'L620101E', 'the byte program is carried on the regex node' );
+    is( $match->regex->program, 'F000000000000E000000000000L62010100000D', 'the byte program is carried on the regex node' );
     is( $match->regex->needs_matcher, 0, 'a plain literal does not need the runtime matcher' );
     is( $match->regex->anchored_start, 0, 'no start anchor' );
     is( $match->regex->anchored_end, 0, 'no end anchor' );
@@ -113,6 +146,19 @@ BROCKEN
     is( $anchored->regex->pattern, 'abc', 'anchors are not part of the pattern bytes' );
     is( $anchored->regex->anchored_start, 1, 'start anchor is recorded' );
     is( $anchored->regex->anchored_end, 1, 'end anchor is recorded' );
+};
+
+subtest 'alternation carries the program entry offset into the AST' => sub {
+    my $ast = Brocken->new->parse(<<'BROCKEN');
+my String $s = "a";
+my $ok = $s =~ m/a|b/;
+exit 0;
+BROCKEN
+    my $match = $ast->statements->[1]->init;
+    isa_ok( $match->regex, ['Brocken::Katsuro::AST::Expr::Regex'] );
+    is( $match->regex->pattern, 'a|b', 'alternation is preserved in the display form' );
+    is( $match->regex->needs_matcher, 1, 'alternation selects the runtime matcher' );
+    is( $match->regex->start, 52, 'the AST carries the program entry offset' );
 };
 
 subtest 'literal matching lowers through str_index without a new helper' => sub {
@@ -165,6 +211,7 @@ my String $s = "aaab";
 my $plus = $s =~ m/^a+b$/;
 my $class = $s =~ m/[a-c]+b/;
 my $dot = $s =~ m/a.b/;
+my $alt = $s =~ m/^(?:a|aa)b$/;
 exit $plus;
 BROCKEN
     my %called;
@@ -420,6 +467,66 @@ BROCKEN
     native_case(<<'BROCKEN', 0, 'escaped metacharacters remain literal alongside quantifiers');
 my String $s = "a.b.c";
 if ($s =~ m/^a\.b\.c$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'alternation matches the first branch');
+my String $s = "cat";
+if ($s =~ m/^(?:cat|dog)$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'alternation matches a later branch');
+my String $s = "dog";
+if ($s =~ m/^(?:cat|dog)$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'alternation rejects every branch');
+my String $s = "bird";
+if ($s =~ m/^(?:cat|dog)$/) { exit 1; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'alternation backtracks to a later branch');
+my String $s = "abc";
+if ($s =~ m/^(?:a|ab)c$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a repeated group matches');
+my String $s = "abcdab";
+if ($s =~ m/^(?:ab|cd)+$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a bounded repeated group matches');
+my String $s = "ababab";
+if ($s =~ m/^(?:ab){2,3}$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'an optional group is skipped');
+my String $s = "bar";
+if ($s =~ m/^(?:foo)?bar$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'an empty branch matches an empty subject');
+my String $s = "";
+if ($s =~ m/^(?:a|)$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '!~ negates an alternation');
+my String $s = "bird";
+if ($s !~ m/^(?:cat|dog)$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'an escaped bar is literal');
+my String $s = "a|b";
+if ($s =~ m/^a\|b$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'groups nest inside a repeated group');
+my String $s = "cdxabx";
+if ($s =~ m/^(?:(?:ab|cd)x)+$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'alternation composes with classes and quantifiers');
+my String $s = "123";
+if ($s =~ m/^(?:[a-c]+|\d+)$/) { exit 0; }
 exit 1;
 BROCKEN
 };

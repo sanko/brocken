@@ -1942,6 +1942,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 $self->_pos_token($token),
                 pattern        => $token->{pattern} // $token->{value},
                 program        => $token->{program} // '',
+                start          => $token->{start} // 0,
                 needs_matcher  => $token->{needs_matcher} // 0,
                 flags          => $token->{flags} // '',
                 anchored_start => $token->{anchored_start} // 0,

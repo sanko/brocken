@@ -8568,9 +8568,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     # Literal `=~`/`!~`: stringify the left operand exactly as string comparisons do. Plain literal patterns keep the
     # fast path through the existing string helpers (`str_index`, `str_rindex_end`, `str_cmp`); a pattern using a
-    # quantifier, dot, or character class is compiled by the lexer into a printable byte program interpreted by the one
-    # new `regex_match` runtime helper. `^pattern`, `pattern$`, and `^pattern$` remain anchors in both paths. Everything
-    # is compile-time text, so no interpolation or dynamic pattern is possible here.
+    # quantifier, dot, character class, non-capturing group, or alternation is compiled by the lexer into a printable
+    # byte program interpreted by the one `regex_match` runtime helper. The program carries its own entry offset because
+    # the assembler threads continuations backward. `^pattern`, `pattern$`, and `^pattern$` remain anchors in both paths.
+    # Everything is compile-time text, so no interpolation or dynamic pattern is possible here.
     method lower_match($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $regex  = $ast->regex;
@@ -8592,9 +8593,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 type => Brocken::Lindsay::IR::Type::i64(), value => ( $regex->anchored_end ? 1 : 0 )
             );
             my $minus_one = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => -1 );
+            my $entry = Brocken::Lindsay::IR::Constant->new(
+                type => Brocken::Lindsay::IR::Type::i64(), value => ( $regex->start // 0 )
+            );
             my $matched = $builder->build_call(
                 $self->_reflect_runtime( 'regex_match', $ast, $line, $col ),
-                [ $haystack, $program, $start_anchor, $end_anchor, $minus_one, $zero_i64 ], undef, $line, $col
+                [ $haystack, $program, $start_anchor, $end_anchor, $minus_one, $entry ], undef, $line, $col
             );
             $found = $builder->build_icmp( 'ne', $matched, $zero_i64, undef, $line, $col );
         }

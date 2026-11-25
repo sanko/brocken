@@ -438,12 +438,13 @@ class Brocken::Katsuro::Lexer v0.0.1 {
 
         my $token = $quoted->{token};
         my ( $body, $anchored_start, $anchored_end ) = $self->_split_regex_anchors( $token->{raw} );
-        my ( $pattern, $program, $needs_matcher )
+        my ( $pattern, $program, $needs_matcher, $start )
             = $self->_compile_regex_body( $body, $token->{delim}, $token->{quote_close} );
         $token->{value}          = $pattern;
         $token->{pattern}        = $pattern;
         $token->{program}        = $program;
         $token->{needs_matcher}  = $needs_matcher;
+        $token->{start}          = $start;
         $token->{anchored_start} = $anchored_start;
         $token->{anchored_end}   = $anchored_end;
         $token->{flags}          = '';
@@ -474,100 +475,269 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         return ( $body, $anchored_start, $anchored_end );
     }
 
-    # Compile a regex body into a display form and a printable byte program. The program uses one record per atom:
-    # `L` literal, `D` dot, `B` class plus a 256-byte '0'/'1' bitmap, and `E` end. Each header is seven characters --
-    # opcode, two hex digits of argument, two of minimum repetitions, two of maximum (FF means unbounded). The runtime
-    # helper interprets that program, so all parsing and diagnostics stay compile-time and no interpolation is possible.
+    # Compile a regex body into a display form and a printable byte program. The parser builds a tiny syntax tree first,
+    # then the assembler threads every node's successor explicitly. Records are 13 bytes: `L`, `D`, and `B` atoms carry
+    # an argument byte, repetition metadata, and a 24-bit successor; `S` carries two 24-bit branch targets; `E` ends a
+    # successful match and `F` ends a failed one. A `B` record is followed by its 256-byte bitmap. Backward assembly
+    # makes branches and quantifier loops share successors without a runtime stack, so alternation and grouping need no
+    # second helper.
     method _compile_regex_body( $raw, $delim, $close ) {
-        my @atoms;
-        my $needs_matcher = 0;
-        my $i   = 0;
+        my $i = 0;
+        my $root = $self->_parse_regex_alternation( $raw, \$i, $delim, $close, 0 );
+        croak "Unmatched ')' in regex pattern at $filename line $line, col $col"
+            if $i < length($raw) && substr( $raw, $i, 1 ) eq ')';
+        my ( $program, $start ) = $self->_emit_regex_program($root);
+        my $needs_matcher = $self->_regex_is_plain_literal($root) ? 0 : 1;
+        return ( $self->_regex_display($root), $program, $needs_matcher, $start );
+    }
+
+    # Parse one alternation level. A single branch collapses to its sequence node so plain literals keep their old tree.
+    method _parse_regex_alternation( $raw, $i, $delim, $close, $in_group ) {
+        my @branches;
+        while (1) {
+            push @branches, $self->_parse_regex_sequence( $raw, $i, $delim, $close, $in_group );
+            last unless $$i < length($raw) && substr( $raw, $$i, 1 ) eq '|';
+            $$i++;
+        }
+        return @branches == 1 ? $branches[0] : { kind => 'alt', branches => \@branches };
+    }
+
+    method _parse_regex_sequence( $raw, $i, $delim, $close, $in_group ) {
+        my @items;
         my $len = length $raw;
-        while ( $i < $len ) {
-            my $ch   = substr( $raw, $i, 1 );
-            my $atom;
-            if ( $ch eq '\\' ) {
-                croak "A regex pattern cannot end with a backslash at $filename line $line, col $col"
-                    if $i + 1 >= $len;
-                my $esc  = substr( $raw, $i + 1, 1 );
-                my $item = $self->_regex_escape_item( $esc, $delim, $close );
-                $atom = $item->{kind} eq 'class'
-                    ? { type => 'B', bitmap => $item->{bits}, display => $item->{display} }
-                    : { type => 'L', byte => $item->{byte}, display => $item->{display} };
-                $i += 2;
-            }
-            elsif ( $ch eq '[' ) {
-                my ( $bits, $next, $display ) = $self->_parse_regex_class( $raw, $i, $delim, $close );
-                $atom = { type => 'B', bitmap => $bits, display => $display };
-                $i = $next;
-            }
-            elsif ( $ch eq '.' ) {
-                $atom = { type => 'D', display => '.' };
-                $i++;
-            }
-            elsif ( $ch =~ /^[*+?]$/ ) {
+        while ( $$i < $len ) {
+            my $ch = substr( $raw, $$i, 1 );
+            last if $ch eq '|' || ( $ch eq ')' && $in_group );
+            if ( $ch =~ /^[*+?]$/ ) {
                 croak "Regex quantifier '$ch' has nothing to repeat at $filename line $line, col $col";
             }
-            elsif ( $ch eq '{' ) {
+            if ( $ch eq '{' ) {
                 croak "Regex quantifier has nothing to repeat at $filename line $line, col $col";
             }
-            elsif ( $ch =~ /^[\^$|()]$/ ) {
-                croak "Brocken regular expressions do not support '$ch' yet at $filename line $line, col $col";
-            }
-            elsif ( $ch eq "\0" ) {
-                croak "NUL bytes are not supported in regex patterns at $filename line $line, col $col";
-            }
-            else {
-                croak "Regex patterns accept bytes only at $filename line $line, col $col" if ord($ch) > 255;
-                $atom = { type => 'L', byte => ord($ch), display => $ch };
-                $i++;
-            }
+            croak "Unmatched ')' in regex pattern at $filename line $line, col $col" if $ch eq ')';
 
-            my ( $min, $max, $quantifier, $next ) = ( 1, 1, '', $i );
-            if ( $next < $len ) {
-                my $q = substr( $raw, $next, 1 );
-                if ( $q eq '*' ) {
-                    ( $min, $max, $quantifier, $next ) = ( 0, 255, '*', $next + 1 );
-                }
-                elsif ( $q eq '+' ) {
-                    ( $min, $max, $quantifier, $next ) = ( 1, 255, '+', $next + 1 );
-                }
-                elsif ( $q eq '?' ) {
-                    ( $min, $max, $quantifier, $next ) = ( 0, 1, '?', $next + 1 );
-                }
-                elsif ( $q eq '{' ) {
-                    my $end = index( $raw, '}', $next + 1 );
-                    croak "Unterminated regex quantifier at $filename line $line, col $col" if $end < 0;
-                    my $spec = substr( $raw, $next + 1, $end - $next - 1 );
-                    croak "Invalid regex quantifier '{$spec}' at $filename line $line, col $col"
-                        unless $spec =~ /^\d+(?:,(?:\d*)?)?$/;
-                    my ( $lo, $hi ) = split /,/, $spec, 2;
-                    $min = 0 + $lo;
-                    $max = !defined $hi ? $min : ( $hi eq '' ? 255 : 0 + $hi );
-                    croak "Regex repetition counts are limited to 254 in this slice at $filename line $line, col $col"
-                        if $min > 254 || ( defined $hi && $hi ne '' && $max > 254 );
-                    croak "Regex quantifier maximum $max is below minimum $min at $filename line $line, col $col"
-                        if $max != 255 && $max < $min;
-                    ( $quantifier, $next ) = ( '{' . $spec . '}', $end + 1 );
-                }
-                croak "Regex quantifiers cannot be stacked at $filename line $line, col $col"
-                    if length $quantifier && $next < $len && substr( $raw, $next, 1 ) =~ /^[*+?{]$/;
+            my $unit = $self->_parse_regex_unit( $raw, $i, $delim, $close );
+            my $quant = $self->_parse_regex_quantifier( $raw, $i );
+            if ($quant) {
+                croak "Regex quantifiers cannot repeat a pattern that matches the empty string at $filename line $line, col $col"
+                    if $quant->{max} == 255 && $self->_regex_min_width($unit) == 0;
+                $unit = { kind => 'quant', node => $unit, %$quant };
             }
-            $atom->{min}     = $min;
-            $atom->{max}     = $max;
-            $atom->{display} .= $quantifier;
-            push @atoms, $atom;
-            $needs_matcher = 1 if $atom->{type} ne 'L' || $min != 1 || $max != 1;
-            $i = $next;
+            push @items, $unit;
+        }
+        return { kind => 'empty' } unless @items;
+        return $items[0] if @items == 1;
+        return { kind => 'seq', items => \@items };
+    }
+
+    method _parse_regex_unit( $raw, $i, $delim, $close ) {
+        my $ch  = substr( $raw, $$i, 1 );
+        my $len = length $raw;
+        if ( $ch eq '\\' ) {
+            croak "A regex pattern cannot end with a backslash at $filename line $line, col $col"
+                if $$i + 1 >= $len;
+            my $esc  = substr( $raw, $$i + 1, 1 );
+            my $item = $self->_regex_escape_item( $esc, $delim, $close );
+            $$i += 2;
+            return $item->{kind} eq 'class'
+                ? { kind => 'atom', type => 'B', bitmap => $item->{bits}, display => $item->{display} }
+                : { kind => 'atom', type => 'L', arg => $item->{byte}, display => $item->{display} };
+        }
+        if ( $ch eq '[' ) {
+            my ( $bits, $next, $display ) = $self->_parse_regex_class( $raw, $$i, $delim, $close );
+            $$i = $next;
+            return { kind => 'atom', type => 'B', bitmap => $bits, display => $display };
+        }
+        if ( $ch eq '.' ) {
+            $$i++;
+            return { kind => 'atom', type => 'D', display => '.' };
+        }
+        if ( $ch eq '(' ) {
+            if ( $$i + 1 < $len && substr( $raw, $$i + 1, 1 ) eq '?' ) {
+                if ( $$i + 2 < $len && substr( $raw, $$i + 2, 1 ) eq ':' ) {
+                    $$i += 3;
+                    my $body = $self->_parse_regex_alternation( $raw, $i, $delim, $close, 1 );
+                    croak "Unterminated regex group at $filename line $line, col $col"
+                        unless $$i < $len && substr( $raw, $$i, 1 ) eq ')';
+                    $$i++;
+                    return { kind => 'group', body => $body };
+                }
+                croak "Brocken regular expressions do not support captures or group modifiers yet at $filename line $line, col $col";
+            }
+            croak "Brocken regular expressions do not support captures yet; use (?:...) to group at $filename line $line, col $col";
+        }
+        croak "Brocken regular expressions do not support '$ch' yet at $filename line $line, col $col"
+            if $ch eq '^' || $ch eq '$';
+        croak "NUL bytes are not supported in regex patterns at $filename line $line, col $col" if $ch eq "\0";
+        croak "Regex patterns accept bytes only at $filename line $line, col $col" if ord($ch) > 255;
+        $$i++;
+        return { kind => 'atom', type => 'L', arg => ord($ch), display => $ch };
+    }
+
+    method _parse_regex_quantifier( $raw, $i ) {
+        return undef if $$i >= length($raw);
+        my $q = substr( $raw, $$i, 1 );
+        my ( $min, $max, $suffix, $next );
+        if ( $q eq '*' ) {
+            ( $min, $max, $suffix, $next ) = ( 0, 255, '*', $$i + 1 );
+        }
+        elsif ( $q eq '+' ) {
+            ( $min, $max, $suffix, $next ) = ( 1, 255, '+', $$i + 1 );
+        }
+        elsif ( $q eq '?' ) {
+            ( $min, $max, $suffix, $next ) = ( 0, 1, '?', $$i + 1 );
+        }
+        elsif ( $q eq '{' ) {
+            my $end = index( $raw, '}', $$i + 1 );
+            croak "Unterminated regex quantifier at $filename line $line, col $col" if $end < 0;
+            my $spec = substr( $raw, $$i + 1, $end - $$i - 1 );
+            croak "Invalid regex quantifier '{$spec}' at $filename line $line, col $col"
+                unless $spec =~ /^\d+(?:,(?:\d*)?)?$/;
+            my ( $lo, $hi ) = split /,/, $spec, 2;
+            $min = 0 + $lo;
+            $max = !defined $hi ? $min : ( $hi eq '' ? 255 : 0 + $hi );
+            croak "Regex repetition counts are limited to 254 in this slice at $filename line $line, col $col"
+                if $min > 254 || ( defined $hi && $hi ne '' && $max > 254 );
+            croak "Regex quantifier maximum $max is below minimum $min at $filename line $line, col $col"
+                if $max != 255 && $max < $min;
+            ( $suffix, $next ) = ( '{' . $spec . '}', $end + 1 );
+        }
+        else {
+            return undef;
+        }
+        croak "Regex quantifiers cannot be stacked at $filename line $line, col $col"
+            if $next < length($raw) && substr( $raw, $next, 1 ) =~ /^[*+?{]$/;
+        $$i = $next;
+        return { min => $min, max => $max, suffix => $suffix };
+    }
+
+    method _regex_min_width($node) {
+        return 0 unless $node;
+        my $kind = $node->{kind};
+        return 0 if $kind eq 'empty';
+        return 1 if $kind eq 'atom';
+        return $self->_regex_min_width( $node->{body} ) if $kind eq 'group';
+        if ( $kind eq 'seq' ) {
+            my $width = 0;
+            $width += $self->_regex_min_width($_) for $node->{items}->@*;
+            return $width;
+        }
+        if ( $kind eq 'alt' ) {
+            my $width;
+            for my $branch ( $node->{branches}->@* ) {
+                my $candidate = $self->_regex_min_width($branch);
+                $width = $candidate if !defined $width || $candidate < $width;
+            }
+            return $width // 0;
+        }
+        if ( $kind eq 'quant' ) {
+            return $self->_regex_min_width( $node->{node} ) * $node->{min};
+        }
+        return 0;
+    }
+
+    method _regex_is_plain_literal($node) {
+        return 1 if $node->{kind} eq 'empty';
+        return 1 if $node->{kind} eq 'atom' && $node->{type} eq 'L';
+        return 0 unless $node->{kind} eq 'seq';
+        for my $item ( $node->{items}->@* ) {
+            return 0 unless $item->{kind} eq 'atom' && $item->{type} eq 'L';
+        }
+        return 1;
+    }
+
+    method _regex_display($node) {
+        my $kind = $node->{kind};
+        return '' if $kind eq 'empty';
+        return $node->{display} if $kind eq 'atom';
+        return '(?:' . $self->_regex_display( $node->{body} ) . ')' if $kind eq 'group';
+        return join( '|', map { $self->_regex_display($_) } $node->{branches}->@* ) if $kind eq 'alt';
+        return join( '', map { $self->_regex_display($_) } $node->{items}->@* ) if $kind eq 'seq';
+        return $self->_regex_display( $node->{node} ) . $node->{suffix} if $kind eq 'quant';
+        croak "Unknown regex node '$kind' at $filename line $line, col $col";
+    }
+
+    method _emit_regex_program($root) {
+        my @records;
+        my $pos = 0;
+        $self->_regex_emit_record( 'F' . ( '0' x 12 ), \@records, \$pos );
+        my ( $end ) = $self->_regex_emit_record( 'E' . ( '0' x 12 ), \@records, \$pos );
+        my $start = $self->_compile_regex_node( $root, $end, \@records, \$pos );
+        return ( join( '', @records ), $start );
+    }
+
+    method _regex_emit_record( $record, $records, $pos ) {
+        my $address = $$pos;
+        my $index   = scalar @$records;
+        push @$records, $record;
+        $$pos += length($record);
+        return ( $address, $index );
+    }
+
+    method _regex_emit_atom( $atom, $next, $records, $pos ) {
+        my $arg = $atom->{type} eq 'L' ? $atom->{arg} : 0;
+        my $record = sprintf( '%s%02X%02X%02X%06X', $atom->{type}, $arg, 1, 1, $next );
+        $record .= $atom->{bitmap} if $atom->{type} eq 'B';
+        my ( $address ) = $self->_regex_emit_record( $record, $records, $pos );
+        return $address;
+    }
+
+    method _regex_emit_split( $first, $second, $records, $pos ) {
+        return $self->_regex_emit_record( sprintf( 'S%06X%06X', $first, $second ), $records, $pos );
+    }
+
+    method _compile_regex_node( $node, $next, $records, $pos ) {
+        my $kind = $node->{kind};
+        return $next if $kind eq 'empty';
+        return $self->_compile_regex_node( $node->{body}, $next, $records, $pos ) if $kind eq 'group';
+        if ( $kind eq 'atom' ) {
+            return $self->_regex_emit_atom( $node, $next, $records, $pos );
+        }
+        if ( $kind eq 'seq' ) {
+            my $address = $next;
+            $address = $self->_compile_regex_node( $_, $address, $records, $pos )
+                for reverse $node->{items}->@*;
+            return $address;
+        }
+        if ( $kind eq 'alt' ) {
+            my $address = 0;    # F -- every branch failed
+            for my $branch ( reverse $node->{branches}->@* ) {
+                my ( $split, $index ) = $self->_regex_emit_split( 0, $address, $records, $pos );
+                my $start = $self->_compile_regex_node( $branch, $next, $records, $pos );
+                $records->[$index] = sprintf( 'S%06X%06X', $start, $address );
+                $address = $split;
+            }
+            return $address;
+        }
+        if ( $kind eq 'quant' ) {
+            return $self->_compile_regex_quantifier( $node, $next, $records, $pos );
+        }
+        croak "Unknown regex node '$kind' at $filename line $line, col $col";
+    }
+
+    method _compile_regex_quantifier( $node, $next, $records, $pos ) {
+        my ( $child, $min, $max ) = ( $node->{node}, $node->{min}, $node->{max} );
+        return $self->_compile_regex_node( $child, $next, $records, $pos )
+            if $min == 1 && $max == 1;
+
+        if ( $max == 255 ) {
+            my ( $split, $index ) = $self->_regex_emit_split( 0, $next, $records, $pos );
+            my $start = $self->_compile_regex_node( $child, $split, $records, $pos );
+            $records->[$index] = sprintf( 'S%06X%06X', $start, $next );
+            my $address = $split;
+            $address = $self->_compile_regex_node( $child, $address, $records, $pos ) for 1 .. $min;
+            return $address;
         }
 
-        my $program = '';
-        for my $atom (@atoms) {
-            my $arg = $atom->{type} eq 'L' ? $atom->{byte} : 0;
-            $program .= sprintf( '%s%02X%02X%02X', $atom->{type}, $arg, $atom->{min}, $atom->{max} );
-            $program .= $atom->{bitmap} if $atom->{type} eq 'B';
+        my $address = $next;
+        for ( 1 .. $max - $min ) {
+            my ( $split, $index ) = $self->_regex_emit_split( 0, $address, $records, $pos );
+            my $start = $self->_compile_regex_node( $child, $address, $records, $pos );
+            $records->[$index] = sprintf( 'S%06X%06X', $start, $address );
+            $address = $split;
         }
-        return ( join( '', map { $_->{display} } @atoms ), $program . 'E', $needs_matcher );
+        $address = $self->_compile_regex_node( $child, $address, $records, $pos ) for 1 .. $min;
+        return $address;
     }
 
     # Decode one backslash escape as either a literal byte or a character-class bitmap. Escaped metacharacters, the
