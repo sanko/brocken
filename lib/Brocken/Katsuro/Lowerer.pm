@@ -1287,7 +1287,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Adjust') )     { push @kids, $node->body }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::BinOp') )      { push @kids, $node->lhs, $node->rhs }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Match') )      { push @kids, $node->expr, $node->regex }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Substitution') ) { push @kids, $node->target, $node->regex }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Regex') )      { }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::LoweredValue') ) { }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::UnOp') )       { push @kids, $node->expr }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::IncDec') )     { push @kids, $node->operand }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Paren') )      { push @kids, $node->expr }
@@ -1550,6 +1552,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return 1
                 if $node->isa('Brocken::Katsuro::AST::Expr::Regex')
                 && ( ( $node->capture_count // 0 ) > 0 || $node->needs_matcher );
+            # A substitution needs the committed byte range even when its pattern is a plain literal, so it always
+            # reserves the hidden match record.
+            return 1 if $node->isa('Brocken::Katsuro::AST::Expr::Substitution');
             return 1
                 if $node->isa('Brocken::Katsuro::AST::Expr::Var')
                 && $node->sigil eq '$'
@@ -3400,7 +3405,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $stmt->isa('Brocken::Katsuro::AST::Expr::List')        ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::ListOp')      ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::Hash')        ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::Ternary') ) {
+            $stmt->isa('Brocken::Katsuro::AST::Expr::Ternary')      ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::Match')        ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::Substitution') ) {
             my $val = $self->lower_expression($stmt);
 
             # A bare method call as a statement has the same discarded-result shape as a call statement.
@@ -6691,6 +6698,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             !$self->_is_local_array($expr) ) {
             $_list_ctx = 0;
         }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::LoweredValue') ) {
+            return $expr->value;
+        }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Const') ) {
             return $self->lower_const($expr);
         }
@@ -6713,6 +6723,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Match') ) {
             return $self->lower_match($expr);
+        }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::Substitution') ) {
+            Carp::croak( 'A substitution literal must be used with =~ at ' . $self->_loc($expr) )
+                unless defined $expr->target;
+            return $self->lower_substitution($expr);
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Regex') ) {
             Carp::croak( 'A regex literal must be used with =~ or !~ at ' . $self->_loc($expr) );
@@ -8744,6 +8759,65 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $builder->build_icmp( 'eq', $found, $false_i1, undef, $line, $col );
         }
         return $found;
+    }
+
+    # Non-global literal `s///`: match once through the same byte program as `m//`, then splice the literal replacement
+    # into the committed match range. The runtime helper returns a fresh String on success and null on failure, so a
+    # failed substitution leaves both the target and the previous match variables untouched. A successful substitution
+    # updates the match record from the original subject before the target is rewritten, matching Perl's match-variable
+    # semantics. Write-back reuses the ordinary assignment path so typed and boxed scalar slots keep their conversion
+    # and reference-count rules.
+    method lower_substitution($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my $target = $ast->target;
+        Carp::croak( "Substitution must be bound to a scalar target at " . $self->_loc($ast) )
+            unless $target && $target->isa('Brocken::Katsuro::AST::Expr::Var') && $target->sigil eq '$';
+        Carp::croak( "s/// cannot be used with !~ at " . $self->_loc($ast) ) if ( $ast->op // '' ) eq '!~';
+
+        my $regex = $ast->regex;
+        my %bit   = ( i => 1, m => 2, s => 4, x => 8 );
+        my $bits  = 0;
+        for my $flag ( split //, $regex->flags // '' ) {
+            Carp::croak( "Unsupported regex modifier '$flag' at " . $self->_loc($ast) )
+                unless exists $bit{$flag};
+            $bits |= $bit{$flag};
+        }
+
+        my $raw     = $self->lower_expression($target);
+        my $kind    = $raw->type ? $raw->type->kind : '';
+        Carp::croak( "The left operand of s/// must be a string or untyped scalar at " . $self->_loc($ast) )
+            unless $kind eq 'ptr' || $kind eq 'dynamic';
+        my $subject = $self->_stringify_value( $raw, $ast, $line, $col );
+        $self->_emit_fuel_check( $line, $col );
+
+        my $ptr_type = Brocken::Lindsay::IR::Type::ptr();
+        my $trailer = sprintf '%06X%01X%01X%01X',
+            ( $regex->start // 0 ), ( $regex->anchored_start ? 1 : 0 ),
+            ( $regex->anchored_end ? 1 : 0 ), $bits;
+        my $payload = $self->_reflect_rodata(
+            ( $regex->program // '' ) . "\0" . ( $ast->replacement // '' ) . "\0" . $trailer
+        );
+        my $hb = $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col );
+        my $state_cell = $self->_emit_match_state_cell( $line, $col );
+
+        my $updated = $builder->build_call(
+            $self->_reflect_runtime( 'regex_substitute', $ast, $line, $col ),
+            [ $hb, $subject, $payload, $state_cell ],
+            undef, $line, $col
+        );
+        my $null_ptr = Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
+        my $ok = $builder->build_icmp( 'ne', $updated, $null_ptr, undef, $line, $col );
+        my $stored = $builder->build_select( $ok, $updated, $subject, undef, $line, $col );
+
+        my $write_back = Brocken::Katsuro::AST::Stmt::Assign->new(
+            line => $line, col => $col, op => '=', target => $target,
+            expr => Brocken::Katsuro::AST::Expr::LoweredValue->new(
+                line => $line, col => $col, value => $stored
+            )
+        );
+        $self->lower_assign($write_back);
+        $self->_release_owned_call_temp( $raw, $line, $col );
+        return $ok;
     }
 
     # Concatenate two operands as strings. `_stringify_value` reads a dynamic box's tag at runtime, so a box holding a

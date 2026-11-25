@@ -92,6 +92,15 @@ class Brocken::Katsuro::AST::Expr::Match v0.0.1 : isa(Brocken::Katsuro::AST::Nod
     field $expr    : param : reader;              # stringified left operand
     field $regex   : param : reader;              # Expr::Regex
 };
+class Brocken::Katsuro::AST::Expr::Substitution v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $op          : param : reader;          # '=~', set when bound to a target
+    field $target      : param : reader;          # scalar lvalue being rewritten
+    field $regex       : param : reader;          # Expr::Regex carrying the pattern program
+    field $replacement : param : reader;          # decoded literal replacement bytes
+};
+class Brocken::Katsuro::AST::Expr::LoweredValue v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $value : param : reader;                # an already-lowered IR operand, used by substitution write-back
+};
 class Brocken::Katsuro::AST::Expr::UnOp v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $op   : param : reader;                 # '-', '!', 'not'
     field $expr : param : reader;                 # AST::Node

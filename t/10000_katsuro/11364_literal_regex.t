@@ -112,6 +112,35 @@ BROCKEN
     is( $match->regex->needs_matcher, 1, 'a multiline anchored pattern selects the matcher' );
 };
 
+subtest 's/// lexes a pattern and a literal replacement' => sub {
+    my $tokens = Brocken::Katsuro::Lexer->new(
+        source => 's/b/X/ s{lo wo}{Y} s!a\!b!Z! s/a\#b/Q/x s/^b$/R/im s/b/\$1/'
+    )->lex();
+
+    my @subst = grep { $_->{type} eq 'SUBST' } @$tokens;
+    is scalar @subst, 6, 'each substitution is one token, including its replacement body';
+    is(
+        [ map { $_->{pattern} } @subst ],
+        [ 'b', 'lo wo', 'a!b', 'a#b', 'b', 'b' ],
+        'pattern bodies are decoded exactly like m// bodies'
+    );
+    is(
+        [ map { $_->{replacement} } @subst ],
+        [ 'X', 'Y', 'Z', 'Q', 'R', '$1' ],
+        'replacement bodies are literal bytes; escaped interpolation characters are unescaped'
+    );
+    is(
+        $subst[0]{program},
+        'F000000000000E000000000000L62010100000D',
+        'the pattern compiles with the same byte program as m//'
+    );
+    is( [ map { $_->{flags} } @subst ], [ '', '', '', 'x', 'im', '' ], 'flags are read after the replacement body' );
+    is( [ map { $_->{start} } @subst ], [ 26, 78, 52, 52, 26, 26 ], 'program entry offsets are carried' );
+    is( [ map { $_->{anchored_start} } @subst ], [ 0, 0, 0, 0, 1, 0 ], 'start anchors are recorded' );
+    is( [ map { $_->{anchored_end} } @subst ], [ 0, 0, 0, 0, 1, 0 ], 'end anchors are recorded' );
+    is( [ map { $_->{needs_matcher} } @subst ], [ 0, 0, 0, 0, 1, 0 ], 'multiline anchors select the matcher' );
+};
+
 subtest 'unsupported regex syntax has named diagnostics' => sub {
     for my $case (
         [ 'my $s = "a"; exit($s =~ m/a^b/);',         qr/do not support '\^' yet/ ],
@@ -134,9 +163,18 @@ subtest 'unsupported regex syntax has named diagnostics' => sub {
         [ 'my $s = "a"; exit($s =~ m/[\\d-z]/);',     qr/ranges need literal endpoints/ ],
         [ 'my $s = "a"; exit($s =~ m/a/g);',          qr/Regex modifiers are not supported yet \(found 'g'\)/ ],
         [ 'my $s = "a"; exit($s =~ m/a/iam);',        qr/Regex modifiers are not supported yet \(found 'iam'\)/ ],
-        [ 'my $s = "a"; exit($s =~ $s);',             qr/right operand of =~ must be a regex literal/ ],
+        [ 'my $s = "a"; exit($s =~ $s);',             qr/right operand of =~ must be a regex or substitution literal/ ],
         [ 'exit(m/abc/);',                           qr/regex literal must be used with =~ or !~/ ],
-        [ 'my $s = "a"; exit($s =~ s/a/b/);',         qr/'s\/\/\/' operator is not supported yet/ ],
+        [ 'my $s = "a"; exit($s !~ s/a/b/);',         qr/s\/\/\/ cannot be used with !~/ ],
+        [ 'my $s = "a"; exit("x" =~ s/a/b/);',        qr/left operand of s\/\/\/ must be a scalar variable/ ],
+        [ 'exit(s/a/b/);',                           qr/substitution literal must be used with =~ at/ ],
+        [ 's/a/b/;',                                 qr/substitution literal must be used with =~ at/ ],
+        [ 'my $s = "a"; exit($s =~ s/a/$1/);',        qr/Substitution replacement interpolation is not supported yet/ ],
+        [ 'my $s = "a"; exit($s =~ s/a/@x/);',        qr/Substitution replacement interpolation is not supported yet/ ],
+        [ 'my $s = "a"; exit($s =~ s/a/\0/);',        qr/Substitution replacement may not contain a NUL byte/ ],
+        [ 'my $s = "a"; exit($s =~ s/a/b/g);',        qr/Regex modifiers are not supported yet \(found 'g'\)/ ],
+        [ 'my $s = "a"; exit($s =~ s/a/b/e);',        qr/Regex modifiers are not supported yet \(found 'e'\)/ ],
+        [ 'my Int $n = 1; exit($n =~ s/1/2/);',       qr/left operand of s\/\/\/ must be a string or untyped scalar/ ],
         [ 'my $s = "a"; exit($s =~ qr/abc/);',        qr/'qr\/\/' operator is not supported yet/ ],
     ) {
         my ( $source, $want ) = @$case;
@@ -201,7 +239,7 @@ BROCKEN
         }
     }
     ok( $called, 'match variables lower through the one runtime reader' );
-    is scalar $module->functions->@*, 308, 'the match reader is the only helper this slice adds';
+    is scalar $module->functions->@*, 309, 'the match reader and substitution helper are in the snapshot';
 };
 
 subtest 'm// parses to Expr::Match with a literal pattern' => sub {
@@ -246,6 +284,46 @@ BROCKEN
     is( $match->regex->start, 52, 'the AST carries the program entry offset' );
 };
 
+subtest 's/// parses to Expr::Substitution and lowers through regex_substitute' => sub {
+    my $source = <<'BROCKEN';
+my String $s = "abc";
+my $ok = $s =~ s/(b)/X/;
+my $c = $1;
+exit 0;
+BROCKEN
+    my $ast = Brocken->new->parse($source);
+    my $subst = $ast->statements->[1]->init;
+    isa_ok( $subst, ['Brocken::Katsuro::AST::Expr::Substitution'] );
+    is( $subst->op, '=~', 'operator is =~' );
+    is( $subst->target->name, 's', 'the scalar target is carried on the node' );
+    is( $subst->replacement, 'X', 'the literal replacement is carried on the node' );
+    isa_ok( $subst->regex, ['Brocken::Katsuro::AST::Expr::Regex'] );
+    is( $subst->regex->pattern, '(b)', 'the pattern is the decoded literal bytes' );
+    is( $subst->regex->capture_count, 1, 'captures are counted exactly as for m//' );
+    ok( $ast->uses_match_state, 'a substitution stamps the program for hidden match state' );
+
+    my $module = Brocken->new->compile($source);
+    my ( %called, $call );
+    for my $fn ( $module->functions->@* ) {
+        for my $block ( $fn->blocks->@* ) {
+            for my $inst ( $block->instructions->@* ) {
+                next unless $inst->isa('Brocken::Lindsay::IR::Instruction::Call') && $inst->callee;
+                $called{ $inst->callee->name } = 1;
+                $call = $inst if $inst->callee->name eq 'Brocken::Runtime::regex_substitute';
+            }
+        }
+    }
+    ok( $called{'Brocken::Runtime::regex_substitute'}, 'substitution lowers through the one splice helper' );
+    ok( $called{'Brocken::Runtime::match_var'}, 'reading match variables still uses the one runtime reader' );
+    ok( $call, 'the substitution call was found' ) or return;
+    is(
+        $call->operands->[2]->bytes,
+        'F000000000000E000000000000G01010100000DL62010100001AG000101000027' . "\0" . 'X' . "\0" . '000034000' . "\0",
+        'program, replacement, and compile-time constants share one rodata payload'
+    );
+    is scalar $module->functions->@*, 309, 'the substitution helper replaces no existing helpers';
+};
+
 subtest 'literal matching lowers through str_index without a new helper' => sub {
     my $module = Brocken->new->compile(<<'BROCKEN');
 my String $s = "abc";
@@ -263,7 +341,7 @@ BROCKEN
         }
     }
     ok( $found, 'str_index call is present in the IR' );
-    is scalar $module->functions->@*, 308, '307 runtime helpers + entry; the matcher and match readers are in the snapshot';
+    is scalar $module->functions->@*, 309, '308 runtime helpers + entry; the matcher and substitution helpers are in the snapshot';
 };
 
 subtest 'anchors lower through existing runtime helpers' => sub {
@@ -287,7 +365,7 @@ BROCKEN
     for my $helper (qw[str_index str_len str_rindex_end str_cmp]) {
         ok( $called{"Brocken::Runtime::$helper"}, "$helper is reused by anchored matching" );
     }
-    is scalar $module->functions->@*, 308, 'match-state helpers do not disturb the anchor fast path';
+    is scalar $module->functions->@*, 309, 'match-state helpers do not disturb the anchor fast path';
 };
 
 subtest 'quantifiers and classes lower through regex_match' => sub {
@@ -311,7 +389,7 @@ BROCKEN
         }
     }
     ok( $called{'Brocken::Runtime::regex_match'}, 'the byte-program helper is called' );
-    is scalar $module->functions->@*, 308, 'one matcher helper serves all pattern atoms';
+    is scalar $module->functions->@*, 309, 'one matcher helper serves all pattern atoms';
 };
 
 subtest 'literal matching executes natively' => sub {
@@ -840,6 +918,84 @@ if ("bac" =~ m/^(?:(a)|b)+c$/) {
     if ($1 eq "a") { exit 0; }
 }
 exit 1;
+BROCKEN
+};
+
+subtest 'literal substitution executes natively' => sub {
+    native_case(<<'BROCKEN', 0, 's/// replaces the first match and reports success or failure');
+my String $s = "abcabc";
+my $yes = $s =~ s/bc/X/;
+if (!$yes || $s ne "aXabc") { exit 1; }
+my $no = $s =~ s/z/Y/;
+if ($no || $s ne "aXabc") { exit 2; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 's/// writes an untyped scalar back as a string');
+my $s = "abcabc";
+my $ok = $s =~ s/bc/X/;
+if (!$ok || $s ne "aXabc") { exit 1; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'anchors and modifiers apply to substitution patterns');
+my String $s = "abcabc";
+my $start = $s =~ s/^abc/X/;
+if (!$start || $s ne "Xabc") { exit 1; }
+my $end = $s =~ s/abc$/Y/;
+if (!$end || $s ne "XY") { exit 2; }
+my String $t = "aBc";
+my $fold = $t =~ s/abc/Z/i;
+if (!$fold || $t ne "Z") { exit 3; }
+my String $u = "abc";
+my $extended = $u =~ s/ a b c / X Y /x;
+if (!$extended || $u ne " X Y ") { exit 4; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a successful substitution updates the match variables');
+my String $s = "abc";
+my $ok = $s =~ s/(b)/X/;
+if (!$ok || $s ne "aXc") { exit 1; }
+if ($1 ne "b" || $& ne "b" || $` ne "a" || $' ne "c" || $+ ne "b") { exit 2; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, "a failed substitution leaves the target and previous match intact");
+my String $s = "abc";
+$s =~ m/(b)/;
+my $ok = $s =~ s/(z)/X/;
+if ($ok || $s ne "abc") { exit 1; }
+if ($1 ne "b" || $& ne "b" || $` ne "a" || $' ne "c") { exit 2; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'paired delimiters and escaped replacement characters work');
+my String $s = "a/b/c";
+my $braced = $s =~ s{b}{X};
+if (!$braced || $s ne "a/X/c") { exit 1; }
+my String $t = "a!b!c";
+my $repeated = $t =~ s!b!Y!;
+if (!$repeated || $t ne "a!Y!c") { exit 2; }
+my String $u = "abc";
+my $escaped = $u =~ s/b/\$1/;
+if (!$escaped || $u !~ m/a\$1c/) { exit 3; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '/s, empty patterns, and empty replacements are handled');
+my String $s = "aXb\nc";
+my $dot = $s =~ s/a.*c/Z/s;
+if (!$dot || $s ne "Z") { exit 1; }
+my String $t = "abc";
+my $empty_pattern = $t =~ s//Y/;
+if (!$empty_pattern || $t ne "Yabc") { exit 2; }
+my String $u = "abc";
+my $empty_replacement = $u =~ s/b//;
+if (!$empty_replacement || $u ne "ac") { exit 3; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'm// after s/// sees the rewritten subject');
+my String $s = "abc";
+$s =~ s/b/X/;
+if ($s !~ m/aXc/) { exit 1; }
+if ($s =~ m/z/) { exit 2; }
+if ($& ne "aXc") { exit 3; }
+exit 0;
 BROCKEN
 };
 

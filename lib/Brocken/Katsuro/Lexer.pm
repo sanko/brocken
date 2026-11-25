@@ -106,11 +106,10 @@ class Brocken::Katsuro::Lexer v0.0.1 {
                 }
             }
 
-            # `m//` is the first regex spelling: a compile-time literal pattern used by `=~`/`!~`. `qr//` and `s///` are
-            # recognized only so they can report an explicit "not supported yet" diagnostic instead of degrading into
-            # a confusing sequence of ordinary operators. A parenthesized spelling stays an ordinary identifier:
-            # existing Brocken source uses `sub m()` / `method m()` extensively, and `m(...)` is not needed by the
-            # literal slice.
+            # `m//` and `s///` are compile-time literal spellings used by `=~`/`!~`. `qr//` is recognized only so it
+            # can report an explicit "not supported yet" diagnostic instead of degrading into a confusing sequence of
+            # ordinary operators. A parenthesized spelling stays an ordinary identifier: existing Brocken source uses
+            # `sub m()` / `method m()` extensively, and parenthesized regex-like spellings are not needed by this slice.
             if ( $remaining =~ /^(m|qr|s)(?![\w])(?![ \t]*\()/ ) {
                 my $quoted = $self->_lex_regex_like( $1, $remaining );
                 if ($quoted) {
@@ -414,28 +413,61 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         };
     }
 
-    # Lex the first regex-like literal at the current position. `m//` produces a REGEX token whose value is the literal
-    # pattern; `qr//` and `s///` are recognized but rejected immediately so historical source gets a named diagnostic.
-    # The supported modifiers are `i`, `m`, `s`, and `x`, canonicalized in that order. `/x` is folded into the body here,
-    # while `/i`, `/m`, and `/s` are carried to the runtime matcher as a bitmask. The raw body is kept until the optional
-    # edge anchors are split off, so `^` and `$` are anchors only at those edges.
+    # Lex one regex-like literal at the current position. `m//` produces a REGEX token and `s///` a SUBST token, both
+    # carrying a compile-time literal pattern; `qr//` is recognized but rejected immediately so historical source gets
+    # a named diagnostic. A substitution's second body is decoded as a literal string and may not interpolate: `$` and
+    # `@` must be escaped to appear as replacement bytes. The supported modifiers are `i`, `m`, `s`, and `x`,
+    # canonicalized in that order. `/x` is folded into the pattern body here, while `/i`, `/m`, and `/s` are carried to
+    # the runtime matcher as a bitmask. The raw pattern is kept until the optional edge anchors are split off, so `^`
+    # and `$` are anchors only at those edges.
     method _lex_regex_like( $op, $remaining ) {
+        my $substitution = $op eq 's';
         my $quoted = $self->_lex_quote_like(
             $op, $remaining,
-            token_type => $op eq 'm' ? 'REGEX' : 'REGEX_UNSUPPORTED',
-            label      => $op eq 's' ? 'substitution pattern' : 'regex literal',
-            decode     => $op eq 'm' ? sub { $_[0] } : undef
+            token_type => $op eq 'qr' ? 'REGEX_UNSUPPORTED' : ( $substitution ? 'SUBST' : 'REGEX' ),
+            label      => $substitution ? 'substitution pattern' : 'regex literal',
+            decode     => $op eq 'qr' ? undef : sub { $_[0] }
         );
         return undef unless $quoted;
 
         my $cursor = $quoted->{length};
+        my $replacement;
+        if ($substitution) {
+            # `_lex_quote_like` skips the operator at the front, so re-prefix it to the tail rather than teaching the
+            # quote scanner about an arbitrary starting offset. With a non-paired delimiter the pattern's closing byte
+            # is also the replacement's opening byte, so that byte has to be reinserted in the synthetic tail; paired
+            # delimiters already carry their own replacement opener.
+            my $token_delim = $quoted->{token}{delim};
+            my $inserted    = $quoted->{token}{quote_close} eq $token_delim ? 1 : 0;
+            my $tail        = $op . ( $inserted ? $token_delim : '' ) . substr( $remaining, $cursor );
+            my $quoted_replacement = $self->_lex_quote_like(
+                $op, $tail,
+                label  => 'substitution replacement',
+                decode => sub {
+                    $self->_decode_string_body( $_[0], { $_[1] => $_[1], $_[2] => $_[2], '$' => '$', '@' => '@' } );
+                }
+            );
+            return undef unless $quoted_replacement;
+
+            my $raw = $quoted_replacement->{token}{raw};
+            my $i   = 0;
+            while ( $i < length($raw) ) {
+                my $ch = substr( $raw, $i, 1 );
+                if ( $ch eq '\\' ) { $i += 2; next; }
+                croak "Substitution replacement interpolation is not supported yet at $filename line $line, col $col"
+                    if $ch eq '$' || $ch eq '@';
+                $i++;
+            }
+            $replacement = $quoted_replacement->{token}{value};
+            croak "Substitution replacement may not contain a NUL byte at $filename line $line, col $col"
+                if index( $replacement, "\0" ) >= 0;
+            $cursor += $quoted_replacement->{length} - length($op) - $inserted;
+        }
+
         my ($flag_text) = substr( $remaining, $cursor ) =~ /^([A-Za-z]+)/;
         $cursor += length($flag_text) if defined $flag_text;
 
-        if ( $op eq 'qr' || $op eq 's' ) {
-            my $spelling = $op eq 'qr' ? 'qr//' : 's///';
-            croak "The '$spelling' operator is not supported yet at $filename line $line, col $col";
-        }
+        croak "The 'qr//' operator is not supported yet at $filename line $line, col $col" if $op eq 'qr';
 
         my %modifier;
         if ( defined $flag_text && length $flag_text ) {
@@ -464,6 +496,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         $token->{anchored_end}   = $anchored_end;
         $token->{flags}          = $flags;
         $token->{capture_count}  = $regex_capture_count;
+        $token->{replacement}    = $replacement if $substitution;
         return { token => $token, length => $cursor };
     }
 

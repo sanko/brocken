@@ -1949,10 +1949,10 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 ]
             );
         }
-        if ( $token->{type} eq 'REGEX' ) {
+        if ( $token->{type} eq 'REGEX' || $token->{type} eq 'SUBST' ) {
             my $capture_count = $token->{capture_count} // 0;
             $uses_match_state = 1 if $capture_count;
-            return Brocken::Katsuro::AST::Expr::Regex->new(
+            my $regex = Brocken::Katsuro::AST::Expr::Regex->new(
                 $self->_pos_token($token),
                 pattern        => $token->{pattern} // $token->{value},
                 program        => $token->{program} // '',
@@ -1963,6 +1963,19 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 anchored_start => $token->{anchored_start} // 0,
                 anchored_end   => $token->{anchored_end} // 0
             );
+            if ( $token->{type} eq 'SUBST' ) {
+                # Substitution always commits offsets into the hidden match record, even for a plain literal pattern,
+                # because the replacement needs the successful match's byte range.
+                $uses_match_state = 1;
+                return Brocken::Katsuro::AST::Expr::Substitution->new(
+                    $self->_pos_token($token),
+                    op          => undef,
+                    target      => undef,
+                    regex       => $regex,
+                    replacement => $token->{replacement} // ''
+                );
+            }
+            return $regex;
         }
         if ( $token->{type} eq 'VAR' || $token->{type} eq 'SPECIAL' ) {
             return $self->_variable_node_from_spelling( $token->{value}, $token );
@@ -2144,7 +2157,19 @@ class Brocken::Katsuro::Parser v0.0.1 {
             }
             if ( $op eq '=~' || $op eq '!~' ) {
                 my $rhs = $self->parse_expression(PREC_COMPARE);
-                Carp::croak( "The right operand of $op must be a regex literal at " . $self->_loc($token) )
+                if ( $rhs->isa('Brocken::Katsuro::AST::Expr::Substitution') ) {
+                    Carp::croak( "s/// cannot be used with !~ at " . $self->_loc($token) ) if $op eq '!~';
+                    Carp::croak( "The left operand of s/// must be a scalar variable at " . $self->_loc($token) )
+                        unless $left->isa('Brocken::Katsuro::AST::Expr::Var') && $left->sigil eq '$';
+                    return Brocken::Katsuro::AST::Expr::Substitution->new(
+                        $self->_pos_token($token),
+                        op          => $op,
+                        target      => $left,
+                        regex       => $rhs->regex,
+                        replacement => $rhs->replacement
+                    );
+                }
+                Carp::croak( "The right operand of $op must be a regex or substitution literal at " . $self->_loc($token) )
                     unless $rhs->isa('Brocken::Katsuro::AST::Expr::Regex');
                 return Brocken::Katsuro::AST::Expr::Match->new(
                     $self->_pos_token($token),
