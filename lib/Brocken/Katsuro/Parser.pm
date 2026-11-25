@@ -22,6 +22,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     field $state_counter = 0;           # stable slot index for each `state` declaration in this parse
     field $constants     = {};          # source spelling (`$NAME`) -> folded Expr::Const for each `const` declaration
     field $io_builtins;                  # cached builtin-name set, with user `sub` declarations removed
+    field $uses_match_state = 0;         # a capture regex or match variable needs the hidden match-record slot
 
     # Precedence constants
     use constant {
@@ -259,6 +260,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
 
     # === Top level ===
     method parse_program() {
+        $uses_match_state = 0;
         my @stmts;
         while ( !$self->check('EOF') ) {
             if ( $self->check('POD') || $self->check('DATA') ) {
@@ -272,7 +274,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             ? Brocken::Katsuro::Pod->build_document( $pod_blocks, meta_gate => $pod6_meta )
             : undef;
         return Brocken::Katsuro::AST::Program->new( $self->_pos_token( $tokens->[0] // $stmts[0] ), statements => \@stmts,
-            pod => $document );
+            pod => $document, uses_match_state => $uses_match_state );
     }
 
     method parse_decl_or_stmt() {
@@ -1812,6 +1814,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             Carp::croak( "The special variable '$spelling' is reserved but not implemented"
                     . ( $sp->{note} ? " ($sp->{note})" : '' ) . " at " . $self->_loc($token) )
                 if $sp->{status} eq 'unsupported';
+            $uses_match_state = 1 if $self->_is_match_special( $sp->{sigil}, $sp->{name} );
             return Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => $sp->{sigil}, name => $sp->{name} );
         }
         Carp::croak( "Unknown special variable '$spelling' at " . $self->_loc($token) )
@@ -1819,6 +1822,15 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $sigil = substr( $spelling, 0, 1 );
         my $name  = substr( $spelling, 1 );
         return Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => $sigil, name => $name );
+    }
+
+    # Match-state specials fold to bare names through the registry. This is the one place that decides which of them
+    # force the lowerer's hidden match-record slot to exist, so a file that only reads `$1` still gets the state table.
+    method _is_match_special( $sigil, $name ) {
+        return 0 unless $sigil eq '$';
+        return 1 if $name =~ /^[1-9]$/;
+        return 1 if $name eq '&' || $name eq q{'} || $name eq '`' || $name eq '+';
+        return 0;
     }
 
     # Expand `$name` and `${name}` in a double-quoted string (or `qq`) into a left-associated chain of `.` operations.
@@ -1938,6 +1950,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
             );
         }
         if ( $token->{type} eq 'REGEX' ) {
+            my $capture_count = $token->{capture_count} // 0;
+            $uses_match_state = 1 if $capture_count;
             return Brocken::Katsuro::AST::Expr::Regex->new(
                 $self->_pos_token($token),
                 pattern        => $token->{pattern} // $token->{value},
@@ -1945,6 +1959,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 start          => $token->{start} // 0,
                 needs_matcher  => $token->{needs_matcher} // 0,
                 flags          => $token->{flags} // '',
+                capture_count  => $capture_count,
                 anchored_start => $token->{anchored_start} // 0,
                 anchored_end   => $token->{anchored_end} // 0
             );

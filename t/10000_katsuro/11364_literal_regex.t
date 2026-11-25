@@ -118,8 +118,9 @@ subtest 'unsupported regex syntax has named diagnostics' => sub {
         [ 'my $s = "a"; exit($s =~ m/a$b/);',         qr/do not support '\$' yet/ ],
         [ 'my $s = "a"; exit($s =~ m/^^a/);',         qr/do not support '\^' yet/ ],
         [ 'my $s = "a"; exit($s =~ m/a$$/);',         qr/do not support '\$' yet/ ],
-        [ 'my $s = "a"; exit($s =~ m/(a)/);',         qr/do not support captures yet; use \(\?:\.\.\.\)/ ],
-        [ 'my $s = "a"; exit($s =~ m/(?=a)/);',       qr/captures or group modifiers yet/ ],
+        [ 'my $s = "a"; exit($s =~ m/(?=a)/);',       qr/do not support group modifiers yet/ ],
+        [ 'my $s = "a"; exit($s =~ m/(?<x>a)/);',     qr/do not support group modifiers yet/ ],
+        [ 'my $s = "a"; exit($s =~ m/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/);', qr/at most 9 capture groups/ ],
         [ 'my $s = "a"; exit($s =~ m/(?:a/);',       qr/Unterminated regex group/ ],
         [ 'my $s = "a"; exit($s =~ m/a)/);',         qr/Unmatched '\)'/ ],
         [ 'my $s = "a"; exit($s =~ m/(?:)*)/);',     qr/cannot repeat a pattern that matches the empty string/ ],
@@ -143,6 +144,54 @@ subtest 'unsupported regex syntax has named diagnostics' => sub {
         ok( !$ok, 'unsupported regex form is rejected' ) or diag($source);
         like( $@, $want, 'diagnostic names the unsupported form' );
     }
+};
+
+subtest 'capture groups compile into G records and carry their count' => sub {
+    my $tokens = Brocken::Katsuro::Lexer->new(
+        source => 'm/(b)/ m/((a)(b))/ m/(a)(b)(c)(d)(e)(f)(g)(h)(i)/ m/(?:a)/'
+    )->lex();
+
+    my @regex = grep { $_->{type} eq 'REGEX' } @$tokens;
+    is( [ map { $_->{capture_count} } @regex ], [ 1, 3, 9, 0 ], 'captures are counted in opening-paren order' );
+    is( [ map { $_->{value} } @regex ], [ '(b)', '((a)(b))',
+        '(a)(b)(c)(d)(e)(f)(g)(h)(i)', '(?:a)' ], 'display keeps capturing parens distinct from (?:...)' );
+    is( [ map { $_->{needs_matcher} } @regex ], [ (1) x 4 ], 'capture groups and bare groups select the matcher' );
+    is(
+        $regex[0]{program},
+        'F000000000000E000000000000G01010100000DL62010100001AG000101000027',
+        'one capture emits open and close G records around the body'
+    );
+    like( $regex[1]{program}, qr/^F000000000000E000000000000G010101/, 'nested captures use successive arguments' );
+    like( $regex[2]{program}, qr/G110101.*G000101/, 'the ninth capture uses argument 0x11 at its open boundary' );
+    is( $regex[0]{start}, 52, 'entry points at the capture open record' );
+
+    my $ast = Brocken->new->parse(<<'BROCKEN');
+my String $s = "abc";
+my $ok = $s =~ m/(b)/;
+my $c = $1;
+exit 0;
+BROCKEN
+    is( $ast->statements->[1]->init->regex->capture_count, 1, 'the AST carries the capture count' );
+    ok( $ast->uses_match_state, 'a capture regex or match variable stamps the program for hidden state' );
+
+    my $module = Brocken->new->compile(<<'BROCKEN');
+my String $s = "abc";
+my $ok = $s =~ m/(b)/;
+my $c = $1;
+exit $ok;
+BROCKEN
+    my $called = 0;
+    for my $fn ( $module->functions->@* ) {
+        for my $block ( $fn->blocks->@* ) {
+            for my $inst ( $block->instructions->@* ) {
+                $called = 1 if $inst->isa('Brocken::Lindsay::IR::Instruction::Call')
+                    && $inst->callee
+                    && $inst->callee->name eq 'Brocken::Runtime::match_var';
+            }
+        }
+    }
+    ok( $called, 'match variables lower through the one runtime reader' );
+    is scalar $module->functions->@*, 308, 'the match reader is the only helper this slice adds';
 };
 
 subtest 'm// parses to Expr::Match with a literal pattern' => sub {
@@ -204,7 +253,7 @@ BROCKEN
         }
     }
     ok( $found, 'str_index call is present in the IR' );
-    is scalar $module->functions->@*, 307, '306 runtime helpers + entry; the matcher helper is included in the core snapshot';
+    is scalar $module->functions->@*, 308, '307 runtime helpers + entry; the matcher and match readers are in the snapshot';
 };
 
 subtest 'anchors lower through existing runtime helpers' => sub {
@@ -228,7 +277,7 @@ BROCKEN
     for my $helper (qw[str_index str_len str_rindex_end str_cmp]) {
         ok( $called{"Brocken::Runtime::$helper"}, "$helper is reused by anchored matching" );
     }
-    is scalar $module->functions->@*, 307, 'the new matcher helper does not add a second helper';
+    is scalar $module->functions->@*, 308, 'match-state helpers do not disturb the anchor fast path';
 };
 
 subtest 'quantifiers and classes lower through regex_match' => sub {
@@ -252,7 +301,7 @@ BROCKEN
         }
     }
     ok( $called{'Brocken::Runtime::regex_match'}, 'the byte-program helper is called' );
-    is scalar $module->functions->@*, 307, 'one runtime helper serves all new pattern atoms';
+    is scalar $module->functions->@*, 308, 'one matcher helper serves all pattern atoms';
 };
 
 subtest 'literal matching executes natively' => sub {
@@ -645,6 +694,103 @@ BROCKEN
     native_case(<<'BROCKEN', 0, '/ims combines case folding, multiline anchors, and dotall');
 my String $s = "A\nB";
 if ($s =~ m/^a.b$/ims) { exit 0; }
+exit 1;
+BROCKEN
+};
+
+subtest 'capture groups expose Perl-style match variables natively' => sub {
+    native_case(<<'BROCKEN', 0, 'match variables read empty before any match');
+if ($1 eq "") { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '$1 holds the first capture');
+my String $s = "abc";
+if ($s =~ m/(b)/) {
+    if ($1 eq "b") { exit 0; }
+}
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, "\$&, \$\`, \$', and \$+ describe the whole match");
+my String $s = "abc";
+if ($s =~ m/(b)/) {
+    if ($& eq "b") { exit 0; }
+}
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '$` holds the text before the match');
+my String $s = "abc";
+if ($s =~ m/(b)/) {
+    if ($` eq "a") { exit 0; }
+}
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, "\$' holds the text after the match");
+my String $s = "abc";
+if ($s =~ m/(b)/) {
+    if ($' eq "c") { exit 0; }
+}
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '$+ holds the highest-numbered capture that matched');
+my String $s = "abc";
+if ($s =~ m/(b)/) {
+    if ($+ eq "b") { exit 0; }
+}
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a failed match leaves the last successful match intact');
+my String $s = "abc";
+if ($s =~ m/(b)/) { }
+if ($s !~ m/(z)/) {
+    if ($1 eq "b") { exit 0; }
+}
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a skipped group reads as the empty string');
+my String $s = "abc";
+if ($s =~ m/(z)?(b)/) {
+    if ($1 eq "") { exit 0; }
+}
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'later captures and $+ survive a skipped earlier group');
+my String $s = "abc";
+if ($s =~ m/(z)?(b)/) {
+    if ($2 eq "b" && $+ eq "b") { exit 0; }
+}
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'nested captures are numbered by opening paren');
+my String $s = "abc";
+if ($s =~ m/((a)(b))/) {
+    if ($1 eq "ab" && $2 eq "a" && $3 eq "b") { exit 0; }
+}
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'backtracking restores a capture abandoned by an earlier branch');
+my String $s = "abc";
+if ($s =~ m/(a|ab)c/) {
+    if ($1 eq "ab") { exit 0; }
+}
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a repeated capture keeps the last iteration');
+if ("aaab" =~ m/(a)+b/) {
+    if ($1 eq "a") { exit 0; }
+}
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'all nine capture slots are available');
+if ("abcdefghi" =~ m/(a)(b)(c)(d)(e)(f)(g)(h)(i)/) {
+    if ($9 eq "i") { exit 0; }
+}
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, "plain literals update \$&, \$\`, and \$'" );
+my String $s = "abc";
+if ($s =~ m/bc/) {
+    if ($& eq "bc" && $` eq "a" && $' eq "") { exit 0; }
+}
 exit 1;
 BROCKEN
 };

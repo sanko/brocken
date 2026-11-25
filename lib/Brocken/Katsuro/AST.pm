@@ -14,6 +14,7 @@ class Brocken::Katsuro::AST::Node v0.0.1 {
 class Brocken::Katsuro::AST::Program v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $statements : param : reader = [];    # Array of Statement Nodes
     field $pod        : param : reader = undef; # Brocken::Katsuro::Pod::Document, when Pod6 is enabled
+    field $uses_match_state : param : reader = 0; # any capture regex or match variable needs the hidden match-record slot
 
     method pod_for($symbol) { $pod ? $pod->for_symbol($symbol) : undef }
     method pod_data($name)  { $pod ? $pod->data($name) : undef }
@@ -82,6 +83,7 @@ class Brocken::Katsuro::AST::Expr::Regex v0.0.1 : isa(Brocken::Katsuro::AST::Nod
     field $start          : param : reader = 0;    # program offset at which matching begins
     field $needs_matcher  : param : reader = 0;    # true when the pattern needs the runtime matcher
     field $flags          : param : reader = '';   # canonical subset of 'imsx'
+    field $capture_count  : param : reader = 0;    # number of numbered capture groups in the pattern
     field $anchored_start : param : reader = 0;    # leading ^ matched at offset 0
     field $anchored_end   : param : reader = 0;    # trailing $ matched at the end of the subject
 };

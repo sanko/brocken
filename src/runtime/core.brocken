@@ -2565,13 +2565,70 @@ package Brocken::Runtime {
         return str_rindex( $haystack, $needle, str_len($haystack) );
     }
 
+    # One hidden per-isolate match record holds two 9-pair offset tables: words 0..17 are the working captures for the
+    # match attempt in progress, words 18..35 are the committed captures of the last successful match. Word 36/37 is the
+    # whole match, 38/39 the subject pointer and length, and 40 the committed flag. Keeping the tables separate is what
+    # lets a failed match leave Perl's match variables untouched while backtracking still restores abandoned captures.
+    # The record is allocated lazily in `regex_match`, which is the only caller that needs the working half.
+
+    # Read one match variable from the committed record. `$which` is a compile-time selector: 1..9 are capture groups,
+    # 0 is `$&`, -1 is `` $` ``, -2 is `$'`, and -3 is `$+`. An absent record, an absent flag, or an unset capture reads
+    # as the empty string, exactly as an unmatched group does in Perl.
+    sub match_var( ptr $hb, ptr $state_cell, i64 $which ) : returns(ptr) {
+        if ( Brocken::ptr_cmp_eq( $hb, 0 ) ) { return _empty_str($hb); }
+        if ( Brocken::ptr_cmp_eq( $state_cell, 0 ) ) { return _empty_str($hb); }
+        my ptr $rec = Brocken::load_i64($state_cell);
+        if ( Brocken::ptr_cmp_eq( $rec, 0 ) ) { return _empty_str($hb); }
+        if ( Brocken::load_i64( Brocken::ptr_add( $rec, 40 * 8 ) ) == 0 ) { return _empty_str($hb); }
+
+        my ptr $subject = Brocken::load_i64( Brocken::ptr_add( $rec, 38 * 8 ) );
+        my i64 $slen    = Brocken::load_i64( Brocken::ptr_add( $rec, 39 * 8 ) );
+        my i64 $start   = 0;
+        my i64 $end     = 0;
+
+        if ( $which == -1 ) {    # $` -- everything before the match
+            $start = 0;
+            $end   = Brocken::load_i64( Brocken::ptr_add( $rec, 36 * 8 ) );
+        }
+        elsif ( $which == -2 ) {    # $' -- everything after the match
+            $start = Brocken::load_i64( Brocken::ptr_add( $rec, 37 * 8 ) );
+            $end   = $slen;
+        }
+        elsif ( $which == 0 ) {     # $&
+            $start = Brocken::load_i64( Brocken::ptr_add( $rec, 36 * 8 ) );
+            $end   = Brocken::load_i64( Brocken::ptr_add( $rec, 37 * 8 ) );
+        }
+        elsif ( $which == -3 ) {    # $+ -- the highest-numbered group that participated in the match
+            my i64 $best = 0;
+            my i64 $i    = 1;
+            while ( $i <= 9 ) {
+                my i64 $cs = Brocken::load_i64( Brocken::ptr_add( $rec, ( 18 + ( $i - 1 ) * 2 ) * 8 ) );
+                if ( $cs >= 0 ) { $best = $i; }
+                $i = $i + 1;
+            }
+            if ( $best == 0 ) { return _empty_str($hb); }
+            $start = Brocken::load_i64( Brocken::ptr_add( $rec, ( 18 + ( $best - 1 ) * 2 ) * 8 ) );
+            $end   = Brocken::load_i64( Brocken::ptr_add( $rec, ( 18 + ( $best - 1 ) * 2 + 1 ) * 8 ) );
+        }
+        else {
+            if ( $which < 1 || $which > 9 ) { return _empty_str($hb); }
+            $start = Brocken::load_i64( Brocken::ptr_add( $rec, ( 18 + ( $which - 1 ) * 2 ) * 8 ) );
+            if ( $start < 0 ) { return _empty_str($hb); }
+            $end = Brocken::load_i64( Brocken::ptr_add( $rec, ( 18 + ( $which - 1 ) * 2 + 1 ) * 8 ) );
+        }
+        return str_substr( $hb, $subject, $start, $end - $start );
+    }
+
     # Interpret the printable regex byte program emitted by the compiler. Every record is 13 bytes. `L`, `D`, and `B`
     # atoms carry a byte argument and a 24-bit successor; a `B` record is followed by a 256-character bitmap. `S` is a
-    # greedy split with two 24-bit targets, `E` ends a successful match, and `F` ends a failed one. Quantifiers and
-    # alternation are expanded into split chains at compile time, so the helper follows explicit successors and needs no
-    # backtrack stack. `$flags` carries `i`/`m`/`s` as bits 1/2/4; `/x` was removed by the lexer.
-    # `$pos` starts at -1, which asks the helper to try every subject offset; `$pp` carries the compiled entry offset.
-    sub regex_match( ptr $s, ptr $program, i64 $start_anchor, i64 $end_anchor, i64 $pos, i64 $pp, i64 $flags ) : returns(i64) {
+    # greedy split with two 24-bit targets, `G` opens (even argument) or closes (odd argument) a capture around a
+    # 24-bit successor, `E` ends a successful match, and `F` ends a failed one. Quantifiers and alternation are expanded
+    # into split chains at compile time, so the helper follows explicit successors and needs no separate backtrack
+    # stack: recursion is the stack, and each `G` restores its saved offset when its branch fails. `$flags` carries
+    # `i`/`m`/`s` as bits 1/2/4; `/x` was removed by the lexer. `$pos` starts at -1 to try every subject offset; `$pp`
+    # carries the compiled entry offset. On that first call `$state_cell` is the hidden state-table cell and `$rec`
+    # is null; the helper resolves the cell once and passes the resulting record down every recursive call.
+    sub regex_match( ptr $hb, ptr $s, ptr $program, ptr $state_cell, ptr $rec, i64 $start_anchor, i64 $end_anchor, i64 $pos, i64 $origin, i64 $pp, i64 $flags ) : returns(i64) {
         if ( Brocken::ptr_cmp_eq( $s, 0 ) ) { return 0; }
         if ( Brocken::ptr_cmp_eq( $program, 0 ) ) { return 0; }
         my i64 $slen = str_len($s);
@@ -2580,14 +2637,39 @@ package Brocken::Runtime {
         my i64 $dot_matches_newline = Brocken::band( $flags, 4 );
 
         if ( $pos < 0 ) {
+            my ptr $record = $rec;
+            # The guard is deliberately nested rather than `&&`: a boolean box here would allocate, but a matcher-only
+            # program passes a null heap base and never needs the record.
+            if ( Brocken::ptr_cmp_eq( $state_cell, 0 ) == 0 ) {
+                if ( Brocken::ptr_cmp_eq( $record, 0 ) ) {
+                    $record = Brocken::load_i64($state_cell);
+                    if ( Brocken::ptr_cmp_eq( $record, 0 ) ) {
+                        $record = bump_alloc( $hb, 328 );
+                        if ( Brocken::ptr_cmp_eq( $record, 0 ) ) { return 0; }
+                        my i64 $init = 0;
+                        while ( $init < 41 ) {
+                            Brocken::store_i64( Brocken::ptr_add( $record, $init * 8 ), $init < 18 ? -1 : 0 );
+                            $init = $init + 1;
+                        }
+                        Brocken::store_i64( $state_cell, $record );
+                    }
+                }
+            }
             my i64 $start = 0;
             while ( $start <= $slen ) {
+                if ( Brocken::ptr_cmp_eq( $record, 0 ) == 0 ) {
+                    my i64 $i = 0;
+                    while ( $i < 18 ) {
+                        Brocken::store_i64( Brocken::ptr_add( $record, $i * 8 ), -1 );
+                        $i = $i + 1;
+                    }
+                }
                 my i64 $line_start = 0;
                 if ( $multiline != 0 && $start > 0 ) {
                     if ( Brocken::load_u8( Brocken::ptr_add( $s, $start - 1 ) ) == 10 ) { $line_start = 1; }
                 }
                 if ( $start_anchor == 0 || $start == 0 || $line_start != 0 ) {
-                    if ( regex_match( $s, $program, $start_anchor, $end_anchor, $start, $pp, $flags ) != 0 ) {
+                    if ( regex_match( $hb, $s, $program, 0, $record, $start_anchor, $end_anchor, $start, $start, $pp, $flags ) != 0 ) {
                         return 1;
                     }
                 }
@@ -2609,7 +2691,51 @@ package Brocken::Runtime {
                     if ( $multiline == 0 || Brocken::load_u8( Brocken::ptr_add( $s, $pos ) ) != 10 ) { return 0; }
                 }
             }
+            if ( Brocken::ptr_cmp_eq( $rec, 0 ) == 0 ) {
+                my i64 $i = 0;
+                while ( $i < 18 ) {
+                    my i64 $value = Brocken::load_i64( Brocken::ptr_add( $rec, $i * 8 ) );
+                    Brocken::store_i64( Brocken::ptr_add( $rec, ( 18 + $i ) * 8 ), $value );
+                    $i = $i + 1;
+                }
+                Brocken::store_i64( Brocken::ptr_add( $rec, 36 * 8 ), $origin );
+                Brocken::store_i64( Brocken::ptr_add( $rec, 37 * 8 ), $pos );
+                Brocken::store_i64( Brocken::ptr_add( $rec, 38 * 8 ), $s );
+                Brocken::store_i64( Brocken::ptr_add( $rec, 39 * 8 ), $slen );
+                Brocken::store_i64( Brocken::ptr_add( $rec, 40 * 8 ), 1 );
+            }
             return 1;
+        }
+
+        if ( $op == 71 ) {    # G -- capture boundary; the argument is index*2 (open) or index*2+1 (close)
+            my u8 $arg_hi_c = Brocken::load_u8( Brocken::ptr_add( $program, $at + 1 ) );
+            my i64 $arg_hi = 0;
+            if ( $arg_hi_c >= 65 ) { $arg_hi = $arg_hi_c - 55; } else { $arg_hi = $arg_hi_c - 48; }
+            my u8 $arg_lo_c = Brocken::load_u8( Brocken::ptr_add( $program, $at + 2 ) );
+            my i64 $arg_lo = 0;
+            if ( $arg_lo_c >= 65 ) { $arg_lo = $arg_lo_c - 55; } else { $arg_lo = $arg_lo_c - 48; }
+            my i64 $arg = $arg_hi * 16 + $arg_lo;
+            my i64 $next = 0;
+            my i64 $gi = 0;
+            while ( $gi < 6 ) {
+                my u8 $nc = Brocken::load_u8( Brocken::ptr_add( $program, $at + 7 + $gi ) );
+                my i64 $nd = 0;
+                if ( $nc >= 65 ) { $nd = $nc - 55; } else { $nd = $nc - 48; }
+                $next = $next * 16 + $nd;
+                $gi = $gi + 1;
+            }
+            my i64 $old = 0;
+            if ( Brocken::ptr_cmp_eq( $rec, 0 ) == 0 ) {
+                $old = Brocken::load_i64( Brocken::ptr_add( $rec, $arg * 8 ) );
+                Brocken::store_i64( Brocken::ptr_add( $rec, $arg * 8 ), $pos );
+            }
+            if ( regex_match( $hb, $s, $program, 0, $rec, $start_anchor, $end_anchor, $pos, $origin, $next, $flags ) != 0 ) {
+                return 1;
+            }
+            if ( Brocken::ptr_cmp_eq( $rec, 0 ) == 0 ) {
+                Brocken::store_i64( Brocken::ptr_add( $rec, $arg * 8 ), $old );
+            }
+            return 0;
         }
 
         if ( $op == 83 ) {    # S -- try the first target, then the fallback
@@ -2631,8 +2757,8 @@ package Brocken::Runtime {
                 $second = $second * 16 + $sd;
                 $si = $si + 1;
             }
-            if ( regex_match( $s, $program, $start_anchor, $end_anchor, $pos, $first, $flags ) != 0 ) { return 1; }
-            return regex_match( $s, $program, $start_anchor, $end_anchor, $pos, $second, $flags );
+            if ( regex_match( $hb, $s, $program, 0, $rec, $start_anchor, $end_anchor, $pos, $origin, $first, $flags ) != 0 ) { return 1; }
+            return regex_match( $hb, $s, $program, 0, $rec, $start_anchor, $end_anchor, $pos, $origin, $second, $flags );
         }
 
         if ( $pos >= $slen ) { return 0; }
@@ -2682,7 +2808,7 @@ package Brocken::Runtime {
             }
         }
         if ( $matches == 0 ) { return 0; }
-        return regex_match( $s, $program, $start_anchor, $end_anchor, $pos + 1, $next, $flags );
+        return regex_match( $hb, $s, $program, 0, $rec, $start_anchor, $end_anchor, $pos + 1, $origin, $next, $flags );
     }
 
     sub str_lc( ptr $hb, ptr $s ) : returns(ptr) {

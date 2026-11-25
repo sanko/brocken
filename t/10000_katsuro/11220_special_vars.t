@@ -226,7 +226,7 @@ subtest 'the registry covers every lexer-emitted special spelling' => sub {
         ok( Brocken::Katsuro::Special::special_status($spelling), "$spelling is reserved" );
     }
 
-    my @supported = qw[$@ $! $$ @ARGV %ENV];
+    my @supported = ( qw[$@ $! $$ @ARGV %ENV], '$1', '$9', '$&', q{$'}, q{$`}, '$+' );
     for my $spelling (@supported) {
         my $entry = Brocken::Katsuro::Special::special_status($spelling);
         ok( $entry && $entry->{status} ne 'unsupported', "$spelling remains supported" );

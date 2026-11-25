@@ -102,6 +102,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $state_table_slot;          # per-function alloca caching the isolate's state-table pointer
     field $uses_io_handles  = 0;      # 1 when the program selects STDOUT/STDERR on say/print
     field $io_handle_slots  = {};     # standard handle name -> hidden state slot holding its singleton pointer
+    field $uses_match_state = 0;      # 1 when a capture regex or a match special needs the hidden match record
+    field $match_state_slot;          # hidden state slot holding the per-isolate match-record pointer
 
     #
     method unique_block_name($prefix) { $prefix . '_' . $block_id++ }
@@ -1284,6 +1286,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::MethodDecl') ) { push @kids, $node->body }
         elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Adjust') )     { push @kids, $node->body }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::BinOp') )      { push @kids, $node->lhs, $node->rhs }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Match') )      { push @kids, $node->expr, $node->regex }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Regex') )      { }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::UnOp') )       { push @kids, $node->expr }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::IncDec') )     { push @kids, $node->operand }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Paren') )      { push @kids, $node->expr }
@@ -1466,12 +1470,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # slot, so repeating `our $x` in several functions never resets the value. This runs before closure hoisting
     # duplicates anonymous-sub bodies, so one source declaration keeps exactly one slot. The declaration site
     # allocates and zeroes the table lazily.
-    method _collect_state_decls($roots) {
+    method _collect_state_decls($roots, $explicit_match_state = 0) {
         $state_decls      = {};
         $state_slot_count = 0;
         $global_slots     = {};
         $uses_io_handles  = 0;
         $io_handle_slots  = {};
+        $uses_match_state = $explicit_match_state ? 1 : $self->_ast_uses_match_state($roots);
+        $match_state_slot = undef;
         my @queue = @$roots;
         while (@queue) {
             my $node = shift @queue;
@@ -1511,7 +1517,46 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $io_handle_slots->{$handle} = $slot;
             }
         }
+
+        # Match variables are isolate state, not lexical state: one hidden pointer cell holds the match record the
+        # runtime allocates lazily. Keeping it after the handle slots leaves every parser-stamped source slot stable.
+        if ($uses_match_state) {
+            $match_state_slot = $state_slot_count++;
+            $state_decls->{$match_state_slot} = { type => 'ptr', hidden => 1, match => 1 };
+        }
         return;
+    }
+
+    # The folded bare names of `$1`..`$9`, `$&`, `` $` ``, `$'`, and `$+`. All six read the same committed match record.
+    method _is_match_special_name($name) {
+        return 1 if $name =~ /^[1-9]$/;
+        return 1 if $name eq '&' || $name eq q{'} || $name eq '`' || $name eq '+';
+        return 0;
+    }
+
+    # Whether any node in a program needs the hidden match record. The parser stamps this while parsing, but manually
+    # assembled ASTs (and runtime snapshots) do not, so the pre-pass checks the nodes themselves as well.
+    method _ast_uses_match_state($roots) {
+        my @queue = @$roots;
+        my %seen;
+        while (@queue) {
+            my $node = shift @queue;
+            next unless ref $node && blessed($node);
+            next if $seen{ refaddr($node) }++;
+            # Any runtime matcher call needs a real heap base and state cell: `regex_match` takes both as pointer slots,
+            # and a null heap base is not a valid helper argument even when no capture is read. Only capture and match
+            # variable programs need the record's committed half, but reserving the cell for every matcher is what keeps
+            # the helper's pointer conventions uniform.
+            return 1
+                if $node->isa('Brocken::Katsuro::AST::Expr::Regex')
+                && ( ( $node->capture_count // 0 ) > 0 || $node->needs_matcher );
+            return 1
+                if $node->isa('Brocken::Katsuro::AST::Expr::Var')
+                && $node->sigil eq '$'
+                && $self->_is_match_special_name( $node->name );
+            push @queue, $self->_closure_children($node);
+        }
+        return 0;
     }
 
     # Find explicit Pod6 runtime-table uses before lowering any declaration. This keeps the old literal-only diagnostics
@@ -1573,7 +1618,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # `state` slots are program-wide, so every declaration must be known before any body (including the synthesized
         # entry) is lowered. Walking the original AST -- before closure hoisting duplicates anonymous-sub bodies -- keeps
         # one slot per source declaration.
-        $self->_collect_state_decls( [ @decls, @top_stmts ] );
+        $self->_collect_state_decls( [ @decls, @top_stmts ], $ast->uses_match_state );
         if (@top_stmts || $state_slot_count) {
             my $main_body = Brocken::Katsuro::AST::Stmt::Block->new( statements => \@top_stmts );
             my $main_sub
@@ -1810,6 +1855,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $state_table_slot          = undef;
         $uses_io_handles           = 0;
         $io_handle_slots           = {};
+        $uses_match_state          = 0;
+        $match_state_slot          = undef;
         $array_elem_types          = { %{ $snap->{array_elem_types} } };
         $array_counts              = { %{ $snap->{array_counts} } };
         $block_id                  = $snap->{block_id};
@@ -3590,6 +3637,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $builder->position_at_end($ready_b);
         $current_block = $ready_b;
         return $builder->build_load( $ptr_t, $value, undef, $line, $col );
+    }
+
+    # Address of the hidden state-table cell that holds the per-isolate match record pointer. The cell starts null;
+    # `regex_match` allocates the record on the first match that needs it. A program that only reads match variables
+    # gets a null record, which `match_var` renders as the empty string.
+    method _emit_match_state_cell( $line, $col ) {
+        Carp::croak( "Brocken match variables: no hidden state slot at " . ( $line ? "line $line, col $col" : '' ) )
+            unless defined $match_state_slot;
+        my $table = $self->_emit_state_table_ptr( $line, $col );
+        return $builder->build_add( $table, $self->_const_i64( 16 * $match_state_slot + 8 ), undef, $line, $col );
     }
 
     # Resolve a scalar name to a declared `our` slot. A bare name is qualified through the package in effect where the
@@ -6642,6 +6699,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Var') ) {
             return $self->lower_special_var($expr) if $expr->sigil eq '$' && $expr->name eq '@';
+            return $self->lower_match_special_var($expr)
+                if $expr->sigil eq '$' && $self->_is_match_special_name( $expr->name );
             return $self->lower_process_special($expr)
                 if $expr->sigil eq '$' && ( $expr->name eq '$' || $expr->name eq '!' );
             return $self->lower_process_argv_expr($expr) if $expr->sigil eq '@' && $expr->name eq 'ARGV';
@@ -6912,6 +6971,28 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $builder->position_at_end($merge_blk);
         $current_block = $merge_blk;
         return $builder->build_load( $ptr_type, $res_slot, undef, $line, $col );
+    }
+
+    # `$1`..`$9`, `$&`, `` $` ``, `$'`, and `$+` read the isolate's committed match record through one runtime helper.
+    # The selector is a compile-time constant, so every spelling shares `match_var` and no dynamic pattern state leaks
+    # into the IR. A program that reads a match variable without ever matching gets the same empty-string answer.
+    method lower_match_special_var($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my $name = $ast->name;
+        my $which = $name =~ /^[1-9]$/ ? 0 + $name :
+            $name eq '&' ? 0 :
+            $name eq '`' ? -1 :
+            $name eq q{'} ? -2 : -3;    # `$+`
+        my $ptr_type = Brocken::Lindsay::IR::Type::ptr();
+        my $i64_type = Brocken::Lindsay::IR::Type::i64();
+        my $hb = $symbols->{'__heap_base'}
+            ? $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col )
+            : Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
+        my $cell  = $self->_emit_match_state_cell( $line, $col );
+        my $index = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => $which );
+        return $builder->build_call(
+            $self->_reflect_runtime( 'match_var', $ast, $line, $col ), [ $hb, $cell, $index ], undef, $line, $col
+        );
     }
 
     # `$$`/`$PID` and `$!`/`$ERRNO` (spec 2.3) read process state rather than a lexical binding, so they never enter
@@ -8568,12 +8649,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     # Literal `=~`/`!~`: stringify the left operand exactly as string comparisons do. Plain literal patterns keep the
     # fast path through the existing string helpers (`str_index`, `str_rindex_end`, `str_cmp`); a pattern using a
-    # quantifier, dot, character class, non-capturing group, alternation, `/i`, or `/m` with an edge anchor is compiled
-    # by the lexer into a printable byte program interpreted by the one `regex_match` runtime helper. `/x` is already
-    # stripped from the pattern; `/s` only changes dot, which is already on the matcher path. The modifier bitmask is
-    # passed as a constant, so the helper stays shared and no dynamic pattern is introduced. The program carries its own
-    # entry offset because the assembler threads continuations backward. `^pattern`, `pattern$`, and `^pattern$` remain
-    # anchors in both paths. Everything is compile-time text, so no interpolation is possible here.
+    # quantifier, dot, character class, group, alternation, `/i`, or `/m` with an edge anchor is compiled by the lexer
+    # into a printable byte program interpreted by the one `regex_match` runtime helper. A program that reads match
+    # variables also takes the matcher path so `$&`, `` $` ``, and `$'` are updated even for a plain literal pattern.
+    # `/x` is already stripped; `/s` only changes dot, which already needs the matcher. Capture groups get `G` boundary
+    # records, and the helper owns a hidden per-isolate record with separate working and committed offsets so failed
+    # backtracking never leaks a stale capture. The modifier bitmask and program entry are compile-time constants.
     method lower_match($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $regex  = $ast->regex;
@@ -8592,7 +8673,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_emit_fuel_check( $line, $col );
 
         my $found;
-        if ( $regex->needs_matcher ) {
+        my $needs_state = $uses_match_state ? 1 : 0;
+        if ( $regex->needs_matcher || $needs_state ) {
             my $program   = $self->_reflect_rodata( $regex->program );
             my $start_anchor = Brocken::Lindsay::IR::Constant->new(
                 type => Brocken::Lindsay::IR::Type::i64(), value => ( $regex->anchored_start ? 1 : 0 )
@@ -8607,9 +8689,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $modifiers = Brocken::Lindsay::IR::Constant->new(
                 type => Brocken::Lindsay::IR::Type::i64(), value => $bits
             );
+            my $ptr_type = Brocken::Lindsay::IR::Type::ptr();
+            my $hb = $needs_state
+                ? $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col )
+                : Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
+            my $state_cell = $needs_state
+                ? $self->_emit_match_state_cell( $line, $col )
+                : Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
+            my $null_ptr = Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
             my $matched = $builder->build_call(
                 $self->_reflect_runtime( 'regex_match', $ast, $line, $col ),
-                [ $haystack, $program, $start_anchor, $end_anchor, $minus_one, $entry, $modifiers ], undef, $line, $col
+                [ $hb, $haystack, $program, $state_cell, $null_ptr, $start_anchor, $end_anchor, $minus_one, $minus_one, $entry, $modifiers ],
+                undef, $line, $col
             );
             $found = $builder->build_icmp( 'ne', $matched, $zero_i64, undef, $line, $col );
         }

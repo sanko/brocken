@@ -6,6 +6,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
     field $source : param;
     field $filename : param = '(eval)';
     field $pod6 : param = 0;                 # opt-in: keep POD as structured tokens instead of skipping it
+    field $regex_capture_count = 0;          # capture groups seen while compiling the current regex body
     field $pos  = 0;
     field $line = 1;
     field $col  = 1;
@@ -462,6 +463,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         $token->{anchored_start} = $anchored_start;
         $token->{anchored_end}   = $anchored_end;
         $token->{flags}          = $flags;
+        $token->{capture_count}  = $regex_capture_count;
         return { token => $token, length => $cursor };
     }
 
@@ -541,10 +543,12 @@ class Brocken::Katsuro::Lexer v0.0.1 {
     # Compile a regex body into a display form and a printable byte program. The parser builds a tiny syntax tree first,
     # then the assembler threads every node's successor explicitly. Records are 13 bytes: `L`, `D`, and `B` atoms carry
     # an argument byte, repetition metadata, and a 24-bit successor; `S` carries two 24-bit branch targets; `E` ends a
-    # successful match and `F` ends a failed one. A `B` record is followed by its 256-byte bitmap. Backward assembly
+    # successful match, `F` ends a failed one, and `G` opens or closes a capture (its argument is index*2 or index*2+1).
+    # A `B` record is followed by its 256-byte bitmap. Backward assembly
     # makes branches and quantifier loops share successors without a runtime stack, so alternation and grouping need no
     # second helper.
     method _compile_regex_body( $raw, $delim, $close ) {
+        $regex_capture_count = 0;
         my $i = 0;
         my $root = $self->_parse_regex_alternation( $raw, \$i, $delim, $close, 0 );
         croak "Unmatched ')' in regex pattern at $filename line $line, col $col"
@@ -625,9 +629,18 @@ class Brocken::Katsuro::Lexer v0.0.1 {
                     $$i++;
                     return { kind => 'group', body => $body };
                 }
-                croak "Brocken regular expressions do not support captures or group modifiers yet at $filename line $line, col $col";
+                croak "Brocken regular expressions do not support group modifiers yet at $filename line $line, col $col";
             }
-            croak "Brocken regular expressions do not support captures yet; use (?:...) to group at $filename line $line, col $col";
+            $regex_capture_count++;
+            croak "Regex patterns support at most 9 capture groups at $filename line $line, col $col"
+                if $regex_capture_count > 9;
+            my $index = $regex_capture_count;
+            $$i++;
+            my $body = $self->_parse_regex_alternation( $raw, $i, $delim, $close, 1 );
+            croak "Unterminated regex group at $filename line $line, col $col"
+                unless $$i < $len && substr( $raw, $$i, 1 ) eq ')';
+            $$i++;
+            return { kind => 'group', body => $body, capture => $index };
         }
         croak "Brocken regular expressions do not support '$ch' yet at $filename line $line, col $col"
             if $ch eq '^' || $ch eq '$';
@@ -713,7 +726,10 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         my $kind = $node->{kind};
         return '' if $kind eq 'empty';
         return $node->{display} if $kind eq 'atom';
-        return '(?:' . $self->_regex_display( $node->{body} ) . ')' if $kind eq 'group';
+        if ( $kind eq 'group' ) {
+            my $body = $self->_regex_display( $node->{body} );
+            return $node->{capture} ? '(' . $body . ')' : '(?:' . $body . ')';
+        }
         return join( '|', map { $self->_regex_display($_) } $node->{branches}->@* ) if $kind eq 'alt';
         return join( '', map { $self->_regex_display($_) } $node->{items}->@* ) if $kind eq 'seq';
         return $self->_regex_display( $node->{node} ) . $node->{suffix} if $kind eq 'quant';
@@ -752,7 +768,18 @@ class Brocken::Katsuro::Lexer v0.0.1 {
     method _compile_regex_node( $node, $next, $records, $pos ) {
         my $kind = $node->{kind};
         return $next if $kind eq 'empty';
-        return $self->_compile_regex_node( $node->{body}, $next, $records, $pos ) if $kind eq 'group';
+        if ( $kind eq 'group' ) {
+            return $self->_compile_regex_node( $node->{body}, $next, $records, $pos ) unless $node->{capture};
+            my $arg     = ( $node->{capture} - 1 ) * 2;
+            my ($close) = $self->_regex_emit_record(
+                sprintf( 'G%02X%02X%02X%06X', $arg + 1, 1, 1, $next ), $records, $pos
+            );
+            my $start = $self->_compile_regex_node( $node->{body}, $close, $records, $pos );
+            my ($open) = $self->_regex_emit_record(
+                sprintf( 'G%02X%02X%02X%06X', $arg, 1, 1, $start ), $records, $pos
+            );
+            return $open;
+        }
         if ( $kind eq 'atom' ) {
             return $self->_regex_emit_atom( $node, $next, $records, $pos );
         }

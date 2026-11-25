@@ -38,10 +38,10 @@ package Brocken::Katsuro::Special v0.0.1 {
         # for it yet. Keeping the full punctuation surface here is what lets the parser say "reserved but not
         # implemented" instead of "unknown", which matters for old Perl source full of `$?`, `$/`, and `$^O`.
         '$0'          => { sigil => '$', name => '0',  status => 'unsupported', note => 'the program name' },
-        '$&'          => { sigil => '$', name => '&',  status => 'unsupported', note => 'the whole last successful match' },
-        q{$'}         => { sigil => '$', name => q{'}, status => 'unsupported', note => 'the text after the last successful match' },
-        q{$`}         => { sigil => '$', name => '`',  status => 'unsupported', note => 'the text before the last successful match' },
-        '$+'          => { sigil => '$', name => '+',  status => 'unsupported', note => 'the last capture group' },
+        '$&'          => { sigil => '$', name => '&',  status => 'global',      note => 'the whole last successful match' },
+        q{$'}         => { sigil => '$', name => q{'}, status => 'global',      note => 'the text after the last successful match' },
+        q{$`}         => { sigil => '$', name => '`',  status => 'global',      note => 'the text before the last successful match' },
+        '$+'          => { sigil => '$', name => '+',  status => 'global',      note => 'the highest-numbered capture that matched' },
         '$.'          => { sigil => '$', name => '.',  status => 'unsupported', note => 'the last line number read' },
         '$/'          => { sigil => '$', name => '/',  status => 'unsupported', note => 'the input record separator' },
         '$\\'         => { sigil => '$', name => '\\', status => 'unsupported', note => 'the output record separator' },
@@ -73,7 +73,7 @@ package Brocken::Katsuro::Special v0.0.1 {
 
     for my $digit ( 1 .. 9 ) {
         $SPECIAL{"\$$digit"} = {
-            sigil => '$', name => $digit, status => 'unsupported', note => "capture group $digit"
+            sigil => '$', name => $digit, status => 'global', note => "capture group $digit"
         };
     }
 
