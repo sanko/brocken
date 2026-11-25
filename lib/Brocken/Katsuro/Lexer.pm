@@ -415,7 +415,9 @@ class Brocken::Katsuro::Lexer v0.0.1 {
 
     # Lex the first regex-like literal at the current position. `m//` produces a REGEX token whose value is the literal
     # pattern; `qr//` and `s///` are recognized but rejected immediately so historical source gets a named diagnostic.
-    # The raw body is kept until the optional edge anchors are split off, so `^` and `$` are anchors only at those edges.
+    # The supported modifiers are `i`, `m`, `s`, and `x`, canonicalized in that order. `/x` is folded into the body here,
+    # while `/i`, `/m`, and `/s` are carried to the runtime matcher as a bitmask. The raw body is kept until the optional
+    # edge anchors are split off, so `^` and `$` are anchors only at those edges.
     method _lex_regex_like( $op, $remaining ) {
         my $quoted = $self->_lex_quote_like(
             $op, $remaining,
@@ -426,20 +428,32 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         return undef unless $quoted;
 
         my $cursor = $quoted->{length};
-        my ($flags) = substr( $remaining, $cursor ) =~ /^([A-Za-z]+)/;
-        $cursor += length($flags) if defined $flags;
+        my ($flag_text) = substr( $remaining, $cursor ) =~ /^([A-Za-z]+)/;
+        $cursor += length($flag_text) if defined $flag_text;
 
         if ( $op eq 'qr' || $op eq 's' ) {
             my $spelling = $op eq 'qr' ? 'qr//' : 's///';
             croak "The '$spelling' operator is not supported yet at $filename line $line, col $col";
         }
-        croak "Regex modifiers are not supported yet (found '$flags') at $filename line $line, col $col"
-            if defined $flags && length $flags;
+
+        my %modifier;
+        if ( defined $flag_text && length $flag_text ) {
+            for my $letter ( split //, $flag_text ) {
+                croak "Regex modifiers are not supported yet (found '$flag_text') at $filename line $line, col $col"
+                    unless $letter =~ /^[imsx]$/;
+                $modifier{$letter} = 1;
+            }
+        }
+        my $flags = join '', grep { $modifier{$_} } qw(i m s x);
 
         my $token = $quoted->{token};
-        my ( $body, $anchored_start, $anchored_end ) = $self->_split_regex_anchors( $token->{raw} );
+        my $body  = $token->{raw};
+        $body = $self->_strip_extended_regex_body($body) if $modifier{x};
+        my ( $anchored_body, $anchored_start, $anchored_end ) = $self->_split_regex_anchors($body);
         my ( $pattern, $program, $needs_matcher, $start )
-            = $self->_compile_regex_body( $body, $token->{delim}, $token->{quote_close} );
+            = $self->_compile_regex_body( $anchored_body, $token->{delim}, $token->{quote_close} );
+        $needs_matcher = 1
+            if $modifier{i} || ( $modifier{m} && ( $anchored_start || $anchored_end ) );
         $token->{value}          = $pattern;
         $token->{pattern}        = $pattern;
         $token->{program}        = $program;
@@ -447,8 +461,57 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         $token->{start}          = $start;
         $token->{anchored_start} = $anchored_start;
         $token->{anchored_end}   = $anchored_end;
-        $token->{flags}          = '';
+        $token->{flags}          = $flags;
         return { token => $token, length => $cursor };
+    }
+
+    # Under /x, unescaped whitespace and `#` comments outside character classes are ignored before the pattern is parsed.
+    # Escaped whitespace and escaped `#` become literal bytes, so `_parse_regex_unit` still sees a plain atom. Class bodies
+    # keep their bytes verbatim because whitespace and `#` are significant there in this slice.
+    method _strip_extended_regex_body($raw) {
+        my $out        = '';
+        my $in_class   = 0;
+        my $in_comment = 0;
+        my $i          = 0;
+        my $len        = length $raw;
+        while ( $i < $len ) {
+            my $ch = substr( $raw, $i, 1 );
+            if ($in_comment) {
+                $in_comment = 0 if $ch eq "\n";
+                $i++;
+                next;
+            }
+            if ( $ch eq '\\' && $i + 1 < $len ) {
+                my $next = substr( $raw, $i + 1, 1 );
+                $out .= ( $next =~ /\s/ || $next eq '#' ) ? $next : $ch . $next;
+                $i += 2;
+                next;
+            }
+            if ( !$in_class && $ch eq '#' ) {
+                $in_comment = 1;
+                $i++;
+                next;
+            }
+            if ( $ch eq '[' ) {
+                $in_class = 1;
+                $out .= $ch;
+                $i++;
+                next;
+            }
+            if ( $ch eq ']' && $in_class ) {
+                $in_class = 0;
+                $out .= $ch;
+                $i++;
+                next;
+            }
+            if ( !$in_class && $ch =~ /\s/ ) {
+                $i++;
+                next;
+            }
+            $out .= $ch;
+            $i++;
+        }
+        return $out;
     }
 
     # Split the supported edge anchors from a raw regex body. Only a leading `^` and a trailing `$` are structural;

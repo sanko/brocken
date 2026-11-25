@@ -8568,15 +8568,23 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     # Literal `=~`/`!~`: stringify the left operand exactly as string comparisons do. Plain literal patterns keep the
     # fast path through the existing string helpers (`str_index`, `str_rindex_end`, `str_cmp`); a pattern using a
-    # quantifier, dot, character class, non-capturing group, or alternation is compiled by the lexer into a printable
-    # byte program interpreted by the one `regex_match` runtime helper. The program carries its own entry offset because
-    # the assembler threads continuations backward. `^pattern`, `pattern$`, and `^pattern$` remain anchors in both paths.
-    # Everything is compile-time text, so no interpolation or dynamic pattern is possible here.
+    # quantifier, dot, character class, non-capturing group, alternation, `/i`, or `/m` with an edge anchor is compiled
+    # by the lexer into a printable byte program interpreted by the one `regex_match` runtime helper. `/x` is already
+    # stripped from the pattern; `/s` only changes dot, which is already on the matcher path. The modifier bitmask is
+    # passed as a constant, so the helper stays shared and no dynamic pattern is introduced. The program carries its own
+    # entry offset because the assembler threads continuations backward. `^pattern`, `pattern$`, and `^pattern$` remain
+    # anchors in both paths. Everything is compile-time text, so no interpolation is possible here.
     method lower_match($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $regex  = $ast->regex;
         my $flags  = $regex->flags // '';
-        Carp::croak( 'Regex modifiers are not supported yet at ' . $self->_loc($ast) ) if length $flags;
+        my %bit    = ( i => 1, m => 2, s => 4, x => 8 );
+        my $bits   = 0;
+        for my $flag ( split //, $flags ) {
+            Carp::croak( "Unsupported regex modifier '$flag' at " . $self->_loc($ast) )
+                unless exists $bit{$flag};
+            $bits |= $bit{$flag};
+        }
 
         my $raw      = $self->lower_expression( $ast->expr );
         my $haystack = $self->_stringify_value( $raw, $ast, $line, $col );
@@ -8596,9 +8604,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $entry = Brocken::Lindsay::IR::Constant->new(
                 type => Brocken::Lindsay::IR::Type::i64(), value => ( $regex->start // 0 )
             );
+            my $modifiers = Brocken::Lindsay::IR::Constant->new(
+                type => Brocken::Lindsay::IR::Type::i64(), value => $bits
+            );
             my $matched = $builder->build_call(
                 $self->_reflect_runtime( 'regex_match', $ast, $line, $col ),
-                [ $haystack, $program, $start_anchor, $end_anchor, $minus_one, $entry ], undef, $line, $col
+                [ $haystack, $program, $start_anchor, $end_anchor, $minus_one, $entry, $modifiers ], undef, $line, $col
             );
             $found = $builder->build_icmp( 'ne', $matched, $zero_i64, undef, $line, $col );
         }

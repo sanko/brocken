@@ -87,6 +87,31 @@ subtest 'alternation and groups compile into branch programs' => sub {
     is( $regex[2]{program}, 'F000000000000E000000000000L62010100000DL7C010100001AL610101000027', 'an escaped bar stays a literal atom' );
 };
 
+subtest 'supported modifiers are canonicalized and carried into the AST' => sub {
+    my $source = 'm/abc/i m/^b$/m m/a.b/s m/a\#b/x m/ a b # note' . "\n" . ' c /x m/abc/sim';
+    my $tokens = Brocken::Katsuro::Lexer->new( source => $source )->lex();
+    my @regex = grep { $_->{type} eq 'REGEX' } @$tokens;
+
+    is( [ map { $_->{flags} } @regex ], [ 'i', 'm', 's', 'x', 'x', 'ims' ], 'flags are validated, deduplicated, and ordered' );
+    is( [ map { $_->{value} } @regex ], [ 'abc', 'b', 'a.b', 'a#b', 'abc', 'abc' ], '/x removes whitespace and comments before parsing' );
+    is(
+        [ map { $_->{needs_matcher} } @regex ],
+        [ 1, 1, 1, 0, 0, 1 ],
+        '/i and multiline anchors need the matcher; plain /x patterns keep the fast path'
+    );
+    is( [ map { $_->{anchored_start} } @regex ], [ 0, 1, 0, 0, 0, 0 ], 'multiline flags preserve edge anchors' );
+    is( [ map { $_->{anchored_end} } @regex ],   [ 0, 1, 0, 0, 0, 0 ], 'multiline flags preserve the end anchor' );
+
+    my $ast = Brocken->new->parse(<<'BROCKEN');
+my String $s = "A";
+my $ok = $s =~ m/^a$/im;
+exit 0;
+BROCKEN
+    my $match = $ast->statements->[1]->init;
+    is( $match->regex->flags, 'im', 'the AST carries canonical modifier letters' );
+    is( $match->regex->needs_matcher, 1, 'a multiline anchored pattern selects the matcher' );
+};
+
 subtest 'unsupported regex syntax has named diagnostics' => sub {
     for my $case (
         [ 'my $s = "a"; exit($s =~ m/a^b/);',         qr/do not support '\^' yet/ ],
@@ -106,7 +131,8 @@ subtest 'unsupported regex syntax has named diagnostics' => sub {
         [ 'my $s = "a"; exit($s =~ m/[z-a]/);',       qr/Invalid reversed regex character range/ ],
         [ 'my $s = "a"; exit($s =~ m/[]/);',          qr/Unterminated regex character class/ ],
         [ 'my $s = "a"; exit($s =~ m/[\\d-z]/);',     qr/ranges need literal endpoints/ ],
-        [ 'my $s = "a"; exit($s =~ m/a/i);',          qr/Regex modifiers are not supported yet/ ],
+        [ 'my $s = "a"; exit($s =~ m/a/g);',          qr/Regex modifiers are not supported yet \(found 'g'\)/ ],
+        [ 'my $s = "a"; exit($s =~ m/a/iam);',        qr/Regex modifiers are not supported yet \(found 'iam'\)/ ],
         [ 'my $s = "a"; exit($s =~ $s);',             qr/right operand of =~ must be a regex literal/ ],
         [ 'exit(m/abc/);',                           qr/regex literal must be used with =~ or !~/ ],
         [ 'my $s = "a"; exit($s =~ s/a/b/);',         qr/'s\/\/\/' operator is not supported yet/ ],
@@ -212,6 +238,7 @@ my $plus = $s =~ m/^a+b$/;
 my $class = $s =~ m/[a-c]+b/;
 my $dot = $s =~ m/a.b/;
 my $alt = $s =~ m/^(?:a|aa)b$/;
+my $folded = $s =~ m/^AAA$/i;
 exit $plus;
 BROCKEN
     my %called;
@@ -527,6 +554,97 @@ BROCKEN
     native_case(<<'BROCKEN', 0, 'alternation composes with classes and quantifiers');
 my String $s = "123";
 if ($s =~ m/^(?:[a-c]+|\d+)$/) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '/i folds plain and anchored literals');
+my String $s = "HeLLo";
+if ($s =~ m/^hello$/i) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '/i rejects a different string');
+my String $s = "HELLX";
+if ($s =~ m/^hello$/i) { exit 1; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '/i folds bytes inside character classes');
+my String $s = "ABC";
+if ($s =~ m/^[a-c]+$/i) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '/i leaves ASCII shorthands intact');
+my String $s = "a7";
+if ($s =~ m/^a\d$/i) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '/i composes with quantifiers and alternation');
+my String $s = "AbAB";
+if ($s =~ m/^(?:ab)+$/i) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '!~ negates a case-insensitive match');
+my String $s = "HeLLo";
+if ($s !~ m/hello/i) { exit 1; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '/m lets ^ match after a newline');
+my String $s = "a\nb";
+if ($s =~ m/^b/m) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '/m ^ rejects a substring away from a line start');
+my String $s = "axb";
+if ($s =~ m/^b/m) { exit 1; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '/m lets $ match before a newline');
+my String $s = "a\nb\nc";
+if ($s =~ m/^b$/m) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'without /m, $ still requires the exact end');
+my String $s = "a\nb\n";
+if ($s =~ m/b$/) { exit 1; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'without /m, ^...$ rejects a middle line');
+my String $s = "a\nb\n";
+if ($s =~ m/^b$/) { exit 1; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '/s lets dot match a newline');
+my String $s = "a\nc";
+if ($s =~ m/^a.c$/s) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'without /s, dot still rejects a newline');
+my String $s = "a\nc";
+if ($s =~ m/^a.c$/) { exit 1; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '/x ignores unescaped whitespace');
+my String $s = "abc";
+if ($s =~ m/ a b c /x) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '/x ignores comments through the newline');
+my String $s = "abc";
+if ($s =~ m/ a # note
+ b c /x) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '/x keeps an escaped space literal');
+my String $s = "a b";
+if ($s =~ m/^a\ b$/x) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '/x keeps whitespace inside a character class');
+my String $s = " ";
+if ($s =~ m/^[a ]$/x) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, '/ims combines case folding, multiline anchors, and dotall');
+my String $s = "A\nB";
+if ($s =~ m/^a.b$/ims) { exit 0; }
 exit 1;
 BROCKEN
 };

@@ -2569,22 +2569,29 @@ package Brocken::Runtime {
     # atoms carry a byte argument and a 24-bit successor; a `B` record is followed by a 256-character bitmap. `S` is a
     # greedy split with two 24-bit targets, `E` ends a successful match, and `F` ends a failed one. Quantifiers and
     # alternation are expanded into split chains at compile time, so the helper follows explicit successors and needs no
-    # backtrack stack.
+    # backtrack stack. `$flags` carries `i`/`m`/`s` as bits 1/2/4; `/x` was removed by the lexer.
     # `$pos` starts at -1, which asks the helper to try every subject offset; `$pp` carries the compiled entry offset.
-    sub regex_match( ptr $s, ptr $program, i64 $start_anchor, i64 $end_anchor, i64 $pos, i64 $pp ) : returns(i64) {
+    sub regex_match( ptr $s, ptr $program, i64 $start_anchor, i64 $end_anchor, i64 $pos, i64 $pp, i64 $flags ) : returns(i64) {
         if ( Brocken::ptr_cmp_eq( $s, 0 ) ) { return 0; }
         if ( Brocken::ptr_cmp_eq( $program, 0 ) ) { return 0; }
         my i64 $slen = str_len($s);
+        my i64 $fold_case  = Brocken::band( $flags, 1 );
+        my i64 $multiline  = Brocken::band( $flags, 2 );
+        my i64 $dot_matches_newline = Brocken::band( $flags, 4 );
 
         if ( $pos < 0 ) {
             my i64 $start = 0;
             while ( $start <= $slen ) {
-                if ( $start_anchor == 0 || $start == 0 ) {
-                    if ( regex_match( $s, $program, $start_anchor, $end_anchor, $start, $pp ) != 0 ) {
+                my i64 $line_start = 0;
+                if ( $multiline != 0 && $start > 0 ) {
+                    if ( Brocken::load_u8( Brocken::ptr_add( $s, $start - 1 ) ) == 10 ) { $line_start = 1; }
+                }
+                if ( $start_anchor == 0 || $start == 0 || $line_start != 0 ) {
+                    if ( regex_match( $s, $program, $start_anchor, $end_anchor, $start, $pp, $flags ) != 0 ) {
                         return 1;
                     }
                 }
-                if ( $start_anchor != 0 ) { return 0; }
+                if ( $start_anchor != 0 && $multiline == 0 ) { return 0; }
                 $start = $start + 1;
             }
             return 0;
@@ -2596,7 +2603,12 @@ package Brocken::Runtime {
         if ( $op == 70 ) { return 0; }    # F -- exhausted alternatives
 
         if ( $op == 69 ) {    # E -- successful end of program
-            if ( $end_anchor != 0 && $pos != $slen ) { return 0; }
+            if ( $end_anchor != 0 ) {
+                if ( $pos > $slen ) { return 0; }
+                if ( $pos < $slen ) {
+                    if ( $multiline == 0 || Brocken::load_u8( Brocken::ptr_add( $s, $pos ) ) != 10 ) { return 0; }
+                }
+            }
             return 1;
         }
 
@@ -2619,8 +2631,8 @@ package Brocken::Runtime {
                 $second = $second * 16 + $sd;
                 $si = $si + 1;
             }
-            if ( regex_match( $s, $program, $start_anchor, $end_anchor, $pos, $first ) != 0 ) { return 1; }
-            return regex_match( $s, $program, $start_anchor, $end_anchor, $pos, $second );
+            if ( regex_match( $s, $program, $start_anchor, $end_anchor, $pos, $first, $flags ) != 0 ) { return 1; }
+            return regex_match( $s, $program, $start_anchor, $end_anchor, $pos, $second, $flags );
         }
 
         if ( $pos >= $slen ) { return 0; }
@@ -2646,19 +2658,31 @@ package Brocken::Runtime {
 
         my u8 $c = Brocken::load_u8( Brocken::ptr_add( $s, $pos ) );
         if ( $c == 0 ) { return 0; }
+        my i64 $alternate = $c;
+        if ( $c >= 65 ) {
+            if ( $c <= 90 ) { $alternate = $c + 32; }
+        }
+        if ( $c >= 97 ) {
+            if ( $c <= 122 ) { $alternate = $c - 32; }
+        }
         my i64 $matches = 0;
         if ( $op == 76 ) {
             if ( $c == $arg ) { $matches = 1; }
+            elsif ( $fold_case != 0 && $alternate == $arg ) { $matches = 1; }
         }
         elsif ( $op == 68 ) {
-            if ( $c != 10 ) { $matches = 1; }
+            if ( $c != 10 || $dot_matches_newline != 0 ) { $matches = 1; }
         }
         else {
             my u8 $bit = Brocken::load_u8( Brocken::ptr_add( $program, $at + 13 + $c ) );
             if ( $bit == 49 ) { $matches = 1; }
+            if ( $matches == 0 && $fold_case != 0 ) {
+                my u8 $other = Brocken::load_u8( Brocken::ptr_add( $program, $at + 13 + $alternate ) );
+                if ( $other == 49 ) { $matches = 1; }
+            }
         }
         if ( $matches == 0 ) { return 0; }
-        return regex_match( $s, $program, $start_anchor, $end_anchor, $pos + 1, $next );
+        return regex_match( $s, $program, $start_anchor, $end_anchor, $pos + 1, $next, $flags );
     }
 
     sub str_lc( ptr $hb, ptr $s ) : returns(ptr) {
