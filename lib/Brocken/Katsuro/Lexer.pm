@@ -543,8 +543,10 @@ class Brocken::Katsuro::Lexer v0.0.1 {
     # Compile a regex body into a display form and a printable byte program. The parser builds a tiny syntax tree first,
     # then the assembler threads every node's successor explicitly. Records are 13 bytes: `L`, `D`, and `B` atoms carry
     # an argument byte, repetition metadata, and a 24-bit successor; `S` carries two 24-bit branch targets; `E` ends a
-    # successful match, `F` ends a failed one, and `G` opens or closes a capture (its argument is index*2 or index*2+1).
-    # A `B` record is followed by its 256-byte bitmap. Backward assembly
+    # successful match, `F` ends a failed one, `G` opens or closes a capture (its argument is index*2 or index*2+1), and
+    # `C` clears the captures inside one quantified iteration so a later iteration that skips a group forgets it. `C`
+    # carries a nine-bit capture mask in its first three argument bytes. A `B` record is followed by its 256-byte bitmap.
+    # Backward assembly
     # makes branches and quantifier loops share successors without a runtime stack, so alternation and grouping need no
     # second helper.
     method _compile_regex_body( $raw, $delim, $close ) {
@@ -712,6 +714,30 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         return 0;
     }
 
+    # Bitmask of capture groups anywhere below a node. A quantified node uses it to clear every capture it contains at
+    # the start of each iteration; Perl forgets a capture when a later repetition takes a branch that skips it.
+    method _regex_capture_mask($node) {
+        return 0 unless $node;
+        my $kind = $node->{kind};
+        if ( $kind eq 'group' ) {
+            my $mask = $self->_regex_capture_mask( $node->{body} );
+            return $mask | ( 1 << ( $node->{capture} - 1 ) ) if $node->{capture};
+            return $mask;
+        }
+        if ( $kind eq 'seq' ) {
+            my $mask = 0;
+            $mask |= $self->_regex_capture_mask($_) for $node->{items}->@*;
+            return $mask;
+        }
+        if ( $kind eq 'alt' ) {
+            my $mask = 0;
+            $mask |= $self->_regex_capture_mask($_) for $node->{branches}->@*;
+            return $mask;
+        }
+        return $self->_regex_capture_mask( $node->{node} ) if $kind eq 'quant';
+        return 0;
+    }
+
     method _regex_is_plain_literal($node) {
         return 1 if $node->{kind} eq 'empty';
         return 1 if $node->{kind} eq 'atom' && $node->{type} eq 'L';
@@ -765,6 +791,14 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         return $self->_regex_emit_record( sprintf( 'S%06X%06X', $first, $second ), $records, $pos );
     }
 
+    method _regex_emit_clear( $mask, $next, $records, $pos ) {
+        my ($address) = $self->_regex_emit_record(
+            sprintf( 'C%02X%01X%01X%02X%06X', $mask & 0xff, ( $mask >> 8 ) & 0xff, 1, 1, $next ),
+            $records, $pos
+        );
+        return $address;
+    }
+
     method _compile_regex_node( $node, $next, $records, $pos ) {
         my $kind = $node->{kind};
         return $next if $kind eq 'empty';
@@ -810,23 +844,32 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         return $self->_compile_regex_node( $child, $next, $records, $pos )
             if $min == 1 && $max == 1;
 
+        my $mask = $self->_regex_capture_mask($child);
         if ( $max == 255 ) {
             my ( $split, $index ) = $self->_regex_emit_split( 0, $next, $records, $pos );
             my $start = $self->_compile_regex_node( $child, $split, $records, $pos );
+            $start = $self->_regex_emit_clear( $mask, $start, $records, $pos ) if $mask;
             $records->[$index] = sprintf( 'S%06X%06X', $start, $next );
             my $address = $split;
-            $address = $self->_compile_regex_node( $child, $address, $records, $pos ) for 1 .. $min;
+            for ( 1 .. $min ) {
+                my $body = $self->_compile_regex_node( $child, $address, $records, $pos );
+                $address = $mask ? $self->_regex_emit_clear( $mask, $body, $records, $pos ) : $body;
+            }
             return $address;
         }
 
         my $address = $next;
         for ( 1 .. $max - $min ) {
             my ( $split, $index ) = $self->_regex_emit_split( 0, $address, $records, $pos );
-            my $start = $self->_compile_regex_node( $child, $address, $records, $pos );
-            $records->[$index] = sprintf( 'S%06X%06X', $start, $address );
+            my $body = $self->_compile_regex_node( $child, $address, $records, $pos );
+            $body = $self->_regex_emit_clear( $mask, $body, $records, $pos ) if $mask;
+            $records->[$index] = sprintf( 'S%06X%06X', $body, $address );
             $address = $split;
         }
-        $address = $self->_compile_regex_node( $child, $address, $records, $pos ) for 1 .. $min;
+        for ( 1 .. $min ) {
+            my $body = $self->_compile_regex_node( $child, $address, $records, $pos );
+            $address = $mask ? $self->_regex_emit_clear( $mask, $body, $records, $pos ) : $body;
+        }
         return $address;
     }
 

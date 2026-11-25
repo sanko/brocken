@@ -165,6 +165,16 @@ subtest 'capture groups compile into G records and carry their count' => sub {
     like( $regex[2]{program}, qr/G110101.*G000101/, 'the ninth capture uses argument 0x11 at its open boundary' );
     is( $regex[0]{start}, 52, 'entry points at the capture open record' );
 
+    my $repeated = Brocken::Katsuro::Lexer->new(
+        source => 'm/(?:(a)|b)+/ m/(?:(a)|(b))+/ m/(a){2}/ m/(?:(a)(b)(c)(d)(e)(f)(g)(h)(i))+/'
+    )->lex();
+    my @rep = grep { $_->{type} eq 'REGEX' } @$repeated;
+    like( $rep[0]{program}, qr/C010101/, 'a repeated group clears its one capture per iteration' );
+    like( $rep[1]{program}, qr/C030101/, 'the clear mask covers every capture inside the group' );
+    like( $rep[2]{program}, qr/C010101/, 'bounded repetition uses the same clear record' );
+    like( $rep[3]{program}, qr/CFF11/, 'the ninth capture participates in the quantified clear mask' );
+    is( $rep[0]{start}, 208, 'entry points at the iteration clear record' );
+
     my $ast = Brocken->new->parse(<<'BROCKEN');
 my String $s = "abc";
 my $ok = $s =~ m/(b)/;
@@ -793,6 +803,158 @@ if ($s =~ m/bc/) {
 }
 exit 1;
 BROCKEN
+    native_case(<<'BROCKEN', 0, 'match variables survive reassignment of the subject' );
+my String $s = "abc";
+if ($s =~ m/(b)/) { }
+$s = "zzz";
+if ($1 eq "b" && $& eq "b" && $` eq "a" && $' eq "c") { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'match variables survive a temporary subject' );
+if (("a" . "b" . "c") =~ m/(b)/) { }
+if ($1 eq "b" && $& eq "b") { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a failed match leaves the previous captures intact' );
+my String $s = "a";
+if ($s =~ m/(a)/) { }
+$s = "b";
+if ($s =~ m/(a)/) { exit 1; }
+if ($1 eq "a" && $& eq "a" && $` eq "" && $' eq "" && $+ eq "a") { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'nested captures restore a branch abandoned by a later literal' );
+if ("ac" =~ m/((ab)|a)c/) {
+    if ($1 eq "a" && $2 eq "") { exit 0; }
+}
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a repeated capture is forgotten when the final iteration skips it' );
+if ("ab" =~ m/^(?:(a)|(b))+$/) {
+    if ($1 eq "" && $2 eq "b" && $+ eq "b") { exit 0; }
+}
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a failed extra iteration restores the previous capture' );
+if ("bac" =~ m/^(?:(a)|b)+c$/) {
+    if ($1 eq "a") { exit 0; }
+}
+exit 1;
+BROCKEN
+};
+
+subtest 'a mixed regex corpus agrees with Perl' => sub {
+    # Expected values come from Perl's own engine, so this pins behaviour rather than restating a hand-written table.
+    # One generated native program keeps the corpus cheap to run: a non-zero exit identifies the first divergent case.
+    # Cases where Brocken deliberately differs from Perl -- non-/m `$` is exact-end rather than "before a final newline"
+    # -- are left out; both engines agree on every case in this corpus.
+    my @corpus = (
+        [ '',          'a',                    '' ],
+        [ 'a',         'a',                    '' ],
+        [ 'abc',       'b',                    '' ],
+        [ 'abc',       'bc$',                  '' ],
+        [ 'abc',       '^ab',                  '' ],
+        [ 'abc',       '^abc$',                '' ],
+        [ 'abcd',      '^abc$',                '' ],
+        [ "a\nc",      'a.b',                  '' ],
+        [ 'axc',       'a.b',                  '' ],
+        [ 'a.b',       'a\.b',                 '' ],
+        [ 'abc',       'a|b',                  '' ],
+        [ 'bcd',       'a|b',                  '' ],
+        [ 'abcdab',    '^(?:ab|cd)+$',         '' ],
+        [ 'ac',        '^(?:ab|cd)+$',         '' ],
+        [ 'aaaab',     '^a{2,4}$',             '' ],
+        [ 'aaaaa',     '^a{2,4}$',             '' ],
+        [ 'abc',       '^[a-c]+$',             '' ],
+        [ 'z',         '^[a-c]+$',             '' ],
+        [ 'a7',        '^\d+$',                '' ],
+        [ '7x',        '^\d+$',                '' ],
+        [ 'a_9',       '^\w+$',                '' ],
+        [ 'a-',        '^\w+$',                '' ],
+        [ "a\tb",      '^a\sb$',               '' ],
+        [ 'a7',        '^\D$',                 '' ],
+        [ 'a',         '^\D$',                 '' ],
+        [ 'HeLLo',     '^hello$',              'i' ],
+        [ 'HELLX',     '^hello$',              'i' ],
+        [ 'ABC',       '^[a-c]+$',             'i' ],
+        [ 'AbAB',      '^(?:ab)+$',            'i' ],
+        [ "a\nb",      '^b$',                  'm' ],
+        [ 'axb',       '^b$',                  'm' ],
+        [ "a\nb",      '^a$',                  'm' ],
+        [ "a\nb\nc",   '^b$',                  'm' ],
+        [ "a\nbX",     'b$',                   '' ],
+        [ "a\nb\n",    '^b$',                  '' ],
+        [ "a\nc",      '^a.c$',                's' ],
+        [ "a\nc",      '^a.c$',                '' ],
+        [ "A\nB",      '^a.b$',                'ims' ],
+        [ 'abc',       '(b)',                  '' ],
+        [ 'abc',       '((a)(b))',             '' ],
+        [ 'abc',       '(a|ab)c',              '' ],
+        [ 'abc',       '(z)?(b)',              '' ],
+        [ 'b',         '(a)?b',                '' ],
+        [ 'aaab',      '(a)+b',                '' ],
+        [ 'aab',       '(a*)(b)',              '' ],
+        [ 'abc',       '((a|b)+)c',            '' ],
+        [ 'abc',       '(?:(a)|b)+',           '' ],
+        [ 'ab',        '(?:(a)|(b))+',         '' ],
+        [ 'bac',       '^(?:(a)|b)+c$',        '' ],
+        [ 'ac',        '((ab)|a)c',            '' ],
+        [ 'ab',        '^(a)(b)$',             '' ],
+        [ 'abc',       '^(a)?(b)c$',           '' ],
+        [ 'xyz',       '^(a)?(b)c$',           '' ],
+        [ 'aaa',       '^(a){2}$',             '' ],
+        [ 'aa',        '^(a){2}$',             '' ],
+        [ 'abcdefghi', '^(?:(a)(b)(c)(d)(e)(f)(g)(h)(i))+$', '' ],
+    );
+
+    my $quote = sub ($text) {
+        $text =~ s/\\/\\\\/g;
+        $text =~ s/"/\\"/g;
+        $text =~ s/\n/\\n/g;
+        $text =~ s/\r/\\r/g;
+        $text =~ s/\t/\\t/g;
+        return '"' . $text . '"';
+    };
+
+    my @lines = ('my String $s = "";');
+    my ( $whole, $before, $after, $plus ) = ( '', '', '', '' );
+    my @caps = ('') x 9;
+    my $id = 0;
+    for my $case (@corpus) {
+        my ( $subject, $pattern, $flags ) = @$case;
+        my $re = eval { qr/(?$flags:$pattern)/ };
+        die "bad Perl regex /$pattern/$flags: $@" if $@;
+        my $ok = $subject =~ $re;
+        if ($ok) {
+            $whole  = substr( $subject, $-[0], $+[0] - $-[0] );
+            $before = substr( $subject, 0, $-[0] );
+            $after  = substr( $subject, $+[0] );
+            $plus   = '';
+            my $best = 0;
+            for my $i ( 1 .. 9 ) {
+                $best = $i if defined $-[$i];
+            }
+            $plus = substr( $subject, $-[$best], $+[$best] - $-[$best] ) if $best;
+            for my $i ( 1 .. 9 ) {
+                $caps[ $i - 1 ] = defined $-[$i] ? substr( $subject, $-[$i], $+[$i] - $-[$i] ) : '';
+            }
+        }
+
+        $id++;
+        push @lines, '$s = ' . $quote->($subject) . ';';
+        my $op = $ok ? '!~' : '=~';
+        push @lines, 'if ($s ' . $op . ' m!' . $pattern . '!' . $flags . ') { exit ' . $id . '; }';
+        for my $i ( 1 .. 9 ) {
+            push @lines, 'if ($' . $i . ' ne ' . $quote->( $caps[ $i - 1 ] ) . ') { exit ' . $id . '; }';
+        }
+        push @lines, 'if ($& ne ' . $quote->($whole)  . ') { exit ' . $id . '; }';
+        push @lines, 'if ($` ne ' . $quote->($before) . ') { exit ' . $id . '; }';
+        push @lines, "if (\$' ne " . $quote->($after) . ') { exit ' . $id . '; }';
+        push @lines, 'if ($+ ne ' . $quote->($plus)   . ') { exit ' . $id . '; }';
+    }
+    push @lines, 'exit 0;';
+
+    native_case( join( "\n", @lines ), 0, 'regex behaviour matches Perl across the supported subset' );
 };
 
 done_testing;

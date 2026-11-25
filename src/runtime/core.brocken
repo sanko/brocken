@@ -2624,7 +2624,9 @@ package Brocken::Runtime {
     # greedy split with two 24-bit targets, `G` opens (even argument) or closes (odd argument) a capture around a
     # 24-bit successor, `E` ends a successful match, and `F` ends a failed one. Quantifiers and alternation are expanded
     # into split chains at compile time, so the helper follows explicit successors and needs no separate backtrack
-    # stack: recursion is the stack, and each `G` restores its saved offset when its branch fails. `$flags` carries
+    # stack: recursion is the stack, and each `G` restores its saved offset when its branch fails. `C` clears the captures
+    # named by a nine-bit mask and restores them if that iteration fails, which is Perl's "last iteration wins" rule.
+    # `$flags` carries
     # `i`/`m`/`s` as bits 1/2/4; `/x` was removed by the lexer. `$pos` starts at -1 to try every subject offset; `$pp`
     # carries the compiled entry offset. On that first call `$state_cell` is the hidden state-table cell and `$rec`
     # is null; the helper resolves the cell once and passes the resulting record down every recursive call.
@@ -2683,6 +2685,96 @@ package Brocken::Runtime {
         my u8 $op = Brocken::load_u8( Brocken::ptr_add( $program, $at ) );
 
         if ( $op == 70 ) { return 0; }    # F -- exhausted alternatives
+
+        if ( $op == 67 ) {    # C -- clear the captures inside one quantified iteration; restore them if it fails
+            my i64 $mask = 0;
+            my u8 $mh_c = Brocken::load_u8( Brocken::ptr_add( $program, $at + 1 ) );
+            my i64 $mh = 0;
+            if ( $mh_c >= 65 ) { $mh = $mh_c - 55; } else { $mh = $mh_c - 48; }
+            my u8 $ml_c = Brocken::load_u8( Brocken::ptr_add( $program, $at + 2 ) );
+            my i64 $ml = 0;
+            if ( $ml_c >= 65 ) { $ml = $ml_c - 55; } else { $ml = $ml_c - 48; }
+            my u8 $m9_c = Brocken::load_u8( Brocken::ptr_add( $program, $at + 3 ) );
+            my i64 $m9 = 0;
+            if ( $m9_c >= 65 ) { $m9 = $m9_c - 55; } else { $m9 = $m9_c - 48; }
+            $mask = $mh * 16 + $ml + $m9 * 256;
+            my i64 $next = 0;
+            my i64 $ni = 0;
+            while ( $ni < 6 ) {
+                my u8 $nc = Brocken::load_u8( Brocken::ptr_add( $program, $at + 7 + $ni ) );
+                my i64 $nd = 0;
+                if ( $nc >= 65 ) { $nd = $nc - 55; } else { $nd = $nc - 48; }
+                $next = $next * 16 + $nd;
+                $ni = $ni + 1;
+            }
+            if ( Brocken::ptr_cmp_eq( $rec, 0 ) != 0 ) {
+                return regex_match( $hb, $s, $program, 0, $rec, $start_anchor, $end_anchor, $pos, $origin, $next, $flags );
+            }
+
+            # Each recursive C record owns its own snapshot, so eighteen plain locals are a sufficient stack for the
+            # at-most-nine capture offsets the compiler permits.
+            my i64 $old0  = 0;
+            my i64 $old1  = 0;
+            my i64 $old2  = 0;
+            my i64 $old3  = 0;
+            my i64 $old4  = 0;
+            my i64 $old5  = 0;
+            my i64 $old6  = 0;
+            my i64 $old7  = 0;
+            my i64 $old8  = 0;
+            my i64 $old9  = 0;
+            my i64 $old10 = 0;
+            my i64 $old11 = 0;
+            my i64 $old12 = 0;
+            my i64 $old13 = 0;
+            my i64 $old14 = 0;
+            my i64 $old15 = 0;
+            my i64 $old16 = 0;
+            my i64 $old17 = 0;
+
+            my i64 $bit = 1;
+            my i64 $ci  = 1;
+            while ( $ci <= 9 ) {
+                if ( Brocken::band( $mask, $bit ) != 0 ) {
+                    my i64 $base = ( $ci - 1 ) * 2;
+                    if ( $base == 0 )  { $old0  = Brocken::load_i64( Brocken::ptr_add( $rec, 0 ) );   $old1  = Brocken::load_i64( Brocken::ptr_add( $rec, 8 ) ); }
+                    elsif ( $base == 2 )  { $old2  = Brocken::load_i64( Brocken::ptr_add( $rec, 16 ) );  $old3  = Brocken::load_i64( Brocken::ptr_add( $rec, 24 ) ); }
+                    elsif ( $base == 4 )  { $old4  = Brocken::load_i64( Brocken::ptr_add( $rec, 32 ) );  $old5  = Brocken::load_i64( Brocken::ptr_add( $rec, 40 ) ); }
+                    elsif ( $base == 6 )  { $old6  = Brocken::load_i64( Brocken::ptr_add( $rec, 48 ) );  $old7  = Brocken::load_i64( Brocken::ptr_add( $rec, 56 ) ); }
+                    elsif ( $base == 8 )  { $old8  = Brocken::load_i64( Brocken::ptr_add( $rec, 64 ) );  $old9  = Brocken::load_i64( Brocken::ptr_add( $rec, 72 ) ); }
+                    elsif ( $base == 10 ) { $old10 = Brocken::load_i64( Brocken::ptr_add( $rec, 80 ) );  $old11 = Brocken::load_i64( Brocken::ptr_add( $rec, 88 ) ); }
+                    elsif ( $base == 12 ) { $old12 = Brocken::load_i64( Brocken::ptr_add( $rec, 96 ) );  $old13 = Brocken::load_i64( Brocken::ptr_add( $rec, 104 ) ); }
+                    elsif ( $base == 14 ) { $old14 = Brocken::load_i64( Brocken::ptr_add( $rec, 112 ) ); $old15 = Brocken::load_i64( Brocken::ptr_add( $rec, 120 ) ); }
+                    elsif ( $base == 16 ) { $old16 = Brocken::load_i64( Brocken::ptr_add( $rec, 128 ) ); $old17 = Brocken::load_i64( Brocken::ptr_add( $rec, 136 ) ); }
+                    Brocken::store_i64( Brocken::ptr_add( $rec, $base * 8 ), -1 );
+                    Brocken::store_i64( Brocken::ptr_add( $rec, ( $base + 1 ) * 8 ), -1 );
+                }
+                $bit = Brocken::shl( $bit, 1 );
+                $ci  = $ci + 1;
+            }
+            if ( regex_match( $hb, $s, $program, 0, $rec, $start_anchor, $end_anchor, $pos, $origin, $next, $flags ) != 0 ) {
+                return 1;
+            }
+            $bit = 1;
+            $ci  = 1;
+            while ( $ci <= 9 ) {
+                if ( Brocken::band( $mask, $bit ) != 0 ) {
+                    my i64 $base = ( $ci - 1 ) * 2;
+                    if ( $base == 0 )  { Brocken::store_i64( Brocken::ptr_add( $rec, 0 ), $old0 );   Brocken::store_i64( Brocken::ptr_add( $rec, 8 ), $old1 ); }
+                    elsif ( $base == 2 )  { Brocken::store_i64( Brocken::ptr_add( $rec, 16 ), $old2 );  Brocken::store_i64( Brocken::ptr_add( $rec, 24 ), $old3 ); }
+                    elsif ( $base == 4 )  { Brocken::store_i64( Brocken::ptr_add( $rec, 32 ), $old4 );  Brocken::store_i64( Brocken::ptr_add( $rec, 40 ), $old5 ); }
+                    elsif ( $base == 6 )  { Brocken::store_i64( Brocken::ptr_add( $rec, 48 ), $old6 );  Brocken::store_i64( Brocken::ptr_add( $rec, 56 ), $old7 ); }
+                    elsif ( $base == 8 )  { Brocken::store_i64( Brocken::ptr_add( $rec, 64 ), $old8 );  Brocken::store_i64( Brocken::ptr_add( $rec, 72 ), $old9 ); }
+                    elsif ( $base == 10 ) { Brocken::store_i64( Brocken::ptr_add( $rec, 80 ), $old10 ); Brocken::store_i64( Brocken::ptr_add( $rec, 88 ), $old11 ); }
+                    elsif ( $base == 12 ) { Brocken::store_i64( Brocken::ptr_add( $rec, 96 ), $old12 ); Brocken::store_i64( Brocken::ptr_add( $rec, 104 ), $old13 ); }
+                    elsif ( $base == 14 ) { Brocken::store_i64( Brocken::ptr_add( $rec, 112 ), $old14 ); Brocken::store_i64( Brocken::ptr_add( $rec, 120 ), $old15 ); }
+                    elsif ( $base == 16 ) { Brocken::store_i64( Brocken::ptr_add( $rec, 128 ), $old16 ); Brocken::store_i64( Brocken::ptr_add( $rec, 136 ), $old17 ); }
+                }
+                $bit = Brocken::shl( $bit, 1 );
+                $ci  = $ci + 1;
+            }
+            return 0;
+        }
 
         if ( $op == 69 ) {    # E -- successful end of program
             if ( $end_anchor != 0 ) {
