@@ -456,3 +456,14 @@ Goal: add explicit, race-free OS threads without importing Perl ithreads' implic
   - [ ] Add a `t/80000_threads/` band: lifecycle, join values, atomic counter, mutex contention, channel handoff, cancellation, and exception containment.
   - [ ] Stress tests under TSAN/ASAN where available, plus a deterministic scheduler mode for reproducible interleavings.
   - [ ] Guardrails: existing isolate/channel tests stay unchanged, no implicit sharing is introduced, and default Brocken programs remain single-threaded.
+
+---
+
+## 15. Runnable Examples (`eg/`)
+
+Goal: show a functioning compiler system with small Brocken programs that compile, link, and run from a checkout. The current `eg/` contents are Perl driver scripts and generated artifacts; these examples must be real `.brocken` sources with a documented `bkn build` / `bkn run` command, deterministic output, and a smoke test that proves they still work.
+
+- [ ] **Fibers demo:** Create a fiber that yields values back to the main program, await it from a second fiber, and print the interleaving so suspend/resume is visible without a debugger.
+- [ ] **Isolate/thread demo:** Fan work out to the existing share-nothing isolate API and return results through a bounded channel; keep this portable across native targets and skip cleanly where no runner is available. Add a shared-memory `Thread` variant after §14 lands rather than implying that model exists today.
+- [ ] **FFI demo:** Call a real foreign function from a linked native image. Prefer a portable libm call such as `sqrt`/`pow`; a Windows `MessageBoxA` variant is fine as a platform-gated extra, but must not be the only example because it blocks on UI.
+- [ ] **Example runner & docs:** Add a small runner (or `bkn examples` command) that builds each example into a temporary executable, runs it, and checks its exit status and expected stdout. Document the examples in `README.md`/`CONTRIBUTING.md` and pin them in a test so “working examples” means verified, not just plausible-looking source.
