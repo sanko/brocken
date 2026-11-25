@@ -1949,9 +1949,11 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 ]
             );
         }
-        if ( $token->{type} eq 'REGEX' || $token->{type} eq 'SUBST' ) {
+        if ( $token->{type} eq 'REGEX' || $token->{type} eq 'SUBST' || $token->{type} eq 'COMPILED_REGEX' ) {
             my $capture_count = $token->{capture_count} // 0;
-            $uses_match_state = 1 if $capture_count;
+            # A compiled descriptor can be stored and matched later, so reserve the hidden match record at the point of
+            # creation rather than relying on a later `=~` node to be visible in this AST.
+            $uses_match_state = 1 if $capture_count || $token->{type} eq 'COMPILED_REGEX';
             my $regex = Brocken::Katsuro::AST::Expr::Regex->new(
                 $self->_pos_token($token),
                 pattern        => $token->{pattern} // $token->{value},
@@ -1973,6 +1975,12 @@ class Brocken::Katsuro::Parser v0.0.1 {
                     target      => undef,
                     regex       => $regex,
                     replacement => $token->{replacement} // ''
+                );
+            }
+            if ( $token->{type} eq 'COMPILED_REGEX' ) {
+                return Brocken::Katsuro::AST::Expr::CompiledRegex->new(
+                    $self->_pos_token($token),
+                    regex => $regex
                 );
             }
             return $regex;
@@ -2169,8 +2177,12 @@ class Brocken::Katsuro::Parser v0.0.1 {
                         replacement => $rhs->replacement
                     );
                 }
+                my $pattern = $rhs;
+                $pattern = $pattern->expr while $pattern->isa('Brocken::Katsuro::AST::Expr::Paren');
                 Carp::croak( "The right operand of $op must be a regex or substitution literal at " . $self->_loc($token) )
-                    unless $rhs->isa('Brocken::Katsuro::AST::Expr::Regex');
+                    unless $pattern->isa('Brocken::Katsuro::AST::Expr::Regex')
+                    || $pattern->isa('Brocken::Katsuro::AST::Expr::CompiledRegex')
+                    || ( $pattern->isa('Brocken::Katsuro::AST::Expr::Var') && $pattern->sigil eq '$' );
                 return Brocken::Katsuro::AST::Expr::Match->new(
                     $self->_pos_token($token),
                     op    => $op,

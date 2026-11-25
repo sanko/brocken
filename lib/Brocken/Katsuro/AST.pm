@@ -87,6 +87,9 @@ class Brocken::Katsuro::AST::Expr::Regex v0.0.1 : isa(Brocken::Katsuro::AST::Nod
     field $anchored_start : param : reader = 0;    # leading ^ matched at offset 0
     field $anchored_end   : param : reader = 0;    # trailing $ matched at the end of the subject
 };
+class Brocken::Katsuro::AST::Expr::CompiledRegex v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $regex : param : reader;              # wrapped Expr::Regex carrying the compile-time program
+};
 class Brocken::Katsuro::AST::Expr::Match v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $op      : param : reader;              # '=~' or '!~'
     field $expr    : param : reader;              # stringified left operand

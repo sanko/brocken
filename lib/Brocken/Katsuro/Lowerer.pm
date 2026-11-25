@@ -742,6 +742,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return 'Any' if $name eq 'fiber_call' || $name eq 'fiber_yield' || $name eq 'fiber_await';
             return 'i64';
         }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::CompiledRegex') ) {
+            return 'ptr';    # qr// lowers to one immutable descriptor pointer
+        }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Const') ) {
             return 'i64'    if $expr->type eq 'Int';
             return 'f64'    if $expr->type eq 'Float';
@@ -900,6 +903,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return undef unless defined $expr;
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Paren') ) {
             return $self->_static_expr_type( $expr->expr, $types );
+        }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::CompiledRegex') ) {
+            return 'ptr';
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Const') ) {
             my $t = $expr->type;
@@ -1288,6 +1294,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::BinOp') )      { push @kids, $node->lhs, $node->rhs }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Match') )      { push @kids, $node->expr, $node->regex }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Substitution') ) { push @kids, $node->target, $node->regex }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::CompiledRegex') ) { push @kids, $node->regex }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Regex') )      { }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::LoweredValue') ) { }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::UnOp') )       { push @kids, $node->expr }
@@ -1552,6 +1559,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return 1
                 if $node->isa('Brocken::Katsuro::AST::Expr::Regex')
                 && ( ( $node->capture_count // 0 ) > 0 || $node->needs_matcher );
+            # A compiled descriptor is matched through the runtime helper, which always owns the hidden record so its
+            # captures and match variables are available at the later `=~` site. A scalar RHS is the same case when the
+            # scalar holds a descriptor, so reserve the cell there too (and reject non-pointer values at lowering).
+            return 1
+                if $node->isa('Brocken::Katsuro::AST::Expr::Match')
+                && !$node->regex->isa('Brocken::Katsuro::AST::Expr::Regex');
+            return 1 if $node->isa('Brocken::Katsuro::AST::Expr::CompiledRegex');
             # A substitution needs the committed byte range even when its pattern is a plain literal, so it always
             # reserves the hidden match record.
             return 1 if $node->isa('Brocken::Katsuro::AST::Expr::Substitution');
@@ -6729,6 +6743,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 unless defined $expr->target;
             return $self->lower_substitution($expr);
         }
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::CompiledRegex') ) {
+            return $self->_reflect_compiled_regex( $expr->regex );
+        }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Regex') ) {
             Carp::croak( 'A regex literal must be used with =~ or !~ at ' . $self->_loc($expr) );
         }
@@ -8662,6 +8679,28 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Unknown string comparison '$op' at " . $self->_loc($node) );
     }
 
+    # Build the immutable rodata descriptor for a `qr//` value. The magic prefix lets the runtime helper reject a plain
+    # String that a dynamic slot might hand it, and the trailer carries the same compile-time constants `regex_match`
+    # receives from a literal `m//`: six hex digits of program entry, then start anchor, end anchor, and modifier bits.
+    # A distinct rodata prefix keeps descriptors from aliasing string literals with identical bytes.
+    method _reflect_compiled_regex($regex) {
+        my %bit = ( i => 1, m => 2, s => 4, x => 8 );
+        my $bits = 0;
+        for my $flag ( split //, $regex->flags // '' ) {
+            Carp::croak( "Unsupported regex modifier '$flag' in compiled regex" )
+                unless exists $bit{$flag};
+            $bits |= $bit{$flag};
+        }
+        my $trailer = sprintf '%06X%01X%01X%01X',
+            ( $regex->start // 0 ), ( $regex->anchored_start ? 1 : 0 ),
+            ( $regex->anchored_end ? 1 : 0 ), $bits;
+        my $payload = 'BKR1' . "\0" . ( $regex->program // '' ) . "\0" . $trailer;
+        my ( $label, $bytes ) = $self->_intern_rodata_prefixed( '__re_', $payload . "\0" );
+        return Brocken::Lindsay::IR::RodataRef->new(
+            label => $label, bytes => $bytes, type => Brocken::Lindsay::IR::Type::ptr()
+        );
+    }
+
     # Literal `=~`/`!~`: stringify the left operand exactly as string comparisons do. Plain literal patterns keep the
     # fast path through the existing string helpers (`str_index`, `str_rindex_end`, `str_cmp`); a pattern using a
     # quantifier, dot, character class, group, alternation, `/i`, or `/m` with an edge anchor is compiled by the lexer
@@ -8673,7 +8712,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method lower_match($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $regex  = $ast->regex;
-        my $flags  = $regex->flags // '';
+        # The parser admits three RHS shapes: a literal m// pattern, a qr// value, or a scalar holding a descriptor.
+        # Only the literal carries compile-time metadata; the other two are lowered below as descriptor pointers.
+        my $is_regex_node = $regex->isa('Brocken::Katsuro::AST::Expr::Regex');
+        my $is_compiled = !$is_regex_node;
+        my $pattern = $is_regex_node ? $regex
+            : ( $regex->isa('Brocken::Katsuro::AST::Expr::CompiledRegex') ? $regex->regex : undef );
+        my $flags  = $pattern ? ( $pattern->flags // '' ) : '';
         my %bit    = ( i => 1, m => 2, s => 4, x => 8 );
         my $bits   = 0;
         for my $flag ( split //, $flags ) {
@@ -8689,17 +8734,39 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         my $found;
         my $needs_state = $uses_match_state ? 1 : 0;
-        if ( $regex->needs_matcher || $needs_state ) {
-            my $program   = $self->_reflect_rodata( $regex->program );
+        if ($is_compiled) {
+            # A descriptor is runtime data, so it always goes through the compiled-pattern helper rather than the
+            # literal fast path. The parser/pre-pass reserves the hidden cell at the `qr//` site, so captures and match
+            # variables work at every later use of the descriptor.
+            $needs_state = 1;
+            my $descriptor = $self->lower_expression($regex);
+            my $kind = $descriptor->type ? $descriptor->type->kind : '';
+            if ( $kind ne 'ptr' ) {
+                # Keep the historical diagnostic for a plain scalar RHS such as `$s =~ $s`.
+                Carp::croak( "The right operand of " . $ast->op . " must be a regex or substitution literal at " . $self->_loc($ast) )
+                    if $regex->isa('Brocken::Katsuro::AST::Expr::Var');
+                Carp::croak( "The right operand of " . $ast->op . " must be a compiled regex pointer at " . $self->_loc($ast) );
+            }
+            my $ptr_type   = Brocken::Lindsay::IR::Type::ptr();
+            my $hb         = $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col );
+            my $state_cell = $self->_emit_match_state_cell( $line, $col );
+            my $matched = $builder->build_call(
+                $self->_reflect_runtime( 'regex_match_compiled', $ast, $line, $col ),
+                [ $hb, $haystack, $descriptor, $state_cell ], undef, $line, $col
+            );
+            $found = $builder->build_icmp( 'ne', $matched, $zero_i64, undef, $line, $col );
+        }
+        elsif ( $pattern->needs_matcher || $needs_state ) {
+            my $program   = $self->_reflect_rodata( $pattern->program );
             my $start_anchor = Brocken::Lindsay::IR::Constant->new(
-                type => Brocken::Lindsay::IR::Type::i64(), value => ( $regex->anchored_start ? 1 : 0 )
+                type => Brocken::Lindsay::IR::Type::i64(), value => ( $pattern->anchored_start ? 1 : 0 )
             );
             my $end_anchor = Brocken::Lindsay::IR::Constant->new(
-                type => Brocken::Lindsay::IR::Type::i64(), value => ( $regex->anchored_end ? 1 : 0 )
+                type => Brocken::Lindsay::IR::Type::i64(), value => ( $pattern->anchored_end ? 1 : 0 )
             );
             my $minus_one = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => -1 );
             my $entry = Brocken::Lindsay::IR::Constant->new(
-                type => Brocken::Lindsay::IR::Type::i64(), value => ( $regex->start // 0 )
+                type => Brocken::Lindsay::IR::Type::i64(), value => ( $pattern->start // 0 )
             );
             my $modifiers = Brocken::Lindsay::IR::Constant->new(
                 type => Brocken::Lindsay::IR::Type::i64(), value => $bits
@@ -8720,22 +8787,22 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $found = $builder->build_icmp( 'ne', $matched, $zero_i64, undef, $line, $col );
         }
         else {
-            my $needle = $self->_reflect_rodata( $regex->pattern );
-            if ( $regex->anchored_start && $regex->anchored_end ) {
+            my $needle = $self->_reflect_rodata( $pattern->pattern );
+            if ( $pattern->anchored_start && $pattern->anchored_end ) {
                 my $cmp = $builder->build_call(
                     $self->_reflect_runtime( 'str_cmp', $ast, $line, $col ),
                     [ $haystack, $needle ], undef, $line, $col
                 );
                 $found = $builder->build_icmp( 'eq', $cmp, $zero_i64, undef, $line, $col );
             }
-            elsif ( $regex->anchored_start ) {
+            elsif ( $pattern->anchored_start ) {
                 my $index = $builder->build_call(
                     $self->_reflect_runtime( 'str_index', $ast, $line, $col ),
                     [ $haystack, $needle, $zero_i64 ], undef, $line, $col
                 );
                 $found = $builder->build_icmp( 'eq', $index, $zero_i64, undef, $line, $col );
             }
-            elsif ( $regex->anchored_end ) {
+            elsif ( $pattern->anchored_end ) {
                 my $hlen     = $builder->build_call( $self->_reflect_runtime( 'str_len', $ast, $line, $col ), [$haystack], undef, $line, $col );
                 my $nlen     = $builder->build_call( $self->_reflect_runtime( 'str_len', $ast, $line, $col ), [$needle],   undef, $line, $col );
                 my $last     = $builder->build_call( $self->_reflect_runtime( 'str_rindex_end', $ast, $line, $col ), [ $haystack, $needle ], undef, $line, $col );

@@ -2903,6 +2903,41 @@ package Brocken::Runtime {
         return regex_match( $hb, $s, $program, 0, $rec, $start_anchor, $end_anchor, $pos + 1, $origin, $next, $flags );
     }
 
+    # Match against an immutable `qr//` descriptor. `$desc` is one rodata blob: the ASCII magic `BKR1`, a NUL, the
+    # printable byte program, another NUL, and the same nine-byte trailer used by `regex_substitute` (six hex digits of
+    # program entry, then start anchor, end anchor, and modifier bits). Parsing the descriptor here keeps the call at
+    # four pointer arguments; the matching engine itself is still the single `regex_match` helper above.
+    sub regex_match_compiled( ptr $hb, ptr $s, ptr $desc, ptr $state_cell ) : returns(i64) {
+        if ( Brocken::ptr_cmp_eq( $s, 0 ) ) { return 0; }
+        if ( Brocken::ptr_cmp_eq( $desc, 0 ) ) { return 0; }
+        if ( Brocken::load_u8( $desc ) != 66 ) { return 0; }      # B
+        if ( Brocken::load_u8( Brocken::ptr_add( $desc, 1 ) ) != 75 ) { return 0; }    # K
+        if ( Brocken::load_u8( Brocken::ptr_add( $desc, 2 ) ) != 82 ) { return 0; }    # R
+        if ( Brocken::load_u8( Brocken::ptr_add( $desc, 3 ) ) != 49 ) { return 0; }    # 1
+        if ( Brocken::load_u8( Brocken::ptr_add( $desc, 4 ) ) != 0 ) { return 0; }
+
+        my ptr $program = Brocken::ptr_add( $desc, 5 );
+        my i64 $program_len = str_len($program);
+        my ptr $trailer = Brocken::ptr_add( $program, $program_len + 1 );
+        my i64 $entry = 0;
+        my i64 $i = 0;
+        while ( $i < 6 ) {
+            my u8 $c = Brocken::load_u8( Brocken::ptr_add( $trailer, $i ) );
+            my i64 $digit = 0;
+            if ( $c >= 65 ) { $digit = $c - 55; } else { $digit = $c - 48; }
+            $entry = $entry * 16 + $digit;
+            $i = $i + 1;
+        }
+        my u8 $sc = Brocken::load_u8( Brocken::ptr_add( $trailer, 6 ) );
+        my u8 $ec = Brocken::load_u8( Brocken::ptr_add( $trailer, 7 ) );
+        my u8 $fc = Brocken::load_u8( Brocken::ptr_add( $trailer, 8 ) );
+        my i64 $start_anchor = $sc - 48;
+        my i64 $end_anchor   = $ec - 48;
+        my i64 $flags        = 0;
+        if ( $fc >= 65 ) { $flags = $fc - 55; } else { $flags = $fc - 48; }
+        return regex_match( $hb, $s, $program, $state_cell, 0, $start_anchor, $end_anchor, -1, -1, $entry, $flags );
+    }
+
     # One non-global literal substitution. The match reuses `regex_match` so its committed offsets drive both the splice
     # and every match variable, and the replacement is copied verbatim (the compiler already rejected interpolation).
     # `$payload` is one rodata blob: NUL-terminated program bytes, NUL-terminated replacement bytes, then a nine-byte
