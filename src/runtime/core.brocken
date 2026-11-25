@@ -3005,6 +3005,52 @@ package Brocken::Runtime {
         return $result;
     }
 
+    # Non-global substitution whose pattern is an immutable `qr//` descriptor. A stored descriptor is runtime data, so
+    # its program and compile-time constants cannot be folded into the packed payload used by `regex_substitute`; the
+    # replacement is still a compile-time rodata string. Reuse `regex_match_compiled` for the match, then splice exactly
+    # as the literal helper does. A fresh String is returned on success; null means no match, which leaves `$s` and the
+    # previous match variables untouched.
+    sub regex_substitute_compiled( ptr $hb, ptr $s, ptr $desc, ptr $replacement, ptr $state_cell ) : returns(ptr) {
+        if ( Brocken::ptr_cmp_eq( $s, 0 ) ) { return 0; }
+        if ( Brocken::ptr_cmp_eq( $desc, 0 ) ) { return 0; }
+        if ( Brocken::ptr_cmp_eq( $replacement, 0 ) ) { return 0; }
+        if ( Brocken::ptr_cmp_eq( $state_cell, 0 ) ) { return 0; }
+
+        my i64 $matched = regex_match_compiled( $hb, $s, $desc, $state_cell );
+        if ( $matched == 0 ) { return 0; }
+
+        my ptr $record = Brocken::load_i64($state_cell);
+        if ( Brocken::ptr_cmp_eq( $record, 0 ) ) { return 0; }
+        my i64 $start  = Brocken::load_i64( Brocken::ptr_add( $record, 36 * 8 ) );
+        my i64 $end    = Brocken::load_i64( Brocken::ptr_add( $record, 37 * 8 ) );
+        my i64 $slen   = str_len($s);
+        my i64 $tail   = $slen - $end;
+        my i64 $replacement_len = str_len($replacement);
+        my ptr $result = bump_alloc( $hb, $start + $replacement_len + $tail + 1 );
+        my ptr $dst    = $result;
+        my i64 $i      = 0;
+
+        while ( $i < $start ) {
+            Brocken::store_u8( $dst, Brocken::load_u8( Brocken::ptr_add( $s, $i ) ) );
+            $dst = Brocken::ptr_add( $dst, 1 );
+            $i   = $i + 1;
+        }
+        $i = 0;
+        while ( $i < $replacement_len ) {
+            Brocken::store_u8( $dst, Brocken::load_u8( Brocken::ptr_add( $replacement, $i ) ) );
+            $dst = Brocken::ptr_add( $dst, 1 );
+            $i   = $i + 1;
+        }
+        $i = 0;
+        while ( $i < $tail ) {
+            Brocken::store_u8( $dst, Brocken::load_u8( Brocken::ptr_add( $s, $end + $i ) ) );
+            $dst = Brocken::ptr_add( $dst, 1 );
+            $i   = $i + 1;
+        }
+        Brocken::store_u8( $dst, 0 );
+        return $result;
+    }
+
     sub str_lc( ptr $hb, ptr $s ) : returns(ptr) {
         if ( Brocken::ptr_cmp_eq( $s, 0 ) ) { return _empty_str($hb); }
         my i64 $len = str_len($s);

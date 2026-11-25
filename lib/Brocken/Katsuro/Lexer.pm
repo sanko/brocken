@@ -432,6 +432,16 @@ class Brocken::Katsuro::Lexer v0.0.1 {
 
         my $cursor = $quoted->{length};
         my $replacement;
+        my $pattern_var;
+        if ($substitution) {
+            # A substitution pattern that is exactly a scalar name denotes a compiled descriptor at runtime. Keep the
+            # name rather than compiling those bytes as a literal regex, just as Perl treats `s/$re/.../` as a dynamic
+            # pattern. Only simple `$name` spellings are admitted in this slice; `${name}` and interpolation stay
+            # deferred with the rest of the string-eval work.
+            my $raw_pattern = $quoted->{token}{raw};
+            $pattern_var = $raw_pattern
+                if $raw_pattern =~ /^\$([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)$/;
+        }
         if ($substitution) {
             # `_lex_quote_like` skips the operator at the front, so re-prefix it to the tail rather than teaching the
             # quote scanner about an arbitrary starting offset. With a non-paired delimiter the pattern's closing byte
@@ -476,15 +486,30 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             }
         }
         my $flags = join '', grep { $modifier{$_} } qw(i m s x);
+        croak "Substitution pattern variables cannot carry modifiers yet at $filename line $line, col $col"
+            if defined $pattern_var && length $flags;
 
         my $token = $quoted->{token};
-        my $body  = $token->{raw};
-        $body = $self->_strip_extended_regex_body($body) if $modifier{x};
-        my ( $anchored_body, $anchored_start, $anchored_end ) = $self->_split_regex_anchors($body);
-        my ( $pattern, $program, $needs_matcher, $start )
-            = $self->_compile_regex_body( $anchored_body, $token->{delim}, $token->{quote_close} );
-        $needs_matcher = 1
-            if $modifier{i} || ( $modifier{m} && ( $anchored_start || $anchored_end ) );
+        my ( $pattern, $program, $needs_matcher, $start, $capture_count );
+        my ( $anchored_start, $anchored_end ) = ( 0, 0 );
+        if ( defined $pattern_var ) {
+            $pattern       = $pattern_var;
+            $program       = '';
+            $needs_matcher = 0;
+            $start         = 0;
+            $capture_count = 0;
+        }
+        else {
+            my $body = $token->{raw};
+            $body = $self->_strip_extended_regex_body($body) if $modifier{x};
+            my ( $anchored_body, $start_anchor, $end_anchor ) = $self->_split_regex_anchors($body);
+            ( $anchored_start, $anchored_end ) = ( $start_anchor, $end_anchor );
+            ( $pattern, $program, $needs_matcher, $start )
+                = $self->_compile_regex_body( $anchored_body, $token->{delim}, $token->{quote_close} );
+            $needs_matcher = 1
+                if $modifier{i} || ( $modifier{m} && ( $anchored_start || $anchored_end ) );
+            $capture_count = $regex_capture_count;
+        }
         $token->{value}          = $pattern;
         $token->{pattern}        = $pattern;
         $token->{program}        = $program;
@@ -493,7 +518,8 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         $token->{anchored_start} = $anchored_start;
         $token->{anchored_end}   = $anchored_end;
         $token->{flags}          = $flags;
-        $token->{capture_count}  = $regex_capture_count;
+        $token->{capture_count}  = $capture_count;
+        $token->{pattern_var}    = $pattern_var if defined $pattern_var;
         $token->{replacement}    = $replacement if $substitution;
         return { token => $token, length => $cursor };
     }

@@ -1967,13 +1967,17 @@ class Brocken::Katsuro::Parser v0.0.1 {
             );
             if ( $token->{type} eq 'SUBST' ) {
                 # Substitution always commits offsets into the hidden match record, even for a plain literal pattern,
-                # because the replacement needs the successful match's byte range.
+                # because the replacement needs the successful match's byte range. A pattern written as `$re` names a
+                # runtime descriptor instead of a literal program, so carry that variable node through to the lowerer.
                 $uses_match_state = 1;
+                my $pattern = defined $token->{pattern_var}
+                    ? $self->_variable_node_from_spelling( $token->{pattern_var}, $token )
+                    : $regex;
                 return Brocken::Katsuro::AST::Expr::Substitution->new(
                     $self->_pos_token($token),
                     op          => undef,
                     target      => undef,
-                    regex       => $regex,
+                    regex       => $pattern,
                     replacement => $token->{replacement} // ''
                 );
             }

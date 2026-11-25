@@ -98,7 +98,7 @@ class Brocken::Katsuro::AST::Expr::Match v0.0.1 : isa(Brocken::Katsuro::AST::Nod
 class Brocken::Katsuro::AST::Expr::Substitution v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $op          : param : reader;          # '=~', set when bound to a target
     field $target      : param : reader;          # scalar lvalue being rewritten
-    field $regex       : param : reader;          # Expr::Regex carrying the pattern program
+    field $regex       : param : reader;          # Expr::Regex literal program, or a scalar Var naming a compiled descriptor
     field $replacement : param : reader;          # decoded literal replacement bytes
 };
 class Brocken::Katsuro::AST::Expr::LoweredValue v0.0.1 : isa(Brocken::Katsuro::AST::Node) {

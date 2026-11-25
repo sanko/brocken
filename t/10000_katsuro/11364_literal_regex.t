@@ -163,6 +163,19 @@ subtest 's/// lexes a pattern and a literal replacement' => sub {
     is( [ map { $_->{needs_matcher} } @subst ], [ 0, 0, 0, 0, 1, 0 ], 'multiline anchors select the matcher' );
 };
 
+subtest 's/// keeps a scalar pattern name distinct from a literal program' => sub {
+    my $tokens = Brocken::Katsuro::Lexer->new(
+        source => 's/$re/X/ s{$other}{Y}'
+    )->lex();
+
+    my @subst = grep { $_->{type} eq 'SUBST' } @$tokens;
+    is scalar @subst, 2, 'both substitutions still lex as single tokens';
+    is( [ map { $_->{pattern_var} } @subst ], [ '$re', '$other' ], 'the scalar pattern names are carried separately' );
+    is( [ map { $_->{pattern} } @subst ], [ '$re', '$other' ], 'the display pattern remains the source spelling' );
+    is( [ map { $_->{program} } @subst ], [ '', '' ], 'no literal byte program is compiled for a descriptor pattern' );
+    is( [ map { $_->{replacement} } @subst ], [ 'X', 'Y' ], 'replacements are still decoded as literal bytes' );
+};
+
 subtest 'unsupported regex syntax has named diagnostics' => sub {
     for my $case (
         [ 'my $s = "a"; exit($s =~ m/a^b/);',         qr/do not support '\^' yet/ ],
@@ -198,6 +211,8 @@ subtest 'unsupported regex syntax has named diagnostics' => sub {
         [ 'my $s = "a"; exit($s =~ s/a/b/e);',        qr/Regex modifiers are not supported yet \(found 'e'\)/ ],
         [ 'my Int $n = 1; exit($n =~ s/1/2/);',       qr/left operand of s\/\/\/ must be a string or untyped scalar/ ],
         [ 'my $s = "a"; exit($s =~ qr/abc/g);',       qr/Regex modifiers are not supported yet \(found 'g'\)/ ],
+        [ 'my $s = "a"; my $re = qr/a/; exit($s =~ s/$re/X/);', qr/The pattern of s\/\/\/ must be a compiled regex pointer/ ],
+        [ 'my $s = "a"; my ptr $re = qr/a/; exit($s =~ s/$re/X/i);', qr/Substitution pattern variables cannot carry modifiers yet/ ],
     ) {
         my ( $source, $want ) = @$case;
         my $ok = eval { Brocken->new->compile($source); 1 };
@@ -261,7 +276,7 @@ BROCKEN
         }
     }
     ok( $called, 'match variables lower through the one runtime reader' );
-    is scalar $module->functions->@*, 310, 'the match reader and substitution helper are in the snapshot';
+    is scalar $module->functions->@*, 311, 'the match reader and both substitution helpers are in the snapshot';
 };
 
 subtest 'm// parses to Expr::Match with a literal pattern' => sub {
@@ -386,7 +401,40 @@ BROCKEN
         'F000000000000E000000000000G01010100000DL62010100001AG000101000027' . "\0" . 'X' . "\0" . '000034000' . "\0",
         'program, replacement, and compile-time constants share one rodata payload'
     );
-    is scalar $module->functions->@*, 310, 'the substitution helper replaces no existing helpers';
+    is scalar $module->functions->@*, 311, 'the literal substitution helper is in the runtime snapshot';
+};
+
+subtest 's/// with a stored descriptor lowers through regex_substitute_compiled' => sub {
+    my $source = <<'BROCKEN';
+my String $s = "abc";
+my ptr $re = qr/(b)/;
+my $ok = $s =~ s/$re/X/;
+my $c = $1;
+exit 0;
+BROCKEN
+    my $ast = Brocken->new->parse($source);
+    my $subst = $ast->statements->[2]->init;
+    isa_ok( $subst, ['Brocken::Katsuro::AST::Expr::Substitution'] );
+    isa_ok( $subst->regex, ['Brocken::Katsuro::AST::Expr::Var'], 'the pattern stays a scalar variable in the AST' );
+    is( $subst->regex->name, 're', 'the pattern names the descriptor scalar' );
+    is( $subst->replacement, 'X', 'the replacement is still a literal byte string' );
+    ok( $ast->uses_match_state, 'a descriptor substitution reserves the hidden match record' );
+
+    my $module = Brocken->new->compile($source);
+    my ( %called, $call );
+    for my $fn ( $module->functions->@* ) {
+        for my $block ( $fn->blocks->@* ) {
+            for my $inst ( $block->instructions->@* ) {
+                next unless $inst->isa('Brocken::Lindsay::IR::Instruction::Call') && $inst->callee;
+                $called{ $inst->callee->name } = 1;
+                $call = $inst if $inst->callee->name eq 'Brocken::Runtime::regex_substitute_compiled';
+            }
+        }
+    }
+    ok( $called{'Brocken::Runtime::regex_substitute_compiled'}, 'descriptor substitution uses the compiled splice helper' );
+    ok( $call, 'the compiled substitution call was found' ) or return;
+    is( $call->operands->[3]->bytes, "X\0", 'the literal replacement is passed as one NUL-terminated rodata string' );
+    is scalar $module->functions->@*, 311, 'the compiled substitution helper is in the runtime snapshot';
 };
 
 subtest 'literal matching lowers through str_index without a new helper' => sub {
@@ -406,7 +454,7 @@ BROCKEN
         }
     }
     ok( $found, 'str_index call is present in the IR' );
-    is scalar $module->functions->@*, 310, '309 runtime helpers + entry; the matcher, compiled matcher, and substitution helpers are in the snapshot';
+    is scalar $module->functions->@*, 311, '310 runtime helpers + entry; the matcher, compiled matcher, and both substitution helpers are in the snapshot';
 };
 
 subtest 'anchors lower through existing runtime helpers' => sub {
@@ -430,7 +478,7 @@ BROCKEN
     for my $helper (qw[str_index str_len str_rindex_end str_cmp]) {
         ok( $called{"Brocken::Runtime::$helper"}, "$helper is reused by anchored matching" );
     }
-    is scalar $module->functions->@*, 310, 'match-state helpers do not disturb the anchor fast path';
+    is scalar $module->functions->@*, 311, 'match-state helpers do not disturb the anchor fast path';
 };
 
 subtest 'quantifiers and classes lower through regex_match' => sub {
@@ -454,7 +502,7 @@ BROCKEN
         }
     }
     ok( $called{'Brocken::Runtime::regex_match'}, 'the byte-program helper is called' );
-    is scalar $module->functions->@*, 310, 'one matcher helper serves all pattern atoms';
+    is scalar $module->functions->@*, 311, 'one matcher helper serves all pattern atoms';
 };
 
 subtest 'literal matching executes natively' => sub {
@@ -1102,6 +1150,59 @@ $s =~ s/b/X/;
 if ($s !~ m/aXc/) { exit 1; }
 if ($s =~ m/z/) { exit 2; }
 if ($& ne "aXc") { exit 3; }
+exit 0;
+BROCKEN
+};
+
+subtest 'compiled descriptors substitute natively' => sub {
+    native_case(<<'BROCKEN', 0, 's/$re/ replaces the first match and reports failure');
+my String $s = "abcabc";
+my ptr $re = qr/bc/;
+my $yes = $s =~ s/$re/X/;
+if (!$yes || $s ne "aXabc") { exit 1; }
+my ptr $none = qr/z/;
+my $no = $s =~ s/$none/Y/;
+if ($no) { exit 2; }
+if ($s ne "aXabc") { exit 3; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a compiled descriptor substitution exposes capture and match variables');
+my String $s = "abc";
+my ptr $re = qr/(b)/;
+my $ok = $s =~ s/$re/X/;
+if (!$ok || $s ne "aXc") { exit 1; }
+if ($1 ne "b" || $& ne "b" || $` ne "a" || $' ne "c" || $+ ne "b") { exit 2; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'descriptors carry anchors, modifiers, and alternation into s///');
+my String $s = "abcabc";
+my ptr $start = qr/^abc/;
+my $first = $s =~ s/$start/X/;
+if (!$first || $s ne "Xabc") { exit 1; }
+my String $t = "DoG";
+my ptr $fold = qr{^(?:cat|dog)$}i;
+my $folded = $t =~ s/$fold/Y/;
+if (!$folded || $t ne "Y") { exit 2; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a failed descriptor substitution preserves the target and previous match');
+my String $s = "abc";
+my ptr $re = qr/(a)/;
+my $ok = $s =~ s/$re/X/;
+if (!$ok || $s ne "Xbc") { exit 1; }
+my $failed = $s =~ s/$re/Y/;
+if ($failed || $s ne "Xbc") { exit 2; }
+if ($1 ne "a" || $& ne "a") { exit 3; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'paired delimiters and empty replacements work with descriptor patterns');
+my String $s = "a/b/c";
+my ptr $re = qr/b/;
+my $braced = $s =~ s{$re}{X};
+if (!$braced || $s ne "a/X/c") { exit 1; }
+my String $t = "abc";
+my $removed = $t =~ s/$re//;
+if (!$removed || $t ne "ac") { exit 2; }
 exit 0;
 BROCKEN
 };

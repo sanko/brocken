@@ -8828,12 +8828,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $found;
     }
 
-    # Non-global literal `s///`: match once through the same byte program as `m//`, then splice the literal replacement
-    # into the committed match range. The runtime helper returns a fresh String on success and null on failure, so a
-    # failed substitution leaves both the target and the previous match variables untouched. A successful substitution
-    # updates the match record from the original subject before the target is rewritten, matching Perl's match-variable
-    # semantics. Write-back reuses the ordinary assignment path so typed and boxed scalar slots keep their conversion
-    # and reference-count rules.
+    # Non-global `s///`: match once, then splice the literal replacement into the committed match range. A literal
+    # pattern keeps the packed `regex_substitute` payload; a pattern written as `$re` lowers to the runtime `qr//`
+    # descriptor and uses `regex_substitute_compiled`, which reuses the same matcher and splice rules. Both helpers
+    # return a fresh String on success and null on failure, so a failed substitution leaves the target and the previous
+    # match variables untouched. A successful substitution updates the match record from the original subject before
+    # the target is rewritten, matching Perl's match-variable semantics. Write-back reuses the ordinary assignment path
+    # so typed and boxed scalar slots keep their conversion and reference-count rules.
     method lower_substitution($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $target = $ast->target;
@@ -8841,13 +8842,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             unless $target && $target->isa('Brocken::Katsuro::AST::Expr::Var') && $target->sigil eq '$';
         Carp::croak( "s/// cannot be used with !~ at " . $self->_loc($ast) ) if ( $ast->op // '' ) eq '!~';
 
-        my $regex = $ast->regex;
+        my $pattern = $ast->regex;
+        my $is_literal = $pattern->isa('Brocken::Katsuro::AST::Expr::Regex');
         my %bit   = ( i => 1, m => 2, s => 4, x => 8 );
         my $bits  = 0;
-        for my $flag ( split //, $regex->flags // '' ) {
-            Carp::croak( "Unsupported regex modifier '$flag' at " . $self->_loc($ast) )
-                unless exists $bit{$flag};
-            $bits |= $bit{$flag};
+        if ($is_literal) {
+            for my $flag ( split //, $pattern->flags // '' ) {
+                Carp::croak( "Unsupported regex modifier '$flag' at " . $self->_loc($ast) )
+                    unless exists $bit{$flag};
+                $bits |= $bit{$flag};
+            }
         }
 
         my $raw     = $self->lower_expression($target);
@@ -8857,21 +8861,35 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $subject = $self->_stringify_value( $raw, $ast, $line, $col );
         $self->_emit_fuel_check( $line, $col );
 
-        my $ptr_type = Brocken::Lindsay::IR::Type::ptr();
-        my $trailer = sprintf '%06X%01X%01X%01X',
-            ( $regex->start // 0 ), ( $regex->anchored_start ? 1 : 0 ),
-            ( $regex->anchored_end ? 1 : 0 ), $bits;
-        my $payload = $self->_reflect_rodata(
-            ( $regex->program // '' ) . "\0" . ( $ast->replacement // '' ) . "\0" . $trailer
-        );
-        my $hb = $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col );
+        my $ptr_type   = Brocken::Lindsay::IR::Type::ptr();
+        my $hb         = $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col );
         my $state_cell = $self->_emit_match_state_cell( $line, $col );
-
-        my $updated = $builder->build_call(
-            $self->_reflect_runtime( 'regex_substitute', $ast, $line, $col ),
-            [ $hb, $subject, $payload, $state_cell ],
-            undef, $line, $col
-        );
+        my $updated;
+        if ($is_literal) {
+            my $trailer = sprintf '%06X%01X%01X%01X',
+                ( $pattern->start // 0 ), ( $pattern->anchored_start ? 1 : 0 ),
+                ( $pattern->anchored_end ? 1 : 0 ), $bits;
+            my $payload = $self->_reflect_rodata(
+                ( $pattern->program // '' ) . "\0" . ( $ast->replacement // '' ) . "\0" . $trailer
+            );
+            $updated = $builder->build_call(
+                $self->_reflect_runtime( 'regex_substitute', $ast, $line, $col ),
+                [ $hb, $subject, $payload, $state_cell ],
+                undef, $line, $col
+            );
+        }
+        else {
+            my $descriptor = $self->lower_expression($pattern);
+            my $desc_kind  = $descriptor->type ? $descriptor->type->kind : '';
+            Carp::croak( "The pattern of s/// must be a compiled regex pointer at " . $self->_loc($ast) )
+                unless $desc_kind eq 'ptr';
+            my $replacement = $self->_reflect_rodata( $ast->replacement // '' );
+            $updated = $builder->build_call(
+                $self->_reflect_runtime( 'regex_substitute_compiled', $ast, $line, $col ),
+                [ $hb, $subject, $descriptor, $replacement, $state_cell ],
+                undef, $line, $col
+            );
+        }
         my $null_ptr = Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
         my $ok = $builder->build_icmp( 'ne', $updated, $null_ptr, undef, $line, $col );
         my $stored = $builder->build_select( $ok, $updated, $subject, undef, $line, $col );
