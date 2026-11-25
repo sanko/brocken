@@ -35,7 +35,17 @@ Runs a compiled executable and checks its exit code.
 
 =item C<args> - Arrayref of command-line arguments to pass
 
+=item C<timeout> - Seconds before the child is killed and reaped (defaults to 30)
+
 =back
+
+=head2 executable_targets
+
+    my @targets = executable_targets();
+
+Returns the `[tag, platform]` pairs that C<answers> uses by default: the host, available cross targets, and Wasm when a
+runner is installed. C<BROCKEN_TEST_TARGETS> narrows that matrix for local work. It accepts exact tags or the aliases
+C<native>, C<cross>, C<wasm>, and C<all>, separated by commas or whitespace; the default is the full matrix.
 
 =head1 LICENSE
 

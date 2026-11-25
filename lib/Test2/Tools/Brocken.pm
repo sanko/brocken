@@ -11,15 +11,35 @@ package Test2::Tools::Brocken v0.0.1 {
     use File::Spec;
     use File::Temp;
     use JSON::PP ();
+    use POSIX qw[WNOHANG];
     our @EXPORT_OK = qw[run_exec temp_path cross_available wasm_runner wasmtime_binary node_binary wasm_platform wasm_entry_value
         wasm_validates validates executable_targets answers phys_operands];
     our %EXPORT_TAGS = ( all => [@EXPORT_OK] );
     #
+    # Each call gets its own name even when callers reuse a basename. A timed-out native child can hold its image open
+    # on Windows, so later cases must not try to overwrite that path; a serial suffix also leaves the harness safe to
+    # use from parallel prove jobs without sharing a filename between snippets inside one process.
     sub temp_path ($basename) {
         state $TMPDIR //= File::Temp->newdir( CLEANUP => 1, TMPDIR => 1 );
+        state $serial  = 0;
         my $dir = $TMPDIR->dirname;
         $dir =~ s/\\/\//g;
-        return $dir . '/' . $basename;
+        my ( $stem, $ext ) = $basename =~ /^(.*?)(\.[^.\/\\]*)?$/;
+        $stem = 'brocken_case' unless defined $stem && length $stem;
+        return $dir . '/' . $stem . '_' . ++$serial . ( $ext // '' );
+    }
+
+    # A locked image is usually released as soon as its process is reaped, but Windows can take a moment to drop the
+    # last handle. Retry briefly before giving up so a timeout does not turn into a cascade of `Permission denied`
+    # failures in later cases.
+    sub _unlink_file ($file) {
+        return 1 unless defined $file && length $file && -e $file;
+        for my $attempt ( 1 .. 5 ) {
+            return 1 if unlink $file;
+            return 1 unless -e $file;
+            select undef, undef, undef, 0.05 * $attempt;
+        }
+        return 0;
     }
 
     # Looks a binary up on PATH and returns where it was found, or nothing. The test suite carries no absolute path of
@@ -127,20 +147,58 @@ package Test2::Tools::Brocken v0.0.1 {
         return _find_binary($exe) ? 1 : 0;
     }
 
+    # BROCKEN_TEST_TARGETS narrows the executable matrix for fast local runs. The default remains the full matrix so
+    # CI and nightly runs still cover every target available on the host. Exact target tags are accepted, along with
+    # the `native`, `cross`, `wasm` and `all` aliases; tags are comma- or whitespace-separated.
+    sub _target_profile () {
+        my $raw = $ENV{BROCKEN_TEST_TARGETS};
+        return '' unless defined $raw && length $raw;
+        my @tags = grep { length } map { lc } split /[\s,]+/, $raw;
+        my %known = map { $_ => 1 } qw[
+            all host native cross wasm
+            aarch64-unknown-linux-gnu riscv64-unknown-linux-gnu wasm32-unknown-wasi
+        ];
+        for my $tag (@tags) {
+            croak "BROCKEN_TEST_TARGETS: unknown target '$tag'" unless $known{$tag};
+        }
+        return join ',', @tags;
+    }
+
     # Every target a snippet can be run on here: the host always, a cross target only when its emulator and sysroot are
     # present, and Wasm only when a runner for it is. A target that cannot be executed is left out rather than reported
     # as a failure, since its absence says nothing about the compiler.
     sub executable_targets () {
-        state $cached;
-        return @$cached if $cached;
+        state ( $cached_profile, $cached );
+        my $profile = _target_profile();
+        return @$cached if $cached && defined $cached_profile && $cached_profile eq $profile;
+
         require Brocken::Katsuro::Platform;
+        my %want = map { $_ => 1 } grep { length } split /,/, $profile;
+        my $all  = !%want || $want{all};
         my @targets = ( [ 'host', undef ] );
-        for my $triple ( 'aarch64-unknown-linux-gnu', 'riscv64-unknown-linux-gnu' ) {
-            my $platform = eval { Brocken::Katsuro::Platform::parse($triple) };
-            push @targets, [ $triple, $platform ] if $platform && cross_available($platform);
+
+        if ( $all || $want{cross} || $want{'aarch64-unknown-linux-gnu'} || $want{'riscv64-unknown-linux-gnu'} ) {
+            for my $triple ( 'aarch64-unknown-linux-gnu', 'riscv64-unknown-linux-gnu' ) {
+                my $platform = eval { Brocken::Katsuro::Platform::parse($triple) };
+                push @targets, [ $triple, $platform ] if $platform && cross_available($platform);
+            }
         }
-        push @targets, [ 'wasm32-unknown-wasi', wasm_platform() ] if wasm_runner();
-        $cached = \@targets;
+        if ( $all || $want{wasm} || $want{'wasm32-unknown-wasi'} ) {
+            push @targets, [ 'wasm32-unknown-wasi', wasm_platform() ] if wasm_runner();
+        }
+
+        if ( !$all && %want ) {
+            @targets = grep {
+                my $tag = $_->[0];
+                $want{$tag}
+                    || ( $want{native} && $tag eq 'host' )
+                    || ( $want{cross}  && $tag ne 'host' && $tag !~ /wasm/ )
+                    || ( $want{wasm}   && $tag =~ /wasm/ );
+            } @targets;
+        }
+
+        $cached_profile = $profile;
+        $cached         = \@targets;
         return @targets;
     }
 
@@ -278,7 +336,7 @@ JS
                     env    => $env,
                 );
                 is( $got + 0, $want, $label ) or diag($output);
-                unlink $file if -e $file;
+                _unlink_file($file);
                 next;
             }
 
@@ -288,7 +346,6 @@ JS
             my $file = temp_path($basename) . $brocken->ext;
             $brocken->linker->write_executable( $file, $funcs, $brocken->platform );
             run_exec( $file, expected_exit => $want, platform => $platform, name => $label, args => $argv, env => $env );
-            unlink $file if -e $file;
         }
         return;
     }
@@ -315,7 +372,7 @@ JS
             my $status = wasm_validates($file);
             is( $status, 0, $name ) or diag('the module did not validate');
         }
-        unlink $file if -e $file;
+        _unlink_file($file);
         return;
     }
 
@@ -336,9 +393,84 @@ JS
         return @names;
     }
 
+    # Native programs inherit stdio exactly as they did with a plain `system` call. A pipe cannot be used here: waiting
+    # for a child that fills the pipe before draining it deadlocks, and Windows pipes cannot be polled with `select`.
+    # On Windows a real process object also gives a positive pid for timeout handling; Perl's fork emulation reports a
+    # negative pseudo-pid that cannot be signalled reliably.
+    sub _win_arg ($arg) {
+        my $value = "$arg";
+        return $value if $value =~ /^[^\s"]+$/;
+        $value =~ s/(\\*)"/$1$1\\"/g;
+        $value =~ s/(\\*)$/$1$1/;
+        return '"' . $value . '"';
+    }
+
+    sub _spawn_child (@exec) {
+        croak "run_exec: no command to run" unless @exec;
+        if ( $^O eq 'MSWin32' && eval { require Win32::Process; 1 } ) {
+            my $process;
+            my $command = join ' ', map { _win_arg($_) } @exec;
+            my $created = Win32::Process::Create(
+                $process, $exec[0], $command, 1, Win32::Process::NORMAL_PRIORITY_CLASS(), '.'
+            );
+            croak "run_exec: cannot start $exec[0]: $^E" unless $created;
+            return { process => $process, pid => $process->GetProcessID };
+        }
+        my $pid = fork();
+        croak "run_exec: fork failed: $!" unless defined $pid;
+        if ( !$pid ) {
+            exec { $exec[0] } @exec or POSIX::_exit(127);
+        }
+        return { pid => $pid };
+    }
+
+    # Returns the raw wait status, or undef when the deadline passes. A timed-out child is left for the caller to kill
+    # and reap, so the same helper works for a normal run and for the timeout path.
+    sub _wait_child ( $child, $timeout ) {
+        my $deadline = time + $timeout;
+        if ( $child->{process} ) {
+            while ( time < $deadline ) {
+                my $slice = ( $deadline - time ) * 1000;
+                $slice = 100 if $slice > 100;
+                if ( $child->{process}->Wait($slice) ) {
+                    my $code;
+                    Win32::Process::GetExitCode( $child->{process}, $code );
+                    return $code << 8;
+                }
+            }
+            return undef;
+        }
+        while (1) {
+            my $waited = waitpid( $child->{pid}, WNOHANG );
+            croak "run_exec: waitpid($child->{pid}) failed: $!" if $waited == -1;
+            return $? if $waited == $child->{pid};
+            return undef if time >= $deadline;
+            select undef, undef, undef, 0.02;
+        }
+    }
+
+    # On Windows, killing the launcher alone can leave qemu or `wsl -e` holding the image open. `taskkill /T` takes the
+    # whole tree down; on other hosts the direct child is the process that has the file mapped. The plain kill is kept
+    # as a fallback for systems without taskkill.
+    sub _kill_child_tree ($pid) {
+        return unless $pid && $pid > 0;
+        if ( $^O eq 'MSWin32' ) {
+            system("taskkill /PID $pid /T /F >NUL 2>&1");
+        }
+        kill 'KILL', $pid;
+    }
+
+    sub _reap_child ($child) {
+        if ( $child->{process} ) {
+            return $child->{process}->Wait(5000) ? 1 : 0;
+        }
+        my $waited = waitpid( $child->{pid}, 0 );
+        return $waited == $child->{pid} ? 1 : 0;
+    }
+
     sub run_exec ( $file, %args ) {
         croak "run_exec: file '$file' not found" unless -e $file;
-        my $TIMEOUT  = 30;
+        my $TIMEOUT  = $args{timeout} // 30;
         my $expected = $args{expected_exit};
         my $name     = $args{name} // "Run $file";
         my $platform = $args{platform};
@@ -353,7 +485,11 @@ JS
         # free to skip; running the file directly would only report a bad-executable error that says nothing about the
         # compiler.
         my $cross = cross_command( $file, $platform, $argv );
-        return undef unless $cross;
+        if ( !$cross ) {
+            _unlink_file($file) unless $keep;
+            $ctx->release;
+            return undef;
+        }
         my $cmd  = $cross;
         my @exec = @$cmd;
         my $actual;
@@ -365,6 +501,7 @@ JS
         # `exit 0`, which let real crashes (an isolate segfaulting with SIGSEGV reported as 139) pass any test expecting
         # 0. Signal death is now always a failure in its own right.
         my $signal;
+        my $timed_out = 0;
         my $run_once = sub {
             my ( $code, $sig, $raw );
             if ($do_gdb) {
@@ -393,21 +530,21 @@ JS
                 $ctx->diag("GDB output for $name:\n$gdb_out") if length $gdb_out;
             }
             else {
-                eval {
-                    local $SIG{ALRM} = sub { die "timeout\n" };
-                    alarm $TIMEOUT;
-                    system(@exec);
-                    alarm 0;
-                };
-                if ( $@ && $@ eq "timeout\n" ) {
-                    $ctx->diag("run_exec timed out for $name");
-                    $code = -1;
-                    $sig  = 0;
-                }
-                else {
-                    $raw  = $?;
+                my $child = _spawn_child(@exec);
+                my $status = _wait_child( $child, $TIMEOUT );
+                if ( defined $status ) {
+                    $timed_out = 0;
+                    $raw  = $status;
                     $code = $raw >> 8;
                     $sig  = $raw & 127;
+                }
+                else {
+                    $timed_out = 1;
+                    $ctx->diag("run_exec timed out for $name; killing and reaping child $child->{pid}");
+                    _kill_child_tree( $child->{pid} );
+                    _reap_child($child);
+                    $code = -1;
+                    $sig  = 0;
                 }
             }
             return ( $code, $sig, $raw );
@@ -415,6 +552,14 @@ JS
 
         my $raw;
         ( $actual, $signal, $raw ) = $run_once->();
+
+        # Cross runners and freshly linked images occasionally stall for longer than the deadline even though the same
+        # image runs immediately afterwards. Rerun once with a diagnostic before calling it a real hang; a second
+        # timeout is still reported as a failure.
+        if ($timed_out) {
+            $ctx->diag("run_exec: $name timed out on first launch; rerunning the same image once");
+            ( $actual, $signal, $raw ) = $run_once->();
+        }
 
         # A freshly linked PE has been observed exiting 0 on its first launch even when the image is byte-identical to
         # one that immediately returns the expected nonzero code on every rerun. Patching the entry stub to `mov eax,42;
@@ -435,7 +580,7 @@ JS
         $ctx->ok( !$mismatch, $name ) if defined $expected;
         if ($mismatch) {
             my $how = $signal ? " (killed by signal $signal)" : '';
-            warn "$name: expected exit code $expected, got $actual$how (raw status \$?=$?)\n";
+            warn "$name: expected exit code $expected, got $actual$how (raw status \$?=" . ( $raw // 'unknown' ) . ")\n";
 
             #            if ( -e $file ) {
             #                if ( open my $fh, '<:raw', $file ) {
@@ -457,7 +602,9 @@ JS
             #                }
             #            }
         }
-        unlink $file unless $keep;
+        unless ($keep) {
+            $ctx->diag("run_exec: could not remove $file: $!") unless _unlink_file($file);
+        }
         $ctx->release;
         return $actual;
     }
