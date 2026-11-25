@@ -198,7 +198,9 @@ subtest 'unsupported regex syntax has named diagnostics' => sub {
         [ 'my $s = "a"; exit($s =~ m/[\\d-z]/);',     qr/ranges need literal endpoints/ ],
         [ 'my $s = "a"; exit($s =~ m/a/g);',          qr/Regex modifiers are not supported yet \(found 'g'\)/ ],
         [ 'my $s = "a"; exit($s =~ m/a/iam);',        qr/Regex modifiers are not supported yet \(found 'iam'\)/ ],
-        [ 'my $s = "a"; exit($s =~ $s);',             qr/right operand of =~ must be a regex or substitution literal/ ],
+        [ 'my $s = "a"; my Int $n = 1; exit($s =~ $n);', qr/right operand of =~ must be a compiled regex descriptor/ ],
+        [ 'my $s = "a"; my $re = "b"; exit($s =~ $re);', qr/right operand of =~ must be a compiled regex descriptor/ ],
+        [ 'my $s = "a"; my $re = qr/b/; $re = "b"; exit($s =~ $re);', qr/right operand of =~ must be a compiled regex descriptor/ ],
         [ 'exit(m/abc/);',                           qr/regex literal must be used with =~ or !~/ ],
         [ 'my $s = "a"; exit($s !~ s/a/b/);',         qr/s\/\/\/ cannot be used with !~/ ],
         [ 'my $s = "a"; exit("x" =~ s/a/b/);',        qr/left operand of s\/\/\/ must be a scalar variable/ ],
@@ -211,7 +213,9 @@ subtest 'unsupported regex syntax has named diagnostics' => sub {
         [ 'my $s = "a"; exit($s =~ s/a/b/e);',        qr/Regex modifiers are not supported yet \(found 'e'\)/ ],
         [ 'my Int $n = 1; exit($n =~ s/1/2/);',       qr/left operand of s\/\/\/ must be a string or untyped scalar/ ],
         [ 'my $s = "a"; exit($s =~ qr/abc/g);',       qr/Regex modifiers are not supported yet \(found 'g'\)/ ],
-        [ 'my $s = "a"; my $re = qr/a/; exit($s =~ s/$re/X/);', qr/The pattern of s\/\/\/ must be a compiled regex pointer/ ],
+        [ 'my $s = "a"; my Int $re = 1; exit($s =~ s/$re/X/);', qr/The pattern of s\/\/\/ must be a compiled regex descriptor/ ],
+        [ 'my $s = "a"; my $re = "b"; exit($s =~ s/$re/X/);', qr/The pattern of s\/\/\/ must be a compiled regex descriptor/ ],
+        [ 'my $s = "a"; my $re = qr/b/; $re = "b"; exit($s =~ s/$re/X/);', qr/The pattern of s\/\/\/ must be a compiled regex descriptor/ ],
         [ 'my $s = "a"; my ptr $re = qr/a/; exit($s =~ s/$re/X/i);', qr/Substitution pattern variables cannot carry modifiers yet/ ],
     ) {
         my ( $source, $want ) = @$case;
@@ -1074,6 +1078,45 @@ if ("xyz" !~ $re) {
 }
 exit 1;
 BROCKEN
+    native_case(<<'BROCKEN', 0, 'a descriptor stored in an untyped scalar is reusable');
+my $re = qr/b/;
+if ("abc" =~ $re) { }
+else { exit 1; }
+if ("xyz" =~ $re) { exit 2; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'an Any-held descriptor exposes captures and match variables');
+my $re = qr/(b)/;
+if ("abc" =~ $re) {
+    if ($1 eq "b" && $& eq "b" && $` eq "a" && $' eq "c") { exit 0; }
+}
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'an Any-held descriptor carries anchors, modifiers, and alternation');
+my $re = qr{^(?:cat|dog)$}i;
+if ("DoG" =~ $re) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a repeated Any-held descriptor keeps the previous match after a failure');
+my $re = qr/(a)/;
+if ("abc" =~ $re) { }
+if ("xyz" !~ $re) {
+    if ($1 eq "a") { exit 0; }
+}
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a descriptor copied into another untyped scalar keeps its provenance');
+my $re = qr/b/;
+my $copy = $re;
+if ("abc" =~ $copy) { exit 0; }
+exit 1;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a descriptor assigned after declaration is accepted');
+my $re;
+$re = qr/b/;
+if ("abc" =~ $re) { exit 0; }
+exit 1;
+BROCKEN
 };
 
 subtest 'literal substitution executes natively' => sub {
@@ -1203,6 +1246,43 @@ if (!$braced || $s ne "a/X/c") { exit 1; }
 my String $t = "abc";
 my $removed = $t =~ s/$re//;
 if (!$removed || $t ne "ac") { exit 2; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'an Any-held descriptor substitutes and reports failure');
+my String $s = "abcabc";
+my $re = qr/bc/;
+my $yes = $s =~ s/$re/X/;
+if (!$yes || $s ne "aXabc") { exit 1; }
+my $none = qr/z/;
+my $no = $s =~ s/$none/Y/;
+if ($no) { exit 2; }
+if ($s ne "aXabc") { exit 3; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'an Any-held descriptor substitution exposes capture variables');
+my String $s = "abc";
+my $re = qr/(b)/;
+my $ok = $s =~ s/$re/X/;
+if (!$ok || $s ne "aXc") { exit 1; }
+if ($1 ne "b" || $& ne "b" || $` ne "a" || $' ne "c" || $+ ne "b") { exit 2; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a failed Any-held descriptor substitution preserves the target and match');
+my String $s = "abc";
+my $re = qr/(a)/;
+my $ok = $s =~ s/$re/X/;
+if (!$ok || $s ne "Xbc") { exit 1; }
+my $failed = $s =~ s/$re/Y/;
+if ($failed || $s ne "Xbc") { exit 2; }
+if ($1 ne "a" || $& ne "a") { exit 3; }
+exit 0;
+BROCKEN
+    native_case(<<'BROCKEN', 0, 'a copied Any-held descriptor substitutes');
+my String $s = "abc";
+my $re = qr/b/;
+my $copy = $re;
+my $ok = $s =~ s/$copy/X/;
+if (!$ok || $s ne "aXc") { exit 1; }
 exit 0;
 BROCKEN
 };

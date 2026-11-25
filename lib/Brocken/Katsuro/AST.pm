@@ -93,7 +93,7 @@ class Brocken::Katsuro::AST::Expr::CompiledRegex v0.0.1 : isa(Brocken::Katsuro::
 class Brocken::Katsuro::AST::Expr::Match v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $op      : param : reader;              # '=~' or '!~'
     field $expr    : param : reader;              # stringified left operand
-    field $regex   : param : reader;              # Expr::Regex
+    field $regex   : param : reader;              # Expr::Regex, Expr::CompiledRegex, or a scalar Var holding a descriptor
 };
 class Brocken::Katsuro::AST::Expr::Substitution v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $op          : param : reader;          # '=~', set when bound to a target

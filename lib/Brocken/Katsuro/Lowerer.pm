@@ -68,6 +68,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $hash_var                  = {};    # var_name -> 1 (a local %hash; its slot holds a tag-8 table released by hash_release)
     field $hash_value_type           = {};    # var_name -> IR type of the hash's stored values (defaults to dynamic)
     field $ref_info                  = {};    # var_name -> Expr::Ref whose pointer the variable holds (postderef metadata)
+    field $regex_descriptor_slots    = {};    # refaddr(slot) -> 1 for a scalar statically known to hold a qr// descriptor
     field $rodata : reader           = {};    # label -> bytes for string constants
     field $pod_document              = undef; # opt-in Pod6 document for the Program currently being lowered
     field $pod_table_requested       = 0;     # true when this Program reads $=pod or a Pod6 table builtin
@@ -4011,6 +4012,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $alloca = $builder->build_alloca( $ir_type, $self->unique_value_name( '%' . $ast->name . '.addr' ), undef, $line, $col, $ast->name, $ast->type );
         }
         $symbols->{ $ast->name } = $alloca;
+        $self->_note_regex_descriptor_slot( $ast->name, $ast->postfix ? undef : $ast->init, $alloca );
         for my $a ( $ast->attrs->@* ) {
             Carp::croak( "Unknown variable attribute ':" . $a->{name} . "' at " . $self->_loc($ast) ) unless $a->{name} eq 'weak';
         }
@@ -4339,6 +4341,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         else {
             Carp::croak( "Assignment target must be a variable, field access, or array index at " . $self->_loc($target) );
+        }
+        if ( $ast->op eq '=' && $target->isa('Brocken::Katsuro::AST::Expr::Var') && $target->sigil eq '$' && $addr && !$is_field_target ) {
+            $self->_note_regex_descriptor_slot( $target->name, $ast->expr, $addr );
         }
         my $raw_val;
         if ( $ast->op eq '=' || $ast->op eq '//=' || $ast->op eq '||=' ) {
@@ -8701,6 +8706,39 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         );
     }
 
+    # Only an expression whose provenance is a `qr//` value may become a pattern source. Slot identity is used rather
+    # than the variable name so a shadowing declaration or a later assignment cannot make an unrelated scalar look
+    # descriptor-capable. A plain string stays a compile-time error instead of silently becoming a non-match.
+    method _expr_is_regex_descriptor($expr) {
+        return 0 unless $expr;
+        return 1 if $expr->isa('Brocken::Katsuro::AST::Expr::CompiledRegex');
+        if ( $expr->isa('Brocken::Katsuro::AST::Expr::Var') && $expr->sigil eq '$' ) {
+            my $slot = $symbols->{ $expr->name };
+            return $regex_descriptor_slots->{ refaddr($slot) } ? 1 : 0 if $slot;
+        }
+        return 0;
+    }
+
+    method _note_regex_descriptor_slot( $name, $expr, $addr ) {
+        return unless $addr;
+        my $key = refaddr($addr);
+        if ( $expr && $self->_expr_is_regex_descriptor($expr) ) { $regex_descriptor_slots->{$key} = 1 }
+        else                                                     { delete $regex_descriptor_slots->{$key} }
+    }
+
+    # A compiled descriptor may live in a native `ptr` scalar or be boxed in an untyped `Any` scalar. The boxed form is
+    # the same tag-4 pointer box a String uses, so `unbox_ptr` recovers the descriptor address. The runtime helpers
+    # still validate the descriptor magic as a backstop; the lowerer rejects an ordinary string before IR is emitted.
+    method _lower_regex_descriptor( $expr, $ast, $line, $col, $role ) {
+        my $value = $self->lower_expression($expr);
+        my $kind  = $value->type ? $value->type->kind : '';
+        return $value if $kind eq 'ptr';
+        if ( $kind eq 'dynamic' && $self->_expr_is_regex_descriptor($expr) ) {
+            return $builder->build_call( $self->_reflect_runtime( 'unbox_ptr', $ast, $line, $col ), [$value], undef, $line, $col );
+        }
+        Carp::croak( "$role must be a compiled regex descriptor at " . $self->_loc($ast) );
+    }
+
     # Literal `=~`/`!~`: stringify the left operand exactly as string comparisons do. Plain literal patterns keep the
     # fast path through the existing string helpers (`str_index`, `str_rindex_end`, `str_cmp`); a pattern using a
     # quantifier, dot, character class, group, alternation, `/i`, or `/m` with an edge anchor is compiled by the lexer
@@ -8739,14 +8777,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # literal fast path. The parser/pre-pass reserves the hidden cell at the `qr//` site, so captures and match
             # variables work at every later use of the descriptor.
             $needs_state = 1;
-            my $descriptor = $self->lower_expression($regex);
-            my $kind = $descriptor->type ? $descriptor->type->kind : '';
-            if ( $kind ne 'ptr' ) {
-                # Keep the historical diagnostic for a plain scalar RHS such as `$s =~ $s`.
-                Carp::croak( "The right operand of " . $ast->op . " must be a regex or substitution literal at " . $self->_loc($ast) )
-                    if $regex->isa('Brocken::Katsuro::AST::Expr::Var');
-                Carp::croak( "The right operand of " . $ast->op . " must be a compiled regex pointer at " . $self->_loc($ast) );
-            }
+            my $descriptor = $self->_lower_regex_descriptor(
+                $regex, $ast, $line, $col,
+                "The right operand of " . $ast->op
+            );
             my $ptr_type   = Brocken::Lindsay::IR::Type::ptr();
             my $hb         = $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col );
             my $state_cell = $self->_emit_match_state_cell( $line, $col );
@@ -8879,10 +8913,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             );
         }
         else {
-            my $descriptor = $self->lower_expression($pattern);
-            my $desc_kind  = $descriptor->type ? $descriptor->type->kind : '';
-            Carp::croak( "The pattern of s/// must be a compiled regex pointer at " . $self->_loc($ast) )
-                unless $desc_kind eq 'ptr';
+            my $descriptor = $self->_lower_regex_descriptor(
+                $pattern, $ast, $line, $col, 'The pattern of s///'
+            );
             my $replacement = $self->_reflect_rodata( $ast->replacement // '' );
             $updated = $builder->build_call(
                 $self->_reflect_runtime( 'regex_substitute_compiled', $ast, $line, $col ),
