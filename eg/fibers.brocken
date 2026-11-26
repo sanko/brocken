@@ -1,0 +1,31 @@
+# Cooperative fibers: `fiber_call` resumes a suspended body, and `fiber_yield` hands a value back to the caller.
+my $worker = Brocken::fiber_create(sub {
+    say('fiber: started');
+    my $sent = Brocken::fiber_yield(10);
+    say('fiber: resumed');
+    say($sent);
+    return $sent;
+});
+
+say('main: created fiber');
+my $yielded = Brocken::fiber_call($worker, 0);
+say('main: received yielded value');
+say($yielded);
+my $final = Brocken::fiber_call($worker, 7);
+say('main: finished fiber');
+say($final);
+
+# A second fiber publishes a final value; `fiber_await` drives it from the caller.
+my $awaiter = Brocken::fiber_create(sub {
+    say('awaiter: started');
+    Brocken::fiber_yield(41);
+    return 42;
+});
+
+my $published = Brocken::fiber_call($awaiter, 0);
+say($published);
+my $awaited = Brocken::fiber_await($awaiter);
+say('main: awaited');
+say($awaited);
+say('main: done');
+exit 0;

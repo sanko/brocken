@@ -1,0 +1,28 @@
+# A bounded channel carries boxed values between cooperating parts of one program.
+my ptr $queue = Brocken::chan_create(2);
+Brocken::chan_send($queue, 11);
+Brocken::chan_send($queue, 22);
+
+my i64 $first = Brocken::chan_recv($queue);
+my i64 $second = Brocken::chan_recv($queue);
+say('queue: first');
+say($first);
+say('queue: second');
+say($second);
+
+# A one-slot channel refuses a second send until the first value is drained.
+my ptr $slot = Brocken::chan_create(1);
+my i64 $accepted = Brocken::chan_try_send($slot, 7);
+my i64 $refused = Brocken::chan_try_send($slot, 9);
+my i64 $value = Brocken::chan_try_recv($slot);
+say('slot: accepted');
+say($accepted);
+say('slot: refused');
+say($refused);
+say('slot: value');
+say($value);
+
+Brocken::chan_close($slot);
+Brocken::chan_close($queue);
+say('channels: closed');
+exit 0;

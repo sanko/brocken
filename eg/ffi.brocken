@@ -1,0 +1,8 @@
+# `Brocken::libc` calls a real foreign function from the linked native image.
+# The first argument must be a string literal naming the C symbol.
+my i64 $negative = 0 - 142;
+my i64 $absolute = Brocken::libc("abs", $negative);
+
+say('libc: abs(-142)');
+say($absolute);
+exit 0;
