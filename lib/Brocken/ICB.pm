@@ -68,7 +68,7 @@ package Brocken::ICB v0.0.1 {
         PROCESS_ARGV_VALUE PROCESS_ENV_VALUE STATE_TABLE
         UNWIND_IP UNWIND_FP UNWIND_LANDING UNWIND_FRAME_SIZE UNWIND_ACTION UNWIND_EXCEPTION SHARED_HEAP
         SIZE ERR_OK ERR_OOM ERR_NO_FUEL ERR_SECURITY ERR_DIV_ZERO ERR_THROW ERR_STACK
-        HEAP_SIZE
+        HEAP_SIZE SHARED_LOCK SHARED_LOCK_OWNER SHARED_LOCK_DEPTH
         BLOCK_SIZE BLOCK_LIVE_COUNT_OFFSET BLOCK_NEXT_FREE_OFFSET
     ];
 
@@ -78,6 +78,13 @@ package Brocken::ICB v0.0.1 {
     # for 1MB here, so the arena bookkeeping the runtime keeps ran past the end of linear memory and a second boxed
     # variable trapped.
     use constant HEAP_SIZE => 0x100000;
+
+    # A shared heap state block reuses the ICB-sized header for allocator metadata. Its process-owned lock occupies the
+    # tail words that a normal ICB devotes to process/EH/unwind state; those words are never addressed through the shared
+    # block itself. 64 bytes is enough for pthread_mutex_t on supported POSIX targets and for a Windows SRWLOCK.
+    use constant SHARED_LOCK       => 184;
+    use constant SHARED_LOCK_OWNER => 248;
+    use constant SHARED_LOCK_DEPTH => 256;
 
     # Immix block geometry. A block is BLOCK_SIZE bytes and its trailer holds the live allocation count and the next
     # line index to scan. core.brocken reads these through the Brocken::icb_size/block_* intrinsics below, which the

@@ -187,6 +187,11 @@ subtest 'ICB layout matches committed offsets' => sub {
     is Brocken::ICB::BLOCK_SIZE(),              32768, 'BLOCK_SIZE=32768';
     is Brocken::ICB::BLOCK_LIVE_COUNT_OFFSET(), 32752, 'BLOCK_LIVE_COUNT_OFFSET=32752';
     is Brocken::ICB::BLOCK_NEXT_FREE_OFFSET(),  32760, 'BLOCK_NEXT_FREE_OFFSET=32760';
+
+    # Shared state blocks reinterpret the tail words a normal ICB uses for process/EH state as the process lock.
+    is Brocken::ICB::SHARED_LOCK(),       184, 'SHARED_LOCK=184';
+    is Brocken::ICB::SHARED_LOCK_OWNER(), 248, 'SHARED_LOCK_OWNER=248';
+    is Brocken::ICB::SHARED_LOCK_DEPTH(), 256, 'SHARED_LOCK_DEPTH=256';
 };
 
 # error on missing name/type

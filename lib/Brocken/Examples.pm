@@ -24,7 +24,7 @@ package Brocken::Examples v0.0.1 {
             stdout => join "\n",
             'queue: first', '11', 'queue: second', '22', 'slot: accepted', '1', 'slot: refused', '0', 'slot: value', '7', 'channels: closed'
         },
-        ffi => { file => 'ffi.brocken', exit => 0, stdout => join "\n", 'libc: abs(-142) == 142' },
+        ffi      => { file => 'ffi.brocken', exit => 0, stdout => join "\n", 'libc: abs(-142) == 142' },
         isolates => {
             file   => 'isolates.bkn',
             exit   => 0,
@@ -35,8 +35,7 @@ package Brocken::Examples v0.0.1 {
             file   => 'isolate_channels.bkn',
             exit   => 0,
             stdout => join "\n",
-            'channels: started two workers', 'channels: joined workers', '0', 'channels: received from workers', '56',
-            'channels: closed'
+            'channels: started two workers', 'channels: joined workers', '0', 'channels: received from workers', '56', 'channels: closed'
         }
     );
 

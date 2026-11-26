@@ -280,7 +280,7 @@ BROCKEN
         }
     }
     ok( $called, 'match variables lower through the one runtime reader' );
-    is scalar $module->functions->@*, 329,
+    is scalar $module->functions->@*, 344,
         'the match reader and both substitution helpers are in the snapshot';
 };
 
@@ -406,7 +406,7 @@ BROCKEN
         'F000000000000E000000000000G01010100000DL62010100001AG000101000027' . "\0" . 'X' . "\0" . '000034000' . "\0",
         'program, replacement, and compile-time constants share one rodata payload'
     );
-    is scalar $module->functions->@*, 329,
+    is scalar $module->functions->@*, 344,
         'the literal substitution helper is in the runtime snapshot';
 };
 
@@ -440,7 +440,7 @@ BROCKEN
     ok( $called{'Brocken::Runtime::regex_substitute_compiled'}, 'descriptor substitution uses the compiled splice helper' );
     ok( $call, 'the compiled substitution call was found' ) or return;
     is( $call->operands->[3]->bytes, "X\0", 'the literal replacement is passed as one NUL-terminated rodata string' );
-    is scalar $module->functions->@*, 329,
+    is scalar $module->functions->@*, 344,
         'the compiled substitution helper is in the runtime snapshot';
 };
 
@@ -461,8 +461,8 @@ BROCKEN
         }
     }
     ok( $found, 'str_index call is present in the IR' );
-    is scalar $module->functions->@*, 329,
-        '316 runtime helpers + 12 Affix declarations + entry; the matcher, compiled matcher, and both substitution helpers are in the snapshot';
+    is scalar $module->functions->@*, 344,
+        '331 runtime helpers + 12 Affix declarations + entry; the matcher, compiled matcher, and both substitution helpers are in the snapshot';
 };
 
 subtest 'anchors lower through existing runtime helpers' => sub {
@@ -486,7 +486,7 @@ BROCKEN
     for my $helper (qw[str_index str_len str_rindex_end str_cmp]) {
         ok( $called{"Brocken::Runtime::$helper"}, "$helper is reused by anchored matching" );
     }
-    is scalar $module->functions->@*, 329,
+    is scalar $module->functions->@*, 344,
         'match-state helpers do not disturb the anchor fast path';
 };
 
@@ -511,7 +511,7 @@ BROCKEN
         }
     }
     ok( $called{'Brocken::Runtime::regex_match'}, 'the byte-program helper is called' );
-    is scalar $module->functions->@*, 329,
+    is scalar $module->functions->@*, 344,
         'one matcher helper serves all pattern atoms';
 };
 

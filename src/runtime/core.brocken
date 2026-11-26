@@ -46,34 +46,34 @@ package Brocken::Runtime {
     # Allocator and GC metadata live in shared_heap($hb), which aliases the ICB for the current single-heap paths. The
     # control words below stay on $hb itself so a future shared thread can keep private fuel/unwind/EH state.
     sub get_heap_cursor( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( shared_heap($hb) ); }
-    sub set_heap_cursor( ptr $hb, ptr $val )              { Brocken::store_i64( shared_heap($hb), $val ); }
+    sub set_heap_cursor( ptr $hb, ptr $val )              { shared_heap_store_ptr( $hb, shared_heap($hb), $val ); }
     sub get_current_fcb( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( Brocken::ptr_add( $hb, 8 ) ); }
     sub set_current_fcb( ptr $hb, ptr $val )              { Brocken::store_i64( Brocken::ptr_add( $hb, 8 ), $val ); }
     sub get_fiber_head( ptr $hb ) : returns(ptr)          { return Brocken::load_i64( Brocken::ptr_add( $hb, 16 ) ); }
     sub set_fiber_head( ptr $hb, ptr $val )               { Brocken::store_i64( Brocken::ptr_add( $hb, 16 ), $val ); }
     sub get_immix_cursor( ptr $hb ) : returns(ptr)        { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 24 ) ); }
-    sub set_immix_cursor( ptr $hb, ptr $val )             { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 24 ), $val ); }
+    sub set_immix_cursor( ptr $hb, ptr $val )             { shared_heap_store_ptr( $hb, Brocken::ptr_add( shared_heap($hb), 24 ), $val ); }
     sub get_immix_limit( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 32 ) ); }
-    sub set_immix_limit( ptr $hb, ptr $val )              { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 32 ), $val ); }
+    sub set_immix_limit( ptr $hb, ptr $val )              { shared_heap_store_ptr( $hb, Brocken::ptr_add( shared_heap($hb), 32 ), $val ); }
     sub get_free_blocks( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 40 ) ); }
-    sub set_free_blocks( ptr $hb, ptr $val )              { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 40 ), $val ); }
+    sub set_free_blocks( ptr $hb, ptr $val )              { shared_heap_store_ptr( $hb, Brocken::ptr_add( shared_heap($hb), 40 ), $val ); }
     sub get_free16_head( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 48 ) ); }
-    sub set_free16_head( ptr $hb, ptr $val )              { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 48 ), $val ); }
+    sub set_free16_head( ptr $hb, ptr $val )              { shared_heap_store_ptr( $hb, Brocken::ptr_add( shared_heap($hb), 48 ), $val ); }
     sub get_free_big_head( ptr $hb ) : returns(ptr)       { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 144 ) ); }
-    sub set_free_big_head( ptr $hb, ptr $val )            { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 144 ), $val ); }
+    sub set_free_big_head( ptr $hb, ptr $val )            { shared_heap_store_ptr( $hb, Brocken::ptr_add( shared_heap($hb), 144 ), $val ); }
     sub get_suspect_buffer_head( ptr $hb ) : returns(ptr) { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 56 ) ); }
-    sub set_suspect_buffer_head( ptr $hb, ptr $val )      { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 56 ), $val ); }
+    sub set_suspect_buffer_head( ptr $hb, ptr $val )      { shared_heap_store_ptr( $hb, Brocken::ptr_add( shared_heap($hb), 56 ), $val ); }
 
     # Number of objects currently queued on the suspect buffer. The runtime keeps this incrementally so the R3 push site
     # can decide whether the buffer is "full" without walking the list. A value of -1 is the sentinel that a drain is in
     # progress: it suppresses both the re-entry trigger and any new buffering, so a DESTROY run in Phase 3 cannot mutate
     # the list the sweep is iterating.
     sub get_suspect_count( ptr $hb ) : returns(i64) { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 160 ) ); }
-    sub set_suspect_count( ptr $hb, i64 $val )      { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 160 ), $val ); }
+    sub set_suspect_count( ptr $hb, i64 $val )      { shared_heap_store_i64( $hb, Brocken::ptr_add( shared_heap($hb), 160 ), $val ); }
     sub get_arena_size( ptr $hb ) : returns(i64)    { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 168 ) ); }
-    sub set_arena_size( ptr $hb, i64 $val )         { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 168 ), $val ); }
+    sub set_arena_size( ptr $hb, i64 $val )         { shared_heap_store_i64( $hb, Brocken::ptr_add( shared_heap($hb), 168 ), $val ); }
     sub get_los_head( ptr $hb ) : returns(ptr)      { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 176 ) ); }
-    sub set_los_head( ptr $hb, ptr $val )           { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 176 ), $val ); }
+    sub set_los_head( ptr $hb, ptr $val )           { shared_heap_store_ptr( $hb, Brocken::ptr_add( shared_heap($hb), 176 ), $val ); }
 
     # Process state captured at entry. Only the entry prologue writes the raw fields through `set_process_*`; `_init`
     # deliberately leaves them alone. The converted @ARGV array and %ENV table are built once, after the heap is live,
@@ -104,7 +104,9 @@ package Brocken::Runtime {
     # Run a drain once enough suspects have accumulated to make a full sweep worthwhile. Guarded by the -1 sentinel (see
     # get_suspect_count) so a sweep's own DESTROY cannot re-enter it.
     sub maybe_gc_drain( ptr $hb ) {
+        shared_heap_enter($hb);
         gc_drain($hb) if Brocken::ptr_cmp_ge( get_suspect_count($hb), gc_suspect_threshold() );
+        shared_heap_leave($hb);
         return;
     }
     sub get_fuel( ptr $hb ) : returns(i64) { return Brocken::load_i64( Brocken::ptr_add( $hb, 64 ) ); }
@@ -116,12 +118,12 @@ package Brocken::Runtime {
     sub get_current_block( ptr $hb ) : returns(ptr) { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 80 ) ); }
 
     sub set_current_block( ptr $hb, ptr $val ) {
-        Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 80 ), $val );
+        shared_heap_store_ptr( $hb, Brocken::ptr_add( shared_heap($hb), 80 ), $val );
     }
     sub get_memory_limit( ptr $hb ) : returns(i64)            { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 88 ) ); }
-    sub set_memory_limit( ptr $hb, i64 $val )                 { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 88 ), $val ); }
+    sub set_memory_limit( ptr $hb, i64 $val )                 { shared_heap_store_i64( $hb, Brocken::ptr_add( shared_heap($hb), 88 ), $val ); }
     sub get_memory_used( ptr $hb ) : returns(i64)             { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 96 ) ); }
-    sub set_memory_used( ptr $hb, i64 $val )                  { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 96 ), $val ); }
+    sub set_memory_used( ptr $hb, i64 $val )                  { shared_heap_store_i64( $hb, Brocken::ptr_add( shared_heap($hb), 96 ), $val ); }
     sub get_capabilities( ptr $hb ) : returns(i64)            { return Brocken::load_i64( Brocken::ptr_add( $hb, 104 ) ); }
     sub set_capabilities( ptr $hb, i64 $val )                 { Brocken::store_i64( Brocken::ptr_add( $hb, 104 ), $val ); }
     sub get_gate_table( ptr $hb ) : returns(ptr)              { return Brocken::load_i64( Brocken::ptr_add( $hb, 112 ) ); }
@@ -156,6 +158,76 @@ package Brocken::Runtime {
         my ptr $state = get_shared_heap($hb);
         return $hb if Brocken::ptr_cmp_eq( $state, 0 );
         return $state;
+    }
+
+    # Shared-heap state blocks carry a process-owned lock in the tail words a normal ICB reserves for EH/unwind state.
+    # The owner word is the ICB view that currently holds it, so nested runtime calls from the same view re-enter without
+    # deadlocking. With SHARED_HEAP == 0 every helper below is a no-op: single-heap programs keep the old lock-free paths.
+    sub shared_heap_clear( ptr $p, i64 $size ) {
+        my i64 $off = 0;
+        while ( Brocken::ptr_cmp_lt( $off, $size ) ) {
+            Brocken::store_i64( Brocken::ptr_add( $p, $off ), 0 );
+            $off = Brocken::i64_add( $off, 8 );
+        }
+        return;
+    }
+    sub shared_heap_lock_init( ptr $sh ) {
+        shared_heap_clear( Brocken::ptr_add( $sh, Brocken::icb_shared_lock() ), 64 );
+        shared_heap_clear( Brocken::ptr_add( $sh, Brocken::icb_shared_lock_owner() ), 8 );
+        shared_heap_clear( Brocken::ptr_add( $sh, Brocken::icb_shared_lock_depth() ), 8 );
+        Brocken::mutex_init( Brocken::ptr_add( $sh, Brocken::icb_shared_lock() ) );
+        return;
+    }
+    sub shared_heap_enter( ptr $hb ) {
+        my ptr $sh = get_shared_heap($hb);
+        return if Brocken::ptr_cmp_eq( $sh, 0 );
+        my ptr $owner_ptr = Brocken::ptr_add( $sh, Brocken::icb_shared_lock_owner() );
+        my ptr $depth_ptr = Brocken::ptr_add( $sh, Brocken::icb_shared_lock_depth() );
+        if ( Brocken::ptr_cmp_eq( Brocken::load_i64($owner_ptr), $hb ) ) {
+            Brocken::store_i64( $depth_ptr, Brocken::i64_add( Brocken::load_i64($depth_ptr), 1 ) );
+            return;
+        }
+        Brocken::mutex_lock( Brocken::ptr_add( $sh, Brocken::icb_shared_lock() ) );
+        Brocken::store_i64( $owner_ptr, $hb );
+        Brocken::store_i64( $depth_ptr, 1 );
+        return;
+    }
+    sub shared_heap_leave( ptr $hb ) {
+        my ptr $sh = get_shared_heap($hb);
+        return if Brocken::ptr_cmp_eq( $sh, 0 );
+        my ptr $owner_ptr = Brocken::ptr_add( $sh, Brocken::icb_shared_lock_owner() );
+        my ptr $depth_ptr = Brocken::ptr_add( $sh, Brocken::icb_shared_lock_depth() );
+        my i64 $depth     = Brocken::load_i64($depth_ptr);
+        if ( Brocken::ptr_cmp_gt( $depth, 1 ) ) {
+            Brocken::store_i64( $depth_ptr, Brocken::i64_sub( $depth, 1 ) );
+            return;
+        }
+        Brocken::store_i64( $owner_ptr, 0 );
+        Brocken::store_i64( $depth_ptr, 0 );
+        Brocken::mutex_unlock( Brocken::ptr_add( $sh, Brocken::icb_shared_lock() ) );
+        return;
+    }
+    sub shared_heap_store_ptr( ptr $hb, ptr $addr, ptr $val ) {
+        shared_heap_enter($hb);
+        Brocken::store_i64( $addr, $val );
+        shared_heap_leave($hb);
+        return;
+    }
+    sub shared_heap_store_i64( ptr $hb, ptr $addr, i64 $val ) {
+        shared_heap_enter($hb);
+        Brocken::store_i64( $addr, $val );
+        shared_heap_leave($hb);
+        return;
+    }
+    # Publish a fresh process-owned state block. Zeroing happens before SHARED_HEAP is visible to the ICB, so no other
+    # thread can observe a half-initialized allocator or mutex. Only the shared cursors are seeded; private control words
+    # of $hb belong to its owner and must not be reset here.
+    sub shared_heap_attach( ptr $hb, ptr $sh, i64 $heap_size ) {
+        shared_heap_clear( $sh, Brocken::icb_size() );
+        shared_heap_lock_init($sh);
+        set_shared_heap( $hb, $sh );
+        _seed_shared_heap( $hb, $sh, $heap_size );
+        return;
     }
 
     # Immix block geometry
@@ -208,11 +280,9 @@ package Brocken::Runtime {
         return;
     }
 
-    # Initialize the heap state block and the private control words of its ICB view. For the main ICB and every isolate
-    # SHARED_HEAP is zero, so $sh aliases $heap_base; a shared thread points SHARED_HEAP at a process-owned block and
-    # keeps the control words below private. Callers seed SHARED_HEAP before calling _init; this helper never clears it.
-    sub _init( ptr $heap_base, i64 $heap_size ) {
-        my ptr $sh = shared_heap($heap_base);
+    # Seed only the allocator/GC words of a heap state block. Shared workers call this through shared_heap_attach so a
+    # worker never has its private fuel, error, gate, process, EH, or unwind words clobbered by main-entry _init logic.
+    sub _seed_shared_heap( ptr $heap_base, ptr $sh, i64 $heap_size ) {
         set_arena_size( $heap_base, $heap_size );
         set_los_head( $heap_base, Brocken::ptr_add( $sh, $heap_size ) );
 
@@ -227,8 +297,6 @@ package Brocken::Runtime {
         Brocken::store_i64( Brocken::ptr_add( $block_base, block_next_free_offset() ),  0 );
         mark_line( $block_base, 0 );
         set_heap_cursor( $heap_base, $line0_data );
-        set_current_fcb( $heap_base, 0 );
-        set_fiber_head( $heap_base, 0 );
         set_immix_cursor( $heap_base, $line0_data );
         set_immix_limit( $heap_base, Brocken::ptr_add( $block_base, 256 ) );
         set_free_blocks( $heap_base, 0 );
@@ -236,11 +304,22 @@ package Brocken::Runtime {
         set_free_big_head( $heap_base, 0 );
         set_suspect_buffer_head( $heap_base, 0 );
         set_suspect_count( $heap_base, 0 );
-        set_fuel( $heap_base, 0 );
-        set_err_code( $heap_base, 0 );
         set_current_block( $heap_base, $block_base );
         set_memory_limit( $heap_base, 0 );
         set_memory_used( $heap_base, 0 );
+        return;
+    }
+
+    # Initialize the heap state block and the private control words of its ICB view. For the main ICB and every isolate
+    # SHARED_HEAP is zero, so $sh aliases $heap_base; a shared thread points SHARED_HEAP at a process-owned block and
+    # keeps the control words below private. Callers seed SHARED_HEAP before calling _init; this helper never clears it.
+    sub _init( ptr $heap_base, i64 $heap_size ) {
+        my ptr $sh = shared_heap($heap_base);
+        _seed_shared_heap( $heap_base, $sh, $heap_size );
+        set_current_fcb( $heap_base, 0 );
+        set_fiber_head( $heap_base, 0 );
+        set_fuel( $heap_base, 0 );
+        set_err_code( $heap_base, 0 );
         set_capabilities( $heap_base, 0 );
         set_gate_table( $heap_base, 0 );
         set_host_icb( $heap_base, 0 );
@@ -808,7 +887,14 @@ package Brocken::Runtime {
     # LOS path: allocate from the top of the arena downwards.
     # Hot path: check segregated free list (free16_head).
     # Cold path: line-aware bump allocation within current Immix block.
+    # The wrapper owns the shared-heap mutex for the whole allocation; inner helpers re-enter it through the owner word.
     sub bump_alloc( ptr $heap_base, i64 $size ) : returns(ptr) {
+        shared_heap_enter($heap_base);
+        my ptr $result = _bump_alloc( $heap_base, $size );
+        shared_heap_leave($heap_base);
+        return $result;
+    }
+    sub _bump_alloc( ptr $heap_base, i64 $size ) : returns(ptr) {
         my ptr $sh = shared_heap($heap_base);
 
         # Isolate allocations >= 4 KiB into distinct virtual memory equivalent
@@ -1029,7 +1115,19 @@ package Brocken::Runtime {
     # Decrement the reference count of a fat scalar at $obj.
     # When RC reaches 0, pushes the object onto the segregated free list for immediate reuse (hot path) AND decrements the
     # owning block's live_count. If live_count reaches 0, the entire block is recycled to free_blocks. OS distinct allocations are unmapped.
+    # The RC store and free-list mutation are serialized with allocator state; increments remain non-atomic until the
+    # dedicated atomic refcount surface lands, so shared objects must not be published yet.
     sub decref( ptr $obj, ptr $heap_base ) {
+        if ( Brocken::ptr_cmp_eq( $heap_base, 0 ) ) {
+            _decref( $obj, $heap_base );
+            return;
+        }
+        shared_heap_enter($heap_base);
+        _decref( $obj, $heap_base );
+        shared_heap_leave($heap_base);
+        return;
+    }
+    sub _decref( ptr $obj, ptr $heap_base ) {
         if ( Brocken::ptr_cmp_eq( $obj, 0 ) ) {
             return;
         }
@@ -1111,6 +1209,15 @@ package Brocken::Runtime {
     # at the call site, where the instance's static class is known, instead of through an indirect call the runtime cannot
     # make. The suspect-buffer bookkeeping matches decref (R3) for counts that stay live.
     sub decref_obj( ptr $obj, ptr $heap_base ) : returns(i64) {
+        if ( Brocken::ptr_cmp_eq( $heap_base, 0 ) ) {
+            return _decref_obj( $obj, $heap_base );
+        }
+        shared_heap_enter($heap_base);
+        my i64 $rc = _decref_obj( $obj, $heap_base );
+        shared_heap_leave($heap_base);
+        return $rc;
+    }
+    sub _decref_obj( ptr $obj, ptr $heap_base ) : returns(i64) {
         if ( Brocken::ptr_cmp_eq( $obj, 0 ) ) {
             return 0;
         }
@@ -1135,6 +1242,16 @@ package Brocken::Runtime {
     # header, which decref_obj already updated. Class instances always land on the 16-byte free list, so the tag-9 array
     # path of decref does not apply.
     sub free_obj( ptr $obj, ptr $heap_base ) {
+        if ( Brocken::ptr_cmp_eq( $heap_base, 0 ) ) {
+            _free_obj( $obj, $heap_base );
+            return;
+        }
+        shared_heap_enter($heap_base);
+        _free_obj( $obj, $heap_base );
+        shared_heap_leave($heap_base);
+        return;
+    }
+    sub _free_obj( ptr $obj, ptr $heap_base ) {
         if ( Brocken::ptr_cmp_eq( $obj, 0 ) ) {
             return;
         }
@@ -1374,6 +1491,12 @@ package Brocken::Runtime {
     }
 
     sub push_suspect_buffer( ptr $obj, ptr $hb ) {
+        shared_heap_enter($hb);
+        _push_suspect_buffer( $obj, $hb );
+        shared_heap_leave($hb);
+        return;
+    }
+    sub _push_suspect_buffer( ptr $obj, ptr $hb ) {
 
         # A drain in progress (count == -1) must not be handed new nodes: it is walking the very list this would extend,
         # and Phase 3 runs user DESTROY, which may decref and try to enqueue. Dropping the push only defers that suspect
@@ -1399,6 +1522,12 @@ package Brocken::Runtime {
     }
 
     sub pop_suspect_buffer( ptr $hb ) : returns(ptr) {
+        shared_heap_enter($hb);
+        my ptr $obj = _pop_suspect_buffer($hb);
+        shared_heap_leave($hb);
+        return $obj;
+    }
+    sub _pop_suspect_buffer( ptr $hb ) : returns(ptr) {
         my ptr $node = get_suspect_buffer_head($hb);
         if ( Brocken::ptr_cmp_eq( $node, 0 ) ) {
             return 0;
@@ -1738,8 +1867,15 @@ package Brocken::Runtime {
     # each reclaimed instance's DESTROY while the rest of the candidate set is still allocated, then frees the lot.
     #
     # The count is parked at -1 for the duration so a decref from Phase 3's DESTROY cannot re-enter the sweep or extend the
-    # list phases 2 and 3 are walking.
+    # list phases 2 and 3 are walking. The wrapper serializes the whole sweep so two ICB views sharing a state block
+    # cannot interleave phases; the -1 sentinel still guards re-entry from the same view.
     sub gc_drain( ptr $hb ) {
+        shared_heap_enter($hb);
+        _gc_drain($hb);
+        shared_heap_leave($hb);
+        return;
+    }
+    sub _gc_drain( ptr $hb ) {
         if ( Brocken::ptr_cmp_eq( $hb, 0 ) ) {
             return;
         }

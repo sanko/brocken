@@ -158,6 +158,11 @@ Scratch slot for the in-flight exception wrapper, so landing code can recover it
 Pointer to the process-owned heap state block. Zero for the main ICB and every isolate, which makes allocator accessors
 alias the ICB itself. A shared-memory thread keeps its control words in the ICB and points this field at a shared block.
 
+When C<SHARED_HEAP> is nonzero the state block reuses the 296-byte header for allocator metadata, and its tail holds the
+process lock instead of this ICB's process and unwind words: C<SHARED_LOCK> is 184 (a 64-byte mutex slot),
+C<SHARED_LOCK_OWNER> is 248 (the ICB view that currently holds it), and C<SHARED_LOCK_DEPTH> is 256 (the recursion count).
+Those constants describe the shared block's tail; the ICB's own fields above remain at their original offsets.
+
 =item 296 - C<SIZE>
 
 The size of the whole block, 296. This is what to reserve for an isolate.
@@ -197,7 +202,8 @@ exported by default:
 C<HEAP_CURSOR>, C<CURRENT_FCB>, C<FIBER_HEAD>, C<IMMIX_CURSOR>, C<IMMIX_LIMIT>, C<FREE_BLOCKS>, C<FREE16_HEAD>,
 C<SUSPECT_BUFFER_HEAD>, C<FUEL>, C<ERR_CODE>, C<CURRENT_BLOCK>, C<MEMORY_LIMIT>, C<MEMORY_USED>, C<CAPABILITIES>,
 C<GATE_TABLE>, C<HOST_ICB>, C<EXCEPTION_HANDLER_STACK>, C<THROWN_VALUE>, C<STATE_TABLE>, C<UNWIND_IP>, C<UNWIND_FP>,
-C<UNWIND_LANDING>, C<UNWIND_FRAME_SIZE>, C<UNWIND_ACTION>, C<UNWIND_EXCEPTION>, C<SHARED_HEAP>, and C<SIZE>.
+C<UNWIND_LANDING>, C<UNWIND_FRAME_SIZE>, C<UNWIND_ACTION>, C<UNWIND_EXCEPTION>, C<SHARED_HEAP>, and C<SIZE>. The
+shared-state tail constants C<SHARED_LOCK>, C<SHARED_LOCK_OWNER>, and C<SHARED_LOCK_DEPTH> are exported alongside them.
 
 =head2 Error constants
 

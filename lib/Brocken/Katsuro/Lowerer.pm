@@ -10571,6 +10571,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $name eq 'icb_shared_heap' ) {
             return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::SHARED_HEAP() );
         }
+        if ( $name eq 'icb_shared_lock' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::SHARED_LOCK() );
+        }
+        if ( $name eq 'icb_shared_lock_owner' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::SHARED_LOCK_OWNER() );
+        }
+        if ( $name eq 'icb_shared_lock_depth' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::SHARED_LOCK_DEPTH() );
+        }
         if ( $name eq 'process_ptr_size' ) {
             return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $target_is_wasm ? 4 : 8 );
         }
