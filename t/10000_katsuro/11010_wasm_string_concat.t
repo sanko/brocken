@@ -11,6 +11,41 @@ use feature qw[class];
 # Dynamic string concatenation used to lower to strlen + malloc + strcpy + strcat. A Wasm module emits no import
 # section, so the linker died on the undefined libc symbols. Section 5.4 routes `.` through the managed
 # Brocken::Runtime::str_concat instead.
+subtest 'libc and libm Affix declarations fold on Wasm' => sub {
+    my $platform = wasm_platform();
+    my $brocken  = Brocken->new( platform => $platform );
+    my $module   = $brocken->compile(<<'BROCKEN');
+use feature 'brocken_native_types';
+sub ffi_abs(i64 $value) :returns(i64) :affix(libc(), 'abs');
+sub ffi_pow(f64 $base, f64 $exp) :returns(f64) :affix(libm(), 'pow');
+my i64 $a = ffi_abs(-3);
+my f64 $p = ffi_pow(2.0, 3.0);
+exit 0;
+BROCKEN
+    my ($entry) = grep { $_->name eq '_BROCKEN_ENTRY' } $module->functions->@*;
+    my @foreign_calls;
+    for my $block ( $entry->blocks->@* ) {
+        for my $inst ( $block->instructions->@* ) {
+            next unless $inst->isa('Brocken::Lindsay::IR::Instruction::Call') && $inst->callee;
+            push @foreign_calls, $inst->callee->name if $inst->callee->is_foreign;
+        }
+    }
+    is scalar @foreign_calls, 0, 'the entry makes no call to the folded CRT externs';
+
+    my $funcs = $brocken->codegen->emit_functions( $module->functions );
+    my $file  = temp_path('wasm_affix_fold') . '.wasm';
+    my $ok    = eval {
+        $brocken->linker->write_executable( $file, $funcs, $platform );
+        1;
+    };
+    ok( $ok, 'a module with folded CRT declarations links' ) or diag($@);
+    SKIP: {
+        skip 'no Wasm runner is available', 1 unless wasm_runner();
+        is( wasm_validates($file), 0, 'folded module validates' ) if $ok;
+    }
+    unlink $file if -e $file;
+};
+
 subtest 'Dynamic concat lowers to a single str_concat runtime call, no libc' => sub {
     my $platform = wasm_platform();
     my $brocken  = Brocken->new( platform => $platform );
@@ -18,13 +53,14 @@ subtest 'Dynamic concat lowers to a single str_concat runtime call, no libc' => 
 my String $s = 42 . " hello";
 exit 0;
 BROCKEN
+    # Runtime helpers own the typed libc declarations (malloc/free and the unwind hooks), so inspect the user entry
+    # body itself: concat must not add a direct libc call of its own.
+    my ($entry) = grep { $_->name eq '_BROCKEN_ENTRY' } $module->functions->@*;
     my %callees;
-    for my $fn ( $module->functions->@* ) {
-        for my $block ( $fn->blocks->@* ) {
-            for my $inst ( $block->instructions->@* ) {
-                next unless $inst->isa('Brocken::Lindsay::IR::Instruction::Call') && $inst->callee;
-                $callees{ $inst->callee->name }++;
-            }
+    for my $block ( $entry->blocks->@* ) {
+        for my $inst ( $block->instructions->@* ) {
+            next unless $inst->isa('Brocken::Lindsay::IR::Instruction::Call') && $inst->callee;
+            $callees{ $inst->callee->name }++;
         }
     }
     is( $callees{'Brocken::Runtime::str_concat'} // 0, 1, 'concat routed through the managed allocator' );

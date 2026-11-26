@@ -486,8 +486,8 @@ sub helper() :returns(i64) {
 }
 exit helper();
 BROCKEN
-    is( $mod->functions->@*, 312,
-        '312 functions (310 Brocken::Runtime helpers -- including GC/RC/alloc, 18 array, 3 list, 21 hash, 26 string, 1 byte-program regex matcher, 1 compiled-regex matcher, 1 match-variable reader, 1 regex substitution helper, 1 compiled-regex substitution helper, 3 wide-integer stringifiers, 1 wide-box constructor, 1 dynamic neg helper, 1 wide-unbox helper, 1 wide-shift helper, 10 sprintf, 11 caller/backtrace, 6 SJLJ exception helpers, 19 native unwind helpers, 14 native SEH helpers, 3 closure helpers, 12 process-state helpers, 15 channel helpers and 10 Pod6 runtime-table helpers -- + helper + _BROCKEN_ENTRY)'
+    is( $mod->functions->@*, 324,
+        '324 functions (310 Brocken::Runtime helpers -- including GC/RC/alloc, 18 array, 3 list, 21 hash, 26 string, 1 byte-program regex matcher, 1 compiled-regex matcher, 1 match-variable reader, 1 regex substitution helper, 1 compiled-regex substitution helper, 3 wide-integer stringifiers, 1 wide-box constructor, 1 dynamic neg helper, 1 wide-unbox helper, 1 wide-shift helper, 10 sprintf, 11 caller/backtrace, 6 SJLJ exception helpers, 19 native unwind helpers, 14 native SEH helpers, 3 closure helpers, 12 process-state helpers, 15 channel helpers and 10 Pod6 runtime-table helpers -- + 12 Affix declarations + helper + _BROCKEN_ENTRY)'
     );
     my $text = $mod->as_string();
     like( $text, qr/call\s+i64\s+\@helper/, 'call to helper' );
@@ -844,25 +844,88 @@ subtest 'syscall_by_name errors on non-string first argument' => sub {
     ok( $@, 'error thrown for non-string argument' );
     like( $@, qr/string/, 'error mentions string literal requirement' );
 };
-subtest 'libc intrinsic produces call to named function' => sub {
+subtest 'Affix declaration produces call to the foreign symbol' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile(<<'BROCKEN');
+sub write(i64 $fd, i64 $buffer, i64 $length) :returns(i64) :affix(libc());
 sub foo() :returns(i64) {
-    return Brocken::libc("write", 1, 0, 6);
+    return write(1, 0, 6);
 }
 BROCKEN
     my $f = find_function( $mod, 'foo' );
     ok( $f, 'found function foo' );
     my $ir = $f->as_string;
-    like( $ir, qr/call\s+i64\s+\@write/, 'libc("write") produces call to @write' );
+    like( $ir, qr/call\s+i64\s+\@write/, 'typed declaration produces call to @write' );
     like( $ir, qr/i64\s+1/,              'first arg (fd=1) preserved' );
     like( $ir, qr/i64\s+6/,              'third arg (count=6) preserved' );
+    like( $ir, qr/cap_violation/,        'foreign call site enforces CAP_FFI' );
+
+    my $extern = find_function( $mod, 'write' );
+    ok( $extern->is_foreign, 'declaration is marked foreign' );
+    is( $extern->foreign_library, 'libc', 'library travels into the IR' );
+    is( scalar $extern->params->@*, 3, 'foreign ABI has no hidden Brocken parameters' );
+    is( $extern->params->[0]->name, '%fd', 'first foreign parameter is the declared one' );
 };
-subtest 'libc intrinsic errors on non-string first argument' => sub {
+subtest 'Affix declaration can rename the foreign symbol' => sub {
+    my $c   = Brocken->new;
+    my $mod = $c->compile(<<'BROCKEN');
+sub absolute(i64 $value) :returns(i64) :affix(libc(), 'abs');
+sub foo() :returns(i64) {
+    return absolute(0 - 42);
+}
+BROCKEN
+    my $ir = find_function( $mod, 'foo' )->as_string;
+    like( $ir, qr/call\s+i64\s+\@abs/, 'renamed declaration calls the C symbol' );
+    unlike( $ir, qr/\@absolute/,       'source name is not emitted as a symbol' );
+
+    my $extern = find_function( $mod, 'abs' );
+    ok( $extern, 'IR function carries the foreign symbol' );
+    is( $extern->foreign_library, 'libc', 'renamed binding keeps its library' );
+    ok( !find_function( $mod, 'absolute' ), 'source name is not a separate IR symbol' );
+};
+subtest 'Affix declaration keeps the f64 ABI' => sub {
+    my $c   = Brocken->new;
+    my $mod = $c->compile(<<'BROCKEN');
+sub power(f64 $base, f64 $exponent) :returns(f64) :affix(libm(), 'pow');
+sub foo() :returns(f64) {
+    return power(2.0, 8.0);
+}
+BROCKEN
+    my $ir = find_function( $mod, 'foo' )->as_string;
+    like( $ir, qr/call\s+f64\s+\@pow/, 'libm binding keeps an f64 return' );
+    like( $ir, qr/f64\s+2(?:\.0+)?\b/,  'f64 argument preserved' );
+    is( find_function( $mod, 'pow' )->foreign_library, 'libm', 'libm library recorded on the IR function' );
+};
+subtest 'Brocken::libc is removed' => sub {
     my $c = Brocken->new;
-    eval { $c->compile( 'exit Brocken::libc(42, 1, 0);', 'test.br' ) };
-    ok( $@, 'error thrown for non-string argument' );
-    like( $@, qr/string/, 'error mentions string literal requirement' );
+    eval { $c->compile( 'exit Brocken::libc("abs", 1);', 'test.br' ) };
+    ok( $@, 'error thrown for the removed intrinsic' );
+    like( $@, qr/replaced by an Affix-style declaration/, 'diagnostic points at the replacement' );
+};
+subtest 'Affix declaration validation' => sub {
+    my $c = Brocken->new;
+    eval { $c->compile( 'sub abs(i64 $v) :returns(i64) :affix(libc()) { return $v; }', 'test.br' ) };
+    like( $@, qr/cannot have a body/, 'a foreign declaration cannot also define a body' );
+
+    eval { $c->compile( 'sub abs(i64 $v) :affix(libc());', 'test.br' ) };
+    like( $@, qr/explicit :returns type/, 'a foreign declaration needs an explicit return type' );
+
+    eval { $c->compile( 'sub abs(i64 $v) :returns(i64, i64) :affix(libc());', 'test.br' ) };
+    like( $@, qr/explicit :returns type/, 'tuple returns are rejected on foreign declarations' );
+
+    eval { $c->compile( 'sub abs :returns(i64) :affix(libc());', 'test.br' ) };
+    like( $@, qr/cannot be variadic/, 'a foreign declaration needs a fixed signature' );
+
+    eval {
+        $c->compile(
+            'sub abs(i64 $v) :returns(i64) :affix(libc()); sub abs(i64 $v) :returns(i64) :affix(libc());',
+            'test.br'
+        );
+    };
+    like( $@, qr/declared more than once/, 'duplicate foreign declarations are rejected' );
+
+    eval { $c->compile( 'sub abs(i64 $v) :returns(i64) :affix(libc()) :affix(libc());', 'test.br' ) };
+    like( $@, qr/must appear exactly once/, 'exactly one affix annotation is required' );
 };
 subtest 'Mixed-signedness comparison widens operands (u8 vs i8)' => sub {
     my $c   = Brocken->new;

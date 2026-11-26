@@ -137,11 +137,16 @@ class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
         my $arch         = $platform->arch;
         my $os           = $platform->os;
 
-        # Discover all extern functions from fixups (not just known imports)
+        # Discover all extern functions from fixups (not just known imports). libm is re-exported by libSystem on
+        # macOS, so libc/libm declarations share the one dylib ordinal; anything else needs ordinal-aware bind opcodes
+        # this linker does not emit yet and is rejected rather than mis-bound.
         my %extern_names;
         for my $ff (@func_fixups) {
             next if $ff->{type} eq 'lea_rodata_rel32' || $ff->{type} eq 'lea_rodata_adr';
             next if exists $func_offsets{ $ff->{target} };
+            if ( defined $ff->{library} && $ff->{library} ne 'libc' && $ff->{library} ne 'libm' ) {
+                die "write_executable: unsupported foreign library '$ff->{library}' for MachO target";
+            }
             $extern_names{ $ff->{target} } = 1;
         }
 

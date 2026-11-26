@@ -153,5 +153,17 @@ subtest 'Mach-O entry-stub exit() GOT reference survives a .got shift' => sub {
     }
     unlink glob "$tmp/entry_got_*";
 };
+
+subtest 'arbitrary Mach-O dylibs are rejected' => sub {
+    my $platform = Brocken::Katsuro::Platform::parse('x86_64-apple-darwin-macho');
+    my $linker   = Brocken::Jenny::Linker::MachO->new();
+    my $tmp      = Brocken->new->tmpdir . '/affix_dylib_macho';
+    my $funcs
+        = [ { name => '_BROCKEN_ENTRY', bytes => "\xE8" . ( "\0" x 4 ) . "\xC3",
+            fixups => [ { type => 'call_rel32', target => 'pow', offset => 1, library => 'libX.dylib' } ] } ];
+    eval { $linker->write_executable( $tmp, $funcs, $platform ) };
+    like( $@, qr/unsupported foreign library/, 'an unbound dylib fails instead of being bound to libSystem' );
+    unlink $tmp;
+};
 #
 done_testing;

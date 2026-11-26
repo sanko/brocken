@@ -1304,6 +1304,70 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return @types == 1 ? $types[0] : \@types;
     }
 
+    # Named subs also accept `:affix(library, symbol)`, an Affix-style declaration that binds the sub to a foreign
+    # symbol. `library` is `libc()`, `libm()`, or a string literal; `symbol` defaults to the sub's own name. Keeping
+    # this separate from `parse_attrs` avoids widening the class/field/variable attribute grammar.
+    method parse_affix_annotation() {
+        $self->advance();    # ':'
+        my $attr = $self->consume( 'IDENT', 'affix', "Expected 'affix' attribute name" );
+        $self->consume( '(', undef, "Expected '(' after ':affix'" );
+
+        my $library_token = $self->peek();
+        my $library;
+        if ( $library_token && $library_token->{type} eq 'IDENT' && $library_token->{value} =~ /\A(?:libc|libm)\z/ ) {
+            $self->advance();
+            $self->consume( '(', undef, "Expected '(' after ':affix($library_token->{value})'" );
+            $self->consume( ')', undef, "Expected ')' after ':affix($library_token->{value})'" );
+            $library = $library_token->{value};
+        }
+        elsif ( $library_token && $library_token->{type} eq 'STRING' ) {
+            $library = $self->advance()->{value};
+        }
+        else {
+            Carp::croak( "Expected a library helper or string literal in ':affix(...)' at " . $self->_loc($library_token) );
+        }
+
+        my $symbol;
+        if ( $self->check(',') ) {
+            $self->advance();
+            my $symbol_token = $self->peek();
+            Carp::croak( "Expected a symbol name in ':affix(...)' at " . $self->_loc($symbol_token) )
+                unless $symbol_token && ( $symbol_token->{type} eq 'STRING' || $symbol_token->{type} eq 'IDENT' );
+            $symbol = $self->advance()->{value};
+            if ( $self->check(',') ) {
+                my $extra = $self->peek();
+                Carp::croak( "Too many arguments in ':affix(...)' at " . $self->_loc($extra) );
+            }
+        }
+        $self->consume( ')', undef, "Expected ')' after ':affix(...)'" );
+
+        return {
+            name    => 'affix',
+            arg     => $symbol,
+            library => $library,
+            line    => $attr->{line},
+            col     => $attr->{col}
+        };
+    }
+
+    # Parse all named-sub annotations after the signature. `:returns` keeps its original parser and diagnostic; the
+    # loop only adds `:affix`, so an anonymous sub, method, or role requirement still rejects any other attribute.
+    method parse_sub_attributes() {
+        my ( $return_type, @attrs );
+        while ( $self->check( 'OP', ':' ) ) {
+            my $next = $self->peek_at(1);
+            if ( $next && $next->{type} eq 'IDENT' && $next->{value} eq 'affix' ) {
+                push @attrs, $self->parse_affix_annotation();
+            }
+            else {
+                my $parsed = $self->parse_return_annotation();
+                Carp::croak( "Duplicate ':returns' annotation at " . $self->_loc($next) ) if defined $return_type;
+                $return_type = $parsed;
+            }
+        }
+        return ( $return_type, \@attrs );
+    }
+
     method _parse_type_name($msg) {
         return $self->advance()->{value} if $self->is_type( $self->peek() );
         return $self->consume( 'IDENT', undef, $msg )->{value};
@@ -1417,7 +1481,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $sub_token  = $self->advance();
         my $name_token = $self->consume( 'IDENT', undef, "Expected subroutine name after 'sub'" );
         my ( $params, $has_parens ) = $self->_parse_params();
-        my $return_type = $self->parse_return_annotation();
+        my ( $return_type, $attrs ) = $self->parse_sub_attributes();
 
         # `sub f();` is a prototype: the signature is declared but no body exists, so the SubDecl is flagged and the
         # definition that follows supplies it. A flagged prototype is never lowered to a definition of its own.
@@ -1430,6 +1494,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 return_type => $return_type,
                 body        => Brocken::Katsuro::AST::Stmt::Block->new( statements => [] ),
                 package     => $current_package,
+                attrs       => $attrs,
                 prototype   => 1,
                 variadic    => $has_parens ? 0 : 1
             );
@@ -1442,6 +1507,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             return_type => $return_type,
             body        => $body,
             package     => $current_package,
+            attrs       => $attrs,
             variadic    => $has_parens ? 0 : 1
         );
     }

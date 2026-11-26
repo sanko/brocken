@@ -5,5 +5,6 @@ class Brocken::Katsuro::Platform::Solaris v0.0.1 : isa(Brocken::Katsuro::Platfor
     method is_solaris()  {1}
     method format()      {'elf'}
     method libc_name()   {'libc.so.1'}
+    method libm_name()   {'libm.so.1'}
     method interpreter() {'/lib/64/ld.so.1'}
 } 1;

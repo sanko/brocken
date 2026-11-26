@@ -6,7 +6,7 @@ These are real Brocken source programs, not Perl drivers around the compiler. Ea
 | --- | --- | --- |
 | `fibers.brocken` | `fiber_create` / `fiber_yield` / `fiber_call`, plus `fiber_await` from the caller | `perl bin/bkn run eg/fibers.brocken` |
 | `channels.brocken` | Bounded `chan_create` / `chan_send` / `chan_recv` / `chan_try_send` / `chan_close` | `perl bin/bkn run eg/channels.brocken` |
-| `ffi.brocken` | Calling the real C `abs` symbol through `Brocken::libc` | `perl bin/bkn run eg/ffi.brocken` |
+| `ffi.brocken` | Typed Affix declarations calling the real C `abs` symbol | `perl bin/bkn run eg/ffi.brocken` |
 
 To build instead of run, pass `-o`:
 
@@ -14,7 +14,7 @@ To build instead of run, pass `-o`:
 perl bin/bkn build -o fibers eg/fibers.brocken
 ```
 
-Fibers and `Brocken::libc` are native-only: Wasm lowers `libc` to a null pointer and rejects fibers at compile time. The examples above are therefore host programs.
+Fibers are native-only, and Affix declarations name native shared libraries, so the examples above are host programs. On Wasm there is no CRT to route `libc()`/`libm()` to: those declarations fold to zero, preserving the runtime's managed-arena fallbacks. Importing arbitrary native symbols into a Wasm module is not supported yet.
 
 ## Verifying all examples
 

@@ -279,6 +279,7 @@ class Brocken::Katsuro::Platform v0.0.1 {
     }
     #
     method libc_name()               {'libc.so'}
+    method libm_name()               {'libm.so'}
     method libpthread_name()         {undef}
     method interpreter()             {undef}
     method exit_name()               {'exit'}

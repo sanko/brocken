@@ -146,12 +146,12 @@ BROCKEN
     my ($text) = Brocken->new->compile($src)->as_string =~ /(define i64 \@_BROCKEN_ENTRY\b.*?\n\})/s;
     ok( $text, 'found the entry body' );
 
-    like( $text, qr/call\s+i64\s+\@malloc\(i64\s+4136\)/, 'one raw record holds the 40-byte header and 4096 bytes' );
-    like( $text, qr/shl\s+i64\s+%\S+,\s+8/, 'the raw pointer is packed above the error byte' );
+    like( $text, qr/call\s+ptr\s+\@malloc\(i64\s+4136\)/, 'one raw record holds the 40-byte header and 4096 bytes' );
+    like( $text, qr/shl\s+ptr\s+%\S+,\s+i64\s+8/, 'the raw pointer is packed above the error byte' );
     like( $text, qr/lshr\s+i64\s+%\S+,\s+8/, 'input reads unpack the raw pointer' );
     like( $text, qr/call\s+i64\s+\@(?:_)?read\(i64\s+%/, 'readline refills through the descriptor fd' );
     like( $text, qr/\bbox\s+ptr\s+%/, 'a line is boxed as a String value' );
-    like( $text, qr/call\s+i64\s+\@free\(ptr\s+%/, 'close releases the raw record' );
+    like( $text, qr/call\s+void\s+\@free\(ptr\s+%/, 'close releases the raw record' );
     is( scalar( $text =~ /call\s+ptr\s+\@Brocken::Runtime::bump_alloc\([^,]+,\s*i64\s+32\)/g ), 1,
         'open still allocates one 32-byte descriptor' );
     like( $text, qr/store\s+i64\s+67371009\b/, 'the descriptor keeps its leaf tag-4 header' );

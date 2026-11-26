@@ -112,8 +112,10 @@ from the body. The older C<< -> RetType >> spelling has been removed, and a C<su
 fails to parse.
 
 A tuple return such as C<:returns(i64, bool)> is parsed as an ordered list of type names and is supported on named subs
-and methods. Anonymous subs keep the uniform boxed closure ABI, so a tuple annotation on one is rejected. C<:returns> is
-currently the only attribute understood on a subroutine or method; any other name is rejected.
+and methods. Anonymous subs keep the uniform boxed closure ABI, so a tuple annotation on one is rejected. Named prototype
+declarations also accept C<:affix(library, symbol)>: C<library> is C<libc()>, C<libm()>, or a string literal DLL name, and
+C<symbol> defaults to the sub name. Native targets route these to their platform library; on Wasm, C<libc()> and
+C<libm()> calls fold to zero because there is no CRT to bind. Any other sub or method attribute is rejected.
 
 =head2 C<if>
 

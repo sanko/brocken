@@ -11,6 +11,10 @@ class Brocken::Jenny::MIR::MachineInstruction v0.0.1 {
     field $operands    : param : reader = [];
     field $comment     : param : reader = '';
     field $ir_inst_idx : param : reader : writer = -1;
+
+    # Set on a direct call to an Affix-style foreign function. Codegen copies this into the linker fixup so the right
+    # shared library can be loaded for the symbol.
+    field $ffi_library : param : reader = undef;
 };
 class Brocken::Jenny::MIR::MachineBasicBlock v0.0.1 {
     field $name         : param : reader;

@@ -1674,6 +1674,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $self->register_class($stmt);
             }
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::SubDecl') ) {
+                if ( my $affix = $self->attr_rec( $stmt->attrs, 'affix' ) ) {
+                    $self->register_foreign_function( $stmt, $affix );
+                    next;
+                }
                 next if $stmt->prototype && $has_definition{ $self->_qualify( $stmt->name, $stmt->package ) };
                 $self->register_function($stmt);
             }
@@ -2636,6 +2640,51 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $param = $params_ast->[$di] // next;
             $ref_info->{ $param->{name} } = $shape;
         }
+    }
+
+    # Register an Affix-style `sub name(...) :returns(T) :affix(library, symbol);` as a blockless extern. It keeps the
+    # source name as the call target in `%functions`, while the IR function carries the real symbol and library so the
+    # native linker can route the fixup. Unlike an ordinary prototype it has no hidden Brocken parameters.
+    method register_foreign_function($ast, $affix) {
+        my @affixes = grep { $_->{name} eq 'affix' } $ast->attrs->@*;
+        Carp::croak( "An :affix declaration must appear exactly once at " . $self->_loc($ast) ) unless @affixes == 1;
+        Carp::croak( "An :affix declaration cannot have a body at " . $self->_loc($ast) ) unless $ast->prototype;
+        Carp::croak( "An :affix declaration cannot be variadic at " . $self->_loc($ast) ) if $ast->variadic;
+        Carp::croak( "An :affix declaration needs an explicit :returns type at " . $self->_loc($ast) )
+            unless defined $ast->return_type && !ref $ast->return_type;
+
+        my $name = $self->_qualify( $ast->name, $ast->package );
+        Carp::croak( "Function '$name' is declared more than once at " . $self->_loc($ast) ) if exists $functions->{$name};
+
+        my $return_type = $self->type_from_name( $ast->return_type );
+        Carp::croak( "An :affix declaration cannot return '" . $return_type->as_string . "' at " . $self->_loc($ast) )
+            unless $return_type->kind =~ /\A(?:void|int|float|ptr)\z/;
+
+        my @params;
+        for my $p ( $ast->params->@* ) {
+            Carp::croak( "Affix parameter '$p->{name}' cannot be named, defaulted, or a reference at " . $self->_loc($ast) )
+                if $p->{named} || $p->{default} || $p->{ref};
+            my $type = $self->type_from_name( $p->{type} );
+            Carp::croak( "Affix parameter '$p->{name}' cannot have type '" . $type->as_string . "' at " . $self->_loc($ast) )
+                unless $type->kind =~ /\A(?:int|float|ptr)\z/;
+            push @params, Brocken::Lindsay::IR::Value->new( type => $type, name => '%' . $p->{name} );
+        }
+
+        my $symbol  = defined $affix->{arg} && length $affix->{arg} ? $affix->{arg} : $ast->name;
+        my $library = defined $affix->{library} && length $affix->{library} ? $affix->{library} : 'libc';
+        Carp::croak( "An :affix symbol or library cannot contain a NUL byte at " . $self->_loc($ast) )
+            if $symbol =~ /\0/ || $library =~ /\0/;
+        my $fn = Brocken::Lindsay::IR::Function->new(
+            name            => $symbol,
+            return_type     => $return_type,
+            params          => \@params,
+            is_foreign      => 1,
+            foreign_library => $library
+        );
+        $module->add_function($fn);
+        $functions->{$name}             = $fn;
+        $function_return_class->{$name} = undef;
+        return $fn;
     }
 
     method register_function($ast) {
@@ -9832,6 +9881,19 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             }
         }
 
+        # Wasm has no CRT to bind libc/libm to. The old `Brocken::libc(...)` intrinsic folded to a null pointer there,
+        # which let the runtime's managed-arena and native-only paths fall back cleanly; typed Affix declarations have
+        # to preserve that behaviour or their blockless externs become `unreachable` stubs in the Wasm module. Calls to
+        # an explicitly named Wasm import are left alone -- this only covers the portable libc/libm helpers.
+        if ( $target_is_wasm && $callee->is_foreign && ( $callee->foreign_library // '' ) =~ /\A(?:libc|libm)\z/ ) {
+            my $type = $callee->return_type;
+            return if $type->kind eq 'void';
+            return Brocken::Lindsay::IR::Constant->new(
+                type  => $type,
+                value => $type->kind eq 'float' ? 0.0 : 0
+            );
+        }
+
         # `say`/`print` hand their argument to `puts(ptr)`, so a non-string value is stringified first: an int or float
         # would otherwise be passed straight through as a pointer and dereferenced (`say(42)` read address 42).
         my $list_ctx       = $_list_ctx;
@@ -9840,6 +9902,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $ret_count      = $tuple_types ? scalar @$tuple_types : 0;
         my @args;
         my $callee_has_heap_base = $callee->params->@* && defined $callee->params->[0]->name && $callee->params->[0]->name eq '%__heap_base';
+        my $is_foreign           = $callee->is_foreign ? 1 : 0;
+        my $unbox_ptr            = ( $callee_has_heap_base || $is_foreign ) ? 1 : 0;
         if ($callee_has_heap_base) {
             my $hb = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col );
             push @args, $hb;
@@ -9908,7 +9972,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     # payload, so a dynamic argument is unboxed here; an `Any` parameter stays `dynamic` and keeps the box.
                     # `$callee_has_heap_base` is what separates a user function from a runtime helper (`length`'s `strlen`),
                     # which still receives the box it reads the header through.
-                    $val = $self->maybe_convert_type( $val, $callee->params->[$param_idx]->type, $line, $col, $callee_has_heap_base ? 1 : 0 );
+                    $val = $self->maybe_convert_type( $val, $callee->params->[$param_idx]->type, $line, $col, $unbox_ptr );
                 }
                 push @args, $val;
                 if ($defaults) {
@@ -9933,7 +9997,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 my $rec = $di < $defaults->@* ? $defaults->[$di] : undef;
                 last unless $rec && defined $rec->{default};
                 my $val = $self->lower_expression( $rec->{default} );
-                $val = $self->maybe_convert_type( $val, $callee->params->[$param_idx]->type, $line, $col, $callee_has_heap_base ? 1 : 0 );
+                $val = $self->maybe_convert_type( $val, $callee->params->[$param_idx]->type, $line, $col, $unbox_ptr );
                 push @args,  $val;
                 push @saved, [ $rec->{name}, $symbols->{ $rec->{name} } ];
                 $symbols->{ $rec->{name} } = $val;
@@ -9952,6 +10016,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         push @args, @$tuple_slots if $tuple_slots;
         $symbols->{ $_->[0] } = $_->[1] for @saved;
         $self->_emit_fuel_check( $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_FFI // 16, $line, $col ) if $is_foreign;
         my $call = $builder->build_call( $callee, \@args, undef, $line, $col );
 
         # A tuple call has no single IR result: in list context its hidden slots become a tag-7 list for the usual
@@ -10273,20 +10338,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $builder->build_syscall( \@syscall_args, undef, $line, $col );
         }
         if ( $name eq 'libc' ) {
-            if ($target_is_wasm) {
-                return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 );
-            }
-            my $name_ast = $ast->args->[0];
-            Carp::croak( 'First argument to libc must be a string literal at ' . $self->_loc($ast) )
-                unless $name_ast->isa('Brocken::Katsuro::AST::Expr::Const') && $name_ast->type eq 'String';
-            my $func_name = $name_ast->value;
-            my $extern_fn = Brocken::Lindsay::IR::Function->new( name => $func_name, return_type => Brocken::Lindsay::IR::Type::i64(), params => [] );
-            my @call_args;
-            for my $i ( 1 .. $#args ) {
-                push @call_args, $args[$i];
-            }
-            $self->_emit_cap_check( $Brocken::CAP_FFI // 16, $line, $col );
-            return $builder->build_call( $extern_fn, \@call_args, undef, $line, $col );
+            Carp::croak(
+                "Brocken::libc(...) has been replaced by an Affix-style declaration at " . $self->_loc($ast)
+                . "; write `sub name(Type \\\$x) :returns(Type) :affix(libc(), 'symbol');` and call `name(\\\$x)`"
+            );
         }
         if ( $name eq 'heap_base' ) {
             my $hb = $symbols->{'__heap_base'} or Carp::croak( "heap_base intrinsic requires __heap_base symbol at " . $self->_loc($ast) );

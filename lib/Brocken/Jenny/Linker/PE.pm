@@ -275,12 +275,20 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             substr( $edata_bytes, 0, 40, $export_dir_table );
         }
 
-        # Pre-scan fixups to discover extern functions not defined in compiled code
+        # Pre-scan fixups to discover extern functions not defined in compiled code. An Affix library routes a symbol
+        # to its DLL; untagged runtime symbols keep the historical name-based routing below.
         my @extern_funcs;
+        my %extern_library;
         for my $ff (@func_fixups) {
             next if $ff->{type} eq 'lea_rodata_rel32' || $ff->{type} eq 'lea_rodata_adr';
             next if exists $func_offsets{ $ff->{target} };
-            push @extern_funcs, $ff->{target} unless grep { $_ eq $ff->{target} } @extern_funcs;
+            my $name    = $ff->{target};
+            my $library = $ff->{library};
+            if ( defined $library && exists $extern_library{$name} && $extern_library{$name} ne $library ) {
+                die "write_executable: conflicting foreign libraries for '$name'";
+            }
+            $extern_library{$name} = $library if defined $library;
+            push @extern_funcs, $name unless grep { $_ eq $name } @extern_funcs;
         }
 
         # Generate inline setjmp/longjmp stubs (skip libc import)
@@ -423,20 +431,36 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             close => '_close',
         );
         my %import_names;
-        my ( %kernel32_names, %msvcrt_names );
+        my ( %dll_lists, %dll_names );
+        my $route_tag = sub ( $name, $library ) {
+            if ( defined $library ) {
+                return 'kernel32' if $library eq 'kernel32' || $library eq 'kernel32.dll';
+                return $library if $library =~ /\A[A-Za-z0-9_.-]+\.dll\z/i;
+                die "write_executable: unsupported foreign library '$library' for PE target"
+                    unless $library eq 'libc' || $library eq 'libm';
+            }
+            return $kernel32_imports{$name} ? 'kernel32' : 'msvcrt';
+        };
+        my $add_import = sub ( $tag, $dll_name, $fn ) {
+            die "write_executable: import symbol '$fn' contains a NUL byte" if $fn =~ /\0/;
+            $dll_names{$tag}  = $dll_name;
+            $dll_lists{$tag} //= {};
+            $dll_lists{$tag}{$fn} = 1;
+            $import_names{$fn}    = 1;
+        };
         for my $name (@extern_funcs) {
-            if ( $kernel32_imports{$name} ) {
-                $kernel32_names{$name} = 1;
-            }
-            else {
-                $msvcrt_names{$name} = 1;
-            }
-            $import_names{$name} = 1;
+            my $tag = $route_tag->( $name, $extern_library{$name} );
+            my $dll_name = $tag eq 'kernel32' ? 'kernel32.dll' : $tag eq 'msvcrt' ? 'msvcrt.dll' : $tag;
+            $add_import->( $tag, $dll_name, $name );
         }
         my @import_list = sort keys %import_names;
-        my @k32_list    = sort keys %kernel32_names;
-        my @mscrt_list  = sort keys %msvcrt_names;
-        my $has_idata   = scalar @import_list > 0;
+        my @dll_tags    = grep { $dll_lists{$_} && keys %{ $dll_lists{$_} } } (
+            'kernel32', 'msvcrt', grep { $_ ne 'kernel32' && $_ ne 'msvcrt' } sort keys %dll_lists
+        );
+        my @k32_list   = sort keys %{ $dll_lists{kernel32} // {} };
+        my @mscrt_list = sort keys %{ $dll_lists{msvcrt}  // {} };
+        my @dll_descriptors = map { [ $_, [ sort keys %{ $dll_lists{$_} } ], $dll_names{$_} . "\0\0" ] } @dll_tags;
+        my $has_idata       = scalar @import_list > 0;
         my $idata_bytes = '';
         my $idata_rva   = 0;
 
@@ -456,11 +480,11 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
         $idata_rva = $brk_line_rva_fixed + ( ( $brk_line_size + 4095 ) & ~4095 );
         $idata_rva += ( length($data_bytes) + 4095 ) & ~4095  if length($data_bytes) > 0;
         $idata_rva += ( length($edata_bytes) + 4095 ) & ~4095 if $has_exports;
-        my %iat_base;    # name => IAT RVA entry (populated below if has_idata)
+        my %iat_base_by_tag;   # dll tag => name => IAT RVA entry, so two DLLs may export the same symbol
 
         if ($has_idata) {
             my $desc_size = 20;
-            my $num_idlls = ( @k32_list ? 1 : 0 ) + ( @mscrt_list ? 1 : 0 );
+            my $num_idlls = scalar @dll_descriptors;
             my $idir_size = $num_idlls * $desc_size + $desc_size;              # descriptors + null terminator
             my $idir      = '';
             my $dll_data  = '';
@@ -471,7 +495,7 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             # yet: FirstThunk points into the IAT, which sits after every DLL's payload, so its RVA is only known once all
             # payloads have been laid out. Computing it here made a second DLL's IAT overlap the first DLL's hint/name
             # table, which the Windows loader then corrupted while binding imports.
-            for my $dll ( [ kernel32 => \@k32_list, "kernel32.dll\0\0" ], [ msvcrt => \@mscrt_list, "msvcrt.dll\0\0" ] ) {
+            for my $dll (@dll_descriptors) {
                 my ( $tag, $list, $dll_name ) = @$dll;
                 next unless @$list;
                 my $ilt_off         = length($dll_data);
@@ -496,6 +520,7 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
                 my $payload = $ilt_bytes . $dll_name . $hnt_bytes;
                 push @dll_payloads,
                     {
+                    tag        => $tag,
                     list       => $list,
                     ilt_off    => $ilt_off,
                     name_off   => $dll_name_off,
@@ -517,7 +542,9 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
                 $idir .= $desc;
                 push @iat_blobs, $payload->{iat_bytes};
                 for my $i ( 0 .. $#{ $payload->{list} } ) {
-                    $iat_base{ $payload->{list}[$i] } = $iat_rva + $i * 8;
+                    my $fn  = $payload->{list}[$i];
+                    my $rva = $iat_rva + $i * 8;
+                    $iat_base_by_tag{ $payload->{tag} }{$fn} = $rva;
                 }
                 $iat_rva += length( $payload->{iat_bytes} );
             }
@@ -565,10 +592,11 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
                 next;
             }
             my $target_off = $func_offsets{ $ff->{target} };
-            if ( !defined $target_off && exists $iat_base{ $ff->{target} } ) {
+            my $imp_tag    = $route_tag->( $ff->{target}, $ff->{library} );
+            if ( !defined $target_off && exists $iat_base_by_tag{$imp_tag}{ $ff->{target} } ) {
                 my $stub_ofs      = length($text);
                 my $text_rva      = 0x1000;
-                my $iat_entry_rva = $iat_base{ $ff->{target} };
+                my $iat_entry_rva = $iat_base_by_tag{$imp_tag}{ $ff->{target} };
                 $stubs_rva_start //= $text_rva + $stub_ofs;
                 if ( $platform->is_x64 ) {
                     my $disp32 = $iat_entry_rva - ( $text_rva + $stub_ofs + 6 );

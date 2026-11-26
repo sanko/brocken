@@ -737,7 +737,8 @@ class Brocken::Jenny::RegAlloc::LinearScan v0.0.1 {
                     opcode      => $opcode,
                     operands    => [@ops],
                     comment     => $inst->comment,
-                    ir_inst_idx => $inst->ir_inst_idx
+                    ir_inst_idx => $inst->ir_inst_idx,
+                    ffi_library => $inst->ffi_library
                     );
                 push @new, $store_inst->($store_off) if defined $store_off;
             }

@@ -137,6 +137,7 @@ class Brocken::Katsuro::AST::Stmt::SubDecl v0.0.1 : isa(Brocken::Katsuro::AST::N
     field $captures    : param : reader = undef;    # [{ name, sigil, type }, ...] the hidden closure closes over
     field $class       : param : reader = undef;    # the class whose method hoisted this closure (for `$self` resolution)
     field $variadic    : param : reader = 0;        # no parameter list: any number of arguments bind to `@_`
+    field $attrs       : param : reader = [];       # Sub attributes: [{name, arg, library, line, col}], e.g. :affix(libc())
 };
 class Brocken::Katsuro::AST::Stmt::ClassDecl v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $name     : param : reader;

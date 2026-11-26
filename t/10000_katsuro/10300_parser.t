@@ -223,9 +223,35 @@ subtest 'Return annotation :returns(Type)' => sub {
     eval { $c->parse('my $f = sub () :returns(i64, bool) { return (1, 1); };') };
     like( $@, qr/Tuple returns are only supported on named subs and methods/, 'tuple returns rejected on anonymous subs' );
 
-    # ':returns' is the only understood sub/method attribute.
+    # Unknown sub/method attributes keep their original diagnostic.
     eval { $c->parse('sub weird() :nope(1) { return 0; }') };
     like( $@, qr/Unknown sub\/method attribute ':nope'/, 'unknown attribute rejected' );
+};
+subtest 'Foreign binding attribute :affix' => sub {
+    my $c = Brocken->new;
+    my $prog = $c->parse(<<'BROCKEN');
+sub abs(i64 $value) :returns(i64) :affix(libc());
+sub absolute(i64 $value) :returns(i64) :affix(libc(), 'abs');
+sub square(f64 $value) :returns(f64) :affix(libm(), "pow");
+BROCKEN
+
+    my ( $abs, $alias, $math ) = $prog->statements->@*;
+    is( $abs->attrs->@*, 1, 'one attribute on the implicit-symbol binding' );
+    is( $abs->attrs->[0]{name}, 'affix' );
+    is( $abs->attrs->[0]{library}, 'libc', 'libc helper recorded' );
+    ok( !defined $abs->attrs->[0]{arg}, 'symbol defaults to the sub name' );
+
+    is( $alias->attrs->[0]{library}, 'libc' );
+    is( $alias->attrs->[0]{arg}, 'abs', 'renamed symbol recorded' );
+
+    is( $math->attrs->[0]{library}, 'libm', 'libm helper recorded' );
+    is( $math->attrs->[0]{arg}, 'pow', 'string symbol recorded' );
+
+    eval { $c->parse("sub bad() :returns(i64) :affix(libc(), 'x', 'y');") };
+    like( $@, qr/Too many arguments in '\:affix\(\.\.\.\)'/, 'extra affix arguments rejected' );
+
+    eval { $c->parse("sub bad() :returns(i64) :affix(42);") };
+    like( $@, qr/library helper or string literal/, 'numeric libraries are rejected' );
 };
 subtest 'Class declaration' => sub {
     my $c    = Brocken->new;

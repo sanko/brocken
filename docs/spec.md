@@ -459,10 +459,25 @@ my (i64 $n, bool $ok) = pair(2);
   `%__args` (`ptr`), a growable array of its boxed arguments. Each is appended after the parameters listed above.
 - A tuple-returning callable receives one hidden `%__ret0..N` (`ptr`) result slot per returned value. These are appended
   **after** every hidden and user parameter, so all other parameter positions stay stable.
+- An `:affix` foreign declaration receives **none** of these hidden parameters; its signature is the foreign ABI exactly.
 
 **Forward Prototypes:**
 ```perl
 sub calculate(i64 $x) :returns(i64);
+```
+
+**Foreign Functions (Affix style):**
+A prototype carrying `:affix` binds a typed signature to a foreign symbol. The library is `libc()`, `libm()`, or a
+string literal DLL name on PE; the symbol defaults to the sub name and may be renamed with a second string or identifier.
+The return type and every parameter type are explicit, so pointer arguments are unboxed at the call site and floating-point
+ABIs are preserved. `Brocken::libc(...)` has been removed. On Wasm there is no CRT routing: calls to `libc()`/`libm()`
+declarations fold to a zero value so the runtime's managed-arena fallbacks continue to work; importing native symbols into
+a Wasm module is not supported yet.
+
+```perl
+sub abs(i64 $value) :returns(i64) :affix(libc());
+sub absolute(i64 $value) :returns(i64) :affix(libc(), 'abs');
+sub pow(f64 $base, f64 $exp) :returns(f64) :affix(libm(), 'pow');
 ```
 
 **Optional Parentheses:**
@@ -752,7 +767,7 @@ Channels provide synchronized communication between Isolates, deep-copying aggre
 | `Brocken::band` / `bor` / `bxor` / `shl` / `shr` | `and` / `or` / `xor` / `shl` / `lshr` |
 | `Brocken::syscall(n, ...)` | Raw platform `syscall` instruction |
 | `Brocken::syscall_by_name(name, ...)` | Platform-resolved syscall by string name |
-| `Brocken::libc(name, ...)` | Dynamic C ABI import invocation |
+| `:affix(library, symbol)` on a typed sub | Native foreign binding; replaces the removed `Brocken::libc(...)` intrinsic |
 | `Brocken::heap_base()` | Load of the isolate's `%__heap_base` pointer |
 | `Brocken::fiber_create(sub { ... })` | `fiber_create` of a synthesized static wrapper (11.2.1) |
 | `Brocken::fiber_call($f, $value)` | `fiber_transfer` with one boxed payload |

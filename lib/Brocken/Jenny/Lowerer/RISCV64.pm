@@ -3740,9 +3740,10 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                     if ( $inst->isa('Brocken::Lindsay::IR::Instruction::Call') ) {
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new(
-                                opcode   => 'call_func',
-                                operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'func', value => $callee->name ) ],
-                                comment  => "call @" . $callee->name
+                                opcode      => 'call_func',
+                                operands    => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'func', value => $callee->name ) ],
+                                comment     => "call @" . $callee->name,
+                                ffi_library => ( $callee->is_foreign ? $callee->foreign_library : undef )
                             )
                         );
                     }

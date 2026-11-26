@@ -515,12 +515,24 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             $self->layout->get('.text')->{size} = length($text);
         }
 
-        # Pre-scan fixups to discover extern functions not defined in compiled code
+        # Pre-scan fixups to discover extern functions not defined in compiled code. An Affix declaration records its
+        # library on the fixup, so libm symbols can get their own DT_NEEDED entry instead of relying on libc to export
+        # them. ELF's flat symbol namespace needs no per-import routing beyond that.
         my %extern_seen;
+        my %extern_library;
         for my $ff (@func_fixups) {
             next if $ff->{type} eq 'lea_rodata_rel32' || $ff->{type} eq 'lea_rodata_adr';
             next if exists $func_offsets{ $ff->{target} };
-            $extern_seen{ $ff->{target} } = 1;
+            my $name    = $ff->{target};
+            my $library = $ff->{library};
+            if ( defined $library && $library ne 'libc' && $library ne 'libm' ) {
+                die "write_executable: unsupported foreign library '$library' for ELF target";
+            }
+            if ( defined $library && exists $extern_library{$name} && $extern_library{$name} ne $library ) {
+                die "write_executable: conflicting foreign libraries for '$name'";
+            }
+            $extern_library{$name} = $library if defined $library;
+            $extern_seen{$name}    = 1;
         }
 
         # Generate inline setjmp/longjmp stubs (skip libc import)
@@ -975,6 +987,13 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             push @libs, $libpthread;
         }
         push @libs, $libc;
+
+        # Math imports are the one foreign library ELF needs to name explicitly. The loader resolves symbols by name
+        # once libm is loaded, so no separate relocation table is required for them.
+        if ( grep { ( $extern_library{$_} // '' ) eq 'libm' } keys %extern_seen ) {
+            my $libm = $platform->libm_name;
+            push @libs, $libm if defined $libm && length $libm && !grep { $_ eq $libm } @libs;
+        }
 
         # Native EH links libgcc even for programs with no landing pads: the runtime helpers that call _Unwind_* are
         # emitted with every native-EH image, so an otherwise valid program without .gcc_except_table still needs the

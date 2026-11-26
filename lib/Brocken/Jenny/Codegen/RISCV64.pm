@@ -1493,7 +1493,13 @@ class Brocken::Jenny::Codegen::RISCV64 v0.0.1 {
                     }
                     elsif ( $opcode eq 'call_func' ) {
                         my $func_name = $dst->value;
-                        push @func_fixups, { offset => $current_offset->(), type => 'call_jal', target => $func_name };
+                        push @func_fixups,
+                            {
+                            offset  => $current_offset->(),
+                            type    => 'call_jal',
+                            target  => $func_name,
+                            library => $inst->ffi_library
+                            };
                         $bytes .= pack( 'V', JAL | ( 1 << 7 ) | 0x6F );
                     }
                     elsif ( $opcode eq 'call_indirect' ) {

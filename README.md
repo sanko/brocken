@@ -44,7 +44,7 @@ perl bin/bkn run eg/channels.brocken
 perl bin/bkn run eg/ffi.brocken
 ```
 
-They demonstrate cooperative fibers, bounded channels, and a real `libc` call. `perl eg/run_examples.pl` verifies every
+They demonstrate cooperative fibers, bounded channels, and a typed Affix binding to `libc`. `perl eg/run_examples.pl` verifies every
 example's exit status and stdout, and `prove -Ilib t/60000_examples/60000_examples.t` pins the same check in the suite.
 See [eg/README.md](eg/README.md) for build commands and platform notes.
 

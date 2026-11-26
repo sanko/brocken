@@ -1879,7 +1879,13 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 }
                 elsif ( $opcode eq 'call_func' ) {
                     my $func_name = $dst->value;
-                    push @func_fixups, { offset => $current_offset->(), type => 'call_rel32', target => $func_name };
+                    push @func_fixups,
+                        {
+                        offset  => $current_offset->(),
+                        type    => 'call_rel32',
+                        target  => $func_name,
+                        library => $inst->ffi_library
+                        };
                     $bytes .= pack( 'C', 0xE8 ) . "\x00\x00\x00\x00";
                 }
                 elsif ( $opcode eq 'call_indirect' ) {

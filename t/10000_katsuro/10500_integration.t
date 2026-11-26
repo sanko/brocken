@@ -494,8 +494,9 @@ SKIP: {
         skip 'Native executable test requires native platform' unless $host->is_native;
         skip 'MachO linker does not support libc yet' if $host->is_macos;
         my $module = $c->compile(<<'BROCKEN');
+sub abs(i64 $value) :returns(i64) :affix(libc());
 my i64 $neg = 100 - 142;
-my i64 $r = Brocken::libc("abs", $neg);
+my i64 $r = abs($neg);
 exit $r;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
@@ -518,7 +519,8 @@ SKIP: {
         # r151050 (gcc13), the same crash the isolate tests hit.
         skip 'libc("_exit") segfaults on illumos' if $host->is_solaris;
         my $module = $c->compile(<<'BROCKEN');
-Brocken::libc("_exit", 99);
+sub ffi_exit(i64 $code) :returns(void) :affix(libc(), '_exit');
+ffi_exit(99);
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_libc_exit' . $brocken->ext;

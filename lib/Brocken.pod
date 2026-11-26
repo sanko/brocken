@@ -217,7 +217,7 @@ The bits in that mask are:
 
 =item * C<$Brocken::CAP_SYSTEM> - C<system()> and process spawn
 
-=item * C<$Brocken::CAP_FFI> - syscall, libc, and raw FFI
+=item * C<$Brocken::CAP_FFI> - syscall and Affix-declared foreign calls
 
 =back
 

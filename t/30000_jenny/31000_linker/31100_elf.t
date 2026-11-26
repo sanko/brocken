@@ -68,5 +68,32 @@ SKIP: {
     }
     unlink $output_file;
 };
+
+subtest 'Affix library tags choose the DT_NEEDED entry' => sub {
+    my $platform = Brocken::Katsuro::Platform::parse('x86_64-unknown-linux-gnu');
+    my $blob     = "\xE8" . ( "\0" x 4 ) . "\xC3";
+    my @funcs    = ( { name => '_BROCKEN_ENTRY', bytes => $blob, fixups => [ { type => 'call_rel32', target => 'pow', offset => 1, library => 'libm' } ] } );
+    my $brocken     = Brocken->new();
+    my $output_file = $brocken->tmpdir . '/affix_libm_test';
+    my $linker      = Brocken::Jenny::Linker::ELF64->new();
+    $linker->write_executable( $output_file, \@funcs, $platform );
+    open my $fh, '<:raw', $output_file or die "open $output_file: $!";
+    my $bin = do { local $/; <$fh> };
+    close $fh;
+    like( $bin, qr/libm\.so\.6\0/, 'libm binding adds the platform libm to DT_NEEDED' );
+    unlink $output_file;
+
+    my $bad = $brocken->tmpdir . '/affix_dylib_test';
+    eval {
+        $linker->write_executable(
+            $bad,
+            [ { name => '_BROCKEN_ENTRY', bytes => $blob,
+                fixups => [ { type => 'call_rel32', target => 'pow', offset => 1, library => 'libX.dylib' } ] } ],
+            $platform
+        );
+    };
+    like( $@, qr/unsupported foreign library/, 'arbitrary dylibs are rejected on ELF' );
+    unlink $bad;
+};
 #
 done_testing;

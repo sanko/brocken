@@ -633,6 +633,11 @@ class Brocken::Lindsay::IR::Function v0.0.1{
     # stay runtime-free and keep the SJLJ longjmp path.
     field $native_eh : reader : param = 0;
 
+    # An Affix-style foreign binding. `is_foreign` makes a call site enforce CAP_FFI and unbox pointer arguments;
+    # `foreign_library` travels through Jenny into the linker so a symbol can be routed to the right shared library.
+    field $is_foreign      : reader : param = 0;
+    field $foreign_library : reader : param = undef;
+
     # Set by Module::add_function. Call instructions use this to tell an owned function (weak use edge) from a synthetic
     # extern declaration that nothing else owns (strong edge).
     field $module_owned : reader = 0;

@@ -1,7 +1,11 @@
-# `Brocken::libc` calls a real foreign function from the linked native image.
-# The first argument must be a string literal naming the C symbol.
+# Affix-style declarations bind typed Brocken signatures to real foreign symbols.
+# The first declaration derives the C symbol from the sub name; the second renames it.
+sub abs(i64 $value) :returns(i64) :affix(libc());
+sub absolute(i64 $value) :returns(i64) :affix(libc(), 'abs');
+
 my i64 $negative = 0 - 142;
-my i64 $absolute = Brocken::libc("abs", $negative);
+my i64 $absolute = abs($negative);
+my i64 $aliased  = absolute($negative);
 
 say('libc: abs(-142)');
 say($absolute);

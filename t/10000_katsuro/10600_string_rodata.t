@@ -21,8 +21,8 @@ subtest 'String constant compiles and produces RodataRef in IR' => sub {
     like $label, qr/^__str_[0-9a-f]{32}$/, 'label is a content-derived __str_<md5> name';
     my $funcs = $module->functions;
     ok scalar $funcs->@* > 0, 'at least one function in module';
-    my $func = $funcs->[0];
-    ok defined $func->name, 'entry function has a name';
+    my ($func) = grep { $_->name eq '_BROCKEN_ENTRY' } $funcs->@*;
+    ok defined $func && defined $func->name, 'entry function has a name' or return;
     my $blocks = $func->blocks;
     ok scalar $blocks->@* > 0, 'entry function has blocks';
 };

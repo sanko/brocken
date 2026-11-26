@@ -103,7 +103,8 @@ C<undef>, because a C<return> of nothing and a C<return> of a zero value must no
 =head2 C<SubDecl>
 
 A function declaration: C<name>, C<params> as an arrayref of parameter nodes, an optional C<return_type>, and C<body>
-as a block.
+as a block. C<prototype> marks a signature-only declaration. C<attrs> carries annotations such as C<:affix>; for a
+foreign binding each attribute records C<name>, optional C<arg> (the renamed symbol), and C<library>.
 
 =head2 C<ClassDecl>
 

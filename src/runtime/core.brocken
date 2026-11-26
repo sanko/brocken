@@ -26,6 +26,23 @@ package Brocken::Runtime {
     # The wide decimal helpers below use u128/i128 locals and unsigned 128-bit division.
     use feature 'brocken_native_types';
 
+    # Foreign runtime hooks. These are Affix-style declarations rather than a string-call intrinsic, so the return
+    # and parameter ABIs are explicit and the native linker can route each symbol to its library.
+    sub ffi_longjmp(i64 $buffer, i64 $value) :returns(void) :affix(libc(), 'longjmp');
+    sub ffi_free(ptr $pointer) :returns(void) :affix(libc(), 'free');
+    sub ffi_malloc(i64 $size) :returns(ptr) :affix(libc(), 'malloc');
+    sub ffi_write(i64 $fd, ptr $buffer, i64 $length) :returns(i64) :affix(libc(), 'write');
+    sub ffi_unwind_lsd(ptr $context) :returns(ptr) :affix(libc(), '_Unwind_GetLanguageSpecificData');
+    sub ffi_unwind_ip(ptr $context) :returns(i64) :affix(libc(), '_Unwind_GetIP');
+    sub ffi_unwind_set_ip(ptr $context, i64 $landing) :returns(void) :affix(libc(), '_Unwind_SetIP');
+    sub ffi_unwind_raise(ptr $exception) :returns(i64) :affix(libc(), '_Unwind_RaiseException');
+    sub ffi_unwind_delete(ptr $exception) :returns(void) :affix(libc(), '_Unwind_DeleteException');
+    sub ffi_unwind_resume(ptr $exception) :returns(void) :affix(libc(), '_Unwind_Resume');
+    # These two live in kernel32 on Windows, but the PE linker already routes those POSIX-style names to it. Keeping
+    # `libc()` here lets the same runtime source lower on ELF and MachO, where only the native EH path calls them.
+    sub ffi_rtl_unwind_ex(ptr $frame, ptr $ip, ptr $record, i64 $return, ptr $context, i64 $history) :returns(void) :affix(libc(), 'RtlUnwindEx');
+    sub ffi_raise_exception(i64 $code, i64 $flags, i64 $count, ptr $arguments) :returns(void) :affix(libc(), 'RaiseException');
+
     sub get_heap_cursor( ptr $hb ) : returns(ptr)         { return Brocken::load_i64($hb); }
     sub set_heap_cursor( ptr $hb, ptr $val )              { Brocken::store_i64( $hb, $val ); }
     sub get_current_fcb( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( Brocken::ptr_add( $hb, 8 ) ); }
@@ -305,7 +322,7 @@ package Brocken::Runtime {
             set_err_code( $hb, 5 );
             return 1;
         }
-        Brocken::libc( "longjmp", Brocken::load_i64( Brocken::ptr_add( $head, 8 ) ), 1 );
+        ffi_longjmp( Brocken::load_i64( Brocken::ptr_add( $head, 8 ) ), 1 );
         return 0;
     }
 
@@ -336,7 +353,7 @@ package Brocken::Runtime {
     sub eh_handler_flag() : returns(i64) { return 0x80000000; }
 
     sub __eh_cleanup( i64 $reason, ptr $exc ) {
-        Brocken::libc( "free", $exc );
+        ffi_free( $exc );
         return;
     }
 
@@ -400,11 +417,11 @@ package Brocken::Runtime {
         if ( Brocken::native_eh() == 0 ) { return eh_continue(); }
         my ptr $hb = Brocken::load_i64( Brocken::ptr_add( $exc, 32 ) );
         if ( Brocken::ptr_cmp_eq( $hb, 0 ) ) { return eh_continue(); }
-        my ptr $lsda = Brocken::libc( "_Unwind_GetLanguageSpecificData", $ctx );
+        my ptr $lsda = ffi_unwind_lsd( $ctx );
         if ( Brocken::ptr_cmp_eq( $lsda, 0 ) ) { return eh_continue(); }
 
         # A return address points just past the call; subtract one so a protected range ending at the call still matches.
-        my i64 $ip = Brocken::i64_sub( Brocken::libc( "_Unwind_GetIP", $ctx ), 1 );
+        my i64 $ip = Brocken::i64_sub( ffi_unwind_ip( $ctx ), 1 );
 
         if ( ( $actions & eh_search() ) != 0 ) {
             # A catch in this frame wins even when a nested `finally`-only site is the innermost match. Its landing is
@@ -433,7 +450,7 @@ package Brocken::Runtime {
             && Brocken::load_i64( Brocken::ptr_add( $exc, 56 ) ) != $landing ) {
             Brocken::store_i64( Brocken::ptr_add( $exc, 56 ), $landing );
             __eh_install( $hb, $exc, $action, $landing );
-            Brocken::libc( "_Unwind_SetIP", $ctx, $landing );
+            ffi_unwind_set_ip( $ctx, $landing );
             return eh_install();
         }
 
@@ -445,7 +462,7 @@ package Brocken::Runtime {
             $action  = $selected - eh_handler_flag();
             Brocken::store_i64( Brocken::ptr_add( $exc, 48 ), $action );
             __eh_install( $hb, $exc, $action, $landing );
-            Brocken::libc( "_Unwind_SetIP", $ctx, $landing );
+            ffi_unwind_set_ip( $ctx, $landing );
             return eh_install();
         }
         return eh_continue();
@@ -455,7 +472,7 @@ package Brocken::Runtime {
     # actually comes back), or 1 when no handler exists so the caller can keep the SJLJ-era fall-through semantics.
     sub __eh_raise( ptr $hb ) : returns(i64) {
         if ( Brocken::native_eh() == 0 ) { return 1; }
-        my ptr $exc = Brocken::libc( "malloc", 64 );
+        my ptr $exc = ffi_malloc( 64 );
         if ( Brocken::ptr_cmp_eq( $exc, 0 ) ) { return 1; }
         Brocken::store_i64( $exc, eh_class() );
         Brocken::store_i64( Brocken::ptr_add( $exc, 8 ), Brocken::func_addr("Brocken::Runtime::__eh_cleanup") );
@@ -466,15 +483,15 @@ package Brocken::Runtime {
         Brocken::store_i64( Brocken::ptr_add( $exc, 40 ), 0 );
         Brocken::store_i64( Brocken::ptr_add( $exc, 48 ), 0 );
         Brocken::store_i64( Brocken::ptr_add( $exc, 56 ), 0 );
-        my i64 $reason = Brocken::libc( "_Unwind_RaiseException", $exc );
-        Brocken::libc( "_Unwind_DeleteException", $exc );
+        my i64 $reason = ffi_unwind_raise( $exc );
+        ffi_unwind_delete( $exc );
         return 1;
     }
 
     sub __eh_resume( ptr $exc ) : returns(i64) {
         if ( Brocken::native_eh() == 0 ) { return 0; }
         Brocken::store_i64( Brocken::ptr_add( $exc, 56 ), 0 );
-        Brocken::libc( "_Unwind_Resume", $exc );
+        ffi_unwind_resume( $exc );
         return 0;
     }
 
@@ -501,8 +518,8 @@ package Brocken::Runtime {
 
     sub __seh_cleanup( i64 $reason, ptr $exc ) {
         if ( Brocken::ptr_cmp_eq( $exc, 0 ) == 0 ) {
-            Brocken::libc( "free", Brocken::load_i64( Brocken::ptr_add( $exc, 40 ) ) );
-            Brocken::libc( "free", $exc );
+            ffi_free( Brocken::load_i64( Brocken::ptr_add( $exc, 40 ) ) );
+            ffi_free( $exc );
         }
         return;
     }
@@ -687,7 +704,7 @@ package Brocken::Runtime {
             Brocken::store_i64( Brocken::ptr_add( $dispatch, 32 ), $rip );
             Brocken::store_i64( Brocken::ptr_add( $ctx, 248 ), $rip );
             # Transfer through the OS unwinder so intermediate frames are walked before the landing block runs.
-            Brocken::libc( "RtlUnwindEx", $frame, $rip, $record, 0, $ctx, 0 );
+            ffi_rtl_unwind_ex( $frame, $rip, $record, 0, $ctx, 0 );
             return 0;
         }
 
@@ -711,11 +728,11 @@ package Brocken::Runtime {
     # only when no frame claimed the exception (the entry stub's BKTR handler normally prevents that).
     sub __seh_raise( ptr $hb ) : returns(i64) {
         if ( Brocken::native_eh() == 0 ) { return 1; }
-        my ptr $state = Brocken::libc( "malloc", 576 );
+        my ptr $state = ffi_malloc( 576 );
         if ( Brocken::ptr_cmp_eq( $state, 0 ) ) { return 1; }
-        my ptr $args = Brocken::libc( "malloc", 8 );
+        my ptr $args = ffi_malloc( 8 );
         if ( Brocken::ptr_cmp_eq( $args, 0 ) ) {
-            Brocken::libc( "free", $state );
+            ffi_free( $state );
             return 1;
         }
         Brocken::store_i64( $state, seh_exc_code() );
@@ -725,16 +742,16 @@ package Brocken::Runtime {
         Brocken::store_i64( Brocken::ptr_add( $state, 32 ), 0 );
         Brocken::store_i64( $args, $state );
         Brocken::store_i64( Brocken::ptr_add( $state, 40 ), $args );
-        Brocken::libc( "RaiseException", seh_exc_code(), 0, 1, $args );
-        Brocken::libc( "free", $args );
-        Brocken::libc( "free", $state );
+        ffi_raise_exception( seh_exc_code(), 0, 1, $args );
+        ffi_free( $args );
+        ffi_free( $state );
         return 1;
     }
 
     sub __seh_resume( ptr $exc ) : returns(i64) {
         if ( Brocken::native_eh() == 0 ) { return 0; }
         my ptr $args = Brocken::load_i64( Brocken::ptr_add( $exc, 40 ) );
-        Brocken::libc( "RaiseException", seh_exc_code(), 0, 1, $args );
+        ffi_raise_exception( seh_exc_code(), 0, 1, $args );
         return 0;
     }
 
@@ -1963,7 +1980,7 @@ package Brocken::Runtime {
     # dynamic return type it used to infer was the source of a spurious owned-reference release.
     sub rt_write_stderr( ptr $s, i64 $len ) :returns(bool) {
         if ( Brocken::ptr_cmp_eq( $s, 0 ) || $len <= 0 ) { return true; }
-        my i64 $n = Brocken::libc( "write", 2, $s, $len );
+        my i64 $n = ffi_write( 2, $s, $len );
         return $n >= 0;
     }
 
@@ -2044,7 +2061,7 @@ package Brocken::Runtime {
                 my ptr $loc = str_sprintf( $fmt, @list );
                 if ( Brocken::ptr_cmp_eq( $loc, 0 ) == 0 ) {
                     rt_write_stderr( $loc, str_len($loc) );
-                    Brocken::libc( "free", $loc );
+                    ffi_free( $loc );
                 }
             }
             else {
@@ -2071,7 +2088,7 @@ package Brocken::Runtime {
  #
         my ptr $msg = str_sprintf( "Argument \"%s\" isn't %s in conversion", @list );
         rt_warn( $msg, $file, $line, $col );
-         Brocken::libc( 'free', $msg ) if Brocken::ptr_cmp_eq( $msg, 0 ) == 0;
+         ffi_free( $msg ) if Brocken::ptr_cmp_eq( $msg, 0 ) == 0;
          return true;
      }
 
@@ -3886,7 +3903,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             if ( Brocken::ptr_cmp_eq( $hb, 0 ) == 0 ) {
                 return _empty_str($hb);
             }
-            my ptr $empty = Brocken::libc( "malloc", 1 );
+            my ptr $empty = ffi_malloc( 1 );
             if ( Brocken::ptr_cmp_eq( $empty, 0 ) == 0 ) {
                 Brocken::store_u8( $empty, 0 );
             }
@@ -3899,7 +3916,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             $buf = bump_alloc( $hb, $alloc );
         }
         else {
-            $buf = Brocken::libc( "malloc", $alloc );
+            $buf = ffi_malloc( $alloc );
         }
         if ( Brocken::ptr_cmp_eq( $buf, 0 ) ) {
             return 0;
@@ -5581,7 +5598,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
                 }
                 if ( Brocken::ptr_cmp_eq( $line_str, 0 ) == 0 ) {
                     rt_write_stderr( $line_str, str_len($line_str) );
-                    Brocken::libc( "free", $line_str );
+                    ffi_free( $line_str );
                 }
             }
 
@@ -5969,7 +5986,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         if ( $capacity < 1 ) { $capacity = 1; }
         if ( $capacity > 1048576 ) { $capacity = 1048576; }
         my i64 $size = chan_size($capacity);
-        my ptr $ccb  = Brocken::libc('malloc', $size);
+        my ptr $ccb  = ffi_malloc( $size );
 
         # Wasm's libc shim has no allocator; its single linear heap is shared by every "thread" anyway.
         if ( Brocken::ptr_cmp_eq( $ccb, 0 ) ) { $ccb = chan_alloc( $hb, $size ); }

@@ -4057,9 +4057,10 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                         }
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new(
-                                opcode   => 'call_func',
-                                operands => \@call_ops,
-                                comment  => "call @" . $callee->name
+                                opcode      => 'call_func',
+                                operands    => \@call_ops,
+                                comment     => "call @" . $callee->name,
+                                ffi_library => ( $callee->is_foreign ? $callee->foreign_library : undef )
                             )
                         );
                     }
