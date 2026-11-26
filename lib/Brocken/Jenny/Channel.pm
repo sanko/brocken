@@ -1,8 +1,10 @@
 package Brocken::Jenny::Channel v0.0.1 {
 
-    # Shared lowering for the six channel instructions. Each becomes one call into the runtime's CCB implementation;
-    # the native lowerers differ only in which registers their ABI uses for arguments and the return value. Keeping the
+    # Shared lowering for the channel instructions. Each becomes one call into the runtime's CCB implementation; the
+    # native lowerers differ only in which registers their ABI uses for arguments and the return value. Keeping the
     # sequence here means X86_64, ARM64 and RISCV64 cannot drift apart in argument order or callee spelling.
+    # `chan_create_shared` uses the same call shape as `chan_create` but selects a runtime helper that marks the CCB
+    # as cross-isolate safe.
     #
     # The three operations that allocate in the receiver's heap (create, recv, try_recv) also take the caller's hidden
     # `%__heap_base`. Runtime helpers declare that as an explicit first `ptr $hb` parameter, which is how core.brocken

@@ -5411,8 +5411,10 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanCreate') ) {
                     my $ptr = Brocken::Lindsay::IR::Type::ptr();
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $ptr );
+                    my $callee = $inst->opcode eq 'chan_create_shared' ?
+                        'Brocken::Runtime::chan_create_shared' : 'Brocken::Runtime::chan_create';
                     Brocken::Jenny::Channel::emit_call(
-                        $mbb, $platform, 'Brocken::Runtime::chan_create',
+                        $mbb, $platform, $callee,
                         [ $self->_lower_opnd( $inst->operands->[0] ) ], $dst, 1
                     );
                 }

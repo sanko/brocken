@@ -35,7 +35,7 @@ package Brocken::Examples v0.0.1 {
             file   => 'isolate_channels.bkn',
             exit   => 0,
             stdout => join "\n",
-            'channels: started two workers', 'channels: received from workers', '56', 'channels: joined workers', '0',
+            'channels: started two workers', 'channels: joined workers', '0', 'channels: received from workers', '56',
             'channels: closed'
         }
     );

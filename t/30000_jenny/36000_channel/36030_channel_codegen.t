@@ -14,20 +14,26 @@ subtest 'x86-64 Linux compiles and links a channel program' => sub {
     my $brocken  = Brocken->new( platform => $platform );
     my $src =
         'my ptr $c = Brocken::chan_create(2);' .
+        'my ptr $s = Brocken::chan_create_shared(2);' .
         'Brocken::chan_send($c, 5);' .
         'my i64 $v = Brocken::chan_recv($c);' .
         'Brocken::chan_close($c);' .
+        'Brocken::chan_close($s);' .
         'exit $v;';
     my $module = eval { $brocken->compile($src) };
     ok( !$@, 'compile succeeded' ) or diag($@);
     my $ir = $module->as_string;
-    for my $name (qw[chan_create chan_send chan_recv chan_close chan_deep_copy]) {
+    for my $name (qw[chan_create chan_create_shared chan_send chan_recv chan_close chan_deep_copy]) {
         like( $ir, qr/\@Brocken::Runtime::\Q$name\E/, "IR calls $name" );
     }
     for my $name (qw[pthread_mutex_init pthread_mutex_lock pthread_mutex_unlock pthread_cond_init pthread_cond_wait
         pthread_cond_signal pthread_cond_broadcast]) {
         like( $ir, qr/\@\Q$name\E/, "IR calls $name" );
     }
+    my ($native_create) = $ir =~ /(define ptr \@Brocken::Runtime::chan_create\(.*?\n\})\n/s;
+    ok( $native_create, 'native chan_create body is present' );
+    like( $native_create, qr/icmp ne i64 0, 0/,
+        'native chan_create folds the Wasm arena fallback to a false guard' );
     my $funcs = $brocken->codegen->emit_functions( $module->functions );
     my $file  = temp_path('channel_codegen') . $brocken->ext;
     my $linked = eval { $brocken->linker->write_executable( $file, $funcs, $brocken->platform ); 1 };

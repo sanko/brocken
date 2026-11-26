@@ -5942,16 +5942,31 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
     #   +400   8   tail
     #   +408   8   count
     #   +416   8   closed flag
-    #   +424   .   ring[capacity]: 8 bytes per slot
+    #   +424   8   shared flag: reject boxed payloads because no sender heap is retained
+    #   +432   .   ring[capacity]: 8 bytes per slot
     #
     # Messages are `Any` values. A receiver deep-copies a boxed aggregate into its own heap before handing it out, which
     # is what keeps an isolate's private arena from leaking across the boundary. The queue itself only ever holds the
-    # sender's raw pointer; the copy happens after the lock is released.
+    # sender's raw pointer; the copy happens after the lock is released. That is only safe while the sender heap is alive,
+    # so a channel created for cross-isolate use sets the shared flag and accepts immediate values only.
 
     sub chan_size( i64 $capacity ) : returns(i64) {
         if ( $capacity < 1 ) { $capacity = 1; }
         if ( $capacity > 1048576 ) { $capacity = 1048576; }
-        return 424 + $capacity * 8;
+        return 432 + $capacity * 8;
+    }
+
+    # A shared channel cannot keep the sender's heap alive, so it refuses anything pointer-shaped. This uses the same
+    # immediate threshold as chan_deep_copy; an immediate never points into a private arena.
+    sub chan_is_boxed( i64 $value ) : returns(i64) {
+        my i64 $min_box = Brocken::process_ptr_size() == 4 ? 1024 : 65536;
+        if ( $value <= $min_box || Brocken::band( $value, 7 ) != 0 ) { return 0; }
+        return 1;
+    }
+
+    sub chan_is_shared( ptr $ccb ) : returns(i64) {
+        if ( Brocken::ptr_cmp_eq( $ccb, 0 ) ) { return 0; }
+        return Brocken::load_i64( Brocken::ptr_add( $ccb, 424 ) );
     }
 
     # bump_alloc hands back uninitialised memory, so force an aligned size before any object copy.
@@ -5988,8 +6003,12 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         my i64 $size = chan_size($capacity);
         my ptr $ccb  = ffi_malloc( $size );
 
-        # Wasm's libc shim has no allocator; its single linear heap is shared by every "thread" anyway.
-        if ( Brocken::ptr_cmp_eq( $ccb, 0 ) ) { $ccb = chan_alloc( $hb, $size ); }
+        # Only Wasm uses the arena fallback: its libc shim has no allocator and its single linear heap is shared by
+        # every "thread" anyway. On a native target a failed malloc must fail the create, never put a CCB into one
+        # isolate's private arena where isolate_join would unmap it.
+        if ( Brocken::ptr_cmp_eq( $ccb, 0 ) && Brocken::process_state_is_wasi() != 0 ) {
+            $ccb = chan_alloc( $hb, $size );
+        }
         if ( Brocken::ptr_cmp_eq( $ccb, 0 ) ) { return 0; }
 
         chan_zero( $ccb, $size );
@@ -6001,6 +6020,17 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         Brocken::store_i64( Brocken::ptr_add( $ccb, 400 ), 0 );
         Brocken::store_i64( Brocken::ptr_add( $ccb, 408 ), 0 );
         Brocken::store_i64( Brocken::ptr_add( $ccb, 416 ), 0 );
+        Brocken::store_i64( Brocken::ptr_add( $ccb, 424 ), 0 );
+        return $ccb;
+    }
+
+    # A shared channel is for cross-isolate handoff. Its CCB is process-owned on native targets and it accepts only
+    # immediate values, so no sender heap needs to outlive the worker that produced a message.
+    sub chan_create_shared( ptr $hb, i64 $capacity ) : returns(ptr) {
+        my ptr $ccb = chan_create( $hb, $capacity );
+        if ( Brocken::ptr_cmp_eq( $ccb, 0 ) == 0 ) {
+            Brocken::store_i64( Brocken::ptr_add( $ccb, 424 ), 1 );
+        }
         return $ccb;
     }
 
@@ -6032,8 +6062,12 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             Brocken::mutex_unlock($ccb);
             return;
         }
+        if ( chan_is_shared($ccb) != 0 && chan_is_boxed($value) != 0 ) {
+            Brocken::mutex_unlock($ccb);
+            return;
+        }
         my i64 $tail = Brocken::load_i64($tail_p);
-        Brocken::store_i64( Brocken::ptr_add( $ccb, 424 + $tail * 8 ), $value );
+        Brocken::store_i64( Brocken::ptr_add( $ccb, 432 + $tail * 8 ), $value );
         Brocken::store_i64( $tail_p, ($tail + 1) % Brocken::load_i64($cap_p) );
         Brocken::store_i64( $cnt_p, Brocken::i64_add( Brocken::load_i64($cnt_p), 1 ) );
         Brocken::cond_signal($not_empty);
@@ -6049,9 +6083,10 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         my ptr $closed_p = Brocken::ptr_add( $ccb, 416 );
         my i64 $ok = 0;
         Brocken::mutex_lock($ccb);
-        if ( Brocken::load_i64($closed_p) == 0 && Brocken::load_i64($cnt_p) < Brocken::load_i64($cap_p) ) {
+        if ( Brocken::load_i64($closed_p) == 0 && Brocken::load_i64($cnt_p) < Brocken::load_i64($cap_p)
+            && ( chan_is_shared($ccb) == 0 || chan_is_boxed($value) == 0 ) ) {
             my i64 $tail = Brocken::load_i64($tail_p);
-            Brocken::store_i64( Brocken::ptr_add( $ccb, 424 + $tail * 8 ), $value );
+            Brocken::store_i64( Brocken::ptr_add( $ccb, 432 + $tail * 8 ), $value );
             Brocken::store_i64( $tail_p, ($tail + 1) % Brocken::load_i64($cap_p) );
             Brocken::store_i64( $cnt_p, Brocken::i64_add( Brocken::load_i64($cnt_p), 1 ) );
             Brocken::cond_signal( Brocken::ptr_add( $ccb, 128 ) );
@@ -6080,7 +6115,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             return 0;
         }
         my i64 $head  = Brocken::load_i64($head_p);
-        my i64 $value = Brocken::load_i64( Brocken::ptr_add( $ccb, 424 + $head * 8 ) );
+        my i64 $value = Brocken::load_i64( Brocken::ptr_add( $ccb, 432 + $head * 8 ) );
         Brocken::store_i64( $head_p, ($head + 1) % Brocken::load_i64($cap_p) );
         Brocken::store_i64( $cnt_p, Brocken::i64_sub( Brocken::load_i64($cnt_p), 1 ) );
         Brocken::cond_signal($not_full);
@@ -6100,7 +6135,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         Brocken::mutex_lock($ccb);
         if ( Brocken::load_i64($cnt_p) > 0 ) {
             my i64 $head = Brocken::load_i64($head_p);
-            $value = Brocken::load_i64( Brocken::ptr_add( $ccb, 424 + $head * 8 ) );
+            $value = Brocken::load_i64( Brocken::ptr_add( $ccb, 432 + $head * 8 ) );
             Brocken::store_i64( $head_p, ($head + 1) % Brocken::load_i64($cap_p) );
             Brocken::store_i64( $cnt_p, Brocken::i64_sub( Brocken::load_i64($cnt_p), 1 ) );
             Brocken::cond_signal( Brocken::ptr_add( $ccb, 256 ) );

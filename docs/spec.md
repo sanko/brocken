@@ -765,7 +765,9 @@ Both projects trace their stackful-coroutine shape to Wren's concurrency model; 
 
 ### 11.3 CSP Channels
 
-Channels provide synchronized communication between Isolates. A source declaration spells the control-block handle `chan`, which lowers to the same 64-bit pointer IR value as `ptr`; `chan_create`, `chan_send`, `chan_recv`, `chan_try_send`, `chan_try_recv`, and `chan_close` all require a pointer-shaped first argument. A handle created in the parent can be passed through `isolate_create` to a named worker. The control block lives in process memory on native targets, and a receive deep-copies aggregate values into the receiving heap to preserve thread-local heap invariants. The demonstrated cross-isolate handoff carries scalar `i64` values; sending a boxed aggregate still needs an ownership protocol because `isolate_join` reclaims the worker heap immediately. `eg/isolate_channels.bkn` shows the scalar handoff with deterministic collected results.
+Channels provide synchronized communication between Isolates. A source declaration spells the control-block handle `chan`, which lowers to the same 64-bit pointer IR value as `ptr`; `chan_create`, `chan_send`, `chan_recv`, `chan_try_send`, `chan_try_recv`, and `chan_close` all require a pointer-shaped first argument. A handle created in the parent can be passed through `isolate_create` to a named worker. On native targets the CCB is always process-owned: a failed `malloc` fails the create rather than placing a shareable handle in one isolate's private arena, which `isolate_join` would unmap. Wasm keeps the linear-heap fallback because its single heap is shared by every logical thread.
+
+`Brocken::chan_create_shared($capacity)` creates a CCB marked for cross-isolate use. A shared channel refuses pointer-shaped payloads: `chan_send` drops them and `chan_try_send` returns false. Only immediate scalar values cross, so no sender heap needs to outlive the worker that produced a message. An ordinary `chan_create` channel still deep-copies aggregates into the receiving heap for same-heap or carefully lifetime-managed use, but class instances and unknown tags remain shared raw pointers and are not safe across an isolate teardown. There is deliberately no `chan_destroy` yet: native CCBs remain process-owned for the process lifetime because the runtime has no `mutex_destroy` or `cond_destroy` intrinsics. `eg/isolate_channels.bkn` shows the scalar handoff with deterministic collected results, including receiving after both workers have been joined.
 
 ---
 
@@ -799,6 +801,7 @@ Channels provide synchronized communication between Isolates. A source declarati
 | `Brocken::isolate_create(worker, ...)` | `isolate_create` of a synthesized static wrapper (native only, 11.1.1) |
 | `Brocken::isolate_join($handle)` | `isolate_join` (native only, 11.1.1) |
 | `Brocken::chan_create($capacity)` | `chan_create` returning a typed `chan`/`ptr` handle |
+| `Brocken::chan_create_shared($capacity)` | `chan_create_shared`, a CCB that refuses boxed payloads so it is safe across isolate teardown |
 | `Brocken::chan_send($chan, $value)` / `chan_try_send` | `chan_send` / `chan_try_send` |
 | `Brocken::chan_recv($chan)` / `chan_try_recv` | `chan_recv` / `chan_try_recv`, deep-copying into the receiver heap |
 | `Brocken::chan_close($chan)` | `chan_close` |

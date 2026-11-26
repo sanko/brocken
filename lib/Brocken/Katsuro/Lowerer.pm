@@ -744,7 +744,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return 'f64' if $name eq 'load_f64';
             return 'ptr' if $name eq 'ptr_add' || $name eq 'ptr_sub' || $name eq 'heap_base' || $name eq 'frame_addr'
                 || $name eq 'fiber_create';
-            return 'chan' if $name eq 'chan_create';
+            return 'chan' if $name eq 'chan_create' || $name eq 'chan_create_shared';
             return 'i64' if $name eq 'isolate_create' || $name eq 'isolate_join';
             return 'Any' if $name eq 'fiber_call' || $name eq 'fiber_yield' || $name eq 'fiber_await';
             return 'i64';
@@ -10686,6 +10686,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         if ( $name eq 'chan_create' ) {
             return $builder->build_chan_create( $args[0], undef, $line, $col );
+        }
+        if ( $name eq 'chan_create_shared' ) {
+            return $builder->build_chan_create_shared( $args[0], undef, $line, $col );
         }
         if ( $name eq 'chan_send' ) {
             $builder->build_chan_send( $args[0], $args[1], $line, $col );

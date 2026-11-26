@@ -14,16 +14,18 @@ my $i64  = Brocken::Lindsay::IR::Type::i64();
 my $ptr  = Brocken::Lindsay::IR::Type::ptr();
 my $void = Brocken::Lindsay::IR::Type::void();
 
-# Helper: build a function with all 6 channel ops, lower it, and collect the runtime callees.
+# Helper: build a function with all seven channel ops, lower it, and collect the runtime callees.
 sub build_and_lower {
     my ( $lowerer, $platform_str ) = @_;
     my $b    = Brocken::Lindsay::IR::Builder->new();
     my $main = Brocken::Lindsay::IR::Function->new( name => 'main', return_type => $i64 );
     $b->position_at_end( $main->append_block('entry') );
     my $ch = $b->build_chan_create( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 16 ), '%ch' );
+    my $shared = $b->build_chan_create_shared( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 4 ), '%shared' );
     $b->build_chan_send( $ch, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 42 ) );
     $b->build_chan_recv( $ch, '%rv' );
     $b->build_chan_close($ch);
+    $b->build_chan_close($shared);
     $b->build_chan_try_send( $ch, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 99 ), '%ts' );
     $b->build_chan_try_recv( $ch, '%tr' );
     $b->build_ret( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ) );
@@ -50,7 +52,7 @@ sub build_and_lower {
 }
 
 my @expected = map { "Brocken::Runtime::$_" } qw[
-    chan_create chan_send chan_recv chan_close chan_try_send chan_try_recv
+    chan_create chan_create_shared chan_send chan_recv chan_close chan_try_send chan_try_recv
 ];
 
 for my $case (

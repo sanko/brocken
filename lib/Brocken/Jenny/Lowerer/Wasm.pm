@@ -3050,8 +3050,10 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanCreate') ) {
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
+                    my $callee = $inst->opcode eq 'chan_create_shared' ?
+                        'Brocken::Runtime::chan_create_shared' : 'Brocken::Runtime::chan_create';
                     Brocken::Jenny::Channel::emit_wasm_call(
-                        $self, $mbb, 'Brocken::Runtime::chan_create',
+                        $self, $mbb, $callee,
                         [ $inst->operands->[0] ], $dst, 1
                     );
                 }

@@ -37,6 +37,27 @@ SKIP: {
         );
     };
 
+    subtest 'a shared channel carries immediates but refuses boxed payloads' => sub {
+        $run->(
+            'my ptr $c = Brocken::chan_create_shared(1);' .
+                'Brocken::chan_send($c, 21);' .
+                'my i64 $v = Brocken::chan_recv($c);' .
+                'exit $v;',
+            21, 'an immediate crosses a shared channel'
+        );
+        $run->(
+            'my Any $x = 123;' .
+                'my ptr $c = Brocken::chan_create_shared(1);' .
+                'Brocken::chan_send($c, $x);' .
+                'my i64 $dropped = Brocken::chan_try_recv($c);' .
+                'my i64 $ok = Brocken::chan_try_send($c, $x);' .
+                'my i64 $v = Brocken::chan_try_recv($c);' .
+                'if ($dropped != 0 || $ok != 0 || $v != 0) { exit 1; }' .
+                'exit 0;',
+            0, 'a boxed payload is dropped or refused instead of retaining the sender heap'
+        );
+    };
+
     subtest 'close wakes receivers and drains queued values' => sub {
         $run->(
             'my ptr $c = Brocken::chan_create(2);' .
@@ -120,6 +141,24 @@ SKIP: {
                 'my i64 $v = Brocken::chan_try_recv($c);' .
                 'exit $a * 100 + $b * 10 + $v;',
             107, 'a full channel refuses a second try_send'
+        );
+        $run->(
+            'my ptr $c = Brocken::chan_create_shared(1);' .
+                'Brocken::chan_send($c, 21);' .
+                'my i64 $v = Brocken::chan_recv($c);' .
+                'exit $v;',
+            21, 'an immediate crosses a shared channel'
+        );
+        $run->(
+            'my Any $x = 123;' .
+                'my ptr $c = Brocken::chan_create_shared(1);' .
+                'Brocken::chan_send($c, $x);' .
+                'my i64 $dropped = Brocken::chan_try_recv($c);' .
+                'my i64 $ok = Brocken::chan_try_send($c, $x);' .
+                'my i64 $v = Brocken::chan_try_recv($c);' .
+                'if ($dropped != 0 || $ok != 0 || $v != 0) { exit 1; }' .
+                'exit 0;',
+            0, 'a boxed payload is dropped or refused instead of retaining the sender heap'
         );
         $run->(
             'my ptr $c = Brocken::chan_create(2);' .

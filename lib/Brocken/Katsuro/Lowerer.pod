@@ -168,6 +168,11 @@ the wrapper parameters rather than the parent block's lowered values is what let
 arrive intact. C<isolate_join> waits for the thread, reclaims the arena, and yields the worker's single raw result word;
 on Windows that word is a 32-bit thread exit code. Wasm rejects both intrinsics with an explicit diagnostic.
 
+C<Brocken::chan_create_shared($capacity)> lowers to a runtime helper that marks the CCB as cross-isolate safe. Shared
+channels accept only immediate scalar payloads: C<chan_send> drops pointer-shaped values and C<chan_try_send> refuses
+them, because the channel cannot keep a worker heap alive after C<isolate_join>. Ordinary C<chan_create> channels still
+deep-copy aggregates into the receiving heap.
+
 =head1 CLASSES
 
 A class declaration is lowered to a struct: the fields are laid out in declaration order with their natural alignment,

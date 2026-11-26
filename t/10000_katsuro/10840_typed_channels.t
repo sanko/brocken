@@ -59,6 +59,9 @@ BROCKEN
     my $text = $module->as_string;
     like( $text, qr/chan_create/, 'chan_create still lowers to the channel builder' );
     like( $text, qr/alloca ptr/, 'a chan local lowers to a pointer slot' );
+
+    my $shared = Brocken->new->compile('my chan $q = Brocken::chan_create_shared(1);');
+    like( $shared->as_string, qr/chan_create_shared/, 'chan_create_shared lowers to the shared builder' );
 };
 
 subtest 'channel intrinsics require a pointer-shaped handle' => sub {
@@ -86,16 +89,16 @@ BROCKEN
     ok( $module, 'Wasm accepts typed channel handles' ) or diag($@);
 };
 
-subtest 'a typed chan handle crosses into a share-nothing isolate' => sub {
+subtest 'a shared chan handle crosses into a share-nothing isolate' => sub {
     my $host = Brocken->new->platform;
     skip 'Cross-isolate channels only on native hosts', 4 unless $host->is_native;
     skip 'Isolate spawn segfaults on illumos',           4 if $host->is_solaris;
 
     run_source(
-        'scalar_handoff',
+        'shared_handoff',
         <<'BROCKEN',
 use feature 'brocken_native_types';
-my chan $results = Brocken::chan_create(2);
+my chan $results = Brocken::chan_create_shared(2);
 
 sub double(chan $out, i64 $value) :returns(i64) {
     Brocken::chan_send($out, $value * 2);
@@ -104,17 +107,53 @@ sub double(chan $out, i64 $value) :returns(i64) {
 
 my i64 $first = Brocken::isolate_create(double, $results, 21);
 my i64 $second = Brocken::isolate_create(double, $results, 7);
-my i64 $left = Brocken::chan_recv($results);
-my i64 $right = Brocken::chan_recv($results);
 my i64 $first_status = Brocken::isolate_join($first);
 my i64 $second_status = Brocken::isolate_join($second);
-say($left + $right);
+my i64 $left = Brocken::chan_recv($results);
+my i64 $right = Brocken::chan_recv($results);
 say($first_status + $second_status);
+say($left + $right);
 Brocken::chan_close($results);
 exit 0;
 BROCKEN
         0,
-        "56\n0\n"
+        "0\n56\n"
+    );
+};
+
+subtest 'a CCB created inside an isolate survives join' => sub {
+    my $host = Brocken->new->platform;
+    skip 'Isolate channels only on native hosts', 4 unless $host->is_native;
+    skip 'Isolate spawn segfaults on illumos',    4 if $host->is_solaris;
+
+    # The bridge is an ordinary channel so it can carry the raw CCB bits. The worker's CCB must be process-owned:
+    # isolate_join unmaps the worker heap before the parent uses the handle it received.
+    run_source(
+        'worker_ccb',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+my chan $bridge = Brocken::chan_create(1);
+
+sub make(chan $bridge) :returns(i64) {
+    my chan $local = Brocken::chan_create_shared(1);
+    Brocken::chan_send($bridge, builtin::refaddr($local));
+    return 0;
+}
+
+my i64 $iso = Brocken::isolate_create(make, $bridge);
+my i64 $bits = Brocken::chan_recv($bridge);
+my i64 $status = Brocken::isolate_join($iso);
+my chan $local = $bits;
+Brocken::chan_send($local, 99);
+my i64 $value = Brocken::chan_recv($local);
+say($value);
+say($status);
+Brocken::chan_close($local);
+Brocken::chan_close($bridge);
+exit 0;
+BROCKEN
+        0,
+        "99\n0\n"
     );
 };
 

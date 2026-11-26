@@ -46,7 +46,7 @@ perl bin/bkn run eg/isolates.bkn
 perl bin/bkn run eg/isolate_channels.bkn
 ```
 
-They demonstrate cooperative fibers, bounded channels, a typed Affix binding to `libc`, share-nothing isolate fan-out, and a typed channel handle passed into two workers. Brocken source uses the short `.bkn` suffix; `.brocken` remains accepted for compatibility. `perl eg/run_examples.pl` verifies every example's exit status and stdout, and `prove -Ilib t/60000_examples/60000_examples.t` pins the same check in the suite.
+They demonstrate cooperative fibers, bounded channels, a typed Affix binding to `libc`, share-nothing isolate fan-out, and a shared typed channel that carries scalar results from two workers after they are joined. Brocken source uses the short `.bkn` suffix; `.brocken` remains accepted for compatibility. `perl eg/run_examples.pl` verifies every example's exit status and stdout, and `prove -Ilib t/60000_examples/60000_examples.t` pins the same check in the suite.
 See [eg/README.md](eg/README.md) for build commands and platform notes.
 
 # DESCRIPTION

@@ -412,7 +412,8 @@ class Brocken::Lindsay::IR::Instruction::ChanCreate v0.0.1: isa(Brocken::Lindsay
 
     method render() {
         my $capacity = $self->operands->[0];
-        return sprintf '  %s = chan_create %s %s', ( $self->name // '%<anon>' ), $capacity->type->as_string, $capacity->as_string;
+        return sprintf '  %s = %s %s %s', ( $self->name // '%<anon>' ), ( $self->opcode // 'chan_create' ),
+            $capacity->type->as_string, $capacity->as_string;
     }
 }
 ;

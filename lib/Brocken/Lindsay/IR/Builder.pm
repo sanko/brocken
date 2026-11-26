@@ -603,6 +603,20 @@ class Brocken::Lindsay::IR::Builder v0.0.1 {
         return $insert_block->append_inst($inst);
     }
 
+    method build_chan_create_shared( $capacity, $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::ChanCreate->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::ptr(),
+            opcode   => 'chan_create_shared',
+            operands => [$capacity],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
     method build_chan_send( $chan, $val, $line = 0, $col = 0 ) {
         my $inst = Brocken::Lindsay::IR::Instruction::ChanSend->new(
             name     => undef,
