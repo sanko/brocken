@@ -43,9 +43,10 @@ perl bin/bkn run eg/fibers.brocken
 perl bin/bkn run eg/channels.brocken
 perl bin/bkn run eg/ffi.brocken
 perl bin/bkn run eg/isolates.bkn
+perl bin/bkn run eg/isolate_channels.bkn
 ```
 
-They demonstrate cooperative fibers, bounded channels, a typed Affix binding to `libc`, and share-nothing isolate fan-out. Brocken source uses the short `.bkn` suffix; `.brocken` remains accepted for compatibility. `perl eg/run_examples.pl` verifies every example's exit status and stdout, and `prove -Ilib t/60000_examples/60000_examples.t` pins the same check in the suite.
+They demonstrate cooperative fibers, bounded channels, a typed Affix binding to `libc`, share-nothing isolate fan-out, and a typed channel handle passed into two workers. Brocken source uses the short `.bkn` suffix; `.brocken` remains accepted for compatibility. `perl eg/run_examples.pl` verifies every example's exit status and stdout, and `prove -Ilib t/60000_examples/60000_examples.t` pins the same check in the suite.
 See [eg/README.md](eg/README.md) for build commands and platform notes.
 
 # DESCRIPTION
@@ -90,7 +91,7 @@ They are set per compiler rather than per platform, through the three package va
 All of this is subject to change. I am building from the back end first, so...
 
 Types are named and explicit. Integers are signed or unsigned, at the widths `i8`, `i16`, `i32`, `i64`, `u8`,
-`u16`, `u32`, and `u64`, and floats are `f32` or `f64`. There is also `Bool` and `ptr`:
+`u16`, `u32`, and `u64`, and floats are `f32` or `f64`. There is also `Bool`, `ptr`, and `chan` (a typed channel handle that lowers to the same 64-bit pointer representation):
 
 ```perl
 my i64 $count = 7;

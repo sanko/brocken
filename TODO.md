@@ -206,7 +206,7 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
 - [x] **Cooperative Fibers:** M:N coroutines with 64 KiB stacks switched via assembly `ctx_swap` using derived FCB layouts.
 - [x] **Bounded CSP Channel Implementation:** Added bounded channels with a shared CCB ring buffer and mutex/condition-variable synchronisation (`3ff50db`).
   - [x] The CCB owns a fixed-capacity ring protected by inlined mutex and condition-variable sequences on the native targets.
-  - [x] `Brocken::chan_create`, `chan_send`, `chan_recv`, and `chan_close` lower to the runtime channel helpers and work through the common `Jenny::Channel` path on every backend.
+  - [x] `Brocken::chan_create`, `chan_send`, `chan_recv`, and `chan_close` lower to the runtime channel helpers and work through the common `Jenny::Channel` path on every backend. Source declarations use the typed `chan` handle alias, which lowers to a 64-bit pointer slot.
   - [x] Values crossing a heap boundary are deep-copied with cycle detection; zero-copy handoff is deliberately not used because the heaps are share-nothing.
 - [x] **Isolate Heap Reclamation:** Native isolates receive private mapped arenas and `isolate_join` unmaps the whole ICB-plus-arena region after reaping the thread (`5529f96`). Pinned by `t/30000_jenny/35000_isolate/35090_isolate_heap.t`.
 
@@ -461,7 +461,7 @@ Goal: add explicit, race-free OS threads without importing Perl ithreads' implic
 
 ## 15. Runnable Examples (`eg/`)
 
-Goal: show a functioning compiler system with small Brocken programs that compile, link, and run from a checkout. The primary examples are real `.brocken` sources with documented `bkn build` / `bkn run` commands, deterministic output, and a smoke test that proves they still work.
+Goal: show a functioning compiler system with small Brocken programs that compile, link, and run from a checkout. The primary examples are real `.bkn` sources, with `.brocken` still accepted, and have documented `bkn build` / `bkn run` commands, deterministic output, and a smoke test that proves they still work.
 
 - [x] **Fibers demo:** `eg/fibers.brocken` yields values back to the caller, resumes with a new value, and drives a second fiber with `fiber_await`. The printed interleaving makes suspend/resume visible without a debugger.
 - [x] **Channels demo:** `eg/channels.brocken` fills and drains a bounded channel, checks that a full one-slot channel refuses a second send, then closes both channels.
@@ -470,7 +470,7 @@ Goal: show a functioning compiler system with small Brocken programs that compil
 - [x] **Source-level isolate intrinsics:** `Brocken::isolate_create` / `Brocken::isolate_join` lower from `.brocken` source on native targets. A worker is a named capture-free sub with up to five integer arguments and an i64-compatible scalar return; the synthesized wrapper seeds the worker's private ICB with the configured policy words. Wasm rejects both intrinsics explicitly. `examples/gcc_thread_test.brocken` is still stale and must not be treated as a working example.
 - [x] **Isolate demo:** `eg/isolates.bkn` fans two named workers out to share-nothing OS threads and collects their raw i64 results with `isolate_join`. It is a host-only example and does not imply a shared-memory `Thread` API.
 - [x] **Source extension:** `bkn` treats `.bkn` as the preferred Brocken source suffix while continuing to discover and build `.brocken` files. New projects scaffold `src/main.bkn`, and default build output strips either suffix.
-- [ ] **Cross-isolate channel demo:** Validate and demonstrate returning results through a bounded channel whose values are deep-copied between private heaps. This needs an isolate-visible channel handle argument and a source-level cross-heap integration test before it can be shown as an example.
+- [x] **Cross-isolate channel demo:** `eg/isolate_channels.bkn` passes a typed `chan` handle to two share-nothing workers and collects scalar results through the queue. The wrapper now forwards its own parameters instead of parent-function values, so variable-backed isolate arguments reach the worker intact. `t/10000_katsuro/10840_typed_channels.t` pins the source typing, intrinsic validation, Wasm lowering, and a native two-worker handoff. Boxed deep-copy across isolate heaps still needs an ownership protocol.
 - [ ] **Shared-memory `Thread` API:** Add `thread_create` / `thread_join` / `thread_detach` / `thread_id` only with an explicit shared-heap memory model and capability gate; keep it separate from the share-nothing isolate example.
 - [ ] **Work-stealing fiber demo:** After threads and synchronization land, add `eg/work_stealing.bkn` with one fiber run queue per worker and deterministic collected job results. Steal queued jobs, not suspended fiber stacks; migrating a live FCB needs its own ABI decision.
 - [ ] **Nested fiber await:** `fiber_await` drives a target from its caller, but awaiting from inside a suspended fiber returns control to the main fiber when the target finishes. Add scheduler support before claiming a second fiber can await the first.

@@ -8,6 +8,7 @@ These are real Brocken source programs, not Perl drivers around the compiler. Ea
 | `channels.brocken` | Bounded `chan_create` / `chan_send` / `chan_recv` / `chan_try_send` / `chan_close` | `perl bin/bkn run eg/channels.brocken` |
 | `ffi.brocken` | Typed Affix declarations calling the real C `abs` symbol | `perl bin/bkn run eg/ffi.brocken` |
 | `isolates.bkn` | `isolate_create` / `isolate_join` fan-out to share-nothing OS threads | `perl bin/bkn run eg/isolates.bkn` |
+| `isolate_channels.bkn` | A typed `chan` handle passed into two isolates, with scalar results returned through the queue | `perl bin/bkn run eg/isolate_channels.bkn` |
 
 To build instead of run, pass `-o`:
 
@@ -15,7 +16,7 @@ To build instead of run, pass `-o`:
 perl bin/bkn build -o fibers eg/fibers.brocken
 ```
 
-Brocken source uses the `.bkn` suffix; `.brocken` remains accepted for older programs. Fibers and isolates are native-only, and Affix declarations name native shared libraries, so these examples are host programs. On Wasm there is no CRT to route `libc()`/`libm()` to: those declarations fold to zero, preserving the runtime's managed-arena fallbacks. Importing arbitrary native symbols into a Wasm module is not supported yet. The isolate example returns scalar `i64` results through `isolate_join`; it does not use a shared-memory `Thread` API or cross-isolate channels.
+Brocken source uses the `.bkn` suffix; `.brocken` remains accepted for older programs. Fibers and isolates are native-only, and Affix declarations name native shared libraries, so these examples are host programs. On Wasm there is no CRT to route `libc()`/`libm()` to: those declarations fold to zero, preserving the runtime's managed-arena fallbacks. Importing arbitrary native symbols into a Wasm module is not supported yet. The isolate examples return scalar `i64` results through `isolate_join` and may carry scalar values through a typed `chan` handle; they do not imply a shared-memory `Thread` API, and boxed cross-heap payloads still need an explicit ownership protocol.
 
 ## Verifying all examples
 

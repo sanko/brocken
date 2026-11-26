@@ -89,6 +89,7 @@ the machine's name:
     Float   => f64
     Bool    => i1
     String  => ptr      a string is a pointer to bytes
+    chan    => ptr      a typed channel handle, stored as a machine pointer
     Any     => dynamic
 
 C<Any> becoming C<dynamic> rather than a pointer is what makes an untyped variable need reference counting: the lowerer
@@ -160,10 +161,12 @@ of fuel are indistinguishable in the control flow and differ only in the error c
 
 C<Brocken::isolate_create(worker, ...)> and C<Brocken::isolate_join($handle)> are the native source-level surface of the
 share-nothing isolate machinery. The worker is a statically named sub, spelled as a bare name or a string literal, with
-at most five integer arguments and an i64-compatible integer return. The lowerer emits a small wrapper that accepts the
-isolate ICB in the hidden C<%__heap_base> slot, passes scalar context as C<%__want>, seeds the private ICB's fuel, memory
-limit, and capability words, then forwards only the user arguments. C<isolate_join> waits for the thread, reclaims the
-arena, and yields the worker's single raw result word. Wasm rejects both intrinsics with an explicit diagnostic.
+at most five 64-bit-or-narrow integer or typed C<chan> arguments and an i64-compatible integer return. The lowerer emits
+a small wrapper that accepts the isolate ICB in the hidden C<%__heap_base> slot, passes scalar context as C<%__want>,
+seeds the private ICB's fuel, memory limit, and capability words, then forwards the wrapper's own arguments. Forwarding
+the wrapper parameters rather than the parent block's lowered values is what lets a variable-backed channel handle
+arrive intact. C<isolate_join> waits for the thread, reclaims the arena, and yields the worker's single raw result word;
+on Windows that word is a 32-bit thread exit code. Wasm rejects both intrinsics with an explicit diagnostic.
 
 =head1 CLASSES
 

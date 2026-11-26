@@ -19,6 +19,7 @@ package Brocken::Layout v0.0.1 {
         u128 => 16,
         f32  => 4,
         f64  => 8,
+        chan => 8,
         ptr  => 8
     );
     my %SIZE = (
@@ -35,6 +36,7 @@ package Brocken::Layout v0.0.1 {
         u128 => 16,
         f32  => 4,
         f64  => 8,
+        chan => 8,
         ptr  => 8
     );
 

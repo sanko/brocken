@@ -99,8 +99,11 @@ Enabled via `use feature 'brocken_native_types';`, these bypass Fat Scalar overh
 * `f32`, `f64` (IEEE 754 Floating Point)
 * `bool` (Logical boolean; promoted to `Any` when handed a value a one-bit slot cannot hold -- see below)
 * `ptr` (Opaque 64-bit machine pointer)
+* `chan` (Typed channel-control-block handle; lowers to the same 64-bit pointer representation as `ptr`)
 * `int` (Alias for `i64` on all current targets)
 * `void` (Zero-width unit return type)
+
+`chan` is the exception to the feature gate in this section: it is an ordinary typed handle, not an unchecked numeric representation, so a declaration such as `my chan $queue` is always accepted.
 
 **`bool` vs `i1`:** `i1` is the raw one-bit integer, and storing a wider value in it masks to bit 0 (`my i1 $b = 24;` yields `0`, because `24 & 1` is `0`). `bool` is *logical*: a `bool` local that is assigned a value a one-bit slot cannot hold is instead **promoted to `Any`** for the whole function, so the value survives (`my bool $b = false; $b = $b || -26;` leaves `$b` holding `-26`, matching Perl). The compiler warns when it promotes. A `bool` that is only ever assigned genuine booleans -- comparisons, `!`/`not`, `true`/`false`, or the literals `0`/`1` -- stays an `i1`.
 
@@ -699,10 +702,10 @@ Native targets expose two `Brocken::*` intrinsics. Wasm rejects them with an exp
 
 | Intrinsic | Result | Behavior |
 |---|---|---|
-| `Brocken::isolate_create(worker, ...)` | Opaque `i64` handle | Starts a statically named sub (bare name or string literal) on a new OS thread with its own ICB and arena. Up to five integer arguments are forwarded; the worker must return an i64-compatible integer scalar. |
+| `Brocken::isolate_create(worker, ...)` | Opaque `i64` handle | Starts a statically named sub (bare name or string literal) on a new OS thread with its own ICB and arena. Up to five 64-bit-or-narrow integer or typed `chan` arguments are forwarded; the worker must return an i64-compatible integer scalar. |
 | `Brocken::isolate_join($handle)` | Raw `i64` | Waits for the isolate, reclaims its private heap, and returns the worker's single result word. Pointers into that heap dangle after the join. |
 
-The lowerer synthesizes a static wrapper so a source-level worker keeps its ordinary hidden `%__heap_base`/`%__want` ABI: the isolate ICB becomes the heap base, the wanted context is scalar, and the configured fuel, memory limit, and capability mask are seeded into the private ICB before the worker's own entry checks run.
+The lowerer synthesizes a static wrapper so a source-level worker keeps its ordinary hidden `%__heap_base`/`%__want` ABI: the isolate ICB becomes the heap base, the wanted context is scalar, and the configured fuel, memory limit, and capability mask are seeded into the private ICB before the worker's own entry checks run. The wrapper forwards its own parameters, so variables and channel handles created in the parent reach the worker as the same bits rather than as undefined parent-block values. On Windows the join result is an OS thread exit code and therefore carries only 32 bits; treat it as a status word, not a full-width pointer.
 
 ```perl
 use feature 'brocken_native_types';
@@ -762,7 +765,7 @@ Both projects trace their stackful-coroutine shape to Wren's concurrency model; 
 
 ### 11.3 CSP Channels
 
-Channels provide synchronized communication between Isolates, deep-copying aggregate structures across boundaries to preserve thread-local heap invariants.
+Channels provide synchronized communication between Isolates. A source declaration spells the control-block handle `chan`, which lowers to the same 64-bit pointer IR value as `ptr`; `chan_create`, `chan_send`, `chan_recv`, `chan_try_send`, `chan_try_recv`, and `chan_close` all require a pointer-shaped first argument. A handle created in the parent can be passed through `isolate_create` to a named worker. The control block lives in process memory on native targets, and a receive deep-copies aggregate values into the receiving heap to preserve thread-local heap invariants. The demonstrated cross-isolate handoff carries scalar `i64` values; sending a boxed aggregate still needs an ownership protocol because `isolate_join` reclaims the worker heap immediately. `eg/isolate_channels.bkn` shows the scalar handoff with deterministic collected results.
 
 ---
 
@@ -795,6 +798,10 @@ Channels provide synchronized communication between Isolates, deep-copying aggre
 | `Brocken::fiber_await($f)` | `fiber_transfer`/`fiber_done` loop (11.2.1) |
 | `Brocken::isolate_create(worker, ...)` | `isolate_create` of a synthesized static wrapper (native only, 11.1.1) |
 | `Brocken::isolate_join($handle)` | `isolate_join` (native only, 11.1.1) |
+| `Brocken::chan_create($capacity)` | `chan_create` returning a typed `chan`/`ptr` handle |
+| `Brocken::chan_send($chan, $value)` / `chan_try_send` | `chan_send` / `chan_try_send` |
+| `Brocken::chan_recv($chan)` / `chan_try_recv` | `chan_recv` / `chan_try_recv`, deep-copying into the receiver heap |
+| `Brocken::chan_close($chan)` | `chan_close` |
 | `Brocken::icb_size()` | Compiled byte size of the ICB structure (184) |
 | `Brocken::block_size()` | Size of an Immix memory block (32768) |
 

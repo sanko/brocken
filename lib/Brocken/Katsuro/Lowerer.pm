@@ -157,6 +157,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Float  => Brocken::Lindsay::IR::Type::f64(),
         Bool   => Brocken::Lindsay::IR::Type::i1(),
         Any    => Brocken::Lindsay::IR::Type::dynamic(),
+        chan   => Brocken::Lindsay::IR::Type::ptr(),
         String => Brocken::Lindsay::IR::Type::ptr()
     );
 
@@ -181,6 +182,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         u128   => Brocken::Lindsay::IR::Type::u128(),
         f32    => Brocken::Lindsay::IR::Type::f32(),
         f64    => Brocken::Lindsay::IR::Type::f64(),
+        chan   => Brocken::Lindsay::IR::Type::ptr(),
         ptr    => Brocken::Lindsay::IR::Type::ptr(),
         void   => Brocken::Lindsay::IR::Type::void()
     );
@@ -206,6 +208,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Bool => 'int',
         f32  => 'float',
         f64  => 'float',
+        chan => 'ptr',
         ptr  => 'ptr'
     );
 
@@ -297,7 +300,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return undef unless defined $name;
         return 'int'     if $name =~ /^(?:i1|i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|int|bool|Bool)$/;
         return 'float'   if $name eq 'f32' || $name eq 'f64';
-        return 'ptr'     if $name eq 'ptr';
+        return 'ptr'     if $name eq 'ptr' || $name eq 'chan';
         return 'string'  if $name eq 'String';
         return 'dynamic' if $name eq 'Any';
         return 'reference';
@@ -740,7 +743,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $name = $expr->name;
             return 'f64' if $name eq 'load_f64';
             return 'ptr' if $name eq 'ptr_add' || $name eq 'ptr_sub' || $name eq 'heap_base' || $name eq 'frame_addr'
-                || $name eq 'chan_create' || $name eq 'fiber_create';
+                || $name eq 'fiber_create';
+            return 'chan' if $name eq 'chan_create';
             return 'i64' if $name eq 'isolate_create' || $name eq 'isolate_join';
             return 'Any' if $name eq 'fiber_call' || $name eq 'fiber_yield' || $name eq 'fiber_await';
             return 'i64';
@@ -776,6 +780,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _lub( $a, $b ) {
         return $b unless defined $a;
         return $a if $a eq $b;
+
+        # `chan` is a source-level alias of `ptr`: keep a channel handle typed when branches agree on it, and fall
+        # back to the more general pointer spelling when one branch produces an untyped pointer.
+        return 'chan' if ( $a eq 'chan' && $b eq 'ptr' ) || ( $a eq 'ptr' && $b eq 'chan' );
         return 'Any';
     }
 
@@ -10288,8 +10296,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $ptr = Brocken::Lindsay::IR::Type::ptr();
         for my $arg (@args) {
             my $ty = $arg->type;
-            Carp::croak( "Isolate arguments must be 64-bit-or-narrow integer scalars at " . $self->_loc($ast) )
-                unless $ty && $ty->kind eq 'int' && $ty->bits <= 64;
+            my $is_integer = $ty && $ty->kind eq 'int' && $ty->bits <= 64;
+            my $is_channel = $ty && $ty->kind eq 'ptr' && $ty->bits <= 64;
+            Carp::croak( "Isolate arguments must be 64-bit-or-narrow integer scalars or typed chan handles at "
+                . $self->_loc($ast) )
+                unless $is_integer || $is_channel;
         }
 
         my @params = ( Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__icb' ) );
@@ -10323,11 +10334,51 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Isolate worker '$name' expects " . scalar(@callee_params) . " argument(s), got " . scalar(@args)
             . " at " . $self->_loc($ast) )
             unless @callee_params == @args;
-        push @call_args, @args;
 
         my $wb    = Brocken::Lindsay::IR::Builder->new();
         my $entry = $wrapper->append_block('entry');
         $wb->position_at_end($entry);
+
+        # Forward the wrapper's own parameters, never the parent function's lowered argument values. The latter are
+        # instructions defined in the caller's block; emitting them here left the wrapper referring to an undefined
+        # register, so a channel handle (or any variable-backed argument) arrived as arbitrary bits in the worker.
+        for my $i ( 0 .. $#args ) {
+            my $src     = $params[ $i + 1 ];
+            my $dst     = $callee_params[$i];
+            my $src_ty  = $src->type;
+            my $dst_ty  = $dst->type;
+            if ( $src_ty->kind eq $dst_ty->kind && $src_ty->bits == $dst_ty->bits ) {
+                push @call_args, $src;
+                next;
+            }
+
+            # Pointers and 64-bit integers share the machine ABI on every target here; the bits move verbatim.
+            if ( $src_ty->bits == 64 && $dst_ty->bits == 64 &&
+                ( ( $src_ty->kind eq 'ptr' && $dst_ty->kind eq 'int' ) ||
+                  ( $src_ty->kind eq 'int' && $dst_ty->kind eq 'ptr' ) ) ) {
+                push @call_args, $src;
+                next;
+            }
+
+            if ( $src_ty->kind eq 'int' && $dst_ty->kind eq 'int' ) {
+                if ( $src_ty->bits < $dst_ty->bits ) {
+                    my $wide = ( $src_ty->is_signed && $src_ty->bits > 1 ) ?
+                        $wb->build_sext( $src, $dst_ty, undef, $line, $col ) :
+                        $wb->build_zext( $src, $dst_ty, undef, $line, $col );
+                    push @call_args, $wide;
+                    next;
+                }
+                if ( $src_ty->bits > $dst_ty->bits ) {
+                    my $mask = ( 1 << $dst_ty->bits ) - 1;
+                    my $mask_val = Brocken::Lindsay::IR::Constant->new( type => $src_ty, value => $mask );
+                    push @call_args, $wb->build_and( $src, $mask_val, undef, $line, $col, $dst_ty );
+                    next;
+                }
+            }
+
+            Carp::croak( "Isolate argument $i cannot be converted from " . $src_ty->as_string . " to "
+                . $dst_ty->as_string . " at " . $self->_loc($ast) );
+        }
 
         # The private arena arrives zeroed. A compiled Brocken worker starts with fuel/capability checks against its
         # heap base, so seed the same policy words the main entry uses before entering it; otherwise the worker's first
@@ -10626,8 +10677,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $builder->build_call( $extern_fn, \@call_args, undef, $line, $col );
         }
 
-        # Bounded channels. The value-taking forms return void so a bare `Brocken::chan_send(...)` statement cannot be
-        # mistaken for an owned return value by the reference-count pass.
+        # Bounded channels. `chan` is the source-level name for the CCB handle; it lowers to the same IR pointer as a
+        # raw `ptr`, so both spellings remain accepted while new code can name the handle precisely. The value-taking
+        # forms return void so a bare `Brocken::chan_send(...)` statement cannot be mistaken for an owned return value.
+        if ( $name =~ /^chan_(?:send|recv|close|try_send|try_recv)$/ ) {
+            Carp::croak( "The first argument to Brocken::$name must be a chan handle at " . $self->_loc($ast) )
+                unless @args && $args[0]->type && $args[0]->type->kind eq 'ptr';
+        }
         if ( $name eq 'chan_create' ) {
             return $builder->build_chan_create( $args[0], undef, $line, $col );
         }

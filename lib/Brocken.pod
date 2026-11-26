@@ -95,7 +95,7 @@ C<set_default_policy> method on L<Brocken> for everything compiled afterwards.
 All of this is subject to change. I am building from the back end first, so...
 
 Types are named and explicit. Integers are signed or unsigned, at the widths C<i8>, C<i16>, C<i32>, C<i64>, C<u8>,
-C<u16>, C<u32>, and C<u64>, and floats are C<f32> or C<f64>. There is also C<Bool> and C<ptr>:
+C<u16>, C<u32>, and C<u64>, and floats are C<f32> or C<f64>. There is also C<Bool>, C<ptr>, and C<chan> (a typed channel handle that lowers to the same 64-bit pointer representation):
 
     my i64 $count = 7;
     my f64 $ratio = 1.5;

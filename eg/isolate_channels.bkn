@@ -1,0 +1,28 @@
+use feature 'brocken_native_types';
+
+# The queue is created in the main isolate. Its CCB lives in process memory, so both workers can use the same handle
+# while their boxed values and heaps stay private. Only scalar i64 results are sent here; boxed cross-isolate payloads
+# still need an explicit ownership protocol.
+my chan $results = Brocken::chan_create(2);
+
+sub double(chan $out, i64 $value) :returns(i64) {
+    Brocken::chan_send($out, $value * 2);
+    return 0;
+}
+
+say('channels: started two workers');
+my i64 $first_worker = Brocken::isolate_create(double, $results, 21);
+my i64 $second_worker = Brocken::isolate_create(double, $results, 7);
+
+my i64 $left  = Brocken::chan_recv($results);
+my i64 $right = Brocken::chan_recv($results);
+my i64 $first_status = Brocken::isolate_join($first_worker);
+my i64 $second_status = Brocken::isolate_join($second_worker);
+
+say('channels: received from workers');
+say($left + $right);
+say('channels: joined workers');
+say($first_status + $second_status);
+Brocken::chan_close($results);
+say('channels: closed');
+exit 0;
