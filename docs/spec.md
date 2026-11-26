@@ -29,7 +29,7 @@ Brocken is a systems programming language with the ergonomics and expressiveness
 This is the design of record. Several items originally listed as future work have shipped; [`TODO.md`](../TODO.md) remains the authoritative tracker for what is still outstanding.
 
 - **Perceus (10.1):** Borrow annotations, RC-pair elision, and terminal affine moves are inferred in the middle end; general reuse analysis is still future work, and the Caller-Borrows contract remains enforced by the lowering conventions.
-- **Concurrency (11):** Isolates, the fiber scheduler, thread-local heaps, bounded channels, and inlined mutex/condvar synchronization are shipped. Channel aggregates are deep-copied across heap boundaries.
+- **Concurrency (11):** Isolates, the fiber scheduler, thread-local heaps, bounded channels, and inlined mutex/condvar synchronization are shipped. Channel aggregates are deep-copied across heap boundaries. The gated shared-memory thread model in 11.4 is specified but not implemented.
 - **Exceptions (9.2):** `try`/`catch`/`finally` use zero-cost unwinding on x86-64 ELF (DWARF `.eh_frame` through libgcc) and x86-64 PE (Windows SEH). Other native targets and WebAssembly retain the ICB SJLJ dispatcher. `finally` runs for `last`, `next`, and `return`.
 - **Language Surface:** Invariant postderef tokens (`->$*`, `->@*`, `->%*`) (5), anonymous closures (7.3), role flattening, and versioned packages are shipped. The special-variable registry covers the supported punctuation variables; other spellings are reserved with explicit diagnostics. The v5.4x compatibility track supports `use VERSION`/pragmas, `our`, `local`, `const`, string interpolation, postfix modifiers on declarations, and `STDOUT`/`STDERR` selection on `say`/`print`. File I/O through `open`/`close`, `print $fh`/`say $fh`, `<$fh>`, `readline`, and `eof` is available on native targets. Literal `m//` matching with `=~`/`!~` and edge anchors (`^`, `$`) is available as a compatibility slice, along with quantifiers, dot, character classes, the ASCII `\d`/`\D`/`\w`/`\W`/`\s`/`\S` shorthands, alternation, capturing `(...)` and non-capturing `(?:...)` groups, the `i`, `m`, `s`, and `x` modifiers, literal and non-global substitution, reusable `qr//` descriptors in native `ptr` or untyped `Any` scalars, and the match variables `$1`..`$9`, `$&`, ``$` ``, `$'`, and `$+`; string `eval` remains outside the current surface.
 - **Backends:** x86_64 is the reference backend; ARM64 and RISC-V are fully supported. WebAssembly rodata and data segments are implemented and validated in CI. Native images still depend on OS imports, and a freestanding no-libc configuration remains open.
@@ -769,6 +769,19 @@ Channels provide synchronized communication between Isolates. A source declarati
 
 `Brocken::chan_create_shared($capacity)` creates a CCB marked for cross-isolate use. A shared channel refuses pointer-shaped payloads: `chan_send` drops them and `chan_try_send` returns false. Only immediate scalar values cross, so no sender heap needs to outlive the worker that produced a message. An ordinary `chan_create` channel still deep-copies aggregates into the receiving heap for same-heap or carefully lifetime-managed use, but class instances and unknown tags remain shared raw pointers and are not safe across an isolate teardown. There is deliberately no `chan_destroy` yet: native CCBs remain process-owned for the process lifetime because the runtime has no `mutex_destroy` or `cond_destroy` intrinsics. `eg/isolate_channels.bkn` shows the scalar handoff with deterministic collected results, including receiving after both workers have been joined.
 
+### 11.4 Shared-Memory Threads (Design)
+
+This section is a design note, not an available API. No `thread_*` or `atomic_*` intrinsics are implemented yet. Share-nothing isolates remain the default concurrency primitive; the model below is a second, explicitly gated domain for workloads that need shared memory.
+
+- **Process shared heap.** A planned `thread` uses the process ICB and allocator, not a private mapped arena. Every thread sees the same Immix/free-list heap and the same reference-count metadata. Reference counts on shared objects must be updated atomically; isolate-local objects stay non-atomic and must never be published into this domain.
+- **Explicit source gate and type.** Source opts in with `use feature 'brocken_shared_threads';`. The planned surface adds a `thread` handle typed like `chan` and a distinct `shared` pointer type for storage in the process heap. Both lower to pointer bits, but only `shared` values produced by `Brocken::shared_alloc` or an explicit shared cast may cross `thread_create` arguments or be stored in a shared cell. An ordinary `ptr`, `Any`, or isolate-local reference is a compile-time error at that boundary.
+- **Capability gate.** The process ICB carries the planned `CAP_SHARED_THREADS = 32` bit. `thread_*` and `atomic_*` intrinsics require both the source feature gate and that capability; an isolate ICB does not inherit it by default, so a share-nothing worker cannot silently spawn shared threads. Wasm rejects the whole surface with an explicit diagnostic.
+- **Static worker shape.** `thread_create` keeps the existing worker restriction: a named, capture-free sub with at most five scalar arguments and an `i64`-compatible return. It forwards the process ICB as the hidden `%__heap_base`, seeds no private arena, and returns a `thread` handle. `thread_join` yields a status word (32-bit on Windows, as with `isolate_join`); `thread_detach` releases the handle without waiting; `thread_id` returns the platform thread id.
+- **Atomic scalar access.** Shared cells are naturally aligned 64-bit scalars accessed only through planned `atomic_load_i64`, `atomic_store_i64`, `atomic_exchange_i64`, `atomic_cmpxchg_i64`, `atomic_fetch_add_i64`, and `atomic_fence` intrinsics with `relaxed`, `acquire`, `release`, `acq_rel`, and `seq_cst` orders. Aggregates and boxed values are not atomic: publish an initialized shared pointer with release semantics and read it with acquire semantics. Ordinary reads or writes of a shared cell are rejected until that surface exists.
+- **Channels are notifications, not ownership.** A shared channel still carries only immediate scalars. It orders message delivery but does not make a boxed payload shared; use the atomic/shared-pointer rules for data and channels for wakeups.
+
+Implementation order: feature and capability gate, runtime thread primitives, atomic intrinsics with native backend lowering, then `eg/work_stealing.bkn`. A live fiber stack must never migrate between threads; only queued job descriptors may be stolen.
+
 ---
 
 ## 12. Compilation Pipeline & Intrinsics
@@ -807,6 +820,8 @@ Channels provide synchronized communication between Isolates. A source declarati
 | `Brocken::chan_close($chan)` | `chan_close` |
 | `Brocken::icb_size()` | Compiled byte size of the ICB structure (184) |
 | `Brocken::block_size()` | Size of an Immix memory block (32768) |
+
+The planned `thread_*` and `atomic_*` intrinsics in 11.4 are intentionally absent from this table until the shared-memory model is implemented.
 
 ---
 
@@ -867,7 +882,7 @@ The Isolate Control Block is pinned to a hardware register (`r14` on x86_64, `x2
 ### 15.2 Sandboxing Flags
 
 - **Fuel:** `ICB::FUEL` decrements at function entry and loop back-edges; reaching zero halts with `ERR_NO_FUEL` (2).[^fuel]
-- **Capabilities:** `ICB::CAPABILITIES` gates privileged intrinsics (`CAP_FS_READ=1`, `CAP_FS_WRITE=2`, `CAP_NET=4`, `CAP_SYSTEM=8`, `CAP_FFI=16`).[^caps]
+- **Capabilities:** `ICB::CAPABILITIES` gates privileged intrinsics (`CAP_FS_READ=1`, `CAP_FS_WRITE=2`, `CAP_NET=4`, `CAP_SYSTEM=8`, `CAP_FFI=16`; planned `CAP_SHARED_THREADS=32` for 11.4).[^caps]
 - **Stack Guards:** Monitored against `ICB::STACK_LIMIT`; overrun halts with `ERR_STACK` (6).[^stackguard]
 
 ---
