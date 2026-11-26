@@ -42,10 +42,10 @@ above comes from.
 perl bin/bkn run eg/fibers.brocken
 perl bin/bkn run eg/channels.brocken
 perl bin/bkn run eg/ffi.brocken
+perl bin/bkn run eg/isolates.bkn
 ```
 
-They demonstrate cooperative fibers, bounded channels, and a typed Affix binding to `libc`. `perl eg/run_examples.pl` verifies every
-example's exit status and stdout, and `prove -Ilib t/60000_examples/60000_examples.t` pins the same check in the suite.
+They demonstrate cooperative fibers, bounded channels, a typed Affix binding to `libc`, and share-nothing isolate fan-out. Brocken source uses the short `.bkn` suffix; `.brocken` remains accepted for compatibility. `perl eg/run_examples.pl` verifies every example's exit status and stdout, and `prove -Ilib t/60000_examples/60000_examples.t` pins the same check in the suite.
 See [eg/README.md](eg/README.md) for build commands and platform notes.
 
 # DESCRIPTION

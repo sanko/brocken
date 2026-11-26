@@ -41,6 +41,8 @@ Commands:
   repl                    Start an interactive REPL
   init|new <name>         Scaffold a new project
 
+Source files use .bkn; .brocken is accepted for compatibility. Commands without a file discover both suffixes.
+
 Options:
   -h, --help              Show this help
   -V, --version           Show version
@@ -65,7 +67,7 @@ if ($cmd eq 'init' || $cmd eq 'new') {
     write_file("$project/main.bkn/Build.PL", "# Build.PL for Brocken project (Module::Build::Tiny compatible)\n");
     write_file("$project/Brocken.lock", "# Brocken.lock - Pinned versions\n");
     write_file("$project/Brocken.toml", "[package]\nname = \"$project\"\nversion = \"0.1.0\"\nentry = \"main.bkn/Build.PL\"\n");
-    write_file("$project/src/main.brocken", "say('Hello, Brocken!');\n");
+    write_file("$project/src/main.bkn", "say('Hello, Brocken!');\n");
     write_file("$project/eg/README", "# Examples\n");
     write_file("$project/t/smoke.t", "use Test2::V0;\nok 1, 'smoke';\ndone_testing;\n");
     print "Created project: $project\n";
@@ -105,10 +107,13 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
     my $file = shift @rest;
     @args = @rest;
     unless ($file) {
-        foreach my $cand ('main.brocken', 'src/main.brocken', 'main.bkn/Build.PL', 'main.bkn/main.brocken') {
+        foreach my $cand (
+            'main.bkn', 'main.brocken', 'src/main.bkn', 'src/main.brocken',
+            'main.bkn/Build.PL', 'main.bkn/main.bkn', 'main.bkn/main.brocken'
+        ) {
             if (-f $cand) { $file = $cand; last; }
         }
-        unless ($file) { die "No file specified and main.brocken not found\n"; }
+        unless ($file) { die "No file specified and no main.bkn/main.brocken source found\n"; }
     }
     require Brocken;
     my %opts;
@@ -133,7 +138,7 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
         my $funcs = $brocken->codegen->emit_functions($module->functions);
         my $out = $output;
         unless ($out) {
-            my $base = basename($file, '.brocken', '.pl', '.bkn');
+            my $base = basename($file, '.bkn', '.brocken', '.pl');
             $out = $brocken->platform ? ($base . $brocken->platform->bin_ext) : $base;
         }
         $brocken->linker->write_executable($out, $funcs, $brocken->platform);
@@ -188,7 +193,7 @@ elsif ($cmd eq 'fmt') {
 
     my @files = @ARGV;
     @files = find_brocken_files('.') unless @files;
-    if (!@files) { print "No .brocken files found\n" unless $quiet; exit(0); }
+    if (!@files) { print "No .bkn/.brocken files found\n" unless $quiet; exit(0); }
     my $changed = 0;
     foreach my $f (@files) {
         my $content = read_file($f);
@@ -211,7 +216,7 @@ elsif ($cmd eq 'lint') {
     }
     my @files = @ARGV;
     @files = find_brocken_files('.') unless @files;
-    if (!@files) { print "No .brocken files found\n" unless $quiet; exit(0); }
+    if (!@files) { print "No .bkn/.brocken files found\n" unless $quiet; exit(0); }
     my $issues = 0;
     foreach my $f (@files) {
         my @lines = split /\n/, read_file($f);
@@ -346,6 +351,8 @@ sub write_file {
 sub find_brocken_files {
     my ($dir) = @_;
     my @files;
-    find(sub { push @files, $File::Find::name if /\.brocken$/ && -f $_ }, $dir);
+
+    # `.bkn` is the preferred source suffix; `.brocken` stays loadable so existing projects and examples keep working.
+    find(sub { push @files, $File::Find::name if /\.(?:bkn|brocken)\z/ && -f $_ }, $dir);
     return @files;
 }
