@@ -43,8 +43,13 @@ class Brocken::Katsuro::Parser v0.0.1 {
         PREC_CALL    => 60,
         PREC_DEREF   => 65
     };
-    my %TYPE_KEYWORDS = map { $_ => 1 } qw[Int String Any Bool chan ptr int bool i1 i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64];
-    my %FEATURE_TYPES = ( i128 => 'brocken_native_types', u128 => 'brocken_native_types' );
+    my %TYPE_KEYWORDS = map { $_ => 1 } qw[Int String Any Bool chan ptr thread shared int bool i1 i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64];
+    my %FEATURE_TYPES = (
+        i128   => 'brocken_native_types',
+        u128   => 'brocken_native_types',
+        thread => 'brocken_shared_threads',
+        shared => 'brocken_shared_threads'
+    );
 
     # Perl pragmas that historical source expects to see, but which have no effect on Brocken's strict lexical model.
     # They are recorded in $pragmas so a future feature gate can inspect them without re-parsing the header.
@@ -760,7 +765,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     }
 
     method _coerce_const_type( $const, $type, $spelling, $token ) {
-        if ( $type eq 'Any' || $type eq 'ptr' || $type eq 'chan' ) {
+        if ( $type eq 'Any' || $type eq 'ptr' || $type eq 'chan' || $type eq 'thread' || $type eq 'shared' ) {
             Carp::croak( "const $spelling cannot hold a raw $type value at " . $self->_loc($token) );
         }
         if ( $type eq 'String' ) {

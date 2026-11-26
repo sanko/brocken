@@ -103,7 +103,7 @@ Enabled via `use feature 'brocken_native_types';`, these bypass Fat Scalar overh
 * `int` (Alias for `i64` on all current targets)
 * `void` (Zero-width unit return type)
 
-`chan` is the exception to the feature gate in this section: it is an ordinary typed handle, not an unchecked numeric representation, so a declaration such as `my chan $queue` is always accepted.
+`chan` is the exception to the feature gate in this section: it is an ordinary typed handle, not an unchecked numeric representation, so a declaration such as `my chan $queue` is always accepted. `thread` and `shared` are also pointer-shaped handles, but they belong to the separate shared-memory domain and require `use feature 'brocken_shared_threads';`.
 
 **`bool` vs `i1`:** `i1` is the raw one-bit integer, and storing a wider value in it masks to bit 0 (`my i1 $b = 24;` yields `0`, because `24 & 1` is `0`). `bool` is *logical*: a `bool` local that is assigned a value a one-bit slot cannot hold is instead **promoted to `Any`** for the whole function, so the value survives (`my bool $b = false; $b = $b || -26;` leaves `$b` holding `-26`, matching Perl). The compiler warns when it promotes. A `bool` that is only ever assigned genuine booleans -- comparisons, `!`/`not`, `true`/`false`, or the literals `0`/`1` -- stays an `i1`.
 
@@ -771,16 +771,16 @@ Channels provide synchronized communication between Isolates. A source declarati
 
 ### 11.4 Shared-Memory Threads (Design)
 
-This section is a design note, not an available API. No `thread_*` or `atomic_*` intrinsics are implemented yet. Share-nothing isolates remain the default concurrency primitive; the model below is a second, explicitly gated domain for workloads that need shared memory.
+The source types and capability constant for this model are present, but no `thread_*` or `atomic_*` intrinsics are implemented yet. Share-nothing isolates remain the default concurrency primitive; the model below is a second, explicitly gated domain for workloads that need shared memory.
 
-- **Process shared heap.** A planned `thread` uses the process ICB and allocator, not a private mapped arena. Every thread sees the same Immix/free-list heap and the same reference-count metadata. Reference counts on shared objects must be updated atomically; isolate-local objects stay non-atomic and must never be published into this domain.
-- **Explicit source gate and type.** Source opts in with `use feature 'brocken_shared_threads';`. The planned surface adds a `thread` handle typed like `chan` and a distinct `shared` pointer type for storage in the process heap. Both lower to pointer bits, but only `shared` values produced by `Brocken::shared_alloc` or an explicit shared cast may cross `thread_create` arguments or be stored in a shared cell. An ordinary `ptr`, `Any`, or isolate-local reference is a compile-time error at that boundary.
-- **Capability gate.** The process ICB carries the planned `CAP_SHARED_THREADS = 32` bit. `thread_*` and `atomic_*` intrinsics require both the source feature gate and that capability; an isolate ICB does not inherit it by default, so a share-nothing worker cannot silently spawn shared threads. Wasm rejects the whole surface with an explicit diagnostic.
-- **Static worker shape.** `thread_create` keeps the existing worker restriction: a named, capture-free sub with at most five scalar arguments and an `i64`-compatible return. It forwards the process ICB as the hidden `%__heap_base`, seeds no private arena, and returns a `thread` handle. `thread_join` yields a status word (32-bit on Windows, as with `isolate_join`); `thread_detach` releases the handle without waiting; `thread_id` returns the platform thread id.
+- **Process shared heap.** A planned `thread` uses process-owned heap and allocator state, not a private mapped arena. Every thread sees the same Immix/free-list heap and the same reference-count metadata. Reference counts on shared objects must be updated atomically; isolate-local objects stay non-atomic and must never be published into this domain. The current ICB mixes allocator cursors with thread-local control state, so the runtime primitive work must split or synchronize those fields before a worker receives a heap base; passing the unsynchronised main ICB directly is not a valid implementation.
+- **Explicit source gate and type.** Source opts in with `use feature 'brocken_shared_threads';`; without it, `thread` and `shared` are not types. Both lower to pointer bits like `chan`, but only `shared` values produced by `Brocken::shared_alloc` or an explicit shared cast may cross `thread_create` arguments or be stored in a shared cell. Boundary enforcement lands with `thread_create`: an ordinary `ptr`, `Any`, or isolate-local reference will be a compile-time error there.
+- **Capability gate.** `$Brocken::CAP_SHARED_THREADS = 32` is the reserved ICB bit. `thread_*` and `atomic_*` intrinsics will require both the source feature gate and that capability; an isolate ICB will not inherit it by default, so a share-nothing worker cannot silently spawn shared threads. Wasm already rejects the typed surface with an explicit diagnostic.
+- **Static worker shape.** `thread_create` keeps the existing worker restriction: a named, capture-free sub with at most five scalar arguments and an `i64`-compatible return. It forwards a shared-heap ICB view as the hidden `%__heap_base`, seeds no private arena, and returns a `thread` handle. `thread_join` yields a status word (32-bit on Windows, as with `isolate_join`); `thread_detach` releases the handle without waiting; `thread_id` returns the platform thread id.
 - **Atomic scalar access.** Shared cells are naturally aligned 64-bit scalars accessed only through planned `atomic_load_i64`, `atomic_store_i64`, `atomic_exchange_i64`, `atomic_cmpxchg_i64`, `atomic_fetch_add_i64`, and `atomic_fence` intrinsics with `relaxed`, `acquire`, `release`, `acq_rel`, and `seq_cst` orders. Aggregates and boxed values are not atomic: publish an initialized shared pointer with release semantics and read it with acquire semantics. Ordinary reads or writes of a shared cell are rejected until that surface exists.
 - **Channels are notifications, not ownership.** A shared channel still carries only immediate scalars. It orders message delivery but does not make a boxed payload shared; use the atomic/shared-pointer rules for data and channels for wakeups.
 
-Implementation order: feature and capability gate, runtime thread primitives, atomic intrinsics with native backend lowering, then `eg/work_stealing.bkn`. A live fiber stack must never migrate between threads; only queued job descriptors may be stolen.
+Implementation order: source types and capability constant (done), split/synchronise the ICB state, runtime thread primitives with boundary and capability enforcement, atomic intrinsics with native backend lowering, then `eg/work_stealing.bkn`. A live fiber stack must never migrate between threads; only queued job descriptors may be stolen.
 
 ---
 
@@ -882,7 +882,7 @@ The Isolate Control Block is pinned to a hardware register (`r14` on x86_64, `x2
 ### 15.2 Sandboxing Flags
 
 - **Fuel:** `ICB::FUEL` decrements at function entry and loop back-edges; reaching zero halts with `ERR_NO_FUEL` (2).[^fuel]
-- **Capabilities:** `ICB::CAPABILITIES` gates privileged intrinsics (`CAP_FS_READ=1`, `CAP_FS_WRITE=2`, `CAP_NET=4`, `CAP_SYSTEM=8`, `CAP_FFI=16`; planned `CAP_SHARED_THREADS=32` for 11.4).[^caps]
+- **Capabilities:** `ICB::CAPABILITIES` gates privileged intrinsics (`CAP_FS_READ=1`, `CAP_FS_WRITE=2`, `CAP_NET=4`, `CAP_SYSTEM=8`, `CAP_FFI=16`; `CAP_SHARED_THREADS=32` is reserved for 11.4).[^caps]
 - **Stack Guards:** Monitored against `ICB::STACK_LIMIT`; overrun halts with `ERR_STACK` (6).[^stackguard]
 
 ---

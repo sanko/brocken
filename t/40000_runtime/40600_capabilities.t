@@ -5,6 +5,10 @@ use blib;
 use Brocken;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
+subtest 'capability constants' => sub {
+    is( $Brocken::CAP_SHARED_THREADS, 32, 'CAP_SHARED_THREADS is bit 32' );
+    ok( $Brocken::default_capabilities & $Brocken::CAP_SHARED_THREADS, 'default capabilities include the reserved shared-thread bit' );
+};
 subtest 'default capabilities allow syscall' => sub {
     my $brocken = Brocken->new();
     my $host    = $brocken->platform;

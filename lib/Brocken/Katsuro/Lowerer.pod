@@ -90,6 +90,8 @@ the machine's name:
     Bool    => i1
     String  => ptr      a string is a pointer to bytes
     chan    => ptr      a typed channel handle, stored as a machine pointer
+    thread  => ptr      a gated shared-thread handle (Wasm rejects it)
+    shared  => ptr      a gated pointer into the process shared heap
     Any     => dynamic
 
 C<Any> becoming C<dynamic> rather than a pointer is what makes an untyped variable need reference counting: the lowerer

@@ -231,11 +231,12 @@ silently turned into a call; it remains an identifier and is rejected later if i
 
 =head1 FEATURE GATES
 
-Two type names are behind a feature gate rather than being unconditionally present. C<i128> and C<u128> are recognized
-as type keywords only when the source has asked for the C<brocken_native_types> feature with C<use feature
-"brocken_native_types">; otherwise C<is_type> declines to treat them as types, and the declaration parse fails.
+Two groups of type names are behind feature gates rather than being unconditionally present. C<i128> and C<u128> are
+recognized as type keywords only when the source has asked for the C<brocken_native_types> feature with C<use feature
+"brocken_native_types">. C<thread> and C<shared> are recognized only with C<use feature "brocken_shared_threads">.
+Otherwise C<is_type> declines to treat them as types, and the declaration parse fails.
 
-The error for using one without the gate is not very good:
+The error for using a gated type without its feature is not very good:
 
     my i128 $x = 1;                          # Expected variable name after 'my'
     use feature "brocken_native_types";
@@ -276,8 +277,9 @@ The type table is the opposite case and worth knowing too: C<String>, C<Int>, C<
 declared types and all compile, even though the values they describe are opaque pointers rather than something the
 language can inspect.
 
-The C<use> statement is recognized only in the C<use feature "NAME"> form, and the feature it sets is consulted in
-exactly one place, for the 128-bit types. A feature that is not C<brocken_native_types> is accepted and ignored.
+The C<use> statement is recognized only in the C<use feature "NAME"> form, and the features it sets are consulted in
+exactly one place, C<is_type>, for the two gated type groups. A feature that is neither C<brocken_native_types> nor
+C<brocken_shared_threads> is accepted and ignored.
 
 There is no C<do> or C<until> loop form, so C<While> nodes are always a plain C<while> in practice, and no C<unless>
 conditional even though the lexer has the keyword.

@@ -135,6 +135,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $name =~ s/^_//;
         return $name;
     }
+    # Source type names for the gated shared-memory thread domain. They lower to ordinary pointer bits, but keeping the
+    # names here lets the lowerer reject the whole domain on Wasm until native thread primitives land.
+    my %SHARED_THREAD_TYPES = map { $_ => 1 } qw[thread shared];
+
     my %TYPE_MAP = (
         i1     => Brocken::Lindsay::IR::Type::i1(),
         i8     => Brocken::Lindsay::IR::Type::i8(),
@@ -158,6 +162,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Bool   => Brocken::Lindsay::IR::Type::i1(),
         Any    => Brocken::Lindsay::IR::Type::dynamic(),
         chan   => Brocken::Lindsay::IR::Type::ptr(),
+        thread => Brocken::Lindsay::IR::Type::ptr(),
+        shared => Brocken::Lindsay::IR::Type::ptr(),
         String => Brocken::Lindsay::IR::Type::ptr()
     );
 
@@ -183,6 +189,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         f32    => Brocken::Lindsay::IR::Type::f32(),
         f64    => Brocken::Lindsay::IR::Type::f64(),
         chan   => Brocken::Lindsay::IR::Type::ptr(),
+        thread => Brocken::Lindsay::IR::Type::ptr(),
+        shared => Brocken::Lindsay::IR::Type::ptr(),
         ptr    => Brocken::Lindsay::IR::Type::ptr(),
         void   => Brocken::Lindsay::IR::Type::void()
     );
@@ -208,8 +216,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Bool => 'int',
         f32  => 'float',
         f64  => 'float',
-        chan => 'ptr',
-        ptr  => 'ptr'
+        chan   => 'ptr',
+        thread => 'ptr',
+        shared => 'ptr',
+        ptr    => 'ptr'
     );
 
     # Internal Brocken I/O handle descriptors. These are not source-level values yet; the bareword standard handles
@@ -243,7 +253,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $f ? "$f line $l, col $c" : "line $l, col $c";
     }
 
+    method _reject_shared_thread_type($name) {
+        return unless defined $name && $SHARED_THREAD_TYPES{$name};
+        Carp::croak("Shared-memory thread types are not supported on Wasm targets ('$name')") if $target_is_wasm;
+    }
+
     method type_from_name($name) {
+        $self->_reject_shared_thread_type($name);
         return $TYPE_MAP{$name} if exists $TYPE_MAP{$name};
 
         # A class name used as a type is a bare instance pointer. The name may be qualified (`Pkg::Node`) or bare, so
@@ -284,6 +300,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
 
     method native_type_from_name($name) {
+        $self->_reject_shared_thread_type($name);
         return $TYPE_NATIVE_MAP{$name} // $self->type_from_name($name);
     }
 
@@ -300,7 +317,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return undef unless defined $name;
         return 'int'     if $name =~ /^(?:i1|i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|int|bool|Bool)$/;
         return 'float'   if $name eq 'f32' || $name eq 'f64';
-        return 'ptr'     if $name eq 'ptr' || $name eq 'chan';
+        return 'ptr'     if $name eq 'ptr' || $name eq 'chan' || $name eq 'thread' || $name eq 'shared';
         return 'string'  if $name eq 'String';
         return 'dynamic' if $name eq 'Any';
         return 'reference';

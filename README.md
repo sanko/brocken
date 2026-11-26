@@ -91,7 +91,7 @@ They are set per compiler rather than per platform, through the three package va
 All of this is subject to change. I am building from the back end first, so...
 
 Types are named and explicit. Integers are signed or unsigned, at the widths `i8`, `i16`, `i32`, `i64`, `u8`,
-`u16`, `u32`, and `u64`, and floats are `f32` or `f64`. There is also `Bool`, `ptr`, and `chan` (a typed channel handle that lowers to the same 64-bit pointer representation):
+`u16`, `u32`, and `u64`, and floats are `f32` or `f64`. There is also `Bool`, `ptr`, and `chan` (a typed channel handle that lowers to the same 64-bit pointer representation). `thread` and `shared` are pointer-shaped handles for the gated shared-memory thread model and require `use feature 'brocken_shared_threads';`:
 
 ```perl
 my i64 $count = 7;
@@ -217,6 +217,7 @@ The bits in that mask are:
 - `$Brocken::CAP_NET` - network access
 - `$Brocken::CAP_SYSTEM` - `system()` and process spawn
 - `$Brocken::CAP_FFI` - syscall, libc, and raw FFI
+- `$Brocken::CAP_SHARED_THREADS` - shared-memory threads and atomics (reserved until those intrinsics land)
 
 # METHODS
 

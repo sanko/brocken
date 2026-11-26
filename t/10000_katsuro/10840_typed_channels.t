@@ -64,6 +64,57 @@ BROCKEN
     like( $shared->as_string, qr/chan_create_shared/, 'chan_create_shared lowers to the shared builder' );
 };
 
+subtest 'shared-memory thread types are gated and lower to pointer slots' => sub {
+    expect_compile_error(
+        'thread without the shared-thread feature',
+        'my thread $worker;',
+        qr/Expected variable name after 'my'/
+    );
+    expect_compile_error(
+        'shared without the shared-thread feature',
+        'my shared $cell;',
+        qr/Expected variable name after 'my'/
+    );
+
+    my $prog = Brocken->new->parse(<<'BROCKEN');
+use feature 'brocken_shared_threads';
+my thread $worker;
+my shared $cell;
+sub spawn(thread $handle, shared $slot) :returns(thread) { return $handle; }
+BROCKEN
+    is( $prog->statements->@*, 3, 'the feature pragma leaves only the three real statements' );
+    is( $prog->statements->[0]->type, 'thread', 'my thread declares a gated thread-typed slot' );
+    is( $prog->statements->[1]->type, 'shared', 'my shared declares a gated shared-pointer slot' );
+    is( $prog->statements->[2]->params->[0]{type}, 'thread', 'a parameter can be typed thread' );
+    is( $prog->statements->[2]->params->[1]{type}, 'shared', 'a parameter can be typed shared' );
+    is( $prog->statements->[2]->return_type, 'thread', 'a return annotation can be typed thread' );
+
+    my $module = Brocken->new->compile(<<'BROCKEN');
+use feature 'brocken_shared_threads';
+my thread $worker;
+my shared $cell;
+exit 0;
+BROCKEN
+    my ($entry) = grep { $_->name eq '_BROCKEN_ENTRY' } $module->functions->@*;
+    ok( $entry, 'the compiled module has an entry function' );
+    my $text = $entry->as_string;
+    like( $text, qr/alloca ptr[^\n]*type="thread"/, 'a thread handle lowers to a typed pointer slot' );
+    like( $text, qr/alloca ptr[^\n]*type="shared"/, 'a shared pointer lowers to a typed pointer slot' );
+};
+
+subtest 'Wasm rejects shared-memory thread types' => sub {
+    my $brocken = Brocken->new( platform => wasm_platform() );
+    my $ok = eval {
+        $brocken->compile(<<'BROCKEN');
+use feature 'brocken_shared_threads';
+my thread $worker;
+BROCKEN
+        1;
+    };
+    ok( !$ok, 'Wasm rejects a typed thread handle' );
+    like( $@, qr/Shared-memory thread types are not supported on Wasm targets/, 'the diagnostic names the gated domain' );
+};
+
 subtest 'channel intrinsics require a pointer-shaped handle' => sub {
     expect_compile_error(
         'an integer passed as a channel handle',
