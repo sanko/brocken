@@ -3035,6 +3035,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_bind_variadic_args( $current_func->params->[$hidden_before_args] ) if $has_hidden_args;
         if ( $current_func->name eq '_BROCKEN_ENTRY' ) {
             my $heap_base = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'} );
+
+            # The main ICB owns its allocator state: seed SHARED_HEAP to zero before _init so allocator accessors alias
+            # the ICB itself. A future shared worker seeds this field earlier and calls _init only on its shared block.
+            my $hb_shared   = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'} );
+            my $shared_off  = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::SHARED_HEAP );
+            my $shared_addr = $builder->build_add( $hb_shared, $shared_off );
+            my $zero        = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
+            $builder->build_store( $zero, $shared_addr );
+
             my $_init_fn  = $functions->{'Brocken::Runtime::_init'};
             if ($_init_fn) {
                 my $heap_size = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::HEAP_SIZE );
@@ -3057,10 +3066,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $effective_mem_limit = $mem_limit;
             $effective_mem_limit = Brocken::ICB::HEAP_SIZE if !$effective_mem_limit && $platform && $platform->can('is_wasm') && $platform->is_wasm;
             my $mem_limit_const = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $effective_mem_limit );
-            my $hb_mem          = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'} );
-            my $mem_off = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::MEMORY_LIMIT );
-            my $mem_limit_addr = $builder->build_add( $hb_mem, $mem_off );
-            $builder->build_store( $mem_limit_const, $mem_limit_addr );
+
+            # Route through the runtime setter so Wasm/main ICBs and future shared heap blocks agree on where the heap
+            # ceiling lives; fuel and capabilities above stay private to the ICB view.
+            my $set_mem_limit_fn = $functions->{'Brocken::Runtime::set_memory_limit'};
+            if ($set_mem_limit_fn) {
+                $builder->build_call( $set_mem_limit_fn, [ $heap_base, $mem_limit_const ], undef );
+            }
 
             # Initialize capabilities at [hb+CAPABILITIES]
             my $caps_const = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $capabilities );
@@ -10555,6 +10567,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # hardcoding the ICB size and the block trailer offsets a second time.
         if ( $name eq 'icb_size' ) {
             return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::SIZE() );
+        }
+        if ( $name eq 'icb_shared_heap' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::SHARED_HEAP() );
         }
         if ( $name eq 'process_ptr_size' ) {
             return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $target_is_wasm ? 4 : 8 );

@@ -773,14 +773,14 @@ Channels provide synchronized communication between Isolates. A source declarati
 
 The source types and capability constant for this model are present, but no `thread_*` or `atomic_*` intrinsics are implemented yet. Share-nothing isolates remain the default concurrency primitive; the model below is a second, explicitly gated domain for workloads that need shared memory.
 
-- **Process shared heap.** A planned `thread` uses process-owned heap and allocator state, not a private mapped arena. Every thread sees the same Immix/free-list heap and the same reference-count metadata. Reference counts on shared objects must be updated atomically; isolate-local objects stay non-atomic and must never be published into this domain. The current ICB mixes allocator cursors with thread-local control state, so the runtime primitive work must split or synchronize those fields before a worker receives a heap base; passing the unsynchronised main ICB directly is not a valid implementation.
+- **Process shared heap.** A planned `thread` uses process-owned heap and allocator state, not a private mapped arena. Every thread sees the same Immix/free-list heap and the same reference-count metadata. The ICB now carries a `SHARED_HEAP` tail pointer: zero for the main ICB and every isolate, so allocator accessors alias the ICB itself, while a shared worker keeps its control words private and points the field at a shared state block. Reference counts and free-list mutation still need atomics or a process lock before `thread_create` exposes them; isolate-local objects stay non-atomic and must never be published into this domain.
 - **Explicit source gate and type.** Source opts in with `use feature 'brocken_shared_threads';`; without it, `thread` and `shared` are not types. Both lower to pointer bits like `chan`, but only `shared` values produced by `Brocken::shared_alloc` or an explicit shared cast may cross `thread_create` arguments or be stored in a shared cell. Boundary enforcement lands with `thread_create`: an ordinary `ptr`, `Any`, or isolate-local reference will be a compile-time error there.
 - **Capability gate.** `$Brocken::CAP_SHARED_THREADS = 32` is the reserved ICB bit. `thread_*` and `atomic_*` intrinsics will require both the source feature gate and that capability; an isolate ICB will not inherit it by default, so a share-nothing worker cannot silently spawn shared threads. Wasm already rejects the typed surface with an explicit diagnostic.
 - **Static worker shape.** `thread_create` keeps the existing worker restriction: a named, capture-free sub with at most five scalar arguments and an `i64`-compatible return. It forwards a shared-heap ICB view as the hidden `%__heap_base`, seeds no private arena, and returns a `thread` handle. `thread_join` yields a status word (32-bit on Windows, as with `isolate_join`); `thread_detach` releases the handle without waiting; `thread_id` returns the platform thread id.
 - **Atomic scalar access.** Shared cells are naturally aligned 64-bit scalars accessed only through planned `atomic_load_i64`, `atomic_store_i64`, `atomic_exchange_i64`, `atomic_cmpxchg_i64`, `atomic_fetch_add_i64`, and `atomic_fence` intrinsics with `relaxed`, `acquire`, `release`, `acq_rel`, and `seq_cst` orders. Aggregates and boxed values are not atomic: publish an initialized shared pointer with release semantics and read it with acquire semantics. Ordinary reads or writes of a shared cell are rejected until that surface exists.
 - **Channels are notifications, not ownership.** A shared channel still carries only immediate scalars. It orders message delivery but does not make a boxed payload shared; use the atomic/shared-pointer rules for data and channels for wakeups.
 
-Implementation order: source types and capability constant (done), split/synchronise the ICB state, runtime thread primitives with boundary and capability enforcement, atomic intrinsics with native backend lowering, then `eg/work_stealing.bkn`. A live fiber stack must never migrate between threads; only queued job descriptors may be stolen.
+Implementation order: source types and capability constant (done), ICB shared-state indirection (done), allocator/reference-count synchronization, runtime thread primitives with boundary and capability enforcement, atomic intrinsics with native backend lowering, then `eg/work_stealing.bkn`. A live fiber stack must never migrate between threads; only queued job descriptors may be stolen.
 
 ---
 
@@ -818,7 +818,7 @@ Implementation order: source types and capability constant (done), split/synchro
 | `Brocken::chan_send($chan, $value)` / `chan_try_send` | `chan_send` / `chan_try_send` |
 | `Brocken::chan_recv($chan)` / `chan_try_recv` | `chan_recv` / `chan_try_recv`, deep-copying into the receiver heap |
 | `Brocken::chan_close($chan)` | `chan_close` |
-| `Brocken::icb_size()` | Compiled byte size of the ICB structure (184) |
+| `Brocken::icb_size()` | Compiled byte size of the ICB structure (296) |
 | `Brocken::block_size()` | Size of an Immix memory block (32768) |
 
 The planned `thread_*` and `atomic_*` intrinsics in 11.4 are intentionally absent from this table until the shared-memory model is implemented.
@@ -876,8 +876,15 @@ The Isolate Control Block is pinned to a hardware register (`r14` on x86_64, `x2
 | 216 | `process_argv_value` | `ptr` | Lazily materialised `@ARGV` table |
 | 224 | `process_env_value` | `ptr` | Lazily materialised `%ENV` table |
 | 232 | `state_table` | `ptr` | Persistent lexical state table |
+| 240 | `unwind_ip` | `ptr` | Saved instruction pointer for native unwind scratch |
+| 248 | `unwind_fp` | `ptr` | Saved frame pointer for native unwind scratch |
+| 256 | `unwind_landing` | `ptr` | Selected landing-pad address |
+| 264 | `unwind_frame_size` | `i64` | Frame size used to locate caller-saved spills |
+| 272 | `unwind_action` | `i64` | Selected LSDA action |
+| 280 | `unwind_exception` | `ptr` | In-flight exception wrapper |
+| 288 | `shared_heap` | `ptr` | Zero for single-heap ICBs; otherwise the process-shared heap state block |
 
-**Total ICB Size:** **240 bytes**.
+**Total ICB Size:** **296 bytes**.
 
 ### 15.2 Sandboxing Flags
 

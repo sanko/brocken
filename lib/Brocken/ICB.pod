@@ -15,7 +15,7 @@ Brocken::ICB - Isolate Control Block layout constants
 
 =head1 DESCRIPTION
 
-An isolate's control block is the 288-byte structure at the base of its heap, holding everything the runtime needs to
+An isolate's control block is the 296-byte structure at the base of its heap, holding everything the runtime needs to
 keep running: where the allocator is, how much fuel is left, what went wrong, where exceptions are going, and the scratch
 space the zero-cost unwinder needs while transferring control to a landing pad. This module is the layout of that
 structure, as constants.
@@ -34,7 +34,7 @@ at the point of use.
 
 =head1 THE LAYOUT
 
-All 36 fields are pointers or C<i64>s, both eight bytes on every target, so the block is 288 bytes of fields with no
+All 37 fields are pointers or C<i64>s, both eight bytes on every target, so the block is 296 bytes of fields with no
 internal padding. Offsets fall out of that uniform size.
 
 The heap and collector state comes first, then the interpreter limits, then error and exception state:
@@ -153,9 +153,14 @@ Scratch slot for the selected LSDA action, including the handler flag used by ph
 
 Scratch slot for the in-flight exception wrapper, so landing code can recover it after the register-file transfer.
 
-=item 288 - C<SIZE>
+=item 288 - C<SHARED_HEAP>
 
-The size of the whole block, 288. This is what to reserve for an isolate.
+Pointer to the process-owned heap state block. Zero for the main ICB and every isolate, which makes allocator accessors
+alias the ICB itself. A shared-memory thread keeps its control words in the ICB and points this field at a shared block.
+
+=item 296 - C<SIZE>
+
+The size of the whole block, 296. This is what to reserve for an isolate.
 
 =back
 
@@ -192,7 +197,7 @@ exported by default:
 C<HEAP_CURSOR>, C<CURRENT_FCB>, C<FIBER_HEAD>, C<IMMIX_CURSOR>, C<IMMIX_LIMIT>, C<FREE_BLOCKS>, C<FREE16_HEAD>,
 C<SUSPECT_BUFFER_HEAD>, C<FUEL>, C<ERR_CODE>, C<CURRENT_BLOCK>, C<MEMORY_LIMIT>, C<MEMORY_USED>, C<CAPABILITIES>,
 C<GATE_TABLE>, C<HOST_ICB>, C<EXCEPTION_HANDLER_STACK>, C<THROWN_VALUE>, C<STATE_TABLE>, C<UNWIND_IP>, C<UNWIND_FP>,
-C<UNWIND_LANDING>, C<UNWIND_FRAME_SIZE>, C<UNWIND_ACTION>, C<UNWIND_EXCEPTION>, and C<SIZE>.
+C<UNWIND_LANDING>, C<UNWIND_FRAME_SIZE>, C<UNWIND_ACTION>, C<UNWIND_EXCEPTION>, C<SHARED_HEAP>, and C<SIZE>.
 
 =head2 Error constants
 

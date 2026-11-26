@@ -9,8 +9,8 @@ package Brocken::Jenny::IsolateHeap v0.0.1 {
     # isolate_join emits the matching unmap after the thread has been reaped.
     #
     # Keeping the ICB at the front of the mapping means the pointer passed to the runtime as %__heap_base *is* the
-    # allocation base. block_of() already derives the arena as heap_base + icb_size(), so no ICB field or layout change is
-    # needed and the existing geometry tests stay valid.
+    # allocation base. block_of() derives the arena as shared_heap(heap_base) + icb_size(); the mapping arrives zeroed so
+    # SHARED_HEAP stays zero and isolates keep their private arena. Shared-memory threads will seed that field instead.
 
     use v5.42;
     no warnings qw[portable];

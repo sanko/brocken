@@ -35,7 +35,7 @@ exit 0;
 BROCKEN
     my $text = $mod->as_string();
     like( $text, qr/store\s+i64\s+777/,  'fuel constant in IR' );
-    like( $text, qr/store\s+i64\s+8888/, 'mem_limit constant in IR' );
+    like( $text, qr/set_memory_limit\([^\n]*8888/, 'mem_limit constant reaches the shared-state setter in IR' );
     like( $text, qr/store\s+i64\s+85/,   'capabilities constant in IR (0x55=85)' );
     Brocken->set_default_policy( fuel => 1000000, mem_limit => 0, capabilities => ~0 );
 };

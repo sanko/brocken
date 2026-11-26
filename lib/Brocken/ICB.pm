@@ -39,7 +39,10 @@ package Brocken::ICB v0.0.1 {
             { name => 'unwind_landing',          type => 'ptr' },
             { name => 'unwind_frame_size',       type => 'i64' },
             { name => 'unwind_action',           type => 'i64' },
-            { name => 'unwind_exception',        type => 'ptr' }
+            { name => 'unwind_exception',        type => 'ptr' },
+            # Zero for the main ICB and every isolate ICB: allocator access then aliases the ICB itself. A shared-memory
+            # thread points this at a process-owned heap state block while keeping the control fields above private.
+            { name => 'shared_heap',             type => 'ptr' }
         );
         my $layout    = Brocken::Layout::layout_fields(@FIELD_DEFS);
         my %ERR_CODES = ( OK => 0, OOM => 1, NO_FUEL => 2, SECURITY => 3, DIV_ZERO => 4, THROW => 5, STACK => 6 );
@@ -63,7 +66,7 @@ package Brocken::ICB v0.0.1 {
         STACK_LIMIT SUSPECT_COUNT ARENA_SIZE LOS_HEAD
         PROCESS_ARGC PROCESS_ARGV PROCESS_ENVC PROCESS_ENVP
         PROCESS_ARGV_VALUE PROCESS_ENV_VALUE STATE_TABLE
-        UNWIND_IP UNWIND_FP UNWIND_LANDING UNWIND_FRAME_SIZE UNWIND_ACTION UNWIND_EXCEPTION
+        UNWIND_IP UNWIND_FP UNWIND_LANDING UNWIND_FRAME_SIZE UNWIND_ACTION UNWIND_EXCEPTION SHARED_HEAP
         SIZE ERR_OK ERR_OOM ERR_NO_FUEL ERR_SECURITY ERR_DIV_ZERO ERR_THROW ERR_STACK
         HEAP_SIZE
         BLOCK_SIZE BLOCK_LIVE_COUNT_OFFSET BLOCK_NEXT_FREE_OFFSET

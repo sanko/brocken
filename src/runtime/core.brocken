@@ -43,35 +43,37 @@ package Brocken::Runtime {
     sub ffi_rtl_unwind_ex(ptr $frame, ptr $ip, ptr $record, i64 $return, ptr $context, i64 $history) :returns(void) :affix(libc(), 'RtlUnwindEx');
     sub ffi_raise_exception(i64 $code, i64 $flags, i64 $count, ptr $arguments) :returns(void) :affix(libc(), 'RaiseException');
 
-    sub get_heap_cursor( ptr $hb ) : returns(ptr)         { return Brocken::load_i64($hb); }
-    sub set_heap_cursor( ptr $hb, ptr $val )              { Brocken::store_i64( $hb, $val ); }
+    # Allocator and GC metadata live in shared_heap($hb), which aliases the ICB for the current single-heap paths. The
+    # control words below stay on $hb itself so a future shared thread can keep private fuel/unwind/EH state.
+    sub get_heap_cursor( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( shared_heap($hb) ); }
+    sub set_heap_cursor( ptr $hb, ptr $val )              { Brocken::store_i64( shared_heap($hb), $val ); }
     sub get_current_fcb( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( Brocken::ptr_add( $hb, 8 ) ); }
     sub set_current_fcb( ptr $hb, ptr $val )              { Brocken::store_i64( Brocken::ptr_add( $hb, 8 ), $val ); }
     sub get_fiber_head( ptr $hb ) : returns(ptr)          { return Brocken::load_i64( Brocken::ptr_add( $hb, 16 ) ); }
     sub set_fiber_head( ptr $hb, ptr $val )               { Brocken::store_i64( Brocken::ptr_add( $hb, 16 ), $val ); }
-    sub get_immix_cursor( ptr $hb ) : returns(ptr)        { return Brocken::load_i64( Brocken::ptr_add( $hb, 24 ) ); }
-    sub set_immix_cursor( ptr $hb, ptr $val )             { Brocken::store_i64( Brocken::ptr_add( $hb, 24 ), $val ); }
-    sub get_immix_limit( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( Brocken::ptr_add( $hb, 32 ) ); }
-    sub set_immix_limit( ptr $hb, ptr $val )              { Brocken::store_i64( Brocken::ptr_add( $hb, 32 ), $val ); }
-    sub get_free_blocks( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( Brocken::ptr_add( $hb, 40 ) ); }
-    sub set_free_blocks( ptr $hb, ptr $val )              { Brocken::store_i64( Brocken::ptr_add( $hb, 40 ), $val ); }
-    sub get_free16_head( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( Brocken::ptr_add( $hb, 48 ) ); }
-    sub set_free16_head( ptr $hb, ptr $val )              { Brocken::store_i64( Brocken::ptr_add( $hb, 48 ), $val ); }
-    sub get_free_big_head( ptr $hb ) : returns(ptr)       { return Brocken::load_i64( Brocken::ptr_add( $hb, 144 ) ); }
-    sub set_free_big_head( ptr $hb, ptr $val )            { Brocken::store_i64( Brocken::ptr_add( $hb, 144 ), $val ); }
-    sub get_suspect_buffer_head( ptr $hb ) : returns(ptr) { return Brocken::load_i64( Brocken::ptr_add( $hb, 56 ) ); }
-    sub set_suspect_buffer_head( ptr $hb, ptr $val )      { Brocken::store_i64( Brocken::ptr_add( $hb, 56 ), $val ); }
+    sub get_immix_cursor( ptr $hb ) : returns(ptr)        { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 24 ) ); }
+    sub set_immix_cursor( ptr $hb, ptr $val )             { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 24 ), $val ); }
+    sub get_immix_limit( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 32 ) ); }
+    sub set_immix_limit( ptr $hb, ptr $val )              { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 32 ), $val ); }
+    sub get_free_blocks( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 40 ) ); }
+    sub set_free_blocks( ptr $hb, ptr $val )              { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 40 ), $val ); }
+    sub get_free16_head( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 48 ) ); }
+    sub set_free16_head( ptr $hb, ptr $val )              { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 48 ), $val ); }
+    sub get_free_big_head( ptr $hb ) : returns(ptr)       { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 144 ) ); }
+    sub set_free_big_head( ptr $hb, ptr $val )            { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 144 ), $val ); }
+    sub get_suspect_buffer_head( ptr $hb ) : returns(ptr) { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 56 ) ); }
+    sub set_suspect_buffer_head( ptr $hb, ptr $val )      { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 56 ), $val ); }
 
     # Number of objects currently queued on the suspect buffer. The runtime keeps this incrementally so the R3 push site
     # can decide whether the buffer is "full" without walking the list. A value of -1 is the sentinel that a drain is in
     # progress: it suppresses both the re-entry trigger and any new buffering, so a DESTROY run in Phase 3 cannot mutate
     # the list the sweep is iterating.
-    sub get_suspect_count( ptr $hb ) : returns(i64) { return Brocken::load_i64( Brocken::ptr_add( $hb, 160 ) ); }
-    sub set_suspect_count( ptr $hb, i64 $val )      { Brocken::store_i64( Brocken::ptr_add( $hb, 160 ), $val ); }
-    sub get_arena_size( ptr $hb ) : returns(i64)    { return Brocken::load_i64( Brocken::ptr_add( $hb, 168 ) ); }
-    sub set_arena_size( ptr $hb, i64 $val )         { Brocken::store_i64( Brocken::ptr_add( $hb, 168 ), $val ); }
-    sub get_los_head( ptr $hb ) : returns(ptr)      { return Brocken::load_i64( Brocken::ptr_add( $hb, 176 ) ); }
-    sub set_los_head( ptr $hb, ptr $val )           { Brocken::store_i64( Brocken::ptr_add( $hb, 176 ), $val ); }
+    sub get_suspect_count( ptr $hb ) : returns(i64) { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 160 ) ); }
+    sub set_suspect_count( ptr $hb, i64 $val )      { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 160 ), $val ); }
+    sub get_arena_size( ptr $hb ) : returns(i64)    { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 168 ) ); }
+    sub set_arena_size( ptr $hb, i64 $val )         { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 168 ), $val ); }
+    sub get_los_head( ptr $hb ) : returns(ptr)      { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 176 ) ); }
+    sub set_los_head( ptr $hb, ptr $val )           { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 176 ), $val ); }
 
     # Process state captured at entry. Only the entry prologue writes the raw fields through `set_process_*`; `_init`
     # deliberately leaves them alone. The converted @ARGV array and %ENV table are built once, after the heap is live,
@@ -111,15 +113,15 @@ package Brocken::Runtime {
     sub get_err_code( ptr $hb ) : returns(i64) { return Brocken::load_i64( Brocken::ptr_add( $hb, 72 ) ); }
     sub set_err_code( ptr $hb, i64 $val )      { Brocken::store_i64( Brocken::ptr_add( $hb, 72 ), $val ); }
     #
-    sub get_current_block( ptr $hb ) : returns(ptr) { return Brocken::load_i64( Brocken::ptr_add( $hb, 80 ) ); }
+    sub get_current_block( ptr $hb ) : returns(ptr) { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 80 ) ); }
 
     sub set_current_block( ptr $hb, ptr $val ) {
-        Brocken::store_i64( Brocken::ptr_add( $hb, 80 ), $val );
+        Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 80 ), $val );
     }
-    sub get_memory_limit( ptr $hb ) : returns(i64)            { return Brocken::load_i64( Brocken::ptr_add( $hb, 88 ) ); }
-    sub set_memory_limit( ptr $hb, i64 $val )                 { Brocken::store_i64( Brocken::ptr_add( $hb, 88 ), $val ); }
-    sub get_memory_used( ptr $hb ) : returns(i64)             { return Brocken::load_i64( Brocken::ptr_add( $hb, 96 ) ); }
-    sub set_memory_used( ptr $hb, i64 $val )                  { Brocken::store_i64( Brocken::ptr_add( $hb, 96 ), $val ); }
+    sub get_memory_limit( ptr $hb ) : returns(i64)            { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 88 ) ); }
+    sub set_memory_limit( ptr $hb, i64 $val )                 { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 88 ), $val ); }
+    sub get_memory_used( ptr $hb ) : returns(i64)             { return Brocken::load_i64( Brocken::ptr_add( shared_heap($hb), 96 ) ); }
+    sub set_memory_used( ptr $hb, i64 $val )                  { Brocken::store_i64( Brocken::ptr_add( shared_heap($hb), 96 ), $val ); }
     sub get_capabilities( ptr $hb ) : returns(i64)            { return Brocken::load_i64( Brocken::ptr_add( $hb, 104 ) ); }
     sub set_capabilities( ptr $hb, i64 $val )                 { Brocken::store_i64( Brocken::ptr_add( $hb, 104 ), $val ); }
     sub get_gate_table( ptr $hb ) : returns(ptr)              { return Brocken::load_i64( Brocken::ptr_add( $hb, 112 ) ); }
@@ -141,6 +143,21 @@ package Brocken::Runtime {
     sub get_unwind_exception( ptr $hb ) : returns(ptr)         { return Brocken::load_i64( Brocken::ptr_add( $hb, Brocken::icb_unwind_exception() ) ); }
     sub set_unwind_exception( ptr $hb, ptr $val )              { Brocken::store_i64( Brocken::ptr_add( $hb, Brocken::icb_unwind_exception() ), $val ); }
 
+    # A zero SHARED_HEAP field keeps the existing single-heap model: allocator state lives in the ICB itself. A
+    # shared-memory thread sets the field to a process-owned heap state block while retaining private control fields.
+    sub get_shared_heap( ptr $hb ) : returns(ptr) {
+        return Brocken::load_i64( Brocken::ptr_add( $hb, Brocken::icb_shared_heap() ) );
+    }
+    sub set_shared_heap( ptr $hb, ptr $val ) {
+        Brocken::store_i64( Brocken::ptr_add( $hb, Brocken::icb_shared_heap() ), $val );
+        return;
+    }
+    sub shared_heap( ptr $hb ) : returns(ptr) {
+        my ptr $state = get_shared_heap($hb);
+        return $hb if Brocken::ptr_cmp_eq( $state, 0 );
+        return $state;
+    }
+
     # Immix block geometry
     # A block is block_size() bytes. Every block begins on a block_size grid anchored at the arena base, i.e. the first block
     # immediately after the ICB. These helpers resolve to Brocken::ICB::BLOCK_* through compiler intrinsics, so the runtime
@@ -153,7 +170,7 @@ package Brocken::Runtime {
     # Base of the block that owns the allocation at $addr. Every block is aligned to a block_size grid anchored at the arena
     # base, so the owning block is the arena-aligned region that contains $addr. Returns 0 for Large Object Space (LOS).
     sub block_of( ptr $hb, ptr $addr ) : returns(ptr) {
-        my ptr $arena      = Brocken::ptr_add( $hb, icb_size() );
+        my ptr $arena      = Brocken::ptr_add( shared_heap($hb), icb_size() );
         my i64 $offset     = Brocken::ptr_sub( $addr, $arena );
         my i64 $arena_size = get_arena_size($hb);
         return 0 if Brocken::ptr_cmp_lt( $offset, 0 ) != 0 || Brocken::ptr_cmp_ge( $offset, $arena_size ) != 0;
@@ -170,13 +187,14 @@ package Brocken::Runtime {
     # cycle into the list -- or, once the block is re-carved and clear_block_bitmap overwrites word 0, leaves the list head
     # reading a bitmap word as its next pointer.
     sub purge_free16_block( ptr $heap_base, ptr $block ) {
+        my ptr $sh   = shared_heap($heap_base);
         my ptr $prev = 0;
-        my ptr $cur  = Brocken::load_i64( Brocken::ptr_add( $heap_base, 48 ) );
+        my ptr $cur  = Brocken::load_i64( Brocken::ptr_add( $sh, 48 ) );
         while ( Brocken::ptr_cmp_eq( $cur, 0 ) == 0 ) {
             my ptr $next = Brocken::load_i64( Brocken::ptr_add( $cur, 8 ) );
             if ( Brocken::ptr_cmp_eq( block_of( $heap_base, $cur ), $block ) != 0 ) {
                 if ( Brocken::ptr_cmp_eq( $prev, 0 ) != 0 ) {
-                    Brocken::store_i64( Brocken::ptr_add( $heap_base, 48 ), $next );
+                    Brocken::store_i64( Brocken::ptr_add( $sh, 48 ), $next );
                 }
                 else {
                     Brocken::store_i64( Brocken::ptr_add( $prev, 8 ), $next );
@@ -190,14 +208,17 @@ package Brocken::Runtime {
         return;
     }
 
-    # Initialize ICB and Immix heap metadata.
+    # Initialize the heap state block and the private control words of its ICB view. For the main ICB and every isolate
+    # SHARED_HEAP is zero, so $sh aliases $heap_base; a shared thread points SHARED_HEAP at a process-owned block and
+    # keeps the control words below private. Callers seed SHARED_HEAP before calling _init; this helper never clears it.
     sub _init( ptr $heap_base, i64 $heap_size ) {
+        my ptr $sh = shared_heap($heap_base);
         set_arena_size( $heap_base, $heap_size );
-        set_los_head( $heap_base, Brocken::ptr_add( $heap_base, $heap_size ) );
+        set_los_head( $heap_base, Brocken::ptr_add( $sh, $heap_size ) );
 
-        # Block starts after the ICB (icb_size() bytes). Cannot read current_block from ICB yet, it hasn't
-        # been initialized, so compute it directly.
-        my ptr $block_base = Brocken::ptr_add( $heap_base,  icb_size() );
+        # Block starts after the heap state block (icb_size() bytes). Cannot read current_block from the state yet, it
+        # hasn't been initialized, so compute it directly from $sh.
+        my ptr $block_base = Brocken::ptr_add( $sh, icb_size() );
         my ptr $line0_data = Brocken::ptr_add( $block_base, 32 );
 
         # Zero the block metadata: 256-bit bitmap at [block+0..31], live_count and next_free in the block trailer.
@@ -788,6 +809,8 @@ package Brocken::Runtime {
     # Hot path: check segregated free list (free16_head).
     # Cold path: line-aware bump allocation within current Immix block.
     sub bump_alloc( ptr $heap_base, i64 $size ) : returns(ptr) {
+        my ptr $sh = shared_heap($heap_base);
+
         # Isolate allocations >= 4 KiB into distinct virtual memory equivalent
         if ( Brocken::ptr_cmp_ge( $size, 4096 ) ) {
             my i64 $alloc_size    = Brocken::i64_add( $size, 16 );
@@ -795,15 +818,15 @@ package Brocken::Runtime {
             my i64 $aligned_size  = Brocken::band( Brocken::i64_add( $alloc_size, 15 ), -16 );
             my i64 $neg_size      = Brocken::i64_sub( 0, $aligned_size );
             my ptr $los_ptr       = Brocken::ptr_add( $cursor, $neg_size );
-            my ptr $legacy_cursor = Brocken::load_i64($heap_base);
+            my ptr $legacy_cursor = Brocken::load_i64($sh);
             if ( Brocken::ptr_cmp_lt( $los_ptr, $legacy_cursor ) != 0 ) {
                 Brocken::store_i64( Brocken::ptr_add( $heap_base, 72 ), 1 );
                 return 0;
             }
             set_los_head( $heap_base, $los_ptr );
             Brocken::store_i64( $los_ptr, $alloc_size );
-            my i64 $mu_los = Brocken::load_i64( Brocken::ptr_add( $heap_base, 96 ) );
-            Brocken::store_i64( Brocken::ptr_add( $heap_base, 96 ), Brocken::i64_add( $mu_los, $alloc_size ) );
+            my i64 $mu_los = Brocken::load_i64( Brocken::ptr_add( $sh, 96 ) );
+            Brocken::store_i64( Brocken::ptr_add( $sh, 96 ), Brocken::i64_add( $mu_los, $alloc_size ) );
             return Brocken::ptr_add( $los_ptr, 16 );
         }
 
@@ -816,7 +839,7 @@ package Brocken::Runtime {
         # (a later free_blocks pop purges them). Reusing such a slot would resurrect a block the allocator may hand out
         # wholesale, placing an object in memory the block reuse is about to clobber, so those slots are skipped here and
         # left for the free_blocks path. live_count == 0 identifies them: a block is only empty while it is on free_blocks.
-        my ptr $head   = Brocken::load_i64( Brocken::ptr_add( $heap_base, 48 ) );
+        my ptr $head   = Brocken::load_i64( Brocken::ptr_add( $sh, 48 ) );
         my i64 $fits16 = Brocken::ptr_cmp_ge( 16, $size );
         if ( Brocken::ptr_cmp_eq( $head, 0 ) == 0 && Brocken::ptr_cmp_eq( $fits16, 0 ) == 0 ) {
             my ptr $block_base0 = block_of( $heap_base, $head );
@@ -826,7 +849,7 @@ package Brocken::Runtime {
             }
             if ( Brocken::ptr_cmp_eq( $block_base0, 0 ) != 0 || Brocken::ptr_cmp_eq( $lc0, 0 ) == 0 ) {
                 my ptr $next = Brocken::load_i64( Brocken::ptr_add( $head, 8 ) );
-                Brocken::store_i64( Brocken::ptr_add( $heap_base, 48 ), $next );
+                Brocken::store_i64( Brocken::ptr_add( $sh, 48 ), $next );
 
                 # The slot was counted as dead when it was freed, so taking it back into use must count it live again.
                 # Without this the block's live_count drifts down by one per free/reuse cycle and the block is recycled
@@ -864,10 +887,10 @@ package Brocken::Runtime {
             }
         }
 
-        # Memory limit check for allocations requiring fresh memory (inlined ICB accessors)
-        my i64 $mem_limit = Brocken::load_i64( Brocken::ptr_add( $heap_base, 88 ) );
+        # Memory limit check for allocations requiring fresh memory (shared heap state accessors inlined)
+        my i64 $mem_limit = Brocken::load_i64( Brocken::ptr_add( $sh, 88 ) );
         if ( Brocken::ptr_cmp_gt( $mem_limit, 0 ) ) {
-            my i64 $mem_used = Brocken::load_i64( Brocken::ptr_add( $heap_base, 96 ) );
+            my i64 $mem_used = Brocken::load_i64( Brocken::ptr_add( $sh, 96 ) );
             my i64 $new_used = Brocken::i64_add( $mem_used, $size );
             if ( Brocken::ptr_cmp_gt( $new_used, $mem_limit ) ) {
                 Brocken::store_i64( Brocken::ptr_add( $heap_base, 72 ), 1 );
@@ -876,21 +899,21 @@ package Brocken::Runtime {
         }
 
         # Immix line-aware bump: load immix_cursor and immix_limit
-        my ptr $cursor     = Brocken::load_i64( Brocken::ptr_add( $heap_base, 24 ) );
-        my ptr $limit      = Brocken::load_i64( Brocken::ptr_add( $heap_base, 32 ) );
+        my ptr $cursor     = Brocken::load_i64( Brocken::ptr_add( $sh, 24 ) );
+        my ptr $limit      = Brocken::load_i64( Brocken::ptr_add( $sh, 32 ) );
         my ptr $new_cursor = Brocken::ptr_add( $cursor, $size );
 
         # Hot path 2: Does the allocation fit within the current line? Guard on a live current block: when the allocator
         # is detached (current_block == 0) the cursor and limit are both 0, so a zero-sized request would otherwise look
         # like it fits and then dereference the null page below.
         if ( Brocken::ptr_cmp_gt( $new_cursor, $limit ) == 0 ) {
-            my ptr $block_base2 = Brocken::load_i64( Brocken::ptr_add( $heap_base,   80 ) );
+            my ptr $block_base2 = Brocken::load_i64( Brocken::ptr_add( $sh, 80 ) );
             if ( Brocken::ptr_cmp_eq( $block_base2, 0 ) == 0 ) {
-                Brocken::store_i64( Brocken::ptr_add( $heap_base, 24 ), $new_cursor );
+                Brocken::store_i64( Brocken::ptr_add( $sh, 24 ), $new_cursor );
                 my i64 $lc2 = Brocken::load_i64( Brocken::ptr_add( $block_base2, block_live_count_offset() ) );
                 Brocken::store_i64( Brocken::ptr_add( $block_base2, block_live_count_offset() ), Brocken::i64_add( $lc2, 1 ) );
-                my i64 $mu4 = Brocken::load_i64( Brocken::ptr_add( $heap_base, 96 ) );
-                Brocken::store_i64( Brocken::ptr_add( $heap_base, 96 ), Brocken::i64_add( $mu4, $size ) );
+                my i64 $mu4 = Brocken::load_i64( Brocken::ptr_add( $sh, 96 ) );
+                Brocken::store_i64( Brocken::ptr_add( $sh, 96 ), Brocken::i64_add( $mu4, $size ) );
                 return $cursor;
             }
         }
@@ -898,7 +921,7 @@ package Brocken::Runtime {
         # COLD PATH: Current line exhausted. Find next free line via bitmap. When the allocator is detached from its block
         # (current_block == 0 -- the block emptied and was recycled by decref/free_obj), there is no line to scan: skip
         # straight to free_blocks / a fresh block. Scanning block 0 would dereference the null page.
-        my ptr $block_base = Brocken::load_i64( Brocken::ptr_add( $heap_base, 80 ) );
+        my ptr $block_base = Brocken::load_i64( Brocken::ptr_add( $sh, 80 ) );
         if ( Brocken::ptr_cmp_eq( $block_base, 0 ) == 0 ) {
             my i64 $offset_in_block = Brocken::ptr_sub( $cursor, $block_base );
             my i64 $cur_line_idx    = Brocken::shr( $offset_in_block, 8 );
@@ -914,27 +937,27 @@ package Brocken::Runtime {
                 my ptr $after_alloc   = Brocken::ptr_add( $line_start, $size );
                 my ptr $block_end     = Brocken::ptr_add( $block_base, block_live_count_offset() );
                 if ( Brocken::ptr_cmp_gt( $after_alloc, $block_end ) == 0 ) {
-                    Brocken::store_i64( Brocken::ptr_add( $heap_base, 24 ), $after_alloc );
+                    Brocken::store_i64( Brocken::ptr_add( $sh, 24 ), $after_alloc );
                     my ptr $new_limit = Brocken::ptr_add( $line_start, 256 );
                     $new_limit = $block_end if Brocken::ptr_cmp_gt( $new_limit, $block_end );
-                    Brocken::store_i64( Brocken::ptr_add( $heap_base, 32 ), $new_limit );
+                    Brocken::store_i64( Brocken::ptr_add( $sh, 32 ), $new_limit );
                     mark_span( $block_base, Brocken::shl( $found, 8 ), $size );
                     my i64 $next_nf = Brocken::i64_add( $found, 1 );
                     Brocken::store_i64( Brocken::ptr_add( $block_base, block_next_free_offset() ), $next_nf );
                     my i64 $lc = Brocken::load_i64( Brocken::ptr_add( $block_base, block_live_count_offset() ) );
                     Brocken::store_i64( Brocken::ptr_add( $block_base, block_live_count_offset() ), Brocken::i64_add( $lc, 1 ) );
-                    my i64 $mu1 = Brocken::load_i64( Brocken::ptr_add( $heap_base, 96 ) );
-                    Brocken::store_i64( Brocken::ptr_add( $heap_base, 96 ), Brocken::i64_add( $mu1, $size ) );
+                    my i64 $mu1 = Brocken::load_i64( Brocken::ptr_add( $sh, 96 ) );
+                    Brocken::store_i64( Brocken::ptr_add( $sh, 96 ), Brocken::i64_add( $mu1, $size ) );
                     return $line_start;
                 }
             }
         }
 
         # Try free_blocks.
-        my ptr $fb = Brocken::load_i64( Brocken::ptr_add( $heap_base, 40 ) );
+        my ptr $fb = Brocken::load_i64( Brocken::ptr_add( $sh, 40 ) );
         if ( Brocken::ptr_cmp_eq( $fb, 0 ) == 0 ) {
             my ptr $fb_next = Brocken::load_i64( Brocken::ptr_add( $fb, block_next_free_offset() ) );
-            Brocken::store_i64( Brocken::ptr_add( $heap_base, 40 ), $fb_next );
+            Brocken::store_i64( Brocken::ptr_add( $sh, 40 ), $fb_next );
 
             # The block left free_blocks only while it held no live objects, but any of its slots that were freed while
             # it was current may still be on free16. They are dead now that the whole block is being reused in place, so
@@ -943,23 +966,23 @@ package Brocken::Runtime {
             purge_free16_block( $heap_base, $fb );
             clear_block_bitmap($fb);
             my ptr $fb_line0 = Brocken::ptr_add( $fb, 32 );
-            Brocken::store_i64( Brocken::ptr_add( $heap_base, 24 ),                        $fb_line0 );
-            Brocken::store_i64( Brocken::ptr_add( $heap_base, 32 ),                        Brocken::ptr_add( $fb, 256 ) );
+            Brocken::store_i64( Brocken::ptr_add( $sh, 24 ),                        $fb_line0 );
+            Brocken::store_i64( Brocken::ptr_add( $sh, 32 ),                        Brocken::ptr_add( $fb, 256 ) );
             Brocken::store_i64( Brocken::ptr_add( $fb,        block_live_count_offset() ), 1 );
             Brocken::store_i64( Brocken::ptr_add( $fb,        block_next_free_offset() ),  1 );
             mark_span( $fb, 32, $size );
-            Brocken::store_i64( Brocken::ptr_add( $heap_base, 80 ), $fb );
-            Brocken::store_i64( Brocken::ptr_add( $heap_base, 24 ), Brocken::ptr_add( $fb_line0, $size ) );
-            my i64 $mu2 = Brocken::load_i64( Brocken::ptr_add( $heap_base, 96 ) );
-            Brocken::store_i64( Brocken::ptr_add( $heap_base, 96 ), Brocken::i64_add( $mu2, $size ) );
+            Brocken::store_i64( Brocken::ptr_add( $sh, 80 ), $fb );
+            Brocken::store_i64( Brocken::ptr_add( $sh, 24 ), Brocken::ptr_add( $fb_line0, $size ) );
+            my i64 $mu2 = Brocken::load_i64( Brocken::ptr_add( $sh, 96 ) );
+            Brocken::store_i64( Brocken::ptr_add( $sh, 96 ), Brocken::i64_add( $mu2, $size ) );
             return $fb_line0;
         }
 
         # No free block available. Carve a fresh block from the legacy heap. Blocks sit on a block_size() grid anchored at
-        # the arena base (the first block, right after the ICB), not at $heap_base: anchoring on $heap_base would place
-        # block N+1 160 bytes inside block N's trailer and corrupt its live_count/next_free.
-        my ptr $arena_base    = Brocken::ptr_add( $heap_base, icb_size() );
-        my ptr $legacy_cursor = Brocken::load_i64($heap_base);
+        # the shared arena base (the first block, right after the heap state block), not at $sh: anchoring on $sh would
+        # place block N+1 inside block N's trailer and corrupt its live_count/next_free.
+        my ptr $arena_base    = Brocken::ptr_add( $sh, icb_size() );
+        my ptr $legacy_cursor = Brocken::load_i64($sh);
         my i64 $cursor_off    = Brocken::ptr_sub( $legacy_cursor, $arena_base );
         my i64 $aligned_off
             = Brocken::band( Brocken::i64_add( $cursor_off, Brocken::i64_sub( block_size(), 1 ) ), Brocken::i64_sub( 0, block_size() ) );
@@ -975,18 +998,18 @@ package Brocken::Runtime {
         Brocken::store_i64( Brocken::ptr_add( $new_block, block_live_count_offset() ), 0 );
         Brocken::store_i64( Brocken::ptr_add( $new_block, block_next_free_offset() ),  1 );
         mark_span( $new_block, 32, $size );
-        Brocken::store_i64( $heap_base,                         Brocken::ptr_add( $new_block, block_size() ) );
-        Brocken::store_i64( Brocken::ptr_add( $heap_base, 80 ), $new_block );
+        Brocken::store_i64( $sh,                         Brocken::ptr_add( $new_block, block_size() ) );
+        Brocken::store_i64( Brocken::ptr_add( $sh, 80 ), $new_block );
         my ptr $nb_line0 = Brocken::ptr_add( $new_block, 32 );
 
         # Advance past the allocation we are about to hand back. Setting the cursor to the line start would let the very
         # next allocation reuse the same address and clobber this object -- the free_blocks path above does the same
         # two-step (start, then start + size) for exactly this reason.
-        Brocken::store_i64( Brocken::ptr_add( $heap_base, 24 ),                        Brocken::ptr_add( $nb_line0, $size ) );
-        Brocken::store_i64( Brocken::ptr_add( $heap_base, 32 ),                        Brocken::ptr_add( $new_block, 256 ) );
+        Brocken::store_i64( Brocken::ptr_add( $sh, 24 ),                        Brocken::ptr_add( $nb_line0, $size ) );
+        Brocken::store_i64( Brocken::ptr_add( $sh, 32 ),                        Brocken::ptr_add( $new_block, 256 ) );
         Brocken::store_i64( Brocken::ptr_add( $new_block, block_live_count_offset() ), 1 );
-        my i64 $mu3 = Brocken::load_i64( Brocken::ptr_add( $heap_base, 96 ) );
-        Brocken::store_i64( Brocken::ptr_add( $heap_base, 96 ), Brocken::i64_add( $mu3, $size ) );
+        my i64 $mu3 = Brocken::load_i64( Brocken::ptr_add( $sh, 96 ) );
+        Brocken::store_i64( Brocken::ptr_add( $sh, 96 ), Brocken::i64_add( $mu3, $size ) );
         return $nb_line0;
     }
 
@@ -1010,6 +1033,7 @@ package Brocken::Runtime {
         if ( Brocken::ptr_cmp_eq( $obj, 0 ) ) {
             return;
         }
+        my ptr $sh    = shared_heap($heap_base);
         my u16 $old_rc = Brocken::load_u16($obj);
         if ( $old_rc == 65535 ) {
             return;
@@ -1030,18 +1054,18 @@ package Brocken::Runtime {
                     Brocken::store_i64( Brocken::ptr_add( $obj, 16 ), 0 );
                     Brocken::store_i64( Brocken::ptr_add( $obj, 24 ), 32 );
                 }
-                my ptr $big_head = Brocken::load_i64( Brocken::ptr_add( $heap_base, 144 ) );
+                my ptr $big_head = Brocken::load_i64( Brocken::ptr_add( $sh, 144 ) );
                 Brocken::store_i64( Brocken::ptr_add( $obj,       8 ),   $big_head );
-                Brocken::store_i64( Brocken::ptr_add( $heap_base, 144 ), $obj );
+                Brocken::store_i64( Brocken::ptr_add( $sh, 144 ), $obj );
             }
             else {
                 my ptr $block_base = block_of( $heap_base, $obj );
                 if ( Brocken::ptr_cmp_eq( $block_base, 0 ) == 0 ) {
 
                     # Push to free16 list for immediate reuse
-                    my ptr $head = Brocken::load_i64( Brocken::ptr_add( $heap_base, 48 ) );
+                    my ptr $head = Brocken::load_i64( Brocken::ptr_add( $sh, 48 ) );
                     Brocken::store_i64( Brocken::ptr_add( $obj,       8 ),  $head );
-                    Brocken::store_i64( Brocken::ptr_add( $heap_base, 48 ), $obj );
+                    Brocken::store_i64( Brocken::ptr_add( $sh, 48 ), $obj );
 
                     # Decrement live_count for the block that actually owns this object.
                     my ptr $lc_ptr = Brocken::ptr_add( $block_base, block_live_count_offset() );
@@ -1057,9 +1081,9 @@ package Brocken::Runtime {
                         # The free-list link lives in the block trailer (block_next_free_offset), never in the bitmap, so
                         # clearing the bitmap cannot disturb it.
                         clear_block_bitmap( $block_base );
-                        my ptr $fb_head = Brocken::load_i64( Brocken::ptr_add( $heap_base, 40 ) );
+                        my ptr $fb_head = Brocken::load_i64( Brocken::ptr_add( $sh, 40 ) );
                         Brocken::store_i64( Brocken::ptr_add( $block_base, block_next_free_offset() ), $fb_head );
-                        Brocken::store_i64( Brocken::ptr_add( $heap_base, 40 ), $block_base );
+                        Brocken::store_i64( Brocken::ptr_add( $sh, 40 ), $block_base );
                         if ( Brocken::ptr_cmp_eq( $block_base, get_current_block( $heap_base ) ) != 0 ) {
                             set_current_block( $heap_base, 0 );
                             set_immix_cursor( $heap_base, 0 );
@@ -1117,13 +1141,14 @@ package Brocken::Runtime {
         if ( Brocken::ptr_cmp_eq( $heap_base, 0 ) ) {
             return;
         }
+        my ptr $sh        = shared_heap($heap_base);
         my ptr $block_base = block_of( $heap_base, $obj );
         if ( Brocken::ptr_cmp_eq( $block_base, 0 ) != 0 ) {
             return;
         }
-        my ptr $head = Brocken::load_i64( Brocken::ptr_add( $heap_base, 48 ) );
+        my ptr $head = Brocken::load_i64( Brocken::ptr_add( $sh, 48 ) );
         Brocken::store_i64( Brocken::ptr_add( $obj,       8 ),  $head );
-        Brocken::store_i64( Brocken::ptr_add( $heap_base, 48 ), $obj );
+        Brocken::store_i64( Brocken::ptr_add( $sh, 48 ), $obj );
         my ptr $lc_ptr = Brocken::ptr_add( $block_base, block_live_count_offset() );
         my i64 $lc     = Brocken::load_i64($lc_ptr);
         $lc = Brocken::i64_sub( $lc, 1 );
@@ -1135,9 +1160,9 @@ package Brocken::Runtime {
             # the trailer slot, and detach the allocator if it was current. Its dead free16 slots stay put; see the
             # recycle site in decref for how they are reconciled with a later reuse.
             clear_block_bitmap( $block_base );
-            my ptr $fb_head = Brocken::load_i64( Brocken::ptr_add( $heap_base, 40 ) );
+            my ptr $fb_head = Brocken::load_i64( Brocken::ptr_add( $sh, 40 ) );
             Brocken::store_i64( Brocken::ptr_add( $block_base, block_next_free_offset() ), $fb_head );
-            Brocken::store_i64( Brocken::ptr_add( $heap_base, 40 ), $block_base );
+            Brocken::store_i64( Brocken::ptr_add( $sh, 40 ), $block_base );
             if ( Brocken::ptr_cmp_eq( $block_base, get_current_block( $heap_base ) ) != 0 ) {
                 set_current_block( $heap_base, 0 );
                 set_immix_cursor( $heap_base, 0 );
