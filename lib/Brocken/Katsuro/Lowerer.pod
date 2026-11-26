@@ -156,6 +156,15 @@ A denied capability takes the same exit path as exhausted fuel. The capability c
 the bit the operation requires, and branches to the same exit block on failure, so a capability denial and running out
 of fuel are indistinguishable in the control flow and differ only in the error code left behind.
 
+=head1 ISOLATE INTRINSICS
+
+C<Brocken::isolate_create(worker, ...)> and C<Brocken::isolate_join($handle)> are the native source-level surface of the
+share-nothing isolate machinery. The worker is a statically named sub, spelled as a bare name or a string literal, with
+at most five integer arguments and an i64-compatible integer return. The lowerer emits a small wrapper that accepts the
+isolate ICB in the hidden C<%__heap_base> slot, passes scalar context as C<%__want>, seeds the private ICB's fuel, memory
+limit, and capability words, then forwards only the user arguments. C<isolate_join> waits for the thread, reclaims the
+arena, and yields the worker's single raw result word. Wasm rejects both intrinsics with an explicit diagnostic.
+
 =head1 CLASSES
 
 A class declaration is lowered to a struct: the fields are laid out in declaration order with their natural alignment,

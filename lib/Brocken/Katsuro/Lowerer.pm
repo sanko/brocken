@@ -44,6 +44,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $block_id                  = 0;
     field $value_id                  = 0;     # monotonic counter making local SSA storage names unique
     field $fiber_wrapper_id          = 0;     # monotonic counter for synthesized static fiber entry functions
+    field $isolate_wrapper_id        = 0;     # monotonic counter for synthesized static isolate entry functions
     field $var_class                 = {};    # var_name -> class_name (for ptr vars from constructors)
     field $function_return_class     = {};    # func_name -> class_name (for functions returning a class ptr)
     field $function_tuple_returns    = {};    # func_name -> [ IR type, ... ] for a multi-value `:returns(...)`
@@ -740,6 +741,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return 'f64' if $name eq 'load_f64';
             return 'ptr' if $name eq 'ptr_add' || $name eq 'ptr_sub' || $name eq 'heap_base' || $name eq 'frame_addr'
                 || $name eq 'chan_create' || $name eq 'fiber_create';
+            return 'i64' if $name eq 'isolate_create' || $name eq 'isolate_join';
             return 'Any' if $name eq 'fiber_call' || $name eq 'fiber_yield' || $name eq 'fiber_await';
             return 'i64';
         }
@@ -10243,18 +10245,151 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $value;
     }
 
+    method _isolate_require_native($ast) {
+        return unless $target_is_wasm;
+        Carp::croak( "Isolates are not supported on Wasm targets at " . $self->_loc($ast) );
+    }
+
+    # Isolate workers use the raw native ABI: slot 0 is the isolate ICB (which doubles as the hidden %__heap_base of a
+    # compiled Brocken sub) and user operands follow from slot 1. A source-defined worker also carries the ordinary
+    # hidden %__want, so synthesize a static wrapper that drops it and forwards only the user arguments. This keeps
+    # the worker's own source-level signature intact while matching the existing Jenny trampoline.
+    method _lower_isolate_create($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_isolate_require_native($ast);
+        my $arg_asts = $ast->args;
+        Carp::croak( "Brocken::isolate_create expects a sub name and up to 5 arguments at " . $self->_loc($ast) )
+            unless $arg_asts->@* >= 1 && $arg_asts->@* <= 6;
+
+        my $name_ast = $arg_asts->[0];
+        my $name;
+        if ( $name_ast->isa('Brocken::Katsuro::AST::Expr::Ident') ) {
+            $name = $name_ast->name;
+        }
+        elsif ( $name_ast->isa('Brocken::Katsuro::AST::Expr::Call') && !$name_ast->args->@* ) {
+            # A known sub followed by `,` parses as a zero-argument parenless call. Here that is the sub name, not an
+            # invocation whose result becomes the worker.
+            $name = $name_ast->func_name;
+        }
+        elsif ( $name_ast->isa('Brocken::Katsuro::AST::Expr::Const') && $name_ast->type eq 'String' ) {
+            $name = $name_ast->value;
+        }
+        else {
+            Carp::croak( "First argument to Brocken::isolate_create must be a sub name at " . $self->_loc($ast) );
+        }
+        my $callee = $self->_resolve_callee_function($name);
+        Carp::croak( "Unknown isolate worker '$name' at " . $self->_loc($ast) ) unless $callee;
+
+        my @args;
+        for my $i ( 1 .. $#$arg_asts ) {
+            push @args, $self->lower_expression( $arg_asts->[$i] );
+        }
+        my $i64 = Brocken::Lindsay::IR::Type::i64();
+        my $ptr = Brocken::Lindsay::IR::Type::ptr();
+        for my $arg (@args) {
+            my $ty = $arg->type;
+            Carp::croak( "Isolate arguments must be 64-bit-or-narrow integer scalars at " . $self->_loc($ast) )
+                unless $ty && $ty->kind eq 'int' && $ty->bits <= 64;
+        }
+
+        my @params = ( Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__icb' ) );
+        for my $i ( 0 .. $#args ) {
+            push @params, Brocken::Lindsay::IR::Value->new( type => $args[$i]->type, name => '%arg' . $i );
+        }
+        my $wrapper_name = '__isolate_' . $isolate_wrapper_id++;
+        my $wrapper = Brocken::Lindsay::IR::Function->new(
+            name        => $wrapper_name,
+            return_type => $i64,
+            params      => \@params
+        );
+        $module->add_function($wrapper);
+        $functions->{$wrapper_name} = $wrapper;
+
+        my @callee_params = $callee->params->@*;
+        my @call_args;
+        if ( @callee_params && $callee_params[0]->name eq '%__heap_base' ) {
+            push @call_args, $params[0];
+            shift @callee_params;
+            if ( @callee_params && $callee_params[0]->name eq '%__want' ) {
+                push @call_args, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 );
+                shift @callee_params;
+            }
+            for my $p (@callee_params) {
+                Carp::croak( "Isolate worker '$name' must not be variadic, closure-based, or tuple-returning at "
+                    . $self->_loc($ast) )
+                    if $p->name eq '%__args' || $p->name eq '%__env' || $p->name =~ /^%__ret\d+$/;
+            }
+        }
+        Carp::croak( "Isolate worker '$name' expects " . scalar(@callee_params) . " argument(s), got " . scalar(@args)
+            . " at " . $self->_loc($ast) )
+            unless @callee_params == @args;
+        push @call_args, @args;
+
+        my $wb    = Brocken::Lindsay::IR::Builder->new();
+        my $entry = $wrapper->append_block('entry');
+        $wb->position_at_end($entry);
+
+        # The private arena arrives zeroed. A compiled Brocken worker starts with fuel/capability checks against its
+        # heap base, so seed the same policy words the main entry uses before entering it; otherwise the worker's first
+        # check sees zero fuel and returns 0 without running the body.
+        for my $policy (
+            [ Brocken::ICB::FUEL(),          $fuel ],
+            [ Brocken::ICB::MEMORY_LIMIT(),  $mem_limit ],
+            [ Brocken::ICB::CAPABILITIES(),  $capabilities ],
+        ) {
+            my ( $offset, $value ) = $policy->@*;
+            my $addr = $wb->build_add( $params[0], Brocken::Lindsay::IR::Constant->new( type => $i64, value => $offset ) );
+            $wb->build_store( Brocken::Lindsay::IR::Constant->new( type => $i64, value => $value ), $addr );
+        }
+
+        my $result = $wb->build_call( $callee, \@call_args, undef, $line, $col );
+        my $ret_type = $callee->return_type // Brocken::Lindsay::IR::Type::void();
+        my $ret;
+        if ( $ret_type->kind eq 'void' ) {
+            $ret = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 );
+        }
+        elsif ( $ret_type->kind eq 'int' && $ret_type->bits <= 64 ) {
+            if ( $ret_type->bits == 64 ) {
+                $ret = $result;
+            }
+            else {
+                $ret = $result->type->is_signed ?
+                    $wb->build_sext( $result, $i64, undef, $line, $col ) :
+                    $wb->build_zext( $result, $i64, undef, $line, $col );
+            }
+        }
+        else {
+            Carp::croak( "Isolate worker '$name' must return an integer scalar compatible with i64 at "
+                . $self->_loc($ast) );
+        }
+        $wb->build_ret($ret);
+
+        return $builder->build_isolate_create( $wrapper, \@args, undef, $line, $col );
+    }
+
+    method _lower_isolate_join($ast, $args) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_isolate_require_native($ast);
+        Carp::croak( "Brocken::isolate_join expects one isolate handle at " . $self->_loc($ast) )
+            unless @$args == 1;
+        my $handle = $self->maybe_convert_type( $args->[0], Brocken::Lindsay::IR::Type::i64(), $line, $col, 1 );
+        return $builder->build_isolate_join( $handle, undef, $line, $col );
+    }
+
     method lower_intrinsic($ast) {
         my $name = $ast->name;
         my @args;
         my ( $line, $col ) = ( $ast->line, $ast->col );
         return $self->lower_builtin( substr( $name, length('builtin::') ), $ast ) if $name =~ /^builtin::/;
         return $self->_lower_fiber_create($ast) if $name eq 'fiber_create';
+        return $self->_lower_isolate_create($ast) if $name eq 'isolate_create';
         for my $arg ( $ast->args->@* ) {
             push @args, $self->lower_expression($arg);
         }
         return $self->_lower_fiber_call( $ast, \@args )  if $name eq 'fiber_call';
         return $self->_lower_fiber_yield( $ast, \@args ) if $name eq 'fiber_yield';
         return $self->_lower_fiber_await( $ast, \@args ) if $name eq 'fiber_await';
+        return $self->_lower_isolate_join( $ast, \@args ) if $name eq 'isolate_join';
 
         # Pointer arithmetic is typed `ptr` regardless of its operands: the result is an address, not the untagged fat
         # scalar the left operand's `dynamic` type would otherwise make it. Without the explicit result type,

@@ -693,6 +693,26 @@ Cyclic references are collected via Bacon & Rajan trial deletion.[^trialdeletion
 
 An Isolate is a share-nothing OS thread with an independent Immix heap and Isolate Control Block (ICB) pinned to a hardware register (`r14` on x86_64, `x28` on ARM64, `s11` on RISCV64).[^isolate]
 
+#### 11.1.1 Public isolate API
+
+Native targets expose two `Brocken::*` intrinsics. Wasm rejects them with an explicit diagnostic because it has no OS-thread or private-heap primitive.
+
+| Intrinsic | Result | Behavior |
+|---|---|---|
+| `Brocken::isolate_create(worker, ...)` | Opaque `i64` handle | Starts a statically named sub (bare name or string literal) on a new OS thread with its own ICB and arena. Up to five integer arguments are forwarded; the worker must return an i64-compatible integer scalar. |
+| `Brocken::isolate_join($handle)` | Raw `i64` | Waits for the isolate, reclaims its private heap, and returns the worker's single result word. Pointers into that heap dangle after the join. |
+
+The lowerer synthesizes a static wrapper so a source-level worker keeps its ordinary hidden `%__heap_base`/`%__want` ABI: the isolate ICB becomes the heap base, the wanted context is scalar, and the configured fuel, memory limit, and capability mask are seeded into the private ICB before the worker's own entry checks run.
+
+```perl
+use feature 'brocken_native_types';
+sub worker(i64 $value) :returns(i64) {
+    return $value + 1;
+}
+my i64 $iso = Brocken::isolate_create(worker, 41);
+my i64 $ret = Brocken::isolate_join($iso);   # 42
+```
+
 ### 11.2 Fibers (Green Threads)
 
 Fibers are cooperative coroutines multiplexed inside an Isolate. Each fiber maintains a 64 KiB stack and a Fiber Control Block (FCB) swapped via assembly `ctx_swap`.[^ctxswitch]
@@ -773,6 +793,8 @@ Channels provide synchronized communication between Isolates, deep-copying aggre
 | `Brocken::fiber_call($f, $value)` | `fiber_transfer` with one boxed payload |
 | `Brocken::fiber_yield($value)` | `fiber_yield` with one boxed payload |
 | `Brocken::fiber_await($f)` | `fiber_transfer`/`fiber_done` loop (11.2.1) |
+| `Brocken::isolate_create(worker, ...)` | `isolate_create` of a synthesized static wrapper (native only, 11.1.1) |
+| `Brocken::isolate_join($handle)` | `isolate_join` (native only, 11.1.1) |
 | `Brocken::icb_size()` | Compiled byte size of the ICB structure (184) |
 | `Brocken::block_size()` | Size of an Immix memory block (32768) |
 
