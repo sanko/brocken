@@ -225,7 +225,7 @@ an isolated-thread count, a root set beyond the fiber list, and the fields a fib
 are ahead of this.
 
 Note also that this table and the runtime's accessors are the same structure described twice. The accessors in
-F<src/runtime/core.brocken> use named C<get_*> and C<set_*> calls rather than raw offsets, which is why adding a field
+F<lib/Brocken/Runtime/core.brocken> use named C<get_*> and C<set_*> calls rather than raw offsets, which is why adding a field
 means changing both, and nothing in the test suite checks that the two agree. The first 17 C<set_*> calls in the
 runtime's C<init_isolate> do currently match this field list in order, but that agreement is a convention being
 maintained by hand rather than something enforced.

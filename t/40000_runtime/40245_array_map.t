@@ -5,7 +5,7 @@ use blib;
 use Brocken;
 use Test2::Tools::Brocken qw[executable_targets];
 
-# Directly exercises the map/grep runtime helpers (src/runtime/core.brocken). A closure value is a tag-10 box whose
+# Directly exercises the map/grep runtime helpers (lib/Brocken/Runtime/core.brocken). A closure value is a tag-10 box whose
 # payload is the environment pointer; the helper calls it once per element through the uniform `Any` ABI and collects
 # the answers in a fresh i64 array. Wasm is excluded because it has no `call_indirect`.
 my @native_targets = grep { $_->[0] ne 'wasm32-unknown-wasi' } executable_targets();

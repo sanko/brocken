@@ -5,7 +5,7 @@ use blib;
 use Brocken;
 use Test2::Tools::Brocken qw[executable_targets];
 
-# Directly exercises the tag-8 `hash_merge` runtime helper (src/runtime/core.brocken). The language-level tests in
+# Directly exercises the tag-8 `hash_merge` runtime helper (lib/Brocken/Runtime/core.brocken). The language-level tests in
 # 11180_hash_merge.t observe it only through `%h = (%a, %b)`; these snippets call it themselves and read the table back,
 # pinning the contract the lowerer relies on: every live entry of the source is copied into the destination in the
 # source's insertion order, a duplicate key takes the source's value, the destination grows as needed, and each copied

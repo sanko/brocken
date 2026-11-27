@@ -6,7 +6,7 @@ use Brocken;
 use Test2::Tools::Brocken qw[executable_targets];
 
 # `$h{...}` (the element form; the older `%h{...}` still works) is lowered to the runtime open-addressing table
-# (src/runtime/core.brocken). Keys are NUL-terminated strings;
+# (lib/Brocken/Runtime/core.brocken). Keys are NUL-terminated strings;
 # values are owned dynamic boxes, so these snippets pin down the observable behaviour: last-write-wins, a missing key
 # reading as undef (0 when unboxed), growth rehashing without losing entries, and integer keys being stringified. Wasm is
 # excluded because string-literal keys need rodata, which the Wasm backend does not emit yet.

@@ -5,7 +5,7 @@ use blib;
 use Brocken;
 use Test2::Tools::Brocken qw[executable_targets];
 
-# Directly exercises the SJLJ exception handler helpers (src/runtime/core.brocken) that the lowerer now calls in
+# Directly exercises the SJLJ exception handler helpers (lib/Brocken/Runtime/core.brocken) that the lowerer now calls in
 # place of the inline push/pop/longjmp sequences: `rt_push_handler`, `rt_pop_handler`, and `rt_throw`. Push/pop only
 # move the ICB handler stack and lay out the [next, jmp_buf, has_catch] node, and a `throw` with no catch-capable
 # handler installed records ERR_THROW and returns without reaching `longjmp`, so both cases are safe on every

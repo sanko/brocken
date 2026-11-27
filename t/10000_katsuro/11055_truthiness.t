@@ -4,7 +4,7 @@ use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as
 use blib;
 use Test2::Tools::Brocken qw[answers executable_targets];
 
-# A conditional on a boxed (`Any`) value goes through the runtime `is_truthy` helper (src/runtime/core.brocken), which
+# A conditional on a boxed (`Any`) value goes through the runtime `is_truthy` helper (lib/Brocken/Runtime/core.brocken), which
 # applies Perl's rules: undef (a null box), 0, 0.0, "", and "0" are false, while "00", "0.0", 0.5, and any reference
 # are true. The helper also short-circuits on a null box, so `if (undef)` reads as false instead of faulting.
 #

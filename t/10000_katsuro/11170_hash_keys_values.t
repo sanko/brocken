@@ -5,7 +5,7 @@ use blib;
 use Brocken;
 use Test2::Tools::Brocken qw[executable_targets];
 
-# `keys %h` / `values %h` (spec 6.2) lower to the runtime open-addressing table (src/runtime/core.brocken). Both return a
+# `keys %h` / `values %h` (spec 6.2) lower to the runtime open-addressing table (lib/Brocken/Runtime/core.brocken). Both return a
 # tag-7 list -- the same shape an `Expr::List` builds -- read in the order each key was first inserted. The table threads
 # a doubly-linked list through its buckets for that order, so it survives overwrites, deletes, and rehashes. Wasm is
 # excluded because string-literal keys need rodata, which the Wasm backend does not emit yet.

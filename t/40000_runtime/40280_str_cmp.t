@@ -5,7 +5,7 @@ use blib;
 use Brocken;
 use Test2::Tools::Brocken qw[executable_targets];
 
-# Directly exercises the `str_cmp` runtime helper (src/runtime/core.brocken) and the string comparison operators that
+# Directly exercises the `str_cmp` runtime helper (lib/Brocken/Runtime/core.brocken) and the string comparison operators that
 # lower to it. `str_cmp` replaced the libc `strcmp` call the lowerer used to emit: a Wasm module emits no import
 # section, so the old form died in the linker with "undefined function 'strcmp'". Running these snippets on every
 # executable target (native and Wasm) pins that the managed helper links and behaves like `strcmp` everywhere.

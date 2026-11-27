@@ -67,7 +67,7 @@ cross compile is asked for.
 
 =head2 The runtime is compiled in
 
-F<src/runtime/core.brocken> is not an optional library. C<compile> reads it, parses it, and merges its statements ahead
+F<lib/Brocken/Runtime/core.brocken> is not an optional library. C<compile> reads it, parses it, and merges its statements ahead
 of the caller's before anything is lowered, so every program carries the allocator, the collector, the fiber machinery,
 and the exception support with it.
 

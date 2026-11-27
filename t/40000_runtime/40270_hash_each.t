@@ -5,7 +5,7 @@ use blib;
 use Brocken;
 use Test2::Tools::Brocken qw[executable_targets];
 
-# Directly exercises the tag-8 `hash_each` runtime helper (src/runtime/core.brocken). The language-level tests in
+# Directly exercises the tag-8 `hash_each` runtime helper (lib/Brocken/Runtime/core.brocken). The language-level tests in
 # 11195_hash_each.t observe it only through `for my ($k, $v) (each %h)`; these snippets call it themselves, pinning the
 # contract the lowerer relies on: each call answers a tag-7 list of two boxes (the key as a String box borrowing the
 # table's bytes, the value box with one fresh reference), an empty list once the walk is done, a per-table cursor at

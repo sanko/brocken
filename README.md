@@ -69,7 +69,7 @@ cross compile is asked for.
 
 ## The runtime is compiled in
 
-`src/runtime/core.brocken` is not an optional library. `compile` reads it, parses it, and merges its statements ahead
+`lib/Brocken/Runtime/core.brocken` is not an optional library. `compile` reads it, parses it, and merges its statements ahead
 of the caller's before anything is lowered, so every program carries the allocator, the collector, the fiber machinery,
 and the exception support with it.
 

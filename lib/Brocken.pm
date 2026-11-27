@@ -39,20 +39,20 @@ class Brocken v0.0.1 {
         return;
     }
 
-    # Found by walking up from this file instead of by assuming it sits beside it. A build tree loads the module out of
-    # blib/lib, which carries a copy of the modules and none of src, so the sibling path names a directory that is not
-    # there, the runtime reads as empty, and every compiled program loses it. lib, blib/lib and an installed copy all
-    # resolve this way.
+    # The runtime is Brocken source, not a Perl module, but it still belongs under the package it implements. Look beside
+    # this file first; a build tree loads from blib/lib, which copies only .pm/.pod files, so fall back to the source
+    # tree's lib/Brocken/Runtime/core.brocken from there. The old src/runtime tree is gone.
     sub DEFAULT_RUNTIME {
         state $cached;
         return $cached if defined $cached;
-        my $dir   = dirname( File::Spec->rel2abs(__FILE__) );
-        my $found = File::Spec->catfile( $dir, 'src', 'runtime', 'core.brocken' );
+        my $dir  = dirname( File::Spec->rel2abs(__FILE__) );
+        my $rel  = File::Spec->catfile( 'Brocken', 'Runtime', 'core.brocken' );
+        my $found = File::Spec->catfile( $dir, $rel );
         while ( !-f $found ) {
             ( my $up = $dir ) =~ s{[\\/][^\\/]+\z}{};
             last if $up eq $dir;
             $dir   = $up;
-            $found = File::Spec->catfile( $dir, 'src', 'runtime', 'core.brocken' );
+            $found = File::Spec->catfile( $dir, 'lib', $rel );
         }
         $cached = $found;
     }

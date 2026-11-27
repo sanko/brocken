@@ -5,7 +5,7 @@ use blib;
 use Brocken;
 use Test2::Tools::Brocken qw[executable_targets];
 
-# Directly exercises the tag-8 `hash_slice` / `hash_slice_set` runtime helpers (src/runtime/core.brocken). The
+# Directly exercises the tag-8 `hash_slice` / `hash_slice_set` runtime helpers (lib/Brocken/Runtime/core.brocken). The
 # language-level tests in 11190_hash_slice.t observe them only through `@h{@keys}`; these snippets call them themselves,
 # pinning the contract the lowerer relies on: the keys list is a tag-7 list of raw key pointers, the read answers a
 # tag-7 list of the values in key order (null box for a missing key, one fresh reference per present value), and the

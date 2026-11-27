@@ -5,7 +5,7 @@ use blib;
 use Brocken;
 use Test2::Tools::Brocken qw[executable_targets];
 
-# Directly exercises the tag-9 growable-array runtime (src/runtime/core.brocken). The capacity field at +16 is the
+# Directly exercises the tag-9 growable-array runtime (lib/Brocken/Runtime/core.brocken). The capacity field at +16 is the
 # block's true allocation size, so push/unshift/splice only move the block when the capacity is exhausted and then
 # double it; that is what makes a run of appends amortized O(1). These snippets call the runtime helpers themselves
 # (as 40500_mem_guard.t does with bump_alloc) and read the header back, pinning the policy that the language-level
