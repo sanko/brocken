@@ -30,6 +30,7 @@ Usage: bkn [options] <command> [args...]
 
 Commands:
   build [options] [file]  Compile source to a standalone native executable
+  build-runtime [options] Build the shared runtime library for ABI-DCE
   run [options] [file]    Compile and execute the program
   check [options] [file]  Type-check without emitting executable
   test [options] [path]   Run tests (TAP via prove if available)
@@ -73,6 +74,49 @@ if ($cmd eq 'init' || $cmd eq 'new') {
     print "Created project: $project\n";
     exit(0);
 }
+elsif ($cmd eq 'build-runtime') {
+    my $target;
+    my $output;
+    my $runtime_library;
+    my $help_cmd = 0;
+    local @ARGV = @args;
+    GetOptions(
+        'target=s' => \$target,
+        'o|output=s' => \$output,
+        'runtime-library=s' => \$runtime_library,
+        'h|help' => \$help_cmd,
+    ) or die "Invalid options for build-runtime\n";
+    if ($help_cmd) {
+        print <<~END;
+            Usage: bkn build-runtime [options]
+
+            Options:
+                --target <triple>       Cross-compile target (ELF or PE only)
+                -o, --output <file>     Shared library path
+                --runtime-library <name>
+                                        Library name clients import (default: output basename)
+                -h, --help              Show help
+            END
+        exit 0;
+    }
+    require Brocken;
+    my %opts;
+    if ($target) {
+        require Brocken::Katsuro::Platform;
+        my $plat = Brocken::Katsuro::Platform::parse($target);
+        die "Failed to parse target '$target'\n" unless $plat;
+        $opts{platform} = $plat;
+    }
+    my $platform = $opts{platform} // Brocken->new->platform;
+    my $default_name = Brocken::Jenny::Codegen::default_runtime_library($platform);
+    die "No shared runtime name for " . $platform->friendly . "\n" unless defined $default_name;
+    my $out  = $output // $default_name;
+    my $name = $runtime_library // basename($out);
+    my $brocken = Brocken->new( %opts, output => { runtime_library => $name } );
+    my $exports = $brocken->build_runtime_library( $out, filename => '(runtime library)' );
+    print "Wrote $out (" . join( ', ', @$exports ) . ")\n" unless $quiet;
+    exit(0);
+}
 elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
     my $target;
     my $release = 0;
@@ -81,6 +125,8 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
     my $pod6_meta = 0;
     my $strip_runtime_lines = 1;
     my $dce = 0;
+    my $abi_dce = 0;
+    my $runtime_library;
     my $help_cmd = 0;
     local @ARGV = @args;
     GetOptions(
@@ -91,6 +137,8 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
         'pod6-meta' => \$pod6_meta,
         'strip-runtime-lines!' => \$strip_runtime_lines,
         'dce!' => \$dce,
+        'abi-dce!' => \$abi_dce,
+        'runtime-library=s' => \$runtime_library,
         'h|help' => \$help_cmd,
     ) or die "Invalid options for $cmd\n";
     if ($help_cmd) {
@@ -107,6 +155,10 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
                                         Keep runtime source locations for backtraces
                 --dce                   Drop unreferenced runtime helpers from the executable
                 --no-dce                Keep the full runtime (default)
+                --abi-dce               Import safe runtime helpers from a shared runtime library
+                --no-abi-dce            Keep those helpers in the executable (default)
+                --runtime-library <name>
+                                        Shared runtime file name (default: platform-specific)
                 -o, --output <file>     Output file
                 -h, --help              Show help
             END
@@ -128,7 +180,12 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
     my %opts;
     $opts{pod6} = 1 if $pod6;
     $opts{pod6_meta} = 1 if $pod6_meta;
-    $opts{output} = { strip_runtime_lines => $strip_runtime_lines, dce => $dce };
+    $opts{output} = {
+        strip_runtime_lines => $strip_runtime_lines,
+        dce                 => $dce,
+        abi_dce             => $abi_dce,
+        runtime_library     => $runtime_library,
+    };
     if ($target) {
         eval {
             require Brocken::Katsuro::Platform;

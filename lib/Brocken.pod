@@ -265,7 +265,12 @@ own. Keep the reserve above the 2 MiB runway the stack guard sets aside below th
 
 =head2 C<output( ... )>
 
-    my $brocken = Brocken->new( output => { strip_runtime_lines => 0, dce => 1 } );
+    my $brocken = Brocken->new( output => {
+        strip_runtime_lines => 0,
+        dce                 => 1,
+        abi_dce             => 1,
+        runtime_library     => 'libbrocken_runtime.so',
+    } );
     my $strip = $brocken->output->{strip_runtime_lines};
 
 Output-shaping flags. C<strip_runtime_lines> is enabled by default and omits runtime source locations from the native
@@ -275,8 +280,16 @@ runtime line map. Set it to false when those line numbers are needed.
 C<dce> is disabled by default. When enabled, codegen drops runtime helpers that no emitted function reaches. The pass
 runs on the final blob list and follows symbolic call/address fixups, so special intrinsics that lower directly to
 runtime calls are handled. User functions, exported user names, synthesized trampolines, GC dispatch, backtrace anchors
-and native exception handlers are always retained; only unreferenced C<Brocken::Runtime::*> blobs are removed. The C<bkn>
-command exposes these flags as C<--strip-runtime-lines>/C<--no-strip-runtime-lines> and C<--dce>/C<--no-dce>.
+and native exception handlers are always retained; only unreferenced C<Brocken::Runtime::*> blobs are removed.
+
+C<abi_dce> is also disabled by default. It narrows blob DCE further by moving a small allowlist of pure pointer/integer
+helpers into a shared runtime library and rewriting call fixups to import them. C<runtime_library> names that library;
+the default is C<libbrocken_runtime.so> on ELF and C<brocken_runtime.dll> on PE. C<runtime_exports> may only narrow the
+built-in allowlist, never widen it: heap/ICB state, exception handling, GC dispatch, backtraces, fibers, channels,
+isolates, image-relative rodata, and closure-taking helpers must stay in the client image. Mach-O and Wasm reject
+C<abi_dce> because this ABI has no import path for them yet. Build the matching library with C<build_runtime_library> or
+C<bkn build-runtime>. The C<bkn> command exposes these flags as C<--strip-runtime-lines>/C<--no-strip-runtime-lines>,
+C<--dce>/C<--no-dce>, C<--abi-dce>/C<--no-abi-dce>, and C<--runtime-library>.
 
 =head2 C<platform( ... )>
 
@@ -300,6 +313,14 @@ functions from a compiled module and returns the machine code for them.
 Returns the linker chosen for the platform, one of L<Brocken::Jenny::Linker::ELF64>, L<Brocken::Jenny::Linker::MachO>,
 or L<Brocken::Jenny::Linker::PE>. Its C<write_executable> method takes a path, the emitted code, and the platform, and
 writes the file.
+
+=head2 C<build_runtime_library( ... )>
+
+    my $exports = $brocken->build_runtime_library('libbrocken_runtime.so');
+
+Writes the shared half of an C<abi_dce> build. It compiles the runtime, emits only the exported helper blobs and what
+they reach, links them as a shared ELF or PE image, and returns the exported names. The compiler instance must have the
+same C<runtime_library> name its clients will import; C<bkn build-runtime> is the command-line equivalent.
 
 =head2 C<ext( ... )>
 

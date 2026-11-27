@@ -525,7 +525,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             next if exists $func_offsets{ $ff->{target} };
             my $name    = $ff->{target};
             my $library = $ff->{library};
-            if ( defined $library && $library ne 'libc' && $library ne 'libm' ) {
+            if ( defined $library && $library ne 'libc' && $library ne 'libm' && $library !~ /\.so(?:\.\d+)*\z/ ) {
                 die "write_executable: unsupported foreign library '$library' for ELF target";
             }
             if ( defined $library && exists $extern_library{$name} && $extern_library{$name} ne $library ) {
@@ -993,6 +993,14 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         if ( grep { ( $extern_library{$_} // '' ) eq 'libm' } keys %extern_seen ) {
             my $libm = $platform->libm_name;
             push @libs, $libm if defined $libm && length $libm && !grep { $_ eq $libm } @libs;
+        }
+
+        # A shared runtime is named directly by an ABI-DCE fixup. ELF resolves its symbols by flat name, so a DT_NEEDED
+        # entry is all the routing this import needs; arbitrary non-ELF library names are still rejected above.
+        for my $name ( sort keys %extern_library ) {
+            my $library = $extern_library{$name};
+            next unless defined $library && $library ne 'libc' && $library ne 'libm';
+            push @libs, $library unless grep { $_ eq $library } @libs;
         }
 
         # Native EH links libgcc even for programs with no landing pads: the runtime helpers that call _Unwind_* are

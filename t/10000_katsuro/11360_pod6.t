@@ -286,7 +286,11 @@ subtest 'bkn command surface includes the Pod6 gate' => sub {
     like $script, qr/'pod6-meta'\s*=>\s*\\\$pod6_meta/, 'build/run/check accept --pod6-meta';
     like $script, qr/'strip-runtime-lines!'\s*=>\s*\\\$strip_runtime_lines/, 'build/run/check accept --strip-runtime-lines';
     like $script, qr/'dce!'\s*=>\s*\\\$dce/, 'build/run/check accept --dce';
-    like $script, qr/dce => \$dce/, 'build/run/check pass the DCE flag into the output options';
+    like $script, qr/'abi-dce!'\s*=>\s*\\\$abi_dce/, 'build/run/check accept --abi-dce';
+    like $script, qr/'runtime-library=s'\s*=>\s*\\\$runtime_library/, 'build/run/check accept --runtime-library';
+    like $script, qr/dce\s*=>\s*\$dce/, 'build/run/check pass the DCE flag into the output options';
+    like $script, qr/abi_dce\s*=>\s*\$abi_dce/, 'build/run/check pass the ABI-DCE flag into the output options';
+    like $script, qr/build-runtime/, 'bkn exposes the shared runtime build command';
     like $script, qr/Brocken->new\(pod6 => 1\)/, 'bkn doc enables Pod6 implicitly';
     like $script, qr/'f\|format=s'/, 'bkn doc accepts --format';
     like $script, qr/Getopt::Long::Configure\(qw\[pass_through no_permute\]\)/,
@@ -302,6 +306,15 @@ subtest 'bkn command surface includes the Pod6 gate' => sub {
     like $build_usage, qr/--no-strip-runtime-lines/, 'build --help documents the runtime line opt-out';
     like $build_usage, qr/--dce/, 'build --help documents the DCE opt-in';
     like $build_usage, qr/--no-dce/, 'build --help documents the DCE opt-out';
+    like $build_usage, qr/--abi-dce/, 'build --help documents the ABI-DCE opt-in';
+    like $build_usage, qr/--runtime-library/, 'build --help documents the runtime library name';
+
+    open my $runtime_help, '-|', $^X, '-I', $lib, $bkn, 'build-runtime', '--help'
+        or die "Cannot run bkn build-runtime --help: $!\n";
+    my $runtime_usage = do { local $/; <$runtime_help> };
+    close $runtime_help;
+    like $runtime_usage, qr/bkn build-runtime/, 'build-runtime has its own help';
+    like $runtime_usage, qr/--runtime-library/, 'build-runtime help documents the import name';
 
     open my $doc_help, '-|', $^X, '-I', $lib, $bkn, 'doc', '--format', 'html', '--help'
         or die "Cannot run bkn doc --help: $!\n";

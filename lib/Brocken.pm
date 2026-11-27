@@ -220,6 +220,63 @@ class Brocken v0.0.1 {
         $linker->set_process_state_imports( $lowerer->uses_process_state ) if $linker;
         return $module;
     }
+    # Build the shared half of ABI-DCE: a native shared library exporting the allowlisted pure runtime helpers. The
+    # client compiler drops those helper blobs and tags its fixups with $output->{runtime_library}, so both halves must
+    # use the same library name. Only ELF and PE have an import path for that today.
+    method build_runtime_library( $output_file, %args ) {
+        my $abi = Brocken::Jenny::Codegen::runtime_abi_options( $output, $platform );
+        my $lib_output = {
+            %$output,
+            dce             => 1,
+            abi_dce         => 0,
+            runtime_mode    => 'library',
+            runtime_library => $abi->{runtime_library},
+            runtime_exports => $abi->{runtime_exports},
+        };
+        my $codegen_class = $platform->codegen_class or die 'Unsupported platform for Brocken: ' . $platform->friendly;
+        my $linker_class  = $platform->linker_class  or die 'No linker for the ' . $platform->format . ' format: ' . $platform->friendly;
+        builtin::load_module($codegen_class);
+        builtin::load_module($linker_class);
+        my $lib_codegen = $codegen_class->new( platform => $platform, output => $lib_output );
+        my $lib_linker  = $linker_class->new(
+            type          => 'shared',
+            stack_reserve => $self->stack_reserve,
+            stack_commit  => $self->stack_commit,
+        );
+
+        my $source   = $args{source}   // '';
+        my $filename = $args{filename} // '(runtime library)';
+        my $module   = $self->compile( $source, $filename );
+        $lib_linker->set_rodata( $module->rodata ) if $module->rodata && keys %{ $module->rodata };
+        my @runtime_funcs = grep { $_->name =~ /^Brocken::Runtime::/ } $module->functions->@*;
+        my $blobs = $lib_codegen->emit_functions( \@runtime_funcs );
+        my %available = map { $_->{name} => 1 } @$blobs;
+        my %seen;
+        my @exports = grep {
+            $available{$_} && !$seen{$_}++
+        } @{ $abi->{runtime_exports} };
+        die "build_runtime_library: no exported runtime helpers available for " . $platform->friendly unless @exports;
+
+        $lib_linker->set_exported_funcs( \@exports );
+
+        # ELF derives E_<symbol> labels from the blob array itself. PE needs them explicitly, and a shared linker has
+        # no entry stub in front of .text, so each export is just the running byte offset of its blob.
+        if ( $platform->format eq 'pe' ) {
+            my %labels;
+            my $offset = 0;
+            for my $blob ( $blobs->@* ) {
+                $labels{"E_$blob->{name}"} = $offset if defined $blob->{name};
+                $offset += length( $blob->{bytes} );
+            }
+            $lib_linker->set_labels( \%labels );
+            $lib_linker->write_shared_library( $output_file, $blobs, $platform );
+        }
+        else {
+            $lib_linker->write_executable( $output_file, $blobs, $platform, 1 );
+        }
+        return \@exports;
+    }
+
     method core_lowerings() { $core_lowerings }
     #
     method os()   { $platform->os }

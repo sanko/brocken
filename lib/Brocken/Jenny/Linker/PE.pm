@@ -1052,9 +1052,14 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             + $sec_raw_pdata_size
             + $sec_raw_xdata_size;
         my $os_ver     = 6;
+
+        # A DLL may have no entry point. Leaving the first exported function as DllMain would call it with the loader's
+        # (module, reason, reserved) arguments and treat its return value as initialization success, which is wrong for
+        # ordinary exported helpers. Executables still start at .text.
+        my $entry_rva  = $self->type eq 'shared' ? 0 : 0x1000;
         my $dll_chars  = $self->debug_level >= 5 ? 0x8140 : 0x8160;          # Clear DYNAMIC_BASE at debug >= 5
         my $opt_header = pack( 'v C2 V3 V2 Q< V2 v4 v2 V V V V v2 Q<4 V2',
-            0x020b,         14, 10, $size_of_code, $init_data_size, 0, 0x1000, 0x1000, 0x140000000, 4096, 512, $os_ver, 0, 0, 0, $os_ver, 0, 0,
+            0x020b,         14, 10, $size_of_code, $init_data_size, 0, $entry_rva, 0x1000, 0x140000000, 4096, 512, $os_ver, 0, 0, 0, $os_ver, 0, 0,
             $size_of_image, $size_of_headers, 0, 3, $dll_chars, $self->stack_reserve, $self->stack_commit, 0x100000, 0x1000, 0, 16 );
 
         # Data directories (128 bytes = 16 entries x 8 bytes each):

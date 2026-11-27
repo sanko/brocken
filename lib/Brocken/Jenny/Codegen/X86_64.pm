@@ -174,6 +174,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         state %CORE_CACHE;
         my $strip     = Brocken::Jenny::Codegen::output_option( $output, 'strip_runtime_lines' );
         my $dce       = Brocken::Jenny::Codegen::output_option( $output, 'dce' );
+        my $abi       = Brocken::Jenny::Codegen::runtime_abi_options( $output, $platform );
         my $cache_key = join '-', $platform->os, $platform->arch, $strip ? 'strip' : 'lines';
         my @core_ir;
         my @user_ir;
@@ -263,7 +264,9 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         if ( $has_isolate && $platform->is_windows ) {
             push @result, $self->_build_create_thread_fn;
         }
-        @result = Brocken::Jenny::Codegen::prune_runtime_blobs(\@result)->@* if $dce;
+        if ( $dce || $abi->{abi_dce} || $abi->{runtime_mode} eq 'library' ) {
+            @result = Brocken::Jenny::Codegen::prune_runtime_blobs( \@result, $abi )->@*;
+        }
         return \@result;
     }
 

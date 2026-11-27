@@ -1,0 +1,225 @@
+use v5.42;
+use Test2::V0 '!subtest';
+use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
+use Test2::Tools::Brocken qw[run_exec temp_path];
+use blib;
+use Brocken;
+use Brocken::Katsuro::Platform;
+use File::Basename qw[basename dirname];
+use File::Spec;
+use Fcntl qw[O_RDONLY];
+no warnings qw[experimental::class experimental::builtin portable];
+
+sub _elf_needed ($path) {
+    sysopen my $fh, $path, O_RDONLY or return;
+    binmode $fh;
+    my $ehdr;
+    read $fh, $ehdr, 64 or return;
+    return unless substr( $ehdr, 0, 4 ) eq "\x7FELF";
+    my ( $phoff )                = unpack 'Q<', substr $ehdr, 32, 8;
+    my ( $phentsize, $phnum )    = unpack 'S< S<', substr $ehdr, 54, 4;
+    my ( @loads, $dynamic );
+    for my $i ( 0 .. $phnum - 1 ) {
+        seek $fh, $phoff + ( $i * $phentsize ), 0;
+        my $phdr;
+        read $fh, $phdr, $phentsize;
+        my ( $type, undef, $offset, $vaddr, undef, $filesz ) = unpack 'V V Q< Q< Q< Q<', substr $phdr, 0, 48;
+        push @loads, [ $vaddr, $offset, $filesz ] if $type == 1;
+        $dynamic = [ $offset, $filesz ] if $type == 2;
+    }
+    return unless $dynamic;
+    my ( $doff, $dsize ) = $dynamic->@*;
+    seek $fh, $doff, 0;
+    my $bytes;
+    read $fh, $bytes, $dsize;
+    my $strtab_vaddr;
+    my @entries;
+    for ( my $i = 0; $i + 16 <= length($bytes); $i += 16 ) {
+        my ( $tag, $val ) = unpack 'Q< Q<', substr $bytes, $i, 16;
+        push @entries, [ $tag, $val ];
+        $strtab_vaddr = $val if $tag == 5;
+        last if $tag == 0;
+    }
+    return unless defined $strtab_vaddr;
+    my $strtab_off;
+    for my $seg (@loads) {
+        if ( $strtab_vaddr >= $seg->[0] && $strtab_vaddr < $seg->[0] + $seg->[2] ) {
+            $strtab_off = $seg->[1] + ( $strtab_vaddr - $seg->[0] );
+            last;
+        }
+    }
+    return unless defined $strtab_off;
+    seek $fh, $strtab_off, 0;
+    my $strtab;
+    read $fh, $strtab, $dsize;
+    close $fh;
+    my @needed;
+    for my $entry (@entries) {
+        next unless $entry->[0] == 1;
+        my $name = substr $strtab, $entry->[1];
+        $name =~ s/\0.*//s;
+        push @needed, $name;
+    }
+    return @needed;
+}
+
+subtest 'ABI-DCE is opt-in and restricted to the safe helper allowlist' => sub {
+    is Brocken->new->output->{abi_dce}, 0, 'ABI-DCE is off by default';
+    is Brocken->new->output->{runtime_mode}, 'client', 'the default image is a client';
+    is Brocken::Jenny::Codegen::normalize_output_options({})->{abi_dce}, 0,
+        'partial output hashes default ABI-DCE off';
+    ok !defined Brocken->new->output->{runtime_library}, 'no shared runtime is named by default';
+
+    my @exports = Brocken::Jenny::Codegen::default_runtime_exports()->@*;
+    ok scalar( grep { $_ eq 'Brocken::Runtime::str_cmp' } @exports ), 'pure string helpers are exportable';
+    ok !scalar( grep { $_ eq 'Brocken::Runtime::heap_cursor' } @exports ), 'heap state is not exportable';
+
+    my $platform = Brocken->new->platform;
+    my $narrow = Brocken::Jenny::Codegen::runtime_abi_options(
+        { runtime_exports => ['Brocken::Runtime::str_cmp'] }, $platform );
+    is scalar $narrow->{runtime_exports}->@*, 1, 'a custom export list can narrow the allowlist';
+    like dies {
+        Brocken::Jenny::Codegen::runtime_abi_options(
+            { runtime_exports => ['Brocken::Runtime::heap_cursor'] }, $platform );
+    }, qr/unsupported runtime export 'Brocken::Runtime::heap_cursor'/, 'the allowlist cannot be widened';
+
+    for my $case (
+        [ 'Wasm',   'wasm32-unknown-wasi', qr/shared runtime ABI is not supported for wasm targets/ ],
+        [ 'Mach-O', 'aarch64-apple-darwin', qr/shared runtime ABI is not supported for macho targets/ ],
+    ) {
+        my ( $label, $triple, $expected ) = $case->@*;
+        my $target = Brocken::Katsuro::Platform::parse($triple);
+        like dies {
+            Brocken::Jenny::Codegen::runtime_abi_options( { abi_dce => 1 }, $target );
+        }, $expected, "$label rejects the shared runtime ABI";
+    }
+};
+
+subtest 'ABI-DCE imports only allowlisted helpers and never mutates cached blobs' => sub {
+    my $host = Brocken->new->platform;
+    my $lib  = Brocken::Jenny::Codegen::default_runtime_library($host);
+    if ( !defined $lib || ( $host->format ne 'elf' && $host->format ne 'pe' ) ) {
+        skip 'no ELF/PE import path on this host', 1;
+        return;
+    }
+
+    my $source = <<'BROCKEN';
+my ptr $a = "abc";
+my ptr $b = "abd";
+if (Brocken::Runtime::str_cmp($a, $b) >= 0) { exit 1; }
+if (Brocken::Runtime::str_len($a) != 3) { exit 2; }
+exit 42;
+BROCKEN
+    my $client = Brocken->new( output => {
+        dce             => 1,
+        abi_dce         => 1,
+        runtime_library => $lib,
+    } );
+    my $module  = $client->compile( $source, 'runtime_abi_dce.brocken' );
+    my $blobs   = $client->codegen->emit_functions( $module->functions );
+    my %names   = map { $_->{name} => 1 } @$blobs;
+    my @imports = map {
+        my $fx = $_;
+        ( $fx->{library} // '' ) eq $lib ? $fx->{target} : ();
+    } map { ( $_->{fixups} // [] )->@* } @$blobs;
+
+    ok !$names{'Brocken::Runtime::str_cmp'}, 'imported str_cmp is removed from the client image';
+    ok !$names{'Brocken::Runtime::str_len'}, 'imported str_len is removed from the client image';
+    ok scalar( grep { $_ eq 'Brocken::Runtime::str_cmp' } @imports ), 'str_cmp fixup names the runtime library';
+    ok scalar( grep { $_ eq 'Brocken::Runtime::str_len' } @imports ), 'str_len fixup names the runtime library';
+    ok $names{_BROCKEN_ENTRY}, 'the client entry stays local';
+    ok $names{'Brocken::Runtime::_bt_anchor'}, 'the backtrace anchor stays local';
+    ok $names{'Brocken::Runtime::gc_scan_class'}, 'GC dispatch stays local';
+
+    my $plain = Brocken->new;
+    my @plain_blobs = @{ $plain->codegen->emit_functions(
+        $plain->compile( $source, 'runtime_abi_dce.brocken' )->functions ) };
+    my @plain_imports = map {
+        my $fx = $_;
+        ( $fx->{library} // '' ) eq $lib ? $fx->{target} : ();
+    } map { ( $_->{fixups} // [] )->@* } @plain_blobs;
+    ok scalar( grep { $_->{name} eq 'Brocken::Runtime::str_cmp' } @plain_blobs ),
+        'a later plain compile still has the full cached runtime';
+    is scalar @plain_imports, 0, 'ABI-DCE does not leak import tags into cached blobs';
+};
+
+subtest 'an ELF client records the shared runtime in DT_NEEDED' => sub {
+    my $platform = Brocken::Katsuro::Platform::parse('x86_64-unknown-linux-gnu');
+    my $libname  = 'libbrocken_runtime.so';
+    my $libfile  = temp_path('brocken_runtime_elf') . '.so';
+    my $exefile  = temp_path('runtime_abi_elf_client');
+
+    my $library_brocken = Brocken->new(
+        platform => $platform,
+        output   => { runtime_library => $libname },
+    );
+    my $exports = $library_brocken->build_runtime_library($libfile);
+    ok -e $libfile, 'cross-target shared runtime library was written';
+    ok scalar( grep { $_ eq 'Brocken::Runtime::str_cmp' } @$exports ), 'ELF library exports str_cmp';
+
+    my $source = <<'BROCKEN';
+my ptr $a = "abc";
+my ptr $b = "abd";
+if (Brocken::Runtime::str_cmp($a, $b) >= 0) { exit 1; }
+if (Brocken::Runtime::str_len($a) != 3) { exit 2; }
+exit 42;
+BROCKEN
+    my $client = Brocken->new(
+        platform => $platform,
+        output   => { dce => 1, abi_dce => 1, runtime_library => $libname },
+    );
+    my $module = $client->compile( $source, 'runtime_abi_elf.brocken' );
+    my $blobs  = $client->codegen->emit_functions( $module->functions );
+    $client->linker->write_executable( $exefile, $blobs, $platform );
+
+    my @needed = _elf_needed($exefile);
+    ok scalar( grep { $_ eq $libname } @needed ), 'ELF client records the runtime in DT_NEEDED';
+    my %names = map { $_->{name} => 1 } @$blobs;
+    ok !$names{'Brocken::Runtime::str_cmp'}, 'ELF client drops the imported helper blob';
+};
+
+subtest 'a shared runtime and its client form a runnable image' => sub {
+    my $host = Brocken->new->platform;
+    if ( !$host->is_native || ( $host->format ne 'elf' && $host->format ne 'pe' ) ) {
+        skip 'native ELF/PE host needed to run a shared-runtime image', 1;
+        return;
+    }
+
+    my $suffix = $host->format eq 'pe' ? '.dll' : '.so';
+    my $libfile = temp_path('brocken_runtime') . $suffix;
+    my $exefile = temp_path('runtime_abi_client') . ( $host->bin_ext // '' );
+    my $libname = basename($libfile);
+
+    my $library_brocken = Brocken->new( output => { runtime_library => $libname } );
+    my $exports = $library_brocken->build_runtime_library( $libfile, filename => '(runtime library)' );
+    ok -e $libfile, 'shared runtime library was written';
+    ok scalar( grep { $_ eq 'Brocken::Runtime::str_cmp' } @$exports ), 'library exports str_cmp';
+    ok !scalar( grep { $_ eq 'Brocken::Runtime::heap_cursor' } @$exports ), 'library does not export heap state';
+
+    my $source = <<'BROCKEN';
+my ptr $a = "abc";
+my ptr $b = "abd";
+if (Brocken::Runtime::str_cmp($a, $b) >= 0) { exit 1; }
+if (Brocken::Runtime::str_len($a) != 3) { exit 2; }
+exit 42;
+BROCKEN
+    my $client = Brocken->new( output => {
+        dce             => 1,
+        abi_dce         => 1,
+        runtime_library => $libname,
+    } );
+    my $module = $client->compile( $source, 'runtime_abi_run.brocken' );
+    my $blobs  = $client->codegen->emit_functions( $module->functions );
+    $client->linker->write_executable( $exefile, $blobs, $host );
+    ok -e $exefile, 'client executable was linked';
+
+    my %env = $host->format eq 'elf' ? ( LD_LIBRARY_PATH => dirname($libfile) ) : ();
+    run_exec(
+        $exefile,
+        expected_exit => 42,
+        env           => \%env,
+        name          => 'shared-runtime client returns 42',
+    );
+};
+
+done_testing;

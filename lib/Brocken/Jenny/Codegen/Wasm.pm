@@ -114,6 +114,7 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
         state %CORE_CACHE;
         my $strip     = Brocken::Jenny::Codegen::output_option( $output, 'strip_runtime_lines' );
         my $dce       = Brocken::Jenny::Codegen::output_option( $output, 'dce' );
+        my $abi       = Brocken::Jenny::Codegen::runtime_abi_options( $output, $platform );
         my $cache_key = join '-', $platform->os, $platform->arch, $strip ? 'strip' : 'lines';
         my @funcs;
         my @core_ir;
@@ -143,7 +144,9 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
         for my $ir_func (@user_ir) {
             push @funcs, $self->_emit_single_func($ir_func);
         }
-        @funcs = Brocken::Jenny::Codegen::prune_runtime_blobs(\@funcs)->@* if $dce;
+        if ( $dce || $abi->{abi_dce} || $abi->{runtime_mode} eq 'library' ) {
+            @funcs = Brocken::Jenny::Codegen::prune_runtime_blobs( \@funcs, $abi )->@*;
+        }
         return \@funcs;
     }
 

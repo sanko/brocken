@@ -24,7 +24,14 @@ package Brocken::Jenny::Codegen v0.0.1 {
     # Output customizations are grouped under one compiler option so future image-shaping choices have a stable home.
     # strip_runtime_lines is on by default: runtime source locations dominate .brk_line in small programs, and function
     # names remain in .brk_sym for the backtrace fallback. Pass 0 to restore the old full line table.
-    my %OUTPUT_DEFAULTS = ( strip_runtime_lines => 1, dce => 0 );
+    my %OUTPUT_DEFAULTS = (
+        strip_runtime_lines => 1,
+        dce                 => 0,
+        abi_dce             => 0,
+        runtime_mode        => 'client',
+        runtime_library     => undef,
+        runtime_exports     => undef,
+    );
 
     sub normalize_output_options($opts = {}) {
         return { %OUTPUT_DEFAULTS, %{ $opts // {} } };
@@ -32,6 +39,60 @@ package Brocken::Jenny::Codegen v0.0.1 {
 
     sub output_option($opts, $name) {
         return normalize_output_options($opts)->{$name};
+    }
+
+    # The first ABI-DCE increment externalizes only helpers with a pointer/integer ABI and no image-relative rodata,
+    # class table, or exception state. Everything else stays in the client image; the allowlist can be extended once
+    # the shared runtime owns an explicit heap/ICB ABI.
+    my @DEFAULT_RUNTIME_EXPORTS = qw[
+        Brocken::Runtime::box_tag
+        Brocken::Runtime::is_truthy
+        Brocken::Runtime::str_cmp
+        Brocken::Runtime::str_len
+        Brocken::Runtime::unbox_f64
+        Brocken::Runtime::want_is_list
+        Brocken::Runtime::want_is_scalar
+        Brocken::Runtime::want_is_void
+    ];
+
+    sub default_runtime_exports() {
+        return [@DEFAULT_RUNTIME_EXPORTS];
+    }
+
+    sub default_runtime_library($platform) {
+        my $format = $platform && $platform->can('format') ? $platform->format : '';
+        return 'libbrocken_runtime.so' if $format eq 'elf';
+        return 'brocken_runtime.dll'   if $format eq 'pe';
+        return 'libbrocken_runtime.dylib' if $format eq 'macho';
+        return undef;
+    }
+
+    # Validate and complete the ABI-DCE configuration once, so all four backends agree on defaults and unsupported
+    # targets fail before emitting blobs. Wasm has no dynamic-link import path here, and Mach-O still hard-codes the
+    # libSystem ordinal, so neither can host a shared-runtime ABI yet.
+    sub runtime_abi_options($output, $platform) {
+        my $opts       = normalize_output_options($output);
+        my $abi        = $opts->{abi_dce} ? 1 : 0;
+        my $mode       = $opts->{runtime_mode} // 'client';
+        die "unsupported runtime_mode '$mode'" unless $mode eq 'client' || $mode eq 'library';
+        if ( $abi || $mode eq 'library' ) {
+            my $format = $platform && $platform->can('format') ? $platform->format : '';
+            die "shared runtime ABI is not supported for $format targets" unless $format eq 'elf' || $format eq 'pe';
+        }
+        my $library = $opts->{runtime_library} // default_runtime_library($platform);
+        die "abi_dce requires a runtime_library" if $abi && $mode eq 'client' && !defined $library;
+        my $exports = $opts->{runtime_exports} // default_runtime_exports();
+        my %allowed = map { $_ => 1 } @DEFAULT_RUNTIME_EXPORTS;
+        for my $name ( @$exports ) {
+            die "unsupported runtime export '$name'" unless $allowed{$name};
+        }
+        return {
+            %$opts,
+            abi_dce         => $abi,
+            runtime_mode    => $mode,
+            runtime_library => $library,
+            runtime_exports => $exports,
+        };
     }
 
     # Conservative DCE over emitted blobs. The blob fixups are the authoritative call graph: several IR opcodes
@@ -54,8 +115,19 @@ package Brocken::Jenny::Codegen v0.0.1 {
         return 0;
     }
 
-    sub prune_runtime_blobs($blobs) {
-        my @blobs = @$blobs;
+    sub prune_runtime_blobs($blobs, $opts = {}) {
+        # ABI-DCE may rewrite fixup libraries. Clone them even when DCE is already on, because cached core blobs are
+        # shared between compiles and their caches must never learn about one image's imports.
+        my @blobs = map {
+            { %$_, fixups => [ map { {%$_} } ( $_->{fixups} // [] )->@* ] }
+        } @$blobs;
+        my $config  = normalize_output_options($opts);
+        my $library = $config->{runtime_mode} eq 'library' ? 1 : 0;
+        my $abi     = !$library && $config->{abi_dce} ? 1 : 0;
+        my %exports = map { $_ => 1 } @{ $config->{runtime_exports} // default_runtime_exports() };
+        my $runtime_library = $config->{runtime_library};
+        die "abi_dce requires a runtime_library" if $abi && !defined $runtime_library;
+
         my %by_name;
         for my $i ( 0 .. $#blobs ) {
             my $name = $blobs[$i]{name};
@@ -74,23 +146,41 @@ package Brocken::Jenny::Codegen v0.0.1 {
             $mark_id->($_) for @{ $by_name{$name} // [] };
         };
 
-        # User functions, the entry and every synthesized trampoline stay. Exports are registered after compile, so
-        # nothing outside the runtime namespace is ever dropped. Nameless blobs have no fixup identity, so keep them.
-        for my $i ( 0 .. $#blobs ) {
-            my $name = $blobs[$i]{name};
-            $mark_id->($i) if !defined($name) || $name !~ /^Brocken::Runtime::/;
+        my $mark_fixup = sub ($fx) {
+            return if ( $fx->{type} // '' ) =~ /^(?:lea_rodata|rodata_addr)/;
+            my $name = $fx->{target};
+            if ( $abi && $exports{$name} ) {
+                die "abi_dce: runtime helper '$name' already targets library '$fx->{library}'"
+                    if defined $fx->{library} && $fx->{library} ne $runtime_library;
+                $fx->{library} = $runtime_library;
+                return;    # the runtime library owns this helper and its dependencies
+            }
+            $mark_name->($name);
+        };
+
+        if ($library) {
+
+            # A shared runtime has no user entry point and no image-local backtrace/EH tables. Only the declared
+            # exports and the blobs they reach belong in it.
+            $mark_name->($_) for sort keys %exports;
         }
-        $mark_name->($_) for grep { _dce_root_runtime_name($_) } keys %by_name;
+        else {
+            # User functions, the entry and every synthesized trampoline stay. Exports are registered after compile,
+            # so nothing outside the runtime namespace is ever dropped. Nameless blobs have no fixup identity, so keep
+            # them. GC dispatch, backtrace anchors and native EH handlers are image-local roots as before.
+            for my $i ( 0 .. $#blobs ) {
+                my $name = $blobs[$i]{name};
+                $mark_id->($i) if !defined($name) || $name !~ /^Brocken::Runtime::/;
+            }
+            $mark_name->($_) for grep { _dce_root_runtime_name($_) } keys %by_name;
+        }
 
         # Follow symbolic dependencies from live blobs. rodata fixups name data labels, not functions; every other
         # fixup target that matches an emitted blob is a call/address edge. Imports simply have no matching blob.
         my $next = 0;
         while ( $next < @work ) {
             my $blob = $blobs[ $work[ $next++ ] ];
-            for my $fx ( ( $blob->{fixups} // [] )->@* ) {
-                next if ( $fx->{type} // '' ) =~ /^(?:lea_rodata|rodata_addr)/;
-                $mark_name->( $fx->{target} );
-            }
+            $mark_fixup->($_) for ( $blob->{fixups} // [] )->@*;
         }
 
         return [ @blobs[ grep { $live[$_] } 0 .. $#blobs ] ];
