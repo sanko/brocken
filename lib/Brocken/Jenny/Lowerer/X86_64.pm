@@ -8,6 +8,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
     use Brocken::Jenny::IsolateHeap;
     use Brocken::Jenny::ThreadHeap;
     use Brocken::Jenny::Channel;
+    use Brocken::Jenny::Atomic;
     use Brocken::Jenny::FCB qw[fcb_layout];
     use Brocken::ICB;
     use List::Util qw[min max];
@@ -5252,6 +5253,10 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId') ) {
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
                     Brocken::Jenny::ThreadHeap::emit_id( $mbb, $platform, $dst, $inst->name // 'thread_id' );
+                }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::AtomicOp') ) {
+                    my @ops = map { $self->_lower_opnd($_) } $inst->operands->@*;
+                    Brocken::Jenny::Atomic::emit( $mbb, $platform, $inst, \@ops );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Syscall') ) {
                     my @args     = $inst->operands->@*;

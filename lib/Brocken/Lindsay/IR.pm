@@ -389,6 +389,56 @@ class Brocken::Lindsay::IR::Instruction::ThreadId v0.0.1: isa(Brocken::Lindsay::
     }
 };
 
+# Shared-memory atomic scalar operations. The order is part of the IR value rather than encoded in the opcode so a
+# backend can lower relaxed/acquire/release/acq_rel/seq_cst independently while snapshots stay readable.
+class Brocken::Lindsay::IR::Instruction::AtomicOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    field $order : reader : param;
+
+    method _render_operands() {
+        return join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicLoadI64 v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  %s = atomic_load_i64 %s, %s',
+            ( $self->name // '%<anon>' ), $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicStoreI64 v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  atomic_store_i64 %s, %s', $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicExchangeI64 v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  %s = atomic_exchange_i64 %s, %s',
+            ( $self->name // '%<anon>' ), $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicCmpxchgI64 v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  %s = atomic_cmpxchg_i64 %s, %s',
+            ( $self->name // '%<anon>' ), $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicFetchAddI64 v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  %s = atomic_fetch_add_i64 %s, %s',
+            ( $self->name // '%<anon>' ), $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicFence v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  atomic_fence %s', $self->order;
+    }
+};
+
 class Brocken::Lindsay::IR::Instruction::FiberTransfer v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
 
     method render() {

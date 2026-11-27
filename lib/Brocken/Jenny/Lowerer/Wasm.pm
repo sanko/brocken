@@ -88,13 +88,15 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                 my $opcode     = $inst->opcode;
 
                 # Shared-memory threads reuse the isolate IR shapes, so ThreadCreate/ThreadJoin would otherwise fall
-                # through to the isolate stubs below and silently pretend to work on Wasm. Reject them before any stub
-                # is emitted; the source front end already rejects the intrinsics, but IR can also arrive from a builder
-                # or another lowering pass. Existing isolate diagnostics and lowering stay untouched.
+                # through to the isolate stubs below and silently pretend to work on Wasm. The atomic IR classes have no
+                # Wasm shared-memory lowering either. Reject the whole shared-memory domain before any stub is emitted;
+                # the source front end already rejects the intrinsics, but IR can also arrive from a builder or another
+                # lowering pass. Existing isolate diagnostics and lowering stay untouched.
                 if ( $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate') ||
                     $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin')  ||
                     $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach') ||
-                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId') ) {
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId')    ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::AtomicOp') ) {
                     $self->_reject_wasm_thread($inst);
                 }
                 if ( $opcode eq 'add' ||

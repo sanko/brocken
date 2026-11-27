@@ -647,6 +647,98 @@ class Brocken::Lindsay::IR::Builder v0.0.1 {
         return $insert_block->append_inst($inst);
     }
 
+    # The first operand is the process-owned shared state block published by thread_shared_state_init. Native backends
+    # derive the process mutex from it; keeping it as an operand keeps the publishing call live through DCE.
+    method build_atomic_load_i64( $state, $ptr, $order, $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::AtomicLoadI64->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::i64(),
+            opcode   => 'atomic_load_i64',
+            operands => [ $state, $ptr ],
+            order    => $order,
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_atomic_store_i64( $state, $ptr, $value, $order, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::AtomicStoreI64->new(
+            name     => $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::void(),
+            opcode   => 'atomic_store_i64',
+            operands => [ $state, $ptr, $value ],
+            order    => $order,
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_atomic_exchange_i64( $state, $ptr, $value, $order, $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::AtomicExchangeI64->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::i64(),
+            opcode   => 'atomic_exchange_i64',
+            operands => [ $state, $ptr, $value ],
+            order    => $order,
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_atomic_cmpxchg_i64( $state, $ptr, $expected, $desired, $order, $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::AtomicCmpxchgI64->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::i64(),
+            opcode   => 'atomic_cmpxchg_i64',
+            operands => [ $state, $ptr, $expected, $desired ],
+            order    => $order,
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_atomic_fetch_add_i64( $state, $ptr, $value, $order, $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::AtomicFetchAddI64->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::i64(),
+            opcode   => 'atomic_fetch_add_i64',
+            operands => [ $state, $ptr, $value ],
+            order    => $order,
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_atomic_fence( $state, $order, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::AtomicFence->new(
+            name     => $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::void(),
+            opcode   => 'atomic_fence',
+            operands => [$state],
+            order    => $order,
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
     method build_chan_create( $capacity, $name = undef, $line = 0, $col = 0 ) {
         my $inst = Brocken::Lindsay::IR::Instruction::ChanCreate->new(
             name     => $name // $self->_next_id(),

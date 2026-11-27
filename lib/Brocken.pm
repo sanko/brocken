@@ -25,7 +25,7 @@ class Brocken v0.0.1 {
     our $CAP_NET      = 1 << 2;             # 4   - network access
     our $CAP_SYSTEM   = 1 << 3;             # 8   - system() / process spawn
     our $CAP_FFI      = 1 << 4;             # 16  - syscall / libc / raw FFI
-    our $CAP_SHARED_THREADS = 1 << 5;       # 32  - shared-memory threads and atomics (reserved; intrinsics not implemented yet)
+    our $CAP_SHARED_THREADS = 1 << 5;       # 32  - shared-memory threads and atomics
 
     # The three runtime limits are per instance. Each one falls back to the package variable above, so a class method
     # can move the default for every instance built afterwards without touching the ones that already exist.

@@ -142,6 +142,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # names here lets the lowerer reject the whole domain on Wasm until native thread primitives land.
     my %SHARED_THREAD_TYPES = map { $_ => 1 } qw[thread shared];
 
+    # Explicit memory orders for the shared-memory atomic scalar surface. Loads cannot release, stores cannot acquire,
+    # and RMW/fence operations accept the full C++-style set. The order is validated at source and carried into IR;
+    # native backends currently serialize every accepted order with the shared process mutex.
+    my %ATOMIC_LOAD_ORDERS = map { $_ => 1 } qw[relaxed acquire seq_cst];
+    my %ATOMIC_STORE_ORDERS = map { $_ => 1 } qw[relaxed release seq_cst];
+    my %ATOMIC_RMW_ORDERS   = map { $_ => 1 } qw[relaxed acquire release acq_rel seq_cst];
+
     my %TYPE_MAP = (
         i1     => Brocken::Lindsay::IR::Type::i1(),
         i8     => Brocken::Lindsay::IR::Type::i8(),
@@ -246,7 +253,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     my %VOID_INTRINSICS = map { $_ => 1 } qw[
         store_i64 store_i8 store_u8 store_i32 store_u32 store_f64 store_u16
         mutex_init mutex_lock mutex_unlock cond_init cond_wait cond_signal cond_broadcast
-        chan_send chan_close thread_detach
+        chan_send chan_close thread_detach atomic_store_i64 atomic_fence
     ];
 
     method _loc($ast) {
@@ -766,7 +773,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 || $name eq 'fiber_create';
             return 'chan' if $name eq 'chan_create' || $name eq 'chan_create_shared';
             return 'thread' if $name eq 'thread_create';
-            return 'i64' if $name eq 'isolate_create' || $name eq 'isolate_join' || $name eq 'thread_join' || $name eq 'thread_id';
+            return 'i64' if $name eq 'isolate_create' || $name eq 'isolate_join' || $name eq 'thread_join' || $name eq 'thread_id'
+                || $name eq 'atomic_load_i64' || $name eq 'atomic_exchange_i64'
+                || $name eq 'atomic_cmpxchg_i64' || $name eq 'atomic_fetch_add_i64';
             return 'Any' if $name eq 'fiber_call' || $name eq 'fiber_yield' || $name eq 'fiber_await';
             return 'i64';
         }
@@ -10726,6 +10735,106 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_thread_id( undef, $line, $col );
     }
 
+    method _atomic_require_feature($name, $ast) {
+        Carp::croak( "Brocken::$name requires use feature 'brocken_shared_threads' at " . $self->_loc($ast) )
+            unless $features->{'brocken_shared_threads'};
+        return;
+    }
+
+    method _atomic_order($ast, $index, $name, $allowed) {
+        my $node = $ast->args->[$index];
+        Carp::croak( "Brocken::$name expects a string literal memory order at " . $self->_loc($ast) )
+            unless $node && $node->isa('Brocken::Katsuro::AST::Expr::Const') && $node->type eq 'String';
+        my $order = $node->value;
+        Carp::croak( "Unknown memory order '$order' for Brocken::$name at " . $self->_loc($ast) )
+            unless $allowed->{$order};
+        return $order;
+    }
+
+    method _atomic_source_type($ast) {
+        return undef unless $ast;
+        return $source_types->{ $ast->name } if $ast->isa('Brocken::Katsuro::AST::Expr::Var');
+        # An offset into a shared block remains a shared cell: ptr_add/ptr_sub preserve the source-domain type.
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall')
+            && ( $ast->name eq 'ptr_add' || $ast->name eq 'ptr_sub' )
+            && $ast->args->@* ) {
+            return $self->_atomic_source_type( $ast->args->[0] );
+        }
+        return undef;
+    }
+
+    method _atomic_require_shared_cell($ast_arg, $lowered, $op) {
+        my $src = $self->_atomic_source_type($ast_arg);
+        Carp::croak( "Brocken::$op expects a typed shared cell at " . $self->_loc($ast_arg) )
+            unless defined $src && $src eq 'shared' && $lowered->type && $lowered->type->kind eq 'ptr';
+        return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(),
+            $ast_arg->line, $ast_arg->col, 1 );
+    }
+
+    method _atomic_require_i64($ast_arg, $lowered, $op) {
+        Carp::croak( "Brocken::$op expects a 64-bit-or-narrow integer value at " . $self->_loc($ast_arg) )
+            unless $lowered->type && $lowered->type->kind eq 'int' && $lowered->type->bits <= 64;
+        return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::i64(),
+            $ast_arg->line, $ast_arg->col, 1 );
+    }
+
+    method _lower_atomic($ast, $name) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_atomic_require_feature( $name, $ast );
+        $self->_thread_require_native($ast);
+
+        my %specs = (
+            atomic_load_i64      => { args => [0],       order => 1, allowed => \%ATOMIC_LOAD_ORDERS },
+            atomic_store_i64     => { args => [0, 1],    order => 2, allowed => \%ATOMIC_STORE_ORDERS },
+            atomic_exchange_i64  => { args => [0, 1],    order => 2, allowed => \%ATOMIC_RMW_ORDERS },
+            atomic_cmpxchg_i64   => { args => [0, 1, 2], order => 3, allowed => \%ATOMIC_RMW_ORDERS },
+            atomic_fetch_add_i64 => { args => [0, 1],    order => 2, allowed => \%ATOMIC_RMW_ORDERS },
+            atomic_fence         => { args => [],        order => 0, allowed => \%ATOMIC_RMW_ORDERS },
+        );
+        my $spec = $specs{$name};
+        my $arg_asts = $ast->args;
+        my $expected = $spec->{order} + 1;
+        Carp::croak( "Brocken::$name expects $expected argument(s) at " . $self->_loc($ast) )
+            unless @$arg_asts == $expected;
+
+        my $order = $self->_atomic_order( $ast, $spec->{order}, $name, $spec->{allowed} );
+        my @values;
+        for my $index ( $spec->{args}->@* ) {
+            my $arg_ast = $arg_asts->[$index];
+            my $value   = $self->lower_expression($arg_ast);
+            if ( $index == 0 ) {
+                push @values, $self->_atomic_require_shared_cell( $arg_ast, $value, $name );
+            }
+            else {
+                push @values, $self->_atomic_require_i64( $arg_ast, $value, $name );
+            }
+        }
+
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+
+        # The atomic IR carries the published shared state block rather than a private ICB: native backends derive the
+        # process mutex from it. Publishing here makes atomics usable in the main thread before the first thread_create,
+        # while workers reuse the same block through their private ICB views.
+        my $init = $functions->{'Brocken::Runtime::thread_shared_state_init'}
+            or Carp::croak( "Brocken::$name requires the shared-heap runtime at " . $self->_loc($ast) );
+        my $hb_sym = $symbols->{'__heap_base'}
+            or Carp::croak( "Brocken::$name requires a heap base at " . $self->_loc($ast) );
+        my $hb    = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_sym, undef, $line, $col );
+        my $state = $builder->build_call( $init, [$hb], undef, $line, $col );
+
+        return $builder->build_atomic_load_i64( $state, $values[0], $order, undef, $line, $col ) if $name eq 'atomic_load_i64';
+        return $builder->build_atomic_store_i64( $state, $values[0], $values[1], $order, $line, $col )
+            if $name eq 'atomic_store_i64';
+        return $builder->build_atomic_exchange_i64( $state, $values[0], $values[1], $order, undef, $line, $col )
+            if $name eq 'atomic_exchange_i64';
+        return $builder->build_atomic_cmpxchg_i64( $state, $values[0], $values[1], $values[2], $order, undef, $line, $col )
+            if $name eq 'atomic_cmpxchg_i64';
+        return $builder->build_atomic_fetch_add_i64( $state, $values[0], $values[1], $order, undef, $line, $col )
+            if $name eq 'atomic_fetch_add_i64';
+        return $builder->build_atomic_fence( $state, $order, $line, $col ) if $name eq 'atomic_fence';
+        Carp::croak( "Unknown atomic intrinsic '$name' at " . $self->_loc($ast) );
+    }
+
     method lower_intrinsic($ast) {
         my $name = $ast->name;
         my @args;
@@ -10734,6 +10843,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $self->_lower_fiber_create($ast) if $name eq 'fiber_create';
         return $self->_lower_isolate_create($ast) if $name eq 'isolate_create';
         return $self->_lower_thread_create($ast)  if $name eq 'thread_create';
+        # Atomic orders are string constants; dispatch before generic argument lowering so they are not interned as
+        # rodata pointers before validation.
+        return $self->_lower_atomic( $ast, $name )
+            if $name =~ /^atomic_(?:load_i64|store_i64|exchange_i64|cmpxchg_i64|fetch_add_i64|fence)$/;
         for my $arg ( $ast->args->@* ) {
             push @args, $self->lower_expression($arg);
         }

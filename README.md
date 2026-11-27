@@ -217,7 +217,7 @@ The bits in that mask are:
 - `$Brocken::CAP_NET` - network access
 - `$Brocken::CAP_SYSTEM` - `system()` and process spawn
 - `$Brocken::CAP_FFI` - syscall, libc, and raw FFI
-- `$Brocken::CAP_SHARED_THREADS` - shared-memory threads and atomics (reserved until those intrinsics land)
+- `$Brocken::CAP_SHARED_THREADS` - shared-memory threads and atomics
 
 # METHODS
 

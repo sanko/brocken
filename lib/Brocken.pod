@@ -219,7 +219,7 @@ The bits in that mask are:
 
 =item * C<$Brocken::CAP_FFI> - syscall and Affix-declared foreign calls
 
-=item * C<$Brocken::CAP_SHARED_THREADS> - shared-memory threads and atomics (reserved until those intrinsics land)
+=item * C<$Brocken::CAP_SHARED_THREADS> - shared-memory threads and atomics
 
 =back
 
