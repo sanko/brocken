@@ -3102,7 +3102,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 my $boxed     = $self->maybe_convert_type( $p, $cell_type, 0, 0 );
                 $symbols->{$pname} = $cell;
                 if ( $cell_type->kind eq 'dynamic' ) {
-                    $builder->build_incref( $boxed, 0, 0 );
+                    $self->_build_incref( $boxed, 0, 0 );
                     $self->_note_rc($pname);
                 }
                 $builder->build_store( $boxed, $cell, 0, 0 );
@@ -3815,7 +3815,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             }
             if ( $op eq '=' ) {
                 if ( $ir_type->kind eq 'dynamic' && $needs_rc->{ $ast->name } && !$self->_owned_call_result($val) ) {
-                    $builder->build_incref( $val, $line, $col );
+                    $self->_build_incref( $val, $line, $col );
                 }
                 $builder->build_store( $val, $value, $line, $col );
             }
@@ -3888,7 +3888,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         my $saved = $builder->build_alloca( $type, $self->unique_value_name( '%local.' . $ast->name . '.saved' ), undef, $line, $col );
         my $old   = $builder->build_load( $type, $cell, undef, $line, $col );
-        $builder->build_incref( $old, $line, $col ) if $type->kind eq 'dynamic';
+        $self->_build_incref( $old, $line, $col ) if $type->kind eq 'dynamic';
         $builder->build_store( $old, $saved, $line, $col );
 
         my $flag = $_local_active_flags->{ refaddr($ast) };
@@ -4176,7 +4176,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     # only for values that arrive borrowed (a local, a parameter, a fresh box). A `:weak` slot owns nothing
                     # and so never takes a reference.
                     if ( $needs_rc->{ $ast->name } && !$self->_owned_call_result($val) ) {
-                        $builder->build_incref( $val, $line, $col );
+                        $self->_build_incref( $val, $line, $col );
                     }
                     $builder->build_store( $val, $alloca, $line, $col );
                 }
@@ -4205,7 +4205,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         # A dynamic call result already carries an owned reference (F13); the slot consumes it rather than taking a
         # second one. Anything else -- a borrowed argument, an owned local, a fresh box -- needs its own reference.
-        $builder->build_incref( $val, $line, $col ) unless $self->_owned_call_result($val);
+        $self->_build_incref( $val, $line, $col ) unless $self->_owned_call_result($val);
         $builder->build_store( $val, $addr, $line, $col );
         my $hb = $heap_base;
         if ( !defined $hb && $symbols->{'__heap_base'} ) {
@@ -4221,7 +4221,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # as class-return-owned): the slot consumes that reference rather than taking a second one.
     method _emit_class_owned_store( $val, $addr, $old_class, $line, $col, $heap_base = undef, $consumes = 0 ) {
         my $old = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $addr, undef, $line, $col );
-        $builder->build_incref( $val, $line, $col ) unless $consumes;
+        $self->_build_incref( $val, $line, $col ) unless $consumes;
         $builder->build_store( $val, $addr, $line, $col );
         my $hb = $heap_base;
         if ( !defined $hb && $symbols->{'__heap_base'} ) {
@@ -4317,14 +4317,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $builder->build_br( $merge_block, $line, $col );
             $builder->position_at_end($keep_block);
             $current_block = $keep_block;
-            $builder->build_incref( $existing, $line, $col );
+            $self->_build_incref( $existing, $line, $col );
             $builder->build_br( $merge_block, $line, $col );
             $builder->position_at_end($merge_block);
             $current_block = $merge_block;
             return;
         }
         my $chosen = $builder->build_select( $is_absent, $val, $existing, undef, $line, $col );
-        $builder->build_incref( $chosen, $line, $col );
+        $self->_build_incref( $chosen, $line, $col );
         $builder->build_store( $chosen, $addr, $line, $col );
     }
 
@@ -4537,7 +4537,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $self->_emit_owned_store( $val, $addr, $stored_type, $line, $col );
             }
             elsif ($is_borrowed) {
-                $builder->build_incref( $val, $line, $col ) unless $self->_owned_call_result($val);
+                $self->_build_incref( $val, $line, $col ) unless $self->_owned_call_result($val);
                 $builder->build_store( $val, $addr, $line, $col );
                 delete $borrowed_params->{ $target->name };
                 $self->_note_rc( $target->name );
@@ -4632,7 +4632,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             for my $i ( 0 .. $count - 1 ) {
                 my $raw = $self->lower_expression( $expr->elements->[$i] );
                 if ( $raw->type->kind eq 'dynamic' ) {
-                    $builder->build_incref( $raw, $line, $col ) unless $self->_owned_call_result($raw);
+                    $self->_build_incref( $raw, $line, $col ) unless $self->_owned_call_result($raw);
                 }
                 push @vals, $self->maybe_convert_type( $raw, $tuple_types->[$i], $line, $col, 1 );
             }
@@ -4695,7 +4695,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # A function whose every dynamic return is a bare borrowed parameter (+0) is left alone: the box belongs to
             # the caller, who passed it in, and the caller increfs when it stores the result (F3).
             if ( $val && $val->type && $val->type->kind eq 'dynamic' && $returns_owned->{ $current_func->name } ) {
-                $builder->build_incref( $val, $line, $col ) unless $self->_owned_call_result($val);
+                $self->_build_incref( $val, $line, $col ) unless $self->_owned_call_result($val);
             }
             if (@rc_names) {
                 my $hb = $symbols->{'__heap_base'} ? $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'} ) : undef;
@@ -5758,7 +5758,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             );
             $saved_catch_sym = $symbols->{$catch_name};
             $symbols->{$catch_name} = $alloca;
-            $builder->build_incref( $thrown_val, $line, $col );
+            $self->_build_incref( $thrown_val, $line, $col );
             $builder->build_store( $thrown_val, $alloca, $line, $col );
         }
 
@@ -5877,7 +5877,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # `throw`, or `die` with a handler in scope: one call does the parking and the unwind. With no handler `throw`
         # has nothing left to do -- `rt_throw` has already recorded ERR_THROW and returned.
         unless ($die_unhandled) {
-            $builder->build_incref( $boxed, $line, $col );
+            $self->_build_incref( $boxed, $line, $col );
             $builder->build_call( $rt_throw, [ $hb, $boxed ], undef, $line, $col );
             return;
         }
@@ -5890,7 +5890,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $cont_block      = $current_func->append_block( $self->unique_block_name('throw_cont') );
         my $raise_status;
         if ($native) {
-            $builder->build_incref( $boxed, $line, $col );
+            $self->_build_incref( $boxed, $line, $col );
             $raise_status = $builder->build_call( $rt_throw, [ $hb, $boxed ], undef, $line, $col );
             my $zero = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
             my $unhandled = $builder->build_icmp( 'ne', $raise_status, $zero, undef, $line, $col );
@@ -5902,7 +5902,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         else {
             # A cleanup-only handler is not enough to catch a `die`: `rt_throw` scans the chain and returns 1 when no
             # catch-capable handler exists, which is also the unhandled path here.
-            $builder->build_incref( $boxed, $line, $col );
+            $self->_build_incref( $boxed, $line, $col );
             $raise_status = $builder->build_call( $rt_throw, [ $hb, $boxed ], undef, $line, $col );
             my $zero = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
             my $unhandled = $builder->build_icmp( 'eq', $raise_status, $zero, undef, $line, $col );
@@ -7370,6 +7370,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 );
     }
 
+    # Take an owned reference through the current ICB view so a process-owned heap can serialize the header update. A
+    # function without a hidden %__heap_base (notably a core-runtime helper that receives one explicitly) gets the zero
+    # sentinel and keeps the private-heap fast path; those helpers call incref_shared with their own parameter instead.
+    method _build_incref( $val, $line = 0, $col = 0 ) {
+        $builder->build_incref( $val, $line, $col, $self->_hash_heap_base( $line, $col ) );
+    }
+
     # The key of an element access as a NUL-terminated string pointer.
     method _lower_hash_key( $expr, $line, $col ) {
         my $key  = $self->lower_expression($expr);
@@ -7618,7 +7625,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $current_block = $store_block;
             my $raw = $self->lower_expression($rhs_ast);
             my $val = $self->maybe_convert_type( $raw, Brocken::Lindsay::IR::Type::dynamic(), $line, $col );
-            $builder->build_incref( $val, $line, $col ) unless $self->_owned_call_result($raw);
+            $self->_build_incref( $val, $line, $col ) unless $self->_owned_call_result($raw);
             my $hb = $self->_hash_heap_base( $line, $col );
             my $new
                 = $builder->build_call( $self->_reflect_runtime( 'hash_set', $target, $line, $col ), [ $hb, $h, $key, $val ], undef, $line, $col );
@@ -7642,7 +7649,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $raw = $self->_emit_binop_ir( $lhs_val, $rhs_val, $base_op, $line, $col, $target );
         }
         my $val = $self->maybe_convert_type( $raw, Brocken::Lindsay::IR::Type::dynamic(), $line, $col );
-        $builder->build_incref( $val, $line, $col ) unless $self->_owned_call_result($raw);
+        $self->_build_incref( $val, $line, $col ) unless $self->_owned_call_result($raw);
         my $hb   = $self->_hash_heap_base( $line, $col );
         my $new  = $builder->build_call( $self->_reflect_runtime( 'hash_set', $target, $line, $col ), [ $hb, $h, $key, $val ], undef, $line, $col );
         my $slot = $self->_hash_slot_for( $target->hash );
@@ -8102,7 +8109,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     my $elem_dyn = $builder->build_load( $dynamic_type, $elem_addr, undef, $line, $col );
                     my $elem_val = $t->{type} eq 'Any' ? $elem_dyn : $self->maybe_convert_type( $elem_dyn, $ir_type, $line, $col, 1 );
                     if ( $t->{type} eq 'Any' ) {
-                        $builder->build_incref( $elem_val, $line, $col );
+                        $self->_build_incref( $elem_val, $line, $col );
                     }
                     $builder->build_store( $elem_val, $alloca, $line, $col );
                 }
@@ -9232,7 +9239,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             if ($is_dyn_rc) {
                 if ($is_borrowed) {
                     my $old = $builder->build_load( $stored_type, $addr, undef, $line, $col );
-                    $builder->build_incref( $old, $line, $col );
+                    $self->_build_incref( $old, $line, $col );
                     delete $borrowed_params->{$target_name};
                     $self->_note_rc($target_name);
                 }
@@ -9717,11 +9724,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # so the owning slot takes the reference for it. Returns the dynamic value to store.
     method _box_owned_value( $val, $line, $col ) {
         if ( $val->type->kind eq 'dynamic' ) {
-            $builder->build_incref( $val, $line, $col ) unless $self->_owned_call_result($val);
+            $self->_build_incref( $val, $line, $col ) unless $self->_owned_call_result($val);
             return $val;
         }
         my $boxed = $self->maybe_convert_type( $val, Brocken::Lindsay::IR::Type::dynamic(), $line, $col );
-        $builder->build_incref( $boxed, $line, $col );
+        $self->_build_incref( $boxed, $line, $col );
         return $boxed;
     }
 
@@ -10215,7 +10222,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $wb->position_at_end($entry);
         my ( $hb, $want, $env ) = $wrapper->params->@*;
         my $result = $wb->build_call( $callee, [ $hb, $want, $env ], undef, $line, $col );
-        $wb->build_incref( $result, $line, $col ) unless $returns_owned->{$hidden};
+        $wb->build_incref( $result, $line, $col, $hb ) unless $returns_owned->{$hidden};
         $wb->build_fiber_return( $result, '%fiber.return', $line, $col );
 
         my $done_block = $wrapper->append_block('fiber.done');
@@ -10856,7 +10863,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return undef unless $weak_var->{$vname};
         delete $weak_var->{$vname};
         my $loaded = $builder->build_load( $addr->allocated_type // Brocken::Lindsay::IR::Type::ptr(), $addr, undef, $line, $col );
-        $builder->build_incref( $loaded, $line, $col );
+        $self->_build_incref( $loaded, $line, $col );
         if ( my $class = $var_class->{$vname} ) {
             $self->_note_class( $vname, $class );
         }
@@ -12094,7 +12101,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $val = $self->lower_expression($elem);
             $_list_ctx = $saved_ctx;
             if ( $val->type->kind eq 'dynamic' ) {
-                $builder->build_incref( $val, $line, $col );
+                $self->_build_incref( $val, $line, $col );
                 push @elements, $val;
             }
             else {
@@ -12148,7 +12155,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # The table takes ownership of one reference to each value. A borrowed box needs a fresh reference; an
             # owned call result already carries one and is consumed. A freshly boxed native has refcount 0, so it
             # needs the reference too.
-            $builder->build_incref( $val, $line, $col ) unless $self->_owned_call_result($raw);
+            $self->_build_incref( $val, $line, $col ) unless $self->_owned_call_result($raw);
             $hash_ptr = $builder->build_call( $hash_set, [ $hb, $hash_ptr, $key, $val ], undef, $line, $col );
         }
         return $hash_ptr;

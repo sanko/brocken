@@ -2721,9 +2721,11 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Incref') || $inst->isa('Brocken::Lindsay::IR::Instruction::Decref') ) {
                     my $val       = $inst->operands->[0];
                     my $op_name   = $inst->opcode;
-                    my $func_name = 'Brocken::Runtime::' . $op_name;
+                    my $has_heap  = $inst->operands->[1] ? 1 : 0;
+                    my $suffix    = $inst->isa('Brocken::Lindsay::IR::Instruction::Incref') && $has_heap ? '_shared' : '';
+                    my $func_name = 'Brocken::Runtime::' . $op_name . $suffix;
                     $mbb->add_instruction( $self->_wasm_push( $val, "$op_name arg 0" ) );
-                    if ( $inst->isa('Brocken::Lindsay::IR::Instruction::Decref') && $inst->operands->[1] ) {
+                    if ( $has_heap ) {
                         $mbb->add_instruction( $self->_wasm_push( $inst->operands->[1], "$op_name arg 1 (heap_base)" ) );
                     }
                     $mbb->add_instruction(

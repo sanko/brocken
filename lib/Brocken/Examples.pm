@@ -29,7 +29,9 @@ package Brocken::Examples v0.0.1 {
             file   => 'isolates.bkn',
             exit   => 0,
             stdout => join "\n",
-            'isolates: started two workers', 'isolates: square result', '36', 'isolates: bump result', '141'
+            'isolates: started two workers',
+            'Hi 0', 'Hi 1', 'Hi 2', 'Hi 3', 'Hi 4', 'Hi 5', 'Hi 6', 'Hi 7', 'Hi 8', 'Hi 9', 'Hi 10',
+            'isolates: square result', '36', 'isolates: bump result', '141'
         },
         isolate_channels => {
             file   => 'isolate_channels.bkn',
@@ -65,7 +67,7 @@ package Brocken::Examples v0.0.1 {
         if ( $module->rodata && keys %{ $module->rodata } ) {
             $brocken->linker->set_rodata( $module->rodata );
         }
-        my $dir  = tempdir( 'brocken-example-XXXXXX', TMPDIR => 1, CLEANUP => 1 );
+        my $dir  = './';#tempdir( 'brocken-example-XXXXXX', TMPDIR => 1, CLEANUP => 1 );
         my $file = File::Spec->catfile( $dir, $name . $brocken->ext );
         $brocken->linker->write_executable( $file, $funcs, $brocken->platform );
         open my $run, '-|', $file or croak "cannot run $file: $!";
@@ -77,6 +79,7 @@ package Brocken::Examples v0.0.1 {
         $stdout =~ s/\n\z//;
         return {
             name            => $name,
+            exe => $file,
             file            => $path,
             exit            => $raw >> 8,
             signal          => $raw & 127,

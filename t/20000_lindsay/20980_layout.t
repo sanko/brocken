@@ -131,7 +131,7 @@ subtest 'desc not present when omitted' => sub {
 # ICB field list produces expected layout
 subtest 'ICB layout matches committed offsets' => sub {
     require Brocken::ICB;
-    is Brocken::ICB::SIZE(), 296, 'ICB size=296';
+    is Brocken::ICB::SIZE(), 312, 'ICB size=312';
     my @expected = (
         [ 'HEAP_CURSOR',             0 ],
         [ 'CURRENT_FCB',             8 ],
@@ -169,7 +169,9 @@ subtest 'ICB layout matches committed offsets' => sub {
         [ 'UNWIND_FRAME_SIZE',       264 ],
         [ 'UNWIND_ACTION',           272 ],
         [ 'UNWIND_EXCEPTION',        280 ],
-        [ 'SHARED_HEAP',             288 ]
+        [ 'SHARED_HEAP',             288 ],
+        [ 'SHARED_LOCK_OWNER',       296 ],
+        [ 'SHARED_LOCK_DEPTH',       304 ]
     );
     for my $e (@expected) {
         my ( $name, $offset ) = @$e;
@@ -188,10 +190,10 @@ subtest 'ICB layout matches committed offsets' => sub {
     is Brocken::ICB::BLOCK_LIVE_COUNT_OFFSET(), 32752, 'BLOCK_LIVE_COUNT_OFFSET=32752';
     is Brocken::ICB::BLOCK_NEXT_FREE_OFFSET(),  32760, 'BLOCK_NEXT_FREE_OFFSET=32760';
 
-    # Shared state blocks reinterpret the tail words a normal ICB uses for process/EH state as the process lock.
+    # Shared state blocks reuse the header tail for the process mutex; re-entrancy state stays on each private ICB view.
     is Brocken::ICB::SHARED_LOCK(),       184, 'SHARED_LOCK=184';
-    is Brocken::ICB::SHARED_LOCK_OWNER(), 248, 'SHARED_LOCK_OWNER=248';
-    is Brocken::ICB::SHARED_LOCK_DEPTH(), 256, 'SHARED_LOCK_DEPTH=256';
+    is Brocken::ICB::SHARED_LOCK_OWNER(), 296, 'SHARED_LOCK_OWNER=296';
+    is Brocken::ICB::SHARED_LOCK_DEPTH(), 304, 'SHARED_LOCK_DEPTH=304';
 };
 
 # error on missing name/type

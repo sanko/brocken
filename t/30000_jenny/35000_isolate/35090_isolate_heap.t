@@ -2,9 +2,10 @@ use v5.42;
 use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
-use Test2::Tools::Brocken qw[run_exec];
+use Test2::Tools::Brocken qw[answers run_exec];
 use Brocken;
 use Brocken::Lindsay;
+use Brocken::Jenny::IsolateHeap;
 use Brocken::ICB qw[SIZE];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
@@ -71,6 +72,46 @@ SKIP: {
         my $file  = $brocken->tmpdir . '/isolate_distinct_heap' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
         run_exec( $file, expected_exit => 1, name => 'two isolates have distinct heaps', platform => $host );
+    };
+
+    # The seeder used to emit three-operand adds; native encoders silently dropped the immediate and seeded the arena
+    # with the ICB base, so the first allocation overwrote SHARED_HEAP. Pin the legal shape as well as the runtime result.
+    subtest 'isolate heap seeder emits only two-operand adds' => sub {
+        my $mb  = Brocken::Jenny::MIR::MachineBasicBlock->new( name => 'iso_create' );
+        my $icb = Brocken::Jenny::MIR::MachineOperand->new(
+            kind  => 'virt_reg',
+            value => '%icb',
+            type  => $ptr,
+        );
+
+        Brocken::Jenny::IsolateHeap::emit_create( $mb, $host, $icb, 'iso' );
+
+        my @adds = grep { $_->opcode eq 'add' } $mb->instructions->@*;
+        is( scalar @adds, 4, 'four isolate pointer additions' );
+        ok(
+            !grep( { $_->operands->@* != 2 || $_->operands->[1]->kind ne 'imm' } @adds ),
+            'every isolate add is dst,imm'
+        );
+    };
+
+    subtest 'isolate string allocations do not corrupt SHARED_HEAP' => sub {
+        answers(
+            <<'BROCKEN',
+use feature 'brocken_native_types';
+
+sub str_worker(i64 $value) :returns(i64) {
+    for (0..3) { say "Hi $_"; }
+    return $value;
+}
+
+my i64 $h = Brocken::isolate_create(str_worker, 6);
+my i64 $r = Brocken::isolate_join($h);
+exit($r == 6 ? 0 : 1);
+BROCKEN
+            0,
+            'worker string allocations do not crash the isolate',
+            targets => [ [ 'host', undef ] ],
+        );
     };
 }
 done_testing;

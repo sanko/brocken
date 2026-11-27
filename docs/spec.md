@@ -773,14 +773,14 @@ Channels provide synchronized communication between Isolates. A source declarati
 
 The source types and capability constant for this model are present, but no `thread_*` or `atomic_*` intrinsics are implemented yet. Share-nothing isolates remain the default concurrency primitive; the model below is a second, explicitly gated domain for workloads that need shared memory.
 
-- **Process shared heap.** A planned `thread` uses process-owned heap and allocator state, not a private mapped arena. Every thread sees the same Immix/free-list heap and the same reference-count metadata. The ICB carries a `SHARED_HEAP` tail pointer: zero for the main ICB and every isolate, so allocator accessors alias the ICB itself, while a shared worker keeps its control words private and points the field at a shared state block. A nonzero state block carries a process-owned mutex at `+184` (64 bytes), with re-entrancy owner/depth words at `+248`/`+256`; `shared_heap_attach` zeroes and initializes them before publication, and allocator, free-list, suspect-buffer, sweep, and reclamation paths acquire it at their outer boundaries. With `SHARED_HEAP == 0` these helpers are no-ops, so single-heap programs keep the old lock-free paths. The owner word is still a plain load and `incref` remains non-atomic, so real threads and refcounted isolate-local objects must not be published into this block until atomic refcounting replaces those two gaps.
+- **Process shared heap.** A planned `thread` uses process-owned heap and allocator state, not a private mapped arena. Every thread sees the same Immix/free-list heap and the same reference-count metadata. The ICB carries a `SHARED_HEAP` tail pointer: zero for the main ICB and every isolate, so allocator accessors alias the ICB itself, while a shared worker keeps its control words private and points the field at a shared state block. A nonzero state block carries a process-owned mutex at `+184` (64 bytes); `shared_heap_attach` zeroes and initializes it before publication. Re-entrancy owner/depth words are appended to each private ICB view (`+296`/`+304`), so checking the owner before taking the mutex is not itself a race. Allocator, free-list, suspect-buffer, sweep, reclamation, and reference-count boundaries acquire the process lock at their outer edges; compiled dynamic stores call `incref_shared` with the current ICB view, while private-heap calls keep the one-argument `incref` fast path. With `SHARED_HEAP == 0` every guard is a no-op, so single-heap programs keep the old lock-free paths. GC restore paths call plain `incref` because `gc_drain` already holds the enclosing boundary. Real threads still require capability and boundary enforcement; hardware `atomic_*` intrinsics remain a later optimization, not a correctness prerequisite for this lock-serialized design.
 - **Explicit source gate and type.** Source opts in with `use feature 'brocken_shared_threads';`; without it, `thread` and `shared` are not types. Both lower to pointer bits like `chan`, but only `shared` values produced by `Brocken::shared_alloc` or an explicit shared cast may cross `thread_create` arguments or be stored in a shared cell. Boundary enforcement lands with `thread_create`: an ordinary `ptr`, `Any`, or isolate-local reference will be a compile-time error there.
 - **Capability gate.** `$Brocken::CAP_SHARED_THREADS = 32` is the reserved ICB bit. `thread_*` and `atomic_*` intrinsics will require both the source feature gate and that capability; an isolate ICB will not inherit it by default, so a share-nothing worker cannot silently spawn shared threads. Wasm already rejects the typed surface with an explicit diagnostic.
 - **Static worker shape.** `thread_create` keeps the existing worker restriction: a named, capture-free sub with at most five scalar arguments and an `i64`-compatible return. It forwards a shared-heap ICB view as the hidden `%__heap_base`, seeds no private arena, and returns a `thread` handle. `thread_join` yields a status word (32-bit on Windows, as with `isolate_join`); `thread_detach` releases the handle without waiting; `thread_id` returns the platform thread id.
 - **Atomic scalar access.** Shared cells are naturally aligned 64-bit scalars accessed only through planned `atomic_load_i64`, `atomic_store_i64`, `atomic_exchange_i64`, `atomic_cmpxchg_i64`, `atomic_fetch_add_i64`, and `atomic_fence` intrinsics with `relaxed`, `acquire`, `release`, `acq_rel`, and `seq_cst` orders. Aggregates and boxed values are not atomic: publish an initialized shared pointer with release semantics and read it with acquire semantics. Ordinary reads or writes of a shared cell are rejected until that surface exists.
 - **Channels are notifications, not ownership.** A shared channel still carries only immediate scalars. It orders message delivery but does not make a boxed payload shared; use the atomic/shared-pointer rules for data and channels for wakeups.
 
-Implementation order: source types and capability constant (done), ICB shared-state indirection (done), allocator/reference-count synchronization (lock and guarded boundaries done; atomic `incref` and an atomic re-entrancy owner still remain), runtime thread primitives with boundary and capability enforcement, atomic intrinsics with native backend lowering, then `eg/work_stealing.bkn`. A live fiber stack must never migrate between threads; only queued job descriptors may be stolen.
+Implementation order: source types and capability constant (done), ICB shared-state indirection (done), allocator/reference-count synchronization with private re-entrancy words and lock-serialized `incref_shared` (done), runtime thread primitives with boundary and capability enforcement, optional hardware atomic intrinsics with native backend lowering, then `eg/work_stealing.bkn`. A live fiber stack must never migrate between threads; only queued job descriptors may be stolen.
 
 ---
 
@@ -818,7 +818,7 @@ Implementation order: source types and capability constant (done), ICB shared-st
 | `Brocken::chan_send($chan, $value)` / `chan_try_send` | `chan_send` / `chan_try_send` |
 | `Brocken::chan_recv($chan)` / `chan_try_recv` | `chan_recv` / `chan_try_recv`, deep-copying into the receiver heap |
 | `Brocken::chan_close($chan)` | `chan_close` |
-| `Brocken::icb_size()` | Compiled byte size of the ICB structure (296) |
+| `Brocken::icb_size()` | Compiled byte size of the ICB structure (312) |
 | `Brocken::block_size()` | Size of an Immix memory block (32768) |
 
 The planned `thread_*` and `atomic_*` intrinsics in 11.4 are intentionally absent from this table until the shared-memory model is implemented.
@@ -883,10 +883,12 @@ The Isolate Control Block is pinned to a hardware register (`r14` on x86_64, `x2
 | 272 | `unwind_action` | `i64` | Selected LSDA action |
 | 280 | `unwind_exception` | `ptr` | In-flight exception wrapper |
 | 288 | `shared_heap` | `ptr` | Zero for single-heap ICBs; otherwise the process-shared heap state block |
+| 296 | `shared_lock_owner` | `ptr` | Private ICB view that currently holds the process lock |
+| 304 | `shared_lock_depth` | `i64` | This view's re-entrancy count for nested runtime boundaries |
 
-**Total ICB Size:** **296 bytes**.
+**Total ICB Size:** **312 bytes**.
 
-A process-shared heap state block reuses this same 296-byte header for allocator metadata. Its tail is interpreted differently: offsets 184..247 hold the 64-byte process mutex, 248 holds the re-entrancy owner ICB, and 256 holds the recursion depth. A normal ICB keeps its own process and unwind words at those offsets, so only the state block's tail is reinterpreted; the ICB layout above is unchanged.
+A process-shared heap state block reuses this same 312-byte header for allocator metadata. Its offsets 184..247 hold the 64-byte process mutex. Re-entrancy state is not stored there: it lives in the two appended private fields above, so a thread never reads a shared owner word before owning the mutex. Normal ICB fields remain at their original offsets.
 
 ### 15.2 Sandboxing Flags
 

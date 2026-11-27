@@ -161,8 +161,9 @@ package Brocken::Runtime {
     }
 
     # Shared-heap state blocks carry a process-owned lock in the tail words a normal ICB reserves for EH/unwind state.
-    # The owner word is the ICB view that currently holds it, so nested runtime calls from the same view re-enter without
-    # deadlocking. With SHARED_HEAP == 0 every helper below is a no-op: single-heap programs keep the old lock-free paths.
+    # The re-entrancy owner/depth words live on each private ICB view: reading a shared owner word before the mutex is held
+    # would itself be a race. With SHARED_HEAP == 0 every helper below is a no-op: single-heap programs keep the old
+    # lock-free paths.
     sub shared_heap_clear( ptr $p, i64 $size ) {
         my i64 $off = 0;
         while ( Brocken::ptr_cmp_lt( $off, $size ) ) {
@@ -173,16 +174,20 @@ package Brocken::Runtime {
     }
     sub shared_heap_lock_init( ptr $sh ) {
         shared_heap_clear( Brocken::ptr_add( $sh, Brocken::icb_shared_lock() ), 64 );
-        shared_heap_clear( Brocken::ptr_add( $sh, Brocken::icb_shared_lock_owner() ), 8 );
-        shared_heap_clear( Brocken::ptr_add( $sh, Brocken::icb_shared_lock_depth() ), 8 );
         Brocken::mutex_init( Brocken::ptr_add( $sh, Brocken::icb_shared_lock() ) );
         return;
+    }
+    sub shared_heap_lock_owner_ptr( ptr $hb ) : returns(ptr) {
+        return Brocken::ptr_add( $hb, Brocken::icb_shared_lock_owner() );
+    }
+    sub shared_heap_lock_depth_ptr( ptr $hb ) : returns(ptr) {
+        return Brocken::ptr_add( $hb, Brocken::icb_shared_lock_depth() );
     }
     sub shared_heap_enter( ptr $hb ) {
         my ptr $sh = get_shared_heap($hb);
         return if Brocken::ptr_cmp_eq( $sh, 0 );
-        my ptr $owner_ptr = Brocken::ptr_add( $sh, Brocken::icb_shared_lock_owner() );
-        my ptr $depth_ptr = Brocken::ptr_add( $sh, Brocken::icb_shared_lock_depth() );
+        my ptr $owner_ptr = shared_heap_lock_owner_ptr($hb);
+        my ptr $depth_ptr = shared_heap_lock_depth_ptr($hb);
         if ( Brocken::ptr_cmp_eq( Brocken::load_i64($owner_ptr), $hb ) ) {
             Brocken::store_i64( $depth_ptr, Brocken::i64_add( Brocken::load_i64($depth_ptr), 1 ) );
             return;
@@ -195,8 +200,8 @@ package Brocken::Runtime {
     sub shared_heap_leave( ptr $hb ) {
         my ptr $sh = get_shared_heap($hb);
         return if Brocken::ptr_cmp_eq( $sh, 0 );
-        my ptr $owner_ptr = Brocken::ptr_add( $sh, Brocken::icb_shared_lock_owner() );
-        my ptr $depth_ptr = Brocken::ptr_add( $sh, Brocken::icb_shared_lock_depth() );
+        my ptr $owner_ptr = shared_heap_lock_owner_ptr($hb);
+        my ptr $depth_ptr = shared_heap_lock_depth_ptr($hb);
         my i64 $depth     = Brocken::load_i64($depth_ptr);
         if ( Brocken::ptr_cmp_gt( $depth, 1 ) ) {
             Brocken::store_i64( $depth_ptr, Brocken::i64_sub( $depth, 1 ) );
@@ -225,6 +230,11 @@ package Brocken::Runtime {
     sub shared_heap_attach( ptr $hb, ptr $sh, i64 $heap_size ) {
         shared_heap_clear( $sh, Brocken::icb_size() );
         shared_heap_lock_init($sh);
+
+        # Re-entrancy state belongs to this ICB view, not the shared block. Clear it before publication so a reused view
+        # cannot inherit another heap's owner word.
+        Brocken::store_i64( shared_heap_lock_owner_ptr($hb), 0 );
+        Brocken::store_i64( shared_heap_lock_depth_ptr($hb), 0 );
         set_shared_heap( $hb, $sh );
         _seed_shared_heap( $hb, $sh, $heap_size );
         return;
@@ -371,7 +381,7 @@ package Brocken::Runtime {
         my i64 $val = get_thrown_value($hb);
         if ( $val == 6 ) {
             my ptr $box = make_box_i64( $hb, $val );
-            incref( $box );    # the ICB slot takes the reference (a fresh box arrives with refcount 0)
+            incref_shared($box, $hb);    # the ICB slot takes the reference (a fresh box arrives with refcount 0)
             set_thrown_value( $hb, $box );
             return $box;
         }
@@ -1099,7 +1109,8 @@ package Brocken::Runtime {
         return $nb_line0;
     }
 
-    # Increment the reference count of a fat scalar at $obj.
+    # Increment the reference count of a fat scalar at $obj. The one-argument form is the private-heap fast path; callers
+    # with a heap view use incref_shared so a process-owned heap serializes the header update with decref/reclamation.
     sub incref( ptr $obj ) {
         if ( Brocken::ptr_cmp_eq( $obj, 0 ) ) {
             return;
@@ -1111,12 +1122,22 @@ package Brocken::Runtime {
         Brocken::store_u16( $obj, Brocken::i64_add( $rc, 1 ) );
         return;
     }
+    sub incref_shared( ptr $obj, ptr $heap_base ) {
+        if ( Brocken::ptr_cmp_eq( $heap_base, 0 ) ) {
+            incref($obj);
+            return;
+        }
+        shared_heap_enter($heap_base);
+        incref($obj);
+        shared_heap_leave($heap_base);
+        return;
+    }
 
     # Decrement the reference count of a fat scalar at $obj.
     # When RC reaches 0, pushes the object onto the segregated free list for immediate reuse (hot path) AND decrements the
     # owning block's live_count. If live_count reaches 0, the entire block is recycled to free_blocks. OS distinct allocations are unmapped.
-    # The RC store and free-list mutation are serialized with allocator state; increments remain non-atomic until the
-    # dedicated atomic refcount surface lands, so shared objects must not be published yet.
+    # The RC store and free-list mutation are serialized with allocator state, matching incref_shared for process-owned heaps.
+    # GC restore paths call plain incref because gc_drain already holds the enclosing boundary lock for the whole sweep.
     sub decref( ptr $obj, ptr $heap_base ) {
         if ( Brocken::ptr_cmp_eq( $heap_base, 0 ) ) {
             _decref( $obj, $heap_base );
@@ -4447,7 +4468,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
     sub inc_slot_discard( ptr $hb, ptr $slot ) {
         my ptr $old = Brocken::load_i64($slot);
         my ptr $new = inc_dyn( $hb, $old );
-        incref($new);
+        incref_shared($new, $hb);
         Brocken::store_i64( $slot, $new );
         decref( $old, $hb );
         return;
@@ -4457,7 +4478,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
     sub dec_slot_discard( ptr $hb, ptr $slot ) {
         my ptr $old = Brocken::load_i64($slot);
         my ptr $new = dec_dyn( $hb, $old );
-        incref($new);
+        incref_shared($new, $hb);
         Brocken::store_i64( $slot, $new );
         decref( $old, $hb );
         return;
@@ -4471,16 +4492,16 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         my ptr $old = Brocken::load_i64($slot);
         my ptr $new = inc_dyn( $hb, $old );
         if ( $postfix != 0 ) {
-            incref($old);
-            incref($new);
+            incref_shared($old, $hb);
+            incref_shared($new, $hb);
             Brocken::store_i64( $slot, $new );
             decref( $old, $hb );
             return $old;
         }
-        incref($new);
+        incref_shared($new, $hb);
         Brocken::store_i64( $slot, $new );
         decref( $old, $hb );
-        incref($new);
+        incref_shared($new, $hb);
         return $new;
     }
 
@@ -4489,16 +4510,16 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         my ptr $old = Brocken::load_i64($slot);
         my ptr $new = dec_dyn( $hb, $old );
         if ( $postfix != 0 ) {
-            incref($old);
-            incref($new);
+            incref_shared($old, $hb);
+            incref_shared($new, $hb);
             Brocken::store_i64( $slot, $new );
             decref( $old, $hb );
             return $old;
         }
-        incref($new);
+        incref_shared($new, $hb);
         Brocken::store_i64( $slot, $new );
         decref( $old, $hb );
-        incref($new);
+        incref_shared($new, $hb);
         return $new;
     }
 
@@ -4790,7 +4811,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             }
             else {
                 $box = Brocken::load_i64($addr);
-                incref($box);
+                incref_shared($box, $hb);
             }
             Brocken::store_i64( Brocken::ptr_add( $list, 16 + $i * 8 ), $box );
             $i = $i + 1;
@@ -4819,7 +4840,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             }
             else {
                 $box = Brocken::load_i64($addr);
-                incref($box);
+                incref_shared($box, $hb);
             }
             Brocken::store_i64( Brocken::ptr_add( $list, 16 + $i * 8 ), $box );
             $i = $i + 1;
@@ -4851,7 +4872,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
                 Brocken::store_f64( $addr, unbox_f64($box) );
             }
             else {
-                incref($box);
+                incref_shared($box, $hb);
                 decref( Brocken::load_i64($addr), $hb );
                 Brocken::store_i64( $addr, $box );
             }
@@ -4950,7 +4971,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             # fresh box. The new list keeps one reference either way, so take one here: for a borrowed answer this is
             # the list's only reference, and without it the box would be recycled when `$res` drops its own at the end
             # of the iteration.
-            incref($res);
+            incref_shared($res, $hb);
             Brocken::store_i64( Brocken::ptr_add( $out, 16 + $i * 8 ), $res );
             $i = $i + 1;
         }
@@ -4968,7 +4989,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             my $keep     = $env($elem);
             if ( is_truthy($keep) != 0 ) {
                 my $box = $elem;
-                incref($box);
+                incref_shared($box, $hb);
                 Brocken::store_i64( Brocken::ptr_add( $out, 16 + $n * 8 ), $box );
                 $n = $n + 1;
             }
@@ -4985,7 +5006,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         my i64 $i     = 0;
         while ( $i < $count ) {
             my Any $box = Brocken::load_dynamic( Brocken::ptr_add( $list, 16 + $i * 8 ) );
-            incref($box);
+            incref_shared($box, $hb);
             Brocken::store_i64( Brocken::ptr_add( $out, 16 + $i * 8 ), $box );
             $i = $i + 1;
         }
@@ -5382,16 +5403,16 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         if ( $op != 0 ) { $new = dec_dyn( $hb, $old ); }
         else            { $new = inc_dyn( $hb, $old ); }
         if ( $postfix != 0 ) {
-            incref($old);
-            incref($new);
+            incref_shared($old, $hb);
+            incref_shared($new, $hb);
             $h = hash_set( $hb, $h, $key, $new );
             Brocken::store_i64( $slot, $h );
             return $old;
         }
-        incref($new);
+        incref_shared($new, $hb);
         $h = hash_set( $hb, $h, $key, $new );
         Brocken::store_i64( $slot, $h );
-        incref($new);
+        incref_shared($new, $hb);
         return $new;
     }
 
@@ -5403,7 +5424,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         my ptr $new = 0;
         if ( $op != 0 ) { $new = dec_dyn( $hb, $old ); }
         else            { $new = inc_dyn( $hb, $old ); }
-        incref($new);
+        incref_shared($new, $hb);
         $h = hash_set( $hb, $h, $key, $new );
         Brocken::store_i64( $slot, $h );
         return;
@@ -5472,7 +5493,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         while ( $idx != -1 ) {
             my ptr $slot = hash_bucket( $h, $idx );
             my ptr $val  = Brocken::load_i64( Brocken::ptr_add( $slot, 8 ) );
-            incref($val);
+            incref_shared($val, $hb);
             Brocken::store_i64( Brocken::ptr_add( $list, 16 + $i * 8 ), $val );
             $i   = $i + 1;
             $idx = Brocken::load_i64( Brocken::ptr_add( $slot, 24 ) );
@@ -5512,7 +5533,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
                 my ptr $list = list_alloc( $hb, 2 );
                 Brocken::store_i64( Brocken::ptr_add( $list, 16 ), make_box_str( $hb, $key ) );
                 my ptr $val = Brocken::load_i64( Brocken::ptr_add( $slot, 8 ) );
-                incref($val);
+                incref_shared($val, $hb);
                 Brocken::store_i64( Brocken::ptr_add( $list, 24 ), $val );
                 return $list;
             }
@@ -5533,7 +5554,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             my ptr $slot = hash_bucket( $src, $idx );
             my ptr $key  = Brocken::load_i64($slot);
             my ptr $val  = Brocken::load_i64( Brocken::ptr_add( $slot, 8 ) );
-            incref($val);
+            incref_shared($val, $hb);
             $h   = hash_set( $hb, $h, $key, $val );
             $idx = Brocken::load_i64( Brocken::ptr_add( $slot, 24 ) );
         }
@@ -5551,7 +5572,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             my ptr $key = Brocken::load_i64( Brocken::ptr_add( $keys, 16 + $i * 8 ) );
             my ptr $val = hash_get( $h, $key );
             if ( Brocken::ptr_cmp_eq( $val, 0 ) == 0 ) {
-                incref($val);
+                incref_shared($val, $hb);
             }
             Brocken::store_i64( Brocken::ptr_add( $list, 16 + $i * 8 ), $val );
             $i = Brocken::i64_add( $i, 1 );
@@ -5573,7 +5594,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
                 $val = Brocken::load_i64( Brocken::ptr_add( $vals, 16 + $i * 8 ) );
             }
             if ( Brocken::ptr_cmp_eq( $val, 0 ) == 0 ) {
-                incref($val);
+                incref_shared($val, $hb);
             }
             $h = hash_set( $hb, $h, $key, $val );
             $i = Brocken::i64_add( $i, 1 );

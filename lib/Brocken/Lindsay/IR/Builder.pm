@@ -432,12 +432,13 @@ class Brocken::Lindsay::IR::Builder v0.0.1 {
         return $insert_block->append_inst($inst);
     }
 
-    method build_incref( $val, $line = 0, $col = 0 ) {
+    method build_incref( $val, $line = 0, $col = 0, $heap_base = undef ) {
+        my @operands = defined $heap_base ? ( $val, $heap_base ) : ($val);
         my $inst = Brocken::Lindsay::IR::Instruction::Incref->new(
             name     => undef,
             type     => Brocken::Lindsay::IR::Type::void(),
             opcode   => 'incref',
-            operands => [$val],
+            operands => \@operands,
             parent   => $insert_block,
             file     => $current_file,
             line     => $line,

@@ -3667,7 +3667,9 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Incref') || $inst->isa('Brocken::Lindsay::IR::Instruction::Decref') ) {
                     my $val       = $inst->operands->[0];
                     my $op_name   = $inst->opcode;
-                    my $func_name = 'Brocken::Runtime::' . $op_name;
+                    my $has_heap  = $inst->operands->[1] ? 1 : 0;
+                    my $suffix    = $inst->isa('Brocken::Lindsay::IR::Instruction::Incref') && $has_heap ? '_shared' : '';
+                    my $func_name = 'Brocken::Runtime::' . $op_name . $suffix;
                     my @arg_regs  = $self->_abi->param_registers->@*;
                     my $reg       = Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $arg_regs[0] );
                     $mbb->add_instruction(
@@ -3677,7 +3679,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                             comment  => "$op_name arg 0"
                         )
                     );
-                    if ( $inst->isa('Brocken::Lindsay::IR::Instruction::Decref') && $inst->operands->[1] ) {
+                    if ( $has_heap ) {
                         my $reg1 = Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $arg_regs[1] );
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new(

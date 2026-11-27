@@ -42,7 +42,11 @@ package Brocken::ICB v0.0.1 {
             { name => 'unwind_exception',        type => 'ptr' },
             # Zero for the main ICB and every isolate ICB: allocator access then aliases the ICB itself. A shared-memory
             # thread points this at a process-owned heap state block while keeping the control fields above private.
-            { name => 'shared_heap',             type => 'ptr' }
+            { name => 'shared_heap',             type => 'ptr' },
+            # Re-entrancy bookkeeping for the process lock. These stay on each ICB view: reading the owner word from the
+            # shared state block would be a data race before the mutex is held.
+            { name => 'shared_lock_owner',       type => 'ptr' },
+            { name => 'shared_lock_depth',       type => 'i64' }
         );
         my $layout    = Brocken::Layout::layout_fields(@FIELD_DEFS);
         my %ERR_CODES = ( OK => 0, OOM => 1, NO_FUEL => 2, SECURITY => 3, DIV_ZERO => 4, THROW => 5, STACK => 6 );
@@ -67,8 +71,9 @@ package Brocken::ICB v0.0.1 {
         PROCESS_ARGC PROCESS_ARGV PROCESS_ENVC PROCESS_ENVP
         PROCESS_ARGV_VALUE PROCESS_ENV_VALUE STATE_TABLE
         UNWIND_IP UNWIND_FP UNWIND_LANDING UNWIND_FRAME_SIZE UNWIND_ACTION UNWIND_EXCEPTION SHARED_HEAP
+        SHARED_LOCK_OWNER SHARED_LOCK_DEPTH
         SIZE ERR_OK ERR_OOM ERR_NO_FUEL ERR_SECURITY ERR_DIV_ZERO ERR_THROW ERR_STACK
-        HEAP_SIZE SHARED_LOCK SHARED_LOCK_OWNER SHARED_LOCK_DEPTH
+        HEAP_SIZE SHARED_LOCK
         BLOCK_SIZE BLOCK_LIVE_COUNT_OFFSET BLOCK_NEXT_FREE_OFFSET
     ];
 
@@ -80,11 +85,11 @@ package Brocken::ICB v0.0.1 {
     use constant HEAP_SIZE => 0x100000;
 
     # A shared heap state block reuses the ICB-sized header for allocator metadata. Its process-owned lock occupies the
-    # tail words that a normal ICB devotes to process/EH/unwind state; those words are never addressed through the shared
-    # block itself. 64 bytes is enough for pthread_mutex_t on supported POSIX targets and for a Windows SRWLOCK.
-    use constant SHARED_LOCK       => 184;
-    use constant SHARED_LOCK_OWNER => 248;
-    use constant SHARED_LOCK_DEPTH => 256;
+    # tail words that a normal ICB devotes to process/EH/unwind state; the re-entrancy owner/depth words are appended to
+    # each private ICB instead, so checking them never races with another thread. 64 bytes is enough for pthread_mutex_t
+    # on supported POSIX targets and for a Windows SRWLOCK. The owner/depth constants above are generated from the two
+    # appended fields.
+    use constant SHARED_LOCK => 184;
 
     # Immix block geometry. A block is BLOCK_SIZE bytes and its trailer holds the live allocation count and the next
     # line index to scan. core.brocken reads these through the Brocken::icb_size/block_* intrinsics below, which the

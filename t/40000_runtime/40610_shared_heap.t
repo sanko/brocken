@@ -19,10 +19,10 @@ my ptr $hb = Brocken::heap_base();
 my ptr $sh = Brocken::Runtime::bump_alloc($hb, 65536);
 if (Brocken::ptr_cmp_eq($sh, 0) != 0) { exit 10; }
 
-my ptr $view = Brocken::Runtime::bump_alloc($hb, 296);
+my ptr $view = Brocken::Runtime::bump_alloc($hb, Brocken::Runtime::icb_size());
 if (Brocken::ptr_cmp_eq($view, 0) != 0) { exit 30; }
 my i64 $off = 0;
-while (Brocken::ptr_cmp_lt($off, 296)) {
+while (Brocken::ptr_cmp_lt($off, Brocken::Runtime::icb_size())) {
     Brocken::store_i64( Brocken::ptr_add($view, $off), 0 );
     $off = Brocken::i64_add($off, 8);
 }
@@ -39,10 +39,10 @@ if (Brocken::ptr_cmp_eq( Brocken::Runtime::get_shared_heap($hb), $sh ) == 0) { e
 if (Brocken::Runtime::get_fuel($hb) < 499900) { exit 19; }
 if (Brocken::Runtime::get_err_code($hb) != 456) { exit 20; }
 
-# The process-owned lock is zeroed and initialized before the state block is published. The owner/depth offsets are
-# pinned as ICB::SHARED_LOCK_OWNER / ICB::SHARED_LOCK_DEPTH in t/20000_lindsay/20980_layout.t.
-my ptr $owner_ptr = Brocken::ptr_add($sh, 248);
-my ptr $depth_ptr = Brocken::ptr_add($sh, 256);
+# The process-owned mutex is zeroed and initialized before the state block is published. Re-entrancy words are private
+# to each ICB view and pinned as ICB::SHARED_LOCK_OWNER / ICB::SHARED_LOCK_DEPTH in t/20000_lindsay/20980_layout.t.
+my ptr $owner_ptr = Brocken::Runtime::shared_heap_lock_owner_ptr($hb);
+my ptr $depth_ptr = Brocken::Runtime::shared_heap_lock_depth_ptr($hb);
 if (Brocken::load_i64($owner_ptr) != 0) { exit 21; }
 if (Brocken::load_i64($depth_ptr) != 0) { exit 22; }
 
@@ -53,11 +53,28 @@ if (Brocken::ptr_cmp_eq($got, $line0) == 0) { exit 12; }
 if (Brocken::ptr_cmp_eq( Brocken::Runtime::immix_cursor($hb), Brocken::ptr_add($line0, 16) ) == 0) { exit 13; }
 if (Brocken::Runtime::get_memory_used($hb) != 16) { exit 14; }
 
+# A published shared object takes its first reference through this ICB view's process lock.
+Brocken::store_i64($got, 0);
+Brocken::Runtime::incref_shared($got, $hb);
+if (Brocken::load_u16($got) != 1) { exit 23; }
+
 # A second ICB view over the same state block shares allocator cursors but keeps its own control words.
 Brocken::Runtime::set_shared_heap($view, $sh);
 Brocken::Runtime::set_fuel($view, 777);
 Brocken::Runtime::set_err_code($view, 789);
 if (Brocken::ptr_cmp_eq( Brocken::Runtime::immix_cursor($view), Brocken::Runtime::immix_cursor($hb) ) == 0) { exit 31; }
+
+# The same published object takes a second reference through the other view, so the lock must be process-wide.
+Brocken::Runtime::incref_shared($got, $view);
+if (Brocken::load_u16($got) != 2) { exit 24; }
+
+# Re-entrancy state is private: entering through the second view must not write the first view's owner word.
+Brocken::Runtime::shared_heap_enter($view);
+if (Brocken::load_i64( Brocken::Runtime::shared_heap_lock_owner_ptr($view) ) == 0) { exit 26; }
+if (Brocken::load_i64($owner_ptr) != 0) { exit 27; }
+if (Brocken::load_i64( Brocken::Runtime::shared_heap_lock_depth_ptr($view) ) != 1) { exit 28; }
+Brocken::Runtime::shared_heap_leave($view);
+if (Brocken::load_i64( Brocken::Runtime::shared_heap_lock_owner_ptr($view) ) != 0) { exit 29; }
 
 my ptr $got2 = Brocken::Runtime::bump_alloc($view, 16);
 if (Brocken::ptr_cmp_eq($got2, Brocken::ptr_add($line0, 16)) == 0) { exit 32; }
@@ -68,6 +85,10 @@ if (Brocken::Runtime::get_err_code($view) != 789) { exit 36; }
 Brocken::Runtime::set_fuel($hb, 123);
 if (Brocken::Runtime::get_fuel($view) < 700) { exit 37; }
 if (Brocken::Runtime::get_fuel($hb) > 123) { exit 38; }
+
+# Decrement takes the same process lock and leaves the shared object live for another view.
+Brocken::Runtime::decref($got, $hb);
+if (Brocken::load_u16($got) != 1) { exit 25; }
 
 # maybe_gc_drain -> gc_drain is a nested acquisition; the re-entrant owner word must unwind to zero.
 Brocken::Runtime::set_suspect_buffer_head($hb, 0);

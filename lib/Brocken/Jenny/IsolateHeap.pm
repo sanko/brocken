@@ -78,14 +78,21 @@ package Brocken::Jenny::IsolateHeap v0.0.1 {
         }
         $mbb->add_instruction( _mi( 'mov', [ $icb, _phys( $platform->abi->return_register ) ], 'isolate ICB = region base' ) );
 
+        # The native encoders only accept two-operand add (dst += imm), so build each address with a mov/add pair. A
+        # three-operand add would silently drop the immediate and seed the allocator with the ICB base itself, letting
+        # the first allocation overwrite SHARED_HEAP.
         my $arena = _vreg( "$tag.arena", $ptr );
-        $mbb->add_instruction( _mi( 'add', [ $arena, $icb, _imm( Brocken::ICB::SIZE() ) ], 'isolate arena = ICB + icb_size' ) );
+        $mbb->add_instruction( _mi( 'mov', [ $arena, $icb ], 'isolate arena = ICB' ) );
+        $mbb->add_instruction( _mi( 'add', [ $arena, _imm( Brocken::ICB::SIZE() ) ], 'isolate arena += icb_size' ) );
         my $los = _vreg( "$tag.los", $ptr );
-        $mbb->add_instruction( _mi( 'add', [ $los, $icb, _imm( Brocken::ICB::HEAP_SIZE() ) ], 'isolate LOS head' ) );
+        $mbb->add_instruction( _mi( 'mov', [ $los, $icb ], 'isolate LOS base' ) );
+        $mbb->add_instruction( _mi( 'add', [ $los, _imm( Brocken::ICB::HEAP_SIZE() ) ], 'isolate LOS += heap_size' ) );
         my $line0 = _vreg( "$tag.line0", $ptr );
-        $mbb->add_instruction( _mi( 'add', [ $line0, $arena, _imm(32) ], 'isolate line 0 data' ) );
+        $mbb->add_instruction( _mi( 'mov', [ $line0, $arena ], 'isolate line 0 base' ) );
+        $mbb->add_instruction( _mi( 'add', [ $line0, _imm(32) ], 'isolate line 0 += 32' ) );
         my $limit = _vreg( "$tag.imit", $ptr );
-        $mbb->add_instruction( _mi( 'add', [ $limit, $arena, _imm(256) ], 'isolate immix limit' ) );
+        $mbb->add_instruction( _mi( 'mov', [ $limit, $arena ], 'isolate immix limit base' ) );
+        $mbb->add_instruction( _mi( 'add', [ $limit, _imm(256) ], 'isolate immix limit += 256' ) );
 
         $mbb->add_instruction( _mi( 'store_imm', [ _mem( $icb, Brocken::ICB::ARENA_SIZE(), $i64 ), _imm( Brocken::ICB::HEAP_SIZE() ) ],
             'ICB.arena_size' ) );
