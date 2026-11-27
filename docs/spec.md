@@ -835,6 +835,7 @@ Builds are byte-reproducible. All hash walks in register allocation, code genera
 
 - **DWARF v5:** Emits `.debug_line`, `.debug_info`, `.debug_abbrev`, `.debug_frame`, and accelerated `.debug_names` tables.[^dwarf]
 - **Native Backtraces (`.brk_sym`):** Emits a packed binary symbol table into ELF, PE, and Mach-O files to allow symbol resolution in stripped release binaries without external DWARF files.[^brksym]
+- **Output Customization:** `Brocken->new(output => { ... })` groups image-shaping flags. `strip_runtime_lines` is enabled by default and removes runtime source locations from `.brk_line`; `.brk_sym` still carries runtime function names for the function-only backtrace fallback. `bkn build/run/check --no-strip-runtime-lines` restores the full table.
 
 ---
 

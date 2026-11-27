@@ -74,14 +74,19 @@ class Brocken v0.0.1 {
     field $runtime       : reader : param = __CLASS__->DEFAULT_RUNTIME;
     field $pod6          : reader : param = 0;    # opt-in Pod6 documentation/metadata parsing
     field $pod6_meta     : reader : param = 0;    # opt-in validation of Pod6 meta annotations
+    field $output        : reader : param = {};   # output-shaping flags; see Brocken::Jenny::Codegen
     #
     ADJUST {
+        # Normalize once here so every backend sees the same defaults, including callers that construct a codegen
+        # directly with a partial hash.
+        $output = Brocken::Jenny::Codegen::normalize_output_options($output);
+
         # The platform knows which back end targets it, and which extension the output needs, so there is no dispatch
         # table to keep in step here.
         my $codegen_class = $platform->codegen_class or die 'Unsupported platform for Brocken: ' . $platform->friendly;
         my $linker_class  = $platform->linker_class  or die 'No linker for the ' . $platform->format . ' format: ' . $platform->friendly;
         builtin::load_module($codegen_class);
-        $codegen = $codegen_class->new( platform => $platform );
+        $codegen = $codegen_class->new( platform => $platform, output => $output );
         builtin::load_module($linker_class);
         $linker = $linker_class->new( stack_reserve => $stack_reserve, stack_commit => $stack_commit );
         $ext    = $platform->bin_ext;

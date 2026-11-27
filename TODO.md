@@ -231,6 +231,7 @@ Goal: Complete fidelity with the Blackburn & McKinley (PLDI 2008) Immix paper an
     - [x] Array slicing (`@a[1..3]`) via `Brocken::Runtime::array_slice` / `array_slice_set`, and `map`/`grep`/`sort` over a Tag 7 list (`keys %h`/`values %h`/slices) via `Brocken::Runtime::list_map` / `list_grep` / `list_sort`.
   - [x] **Exception Handling Frames:** Encapsulate SJLJ handler registration/unwinding helpers into `core.brocken` (`c478cf1`).
   - [x] **Class Scan Hooks:** Scan class instances through a shared offset table in `core.brocken` instead of per-class `__scan`/`__restore` (`a2024db`).
+- [x] **Output Customization API:** `Brocken->new(output => { strip_runtime_lines => ... })` groups image-shaping options, with runtime source locations omitted from `.brk_line` by default and runtime function names retained in `.brk_sym`; `bkn build/run/check` mirrors the flag as `--strip-runtime-lines` / `--no-strip-runtime-lines`. This is the first low-risk shrink for executables that embed the whole runtime; full DCE/shared runtime remains a separate ABI project.
 - [ ] **Staged Freestanding (No-libc) Builds:** Some pure-Brocken string/number helpers already exist, but there is no `libc` configuration flag and emitted native images still depend on dynamic imports, pthreads, and (for x86-64 ELF EH) libgcc.
   - [ ] Add `libc => 0|1` configuration flag to `Brocken->new()`.
   - [ ] Implement freestanding I/O: raw `write(2)` syscall for `say`/`print`, inline string comparison, and inline `itoa`/`ftoa`.

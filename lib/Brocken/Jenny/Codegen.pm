@@ -21,6 +21,19 @@ package Brocken::Jenny::Codegen v0.0.1 {
         return _native_eh_kind($platform) ? 1 : 0;
     }
 
+    # Output customizations are grouped under one compiler option so future image-shaping choices have a stable home.
+    # strip_runtime_lines is on by default: runtime source locations dominate .brk_line in small programs, and function
+    # names remain in .brk_sym for the backtrace fallback. Pass 0 to restore the old full line table.
+    my %OUTPUT_DEFAULTS = ( strip_runtime_lines => 1 );
+
+    sub normalize_output_options($opts = {}) {
+        return { %OUTPUT_DEFAULTS, %{ $opts // {} } };
+    }
+
+    sub output_option($opts, $name) {
+        return normalize_output_options($opts)->{$name};
+    }
+
     # Return true when a core-runtime helper belongs to a dispatcher this target cannot use, so the backend skips it.
     # The ICB scratch accessors and rt_native_throw are shared; each helper family is private to one x86-64 format.
     sub _is_native_eh_helper($func, $platform = undef) {
@@ -36,9 +49,10 @@ package Brocken::Jenny::Codegen v0.0.1 {
         return $kind eq 'libgcc' ? ( $short =~ /^__seh_/ ? 1 : 0 ) : ( $short =~ /^__eh_/ ? 1 : 0 );
     }
 
-    sub _collect_line_locs( $ir_fn, $blob ) {
+    sub _collect_line_locs( $ir_fn, $blob, $strip_runtime_lines = 1 ) {
         my $source_map = $blob->{source_map} // {};
         my $is_rt      = $ir_fn->name =~ /^Brocken::Runtime::/;
+        return [] if $is_rt && $strip_runtime_lines;
         my @locs;
         my $inst_idx = 0;
         my $last_key = '';

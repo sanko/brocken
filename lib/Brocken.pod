@@ -263,6 +263,16 @@ The initial thread's stack reservation and commit, in bytes, written into a PE e
 today; the other linkers accept and ignore the values, since an ELF or Mach-O image carries no thread-stack size of its
 own. Keep the reserve above the 2 MiB runway the stack guard sets aside below the entry stack pointer.
 
+=head2 C<output( ... )>
+
+    my $brocken = Brocken->new( output => { strip_runtime_lines => 0 } );
+    my $strip = $brocken->output->{strip_runtime_lines};
+
+Output-shaping flags. C<strip_runtime_lines> is enabled by default and omits runtime source locations from the native
+C<.brk_line> table; function names remain in C<.brk_sym>, so backtraces still resolve frame names without the full
+runtime line map. Set it to false when those line numbers are needed. The C<bkn> command exposes the same choice as
+C<--strip-runtime-lines> and C<--no-strip-runtime-lines>.
+
 =head2 C<platform( ... )>
 
     $brocken->platform

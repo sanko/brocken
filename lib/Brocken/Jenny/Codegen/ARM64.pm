@@ -16,6 +16,7 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
     use Brocken::Jenny::Codegen::ARM64::Encodings qw[:all];
     #
     field $platform : param;
+    field $output   : param = {};
     #
     method emit_function($ir_func) {
         my $lowerer = Brocken::Jenny::Lowerer::ARM64->new( platform => $platform );
@@ -52,7 +53,8 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
 
     method emit_functions($ir_funcs) {
         state %core_cache;
-        my $plat_key = $platform->arch . '-' . ( $platform->os // '' ) . '-' . ( $platform->env // '' );
+        my $strip    = Brocken::Jenny::Codegen::output_option( $output, 'strip_runtime_lines' );
+        my $plat_key = join '-', $platform->arch, ( $platform->os // '' ), ( $platform->env // '' ), $strip ? 'strip' : 'lines';
         my @core_ir;
         my @user_ir;
         my $has_fiber   = 0;
@@ -81,7 +83,7 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
                 my $lowerer = Brocken::Jenny::Lowerer::ARM64->new( platform => $platform );
                 my $mf      = $lowerer->lower($func);
                 my $blob    = $self->_emit_single_mf( $mf, $func->name );
-                $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $func, $blob );
+                $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $func, $blob, $strip );
                 push @built_core, $blob;
             }
             $cached_core = \@built_core;
@@ -103,7 +105,7 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
                 $fname = '_real_main';
             }
             my $blob = $self->_emit_single_mf( $mf, $fname );
-            $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $ir_fn, $blob );
+            $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $ir_fn, $blob, $strip );
             push @user_blobs, $blob;
         }
         my @result;

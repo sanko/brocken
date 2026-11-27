@@ -327,4 +327,28 @@ BROCKEN
     }
 };
 #
+subtest 'output options control runtime line records' => sub {
+    is Brocken->new->output->{strip_runtime_lines}, 1, 'runtime line stripping is enabled by default';
+    is Brocken->new( output => { strip_runtime_lines => 0 } )->output->{strip_runtime_lines}, 0,
+        'output flags can be overridden per compiler';
+    is Brocken::Jenny::Codegen::normalize_output_options({})->{strip_runtime_lines}, 1,
+        'partial output hashes inherit the default';
+
+    my $src = "my i64 \$x = 1;\nexit \$x;\n";
+
+    my $default = Brocken->new;
+    my @default_blobs = @{ $default->codegen->emit_functions( $default->compile( $src, 'output_lines.brocken' )->functions ) };
+    my @default_core = grep { $_->{name} =~ /^Brocken::Runtime::/ } @default_blobs;
+    ok scalar @default_core, 'default build emitted runtime blobs';
+    is( scalar( grep { ( $_->{line_locs} // [] )->@* } @default_core ), 0, 'default strips runtime source locations' );
+    ok( scalar( grep { $_->{name} !~ /^Brocken::Runtime::/ && ( $_->{line_locs} // [] )->@* } @default_blobs ),
+        'user source locations are still emitted' );
+
+    my $keep = Brocken->new( output => { strip_runtime_lines => 0 } );
+    my @keep_blobs = @{ $keep->codegen->emit_functions( $keep->compile( $src, 'output_lines.brocken' )->functions ) };
+    my @keep_core  = grep { $_->{name} =~ /^Brocken::Runtime::/ } @keep_blobs;
+    ok scalar @keep_core, 'opt-out build emitted runtime blobs';
+    ok( scalar( grep { ( $_->{line_locs} // [] )->@* } @keep_core ), 'opt-out restores runtime source locations' );
+};
+#
 done_testing;

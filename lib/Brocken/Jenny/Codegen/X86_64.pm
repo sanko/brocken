@@ -14,6 +14,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
     use Brocken::ICB;
     use Brocken::Jenny::Codegen::X86_64::Encodings qw[:all];
     field $platform : param;
+    field $output   : param = {};
 
     sub _is_core_runtime_func($func) {
         my $name = ref($func) ? $func->name : $func;
@@ -171,7 +172,8 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
     # Emit multiple functions with cross-function call fixups
     method emit_functions($ir_funcs) {
         state %CORE_CACHE;
-        my $cache_key = $platform->os . '-' . $platform->arch;
+        my $strip     = Brocken::Jenny::Codegen::output_option( $output, 'strip_runtime_lines' );
+        my $cache_key = join '-', $platform->os, $platform->arch, $strip ? 'strip' : 'lines';
         my @core_ir;
         my @user_ir;
         my $entry_index = -1;
@@ -202,7 +204,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => $platform );
                 my $mf      = $lowerer->lower($func);
                 my $blob    = $self->_emit_single_mf( $mf, $func->name );
-                $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $func, $blob );
+                $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $func, $blob, $strip );
                 $self->_attach_unwind_regions( $blob, $func );
                 push @built_core, $blob;
             }
@@ -228,7 +230,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
             }
             my @landing_blocks = map { $_->{landing} } ( $ir_fn->unwind_regions // [] )->@*;
             my $blob = $self->_emit_single_mf( $mf, $fname, \@landing_blocks );
-            $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $ir_fn, $blob );
+            $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $ir_fn, $blob, $strip );
             $self->_attach_unwind_regions( $blob, $ir_fn );
             push @user_blobs, $blob;
         }

@@ -284,6 +284,7 @@ subtest 'bkn command surface includes the Pod6 gate' => sub {
     is $shebang, "#!/usr/bin/env perl\n", 'bkn has a portable shebang';
     like $script, qr/'pod6'\s*=>\s*\\\$pod6/, 'build/run/check accept --pod6';
     like $script, qr/'pod6-meta'\s*=>\s*\\\$pod6_meta/, 'build/run/check accept --pod6-meta';
+    like $script, qr/'strip-runtime-lines!'\s*=>\s*\\\$strip_runtime_lines/, 'build/run/check accept --strip-runtime-lines';
     like $script, qr/Brocken->new\(pod6 => 1\)/, 'bkn doc enables Pod6 implicitly';
     like $script, qr/'f\|format=s'/, 'bkn doc accepts --format';
     like $script, qr/Getopt::Long::Configure\(qw\[pass_through no_permute\]\)/,
@@ -296,6 +297,7 @@ subtest 'bkn command surface includes the Pod6 gate' => sub {
     close $build_help;
     like $build_usage, qr/--pod6/, 'build --pod6 --help reaches the subcommand';
     like $build_usage, qr/--pod6-meta/, 'build --pod6-meta --help reaches the subcommand';
+    like $build_usage, qr/--no-strip-runtime-lines/, 'build --help documents the runtime line opt-out';
 
     open my $doc_help, '-|', $^X, '-I', $lib, $bkn, 'doc', '--format', 'html', '--help'
         or die "Cannot run bkn doc --help: $!\n";

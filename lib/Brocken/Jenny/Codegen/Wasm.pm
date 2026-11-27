@@ -10,6 +10,7 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
     use Brocken::Jenny::MIR;
     use Brocken::Jenny::Codegen::Wasm::Encodings qw[:all];
     field $platform : param;
+    field $output   : param = {};
 
     sub _is_core_runtime_func($func) {
         my $name = ref($func) ? $func->name : $func;
@@ -111,7 +112,8 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
 
     method emit_functions($ir_funcs) {
         state %CORE_CACHE;
-        my $cache_key = $platform->os . '-' . $platform->arch;
+        my $strip     = Brocken::Jenny::Codegen::output_option( $output, 'strip_runtime_lines' );
+        my $cache_key = join '-', $platform->os, $platform->arch, $strip ? 'strip' : 'lines';
         my @funcs;
         my @core_ir;
         my @user_ir;
