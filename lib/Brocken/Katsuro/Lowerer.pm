@@ -25,6 +25,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Set when the user program reads a process-backed global. The Wasm linker uses it to decide whether to emit WASI
     # argv/environ imports; programs that never mention @ARGV or %ENV keep the old import-free module shape.
     field $uses_process_state : param : reader = 0;
+    field $features       = {};     # enabled `use feature '...'` names from the current Program
+    field $source_types   = {};     # variable name -> declared source type, for boundary checks that IR cannot express
     field $fuel           : param = $Brocken::default_fuel;
     field $mem_limit      : param = $Brocken::default_mem_limit;
     field $capabilities   : param = $Brocken::default_capabilities;
@@ -45,6 +47,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $value_id                  = 0;     # monotonic counter making local SSA storage names unique
     field $fiber_wrapper_id          = 0;     # monotonic counter for synthesized static fiber entry functions
     field $isolate_wrapper_id        = 0;     # monotonic counter for synthesized static isolate entry functions
+    field $thread_wrapper_id         = 0;     # monotonic counter for synthesized static shared-thread entry functions
     field $var_class                 = {};    # var_name -> class_name (for ptr vars from constructors)
     field $function_return_class     = {};    # func_name -> class_name (for functions returning a class ptr)
     field $function_tuple_returns    = {};    # func_name -> [ IR type, ... ] for a multi-value `:returns(...)`
@@ -243,7 +246,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     my %VOID_INTRINSICS = map { $_ => 1 } qw[
         store_i64 store_i8 store_u8 store_i32 store_u32 store_f64 store_u16
         mutex_init mutex_lock mutex_unlock cond_init cond_wait cond_signal cond_broadcast
-        chan_send chan_close
+        chan_send chan_close thread_detach
     ];
 
     method _loc($ast) {
@@ -762,7 +765,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return 'ptr' if $name eq 'ptr_add' || $name eq 'ptr_sub' || $name eq 'heap_base' || $name eq 'frame_addr'
                 || $name eq 'fiber_create';
             return 'chan' if $name eq 'chan_create' || $name eq 'chan_create_shared';
-            return 'i64' if $name eq 'isolate_create' || $name eq 'isolate_join';
+            return 'thread' if $name eq 'thread_create';
+            return 'i64' if $name eq 'isolate_create' || $name eq 'isolate_join' || $name eq 'thread_join' || $name eq 'thread_id';
             return 'Any' if $name eq 'fiber_call' || $name eq 'fiber_yield' || $name eq 'fiber_await';
             return 'i64';
         }
@@ -1651,6 +1655,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $pod_document        = $ast->pod;
         $pod_table_requested = $pod_document && $self->_pod_uses_runtime_table($ast) ? 1 : 0;
         $pod_table_value     = undef;
+        $features            = $ast->features // {};
+        $source_types        = {};
         my @decls;
         my @top_stmts;
         my @role_decls;
@@ -3091,6 +3097,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $p      = $current_func->params->[ $i + $hidden_count ];
             my $pname  = $ast->params->[$i]{name};
             my $ptype  = $self->_param_ir_type_name( $ast->params->[$i] ) // 'Any';
+            $source_types->{$pname} = $ptype;
             if ( $captured_cell->{$pname} ) {
 
                 # The parameter's storage is shared with a nested closure, so it lives in a heap cell that outlives
@@ -4100,6 +4107,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $alloca = $builder->build_alloca( $ir_type, $self->unique_value_name( '%' . $ast->name . '.addr' ), undef, $line, $col, $ast->name, $ast->type );
         }
         $symbols->{ $ast->name } = $alloca;
+        $source_types->{ $ast->name } = $ast->type // 'Any';
         $self->_note_regex_descriptor_slot( $ast->name, $ast->postfix ? undef : $ast->init, $alloca );
         for my $a ( $ast->attrs->@* ) {
             Carp::croak( "Unknown variable attribute ':" . $a->{name} . "' at " . $self->_loc($ast) ) unless $a->{name} eq 'weak';
@@ -10442,7 +10450,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         for my $policy (
             [ Brocken::ICB::FUEL(),          $fuel ],
             [ Brocken::ICB::MEMORY_LIMIT(),  $mem_limit ],
-            [ Brocken::ICB::CAPABILITIES(),  $capabilities ],
+            # A share-nothing isolate never inherits permission to spawn shared-memory threads.
+            [ Brocken::ICB::CAPABILITIES(),  $capabilities & ~$Brocken::CAP_SHARED_THREADS ],
         ) {
             my ( $offset, $value ) = $policy->@*;
             my $addr = $wb->build_add( $params[0], Brocken::Lindsay::IR::Constant->new( type => $i64, value => $offset ) );
@@ -10483,6 +10492,240 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_isolate_join( $handle, undef, $line, $col );
     }
 
+    method _thread_require_feature($name, $ast) {
+        Carp::croak( "Brocken::$name requires use feature 'brocken_shared_threads' at " . $self->_loc($ast) )
+            unless $features->{'brocken_shared_threads'};
+        return;
+    }
+
+    method _thread_require_native($ast) {
+        Carp::croak( "Shared-memory threads are not supported on Wasm targets at " . $self->_loc($ast) ) if $target_is_wasm;
+        return;
+    }
+
+    method _thread_source_type($ast) {
+        return 'thread' if $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $ast->name eq 'thread_create';
+        return $source_types->{ $ast->name } if $ast->isa('Brocken::Katsuro::AST::Expr::Var');
+        return undef;
+    }
+
+    method _thread_require_handle($ast, $lowered, $op) {
+        my $src = $self->_thread_source_type($ast);
+        Carp::croak( "Brocken::$op expects a typed thread handle at " . $self->_loc($ast) )
+            unless defined $src && $src eq 'thread';
+        return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(), $ast->line, $ast->col, 1 );
+    }
+
+    method _lower_thread_create($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_thread_require_feature( 'thread_create', $ast );
+        $self->_thread_require_native($ast);
+        my $arg_asts = $ast->args;
+        Carp::croak( "Brocken::thread_create expects a sub name and up to 5 arguments at " . $self->_loc($ast) )
+            unless $arg_asts->@* >= 1 && $arg_asts->@* <= 6;
+
+        my $name_ast = $arg_asts->[0];
+        my $name;
+        if ( $name_ast->isa('Brocken::Katsuro::AST::Expr::Ident') ) {
+            $name = $name_ast->name;
+        }
+        elsif ( $name_ast->isa('Brocken::Katsuro::AST::Expr::Call') && !$name_ast->args->@* ) {
+            $name = $name_ast->func_name;
+        }
+        elsif ( $name_ast->isa('Brocken::Katsuro::AST::Expr::Const') && $name_ast->type eq 'String' ) {
+            $name = $name_ast->value;
+        }
+        else {
+            Carp::croak( "First argument to Brocken::thread_create must be a sub name at " . $self->_loc($ast) );
+        }
+        my $callee = $self->_resolve_callee_function($name);
+        Carp::croak( "Unknown thread worker '$name' at " . $self->_loc($ast) ) unless $callee;
+
+        my (@args, @arg_srcs);
+        for my $i ( 1 .. $#$arg_asts ) {
+            push @args, $self->lower_expression( $arg_asts->[$i] );
+            push @arg_srcs, $self->_thread_source_type( $arg_asts->[$i] );
+        }
+        my $i64 = Brocken::Lindsay::IR::Type::i64();
+        my $ptr = Brocken::Lindsay::IR::Type::ptr();
+        for my $i ( 0 .. $#args ) {
+            my $ty  = $args[$i]->type;
+            my $src = $arg_srcs[$i];
+            my $is_integer = $ty && $ty->kind eq 'int' && $ty->bits <= 64;
+            my $is_shared  = defined $src && $src eq 'shared' && $ty && $ty->kind eq 'ptr';
+            Carp::croak( "Thread arguments must be 64-bit-or-narrow integer scalars or typed shared handles at "
+                . $self->_loc($ast) )
+                unless $is_integer || $is_shared;
+        }
+
+        # The backend hands the wrapper a process-owned record, not an alloca. Slot +8 of that record is the ICB view
+        # the worker uses as its hidden heap base; the wrapper frees the whole record on exit so join never races with
+        # a detached worker and no parent frame owns worker state.
+        my @params = ( Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__record' ) );
+        for my $i ( 0 .. $#args ) {
+            push @params, Brocken::Lindsay::IR::Value->new( type => $args[$i]->type, name => '%arg' . $i );
+        }
+        my $wrapper_name = '__thread_' . $thread_wrapper_id++;
+        my $wrapper = Brocken::Lindsay::IR::Function->new(
+            name        => $wrapper_name,
+            return_type => $i64,
+            params      => \@params
+        );
+        $module->add_function($wrapper);
+        $functions->{$wrapper_name} = $wrapper;
+
+        my @callee_params = $callee->params->@*;
+        my @call_args;
+        my $has_hidden_hb = @callee_params && $callee_params[0]->name eq '%__heap_base' ? 1 : 0;
+
+        my $wb    = Brocken::Lindsay::IR::Builder->new();
+        my $entry = $wrapper->append_block('entry');
+        $wb->position_at_end($entry);
+        my $record = $params[0];
+        my $icb_addr = $wb->build_add( $record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 8 ), undef, $line, $col );
+        my $icb      = $wb->build_load( $ptr, $icb_addr, undef, $line, $col );
+        if ($has_hidden_hb) {
+            push @call_args, $icb;
+            shift @callee_params;
+            if ( @callee_params && $callee_params[0]->name eq '%__want' ) {
+                push @call_args, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 );
+                shift @callee_params;
+            }
+            for my $p (@callee_params) {
+                Carp::croak( "Thread worker '$name' must not be variadic, closure-based, or tuple-returning at "
+                    . $self->_loc($ast) )
+                    if $p->name eq '%__args' || $p->name eq '%__env' || $p->name =~ /^%__ret\d+$/;
+            }
+        }
+        Carp::croak( "Thread worker '$name' expects " . scalar(@callee_params) . " argument(s), got " . scalar(@args)
+            . " at " . $self->_loc($ast) )
+            unless @callee_params == @args;
+
+        for my $i ( 0 .. $#args ) {
+            my $src     = $params[ $i + 1 ];
+            my $dst     = $callee_params[$i];
+            my $src_ty  = $src->type;
+            my $dst_ty  = $dst->type;
+            if ( $src_ty->kind eq $dst_ty->kind && $src_ty->bits == $dst_ty->bits ) {
+                push @call_args, $src;
+                next;
+            }
+            if ( $src_ty->bits == 64 && $dst_ty->bits == 64 &&
+                ( ( $src_ty->kind eq 'ptr' && $dst_ty->kind eq 'int' ) ||
+                  ( $src_ty->kind eq 'int' && $dst_ty->kind eq 'ptr' ) ) ) {
+                push @call_args, $src;
+                next;
+            }
+            if ( $src_ty->kind eq 'int' && $dst_ty->kind eq 'int' ) {
+                if ( $src_ty->bits < $dst_ty->bits ) {
+                    my $wide = ( $src_ty->is_signed && $src_ty->bits > 1 ) ?
+                        $wb->build_sext( $src, $dst_ty, undef, $line, $col ) :
+                        $wb->build_zext( $src, $dst_ty, undef, $line, $col );
+                    push @call_args, $wide;
+                    next;
+                }
+                if ( $src_ty->bits > $dst_ty->bits ) {
+                    my $mask = ( 1 << $dst_ty->bits ) - 1;
+                    my $mask_val = Brocken::Lindsay::IR::Constant->new( type => $src_ty, value => $mask );
+                    push @call_args, $wb->build_and( $src, $mask_val, undef, $line, $col, $dst_ty );
+                    next;
+                }
+            }
+            Carp::croak( "Thread argument $i cannot be converted from " . $src_ty->as_string . " to "
+                . $dst_ty->as_string . " at " . $self->_loc($ast) );
+        }
+
+        # A shared worker keeps private control words; allocator state is redirected by the SHARED_HEAP field the
+        # backend seeds from the process-owned block returned by thread_shared_state_init.
+        for my $policy (
+            [ Brocken::ICB::FUEL(),          $fuel ],
+            [ Brocken::ICB::MEMORY_LIMIT(),  $mem_limit ],
+            [ Brocken::ICB::CAPABILITIES(),  $capabilities ],
+        ) {
+            my ( $offset, $value ) = $policy->@*;
+            my $addr = $wb->build_add( $icb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => $offset ) );
+            $wb->build_store( Brocken::Lindsay::IR::Constant->new( type => $i64, value => $value ), $addr );
+        }
+
+        my $result = $wb->build_call( $callee, \@call_args, undef, $line, $col );
+        my $ret_type = $callee->return_type // Brocken::Lindsay::IR::Type::void();
+        my $ret;
+        if ( $ret_type->kind eq 'void' ) {
+            $ret = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 );
+        }
+        elsif ( $ret_type->kind eq 'int' && $ret_type->bits <= 64 ) {
+            $ret = $ret_type->bits == 64 ? $result :
+                ( $result->type->is_signed ?
+                    $wb->build_sext( $result, $i64, undef, $line, $col ) :
+                    $wb->build_zext( $result, $i64, undef, $line, $col ) );
+        }
+        else {
+            Carp::croak( "Thread worker '$name' must return an integer scalar compatible with i64 at "
+                . $self->_loc($ast) );
+        }
+
+        # Save the result and the pre-release ownership state across the release call (which may clobber the return
+        # register and, for a detached worker, free the record). A joined worker returns its result for
+        # pthread_join/GetExitCodeThread. A detached worker returns 0: the raw PE entry stub turns the last exiting
+        # thread's status into the process status, so returning a user value could overwrite the program's exit code.
+        my $release = $functions->{'Brocken::Runtime::thread_record_release'}
+            or Carp::croak( "thread_create requires the shared-heap runtime at " . $self->_loc($ast) );
+        my $ret_slot = $wb->build_alloca( $i64, $self->unique_value_name('%__thread_ret.addr'), undef, $line, $col );
+        my $state_slot = $wb->build_alloca( $i64, $self->unique_value_name('%__thread_state.addr'), undef, $line, $col );
+        my $state_addr = $wb->build_add(
+            $record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 48 ), undef, $line, $col
+        );
+        my $state_before = $wb->build_load( $i64, $state_addr, undef, $line, $col );
+        $wb->build_store( $ret,   $ret_slot,   $line, $col );
+        $wb->build_store( $state_before, $state_slot, $line, $col );
+        $wb->build_call( $release, [ $record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ) ], undef, $line, $col );
+        $ret          = $wb->build_load( $i64, $ret_slot, undef, $line, $col );
+        my $state     = $wb->build_load( $i64, $state_slot, undef, $line, $col );
+        my $detached  = $wb->build_icmp( 'eq', $state, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ), undef, $line, $col );
+        $ret          = $wb->build_select( $detached, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ), $ret, undef, $line, $col );
+        $wb->build_ret($ret);
+
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        my $init = $functions->{'Brocken::Runtime::thread_shared_state_init'}
+            or Carp::croak( "thread_create requires the shared-heap runtime at " . $self->_loc($ast) );
+        my $hb_sym = $symbols->{'__heap_base'}
+            or Carp::croak( "thread_create requires a heap base at " . $self->_loc($ast) );
+        my $hb = $builder->build_load( $ptr, $hb_sym, undef, $line, $col );
+        my $shared = $builder->build_call( $init, [$hb], undef, $line, $col );
+        return $builder->build_thread_create( $wrapper, [ $shared, @args ], undef, $line, $col );
+    }
+
+    method _lower_thread_join($ast, $args) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_thread_require_feature( 'thread_join', $ast );
+        $self->_thread_require_native($ast);
+        Carp::croak( "Brocken::thread_join expects one thread handle at " . $self->_loc($ast) )
+            unless @$args == 1;
+        my $handle = $self->_thread_require_handle( $ast->args->[0], $args->[0], 'thread_join' );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        return $builder->build_thread_join( $handle, undef, $line, $col );
+    }
+
+    method _lower_thread_detach($ast, $args) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_thread_require_feature( 'thread_detach', $ast );
+        $self->_thread_require_native($ast);
+        Carp::croak( "Brocken::thread_detach expects one thread handle at " . $self->_loc($ast) )
+            unless @$args == 1;
+        my $handle = $self->_thread_require_handle( $ast->args->[0], $args->[0], 'thread_detach' );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        return $builder->build_thread_detach( $handle, $line, $col );
+    }
+
+    method _lower_thread_id($ast, $args) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_thread_require_feature( 'thread_id', $ast );
+        $self->_thread_require_native($ast);
+        Carp::croak( "Brocken::thread_id expects no arguments at " . $self->_loc($ast) ) if @$args;
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        return $builder->build_thread_id( undef, $line, $col );
+    }
+
     method lower_intrinsic($ast) {
         my $name = $ast->name;
         my @args;
@@ -10490,6 +10733,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $self->lower_builtin( substr( $name, length('builtin::') ), $ast ) if $name =~ /^builtin::/;
         return $self->_lower_fiber_create($ast) if $name eq 'fiber_create';
         return $self->_lower_isolate_create($ast) if $name eq 'isolate_create';
+        return $self->_lower_thread_create($ast)  if $name eq 'thread_create';
         for my $arg ( $ast->args->@* ) {
             push @args, $self->lower_expression($arg);
         }
@@ -10497,6 +10741,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $self->_lower_fiber_yield( $ast, \@args ) if $name eq 'fiber_yield';
         return $self->_lower_fiber_await( $ast, \@args ) if $name eq 'fiber_await';
         return $self->_lower_isolate_join( $ast, \@args ) if $name eq 'isolate_join';
+        return $self->_lower_thread_join( $ast, \@args )  if $name eq 'thread_join';
+        return $self->_lower_thread_detach( $ast, \@args ) if $name eq 'thread_detach';
+        return $self->_lower_thread_id( $ast, \@args )     if $name eq 'thread_id';
 
         # Pointer arithmetic is typed `ptr` regardless of its operands: the result is an address, not the untagged fat
         # scalar the left operand's `dynamic` type would otherwise make it. Without the explicit result type,

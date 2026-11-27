@@ -160,6 +160,16 @@ package Brocken::Runtime {
         return $state;
     }
 
+    # A shared state block owns allocator metadata but need not own the arena. The main ICB publishes a state block that
+    # keeps its existing arena, so deriving the arena from the state pointer would make block_of() miss every object
+    # allocated before the first thread. State blocks store their arena base in the unwind_ip tail word, which the
+    # allocator never reads from a state block. For the single-heap alias the arena is still ICB-sized from $hb.
+    sub shared_arena_base( ptr $hb ) : returns(ptr) {
+        my ptr $state = get_shared_heap($hb);
+        return Brocken::ptr_add( $hb, icb_size() ) if Brocken::ptr_cmp_eq( $state, 0 );
+        return Brocken::load_i64( Brocken::ptr_add( $state, Brocken::icb_unwind_ip() ) );
+    }
+
     # Shared-heap state blocks carry a process-owned lock in the tail words a normal ICB reserves for EH/unwind state.
     # The re-entrancy owner/depth words live on each private ICB view: reading a shared owner word before the mutex is held
     # would itself be a race. With SHARED_HEAP == 0 every helper below is a no-op: single-heap programs keep the old
@@ -240,6 +250,91 @@ package Brocken::Runtime {
         return;
     }
 
+    # Publish one process-owned state block for shared-memory threads. It copies the allocator/GC prefix from the main
+    # ICB, so allocations made before the first thread remain in the same arena, and installs the process lock in the
+    # state block rather than in the main ICB's process/EH tail. Subsequent calls reuse the published block.
+    sub thread_shared_state_init( ptr $main_hb ) : returns(ptr) {
+        my ptr $sh = get_shared_heap($main_hb);
+        return $sh if Brocken::ptr_cmp_eq( $sh, 0 ) == 0;
+
+        $sh = ffi_malloc( icb_size() );
+        return $sh if Brocken::ptr_cmp_eq( $sh, 0 ) != 0;
+
+        my i64 $off = 0;
+        while ( Brocken::ptr_cmp_lt( $off, Brocken::icb_shared_lock() ) ) {
+            Brocken::store_i64( Brocken::ptr_add( $sh, $off ), Brocken::load_i64( Brocken::ptr_add( $main_hb, $off ) ) );
+            $off = Brocken::i64_add( $off, 8 );
+        }
+        shared_heap_lock_init($sh);
+        # The 64-byte process lock spans the unwind_ip tail word, so publish the arena base only after zeroing the lock.
+        Brocken::store_i64( Brocken::ptr_add( $sh, Brocken::icb_unwind_ip() ),
+            Brocken::ptr_add( $main_hb, icb_size() ) );
+        Brocken::store_i64( shared_heap_lock_owner_ptr($main_hb), 0 );
+        Brocken::store_i64( shared_heap_lock_depth_ptr($main_hb), 0 );
+        set_shared_heap( $main_hb, $sh );
+        return $sh;
+    }
+
+    # Exactly-once release for a thread record. Offsets mirror Brocken::Jenny::ThreadHeap's layout: +16 is the shared
+    # state block and +48 is a small ownership state:
+    #   0 join-owned, 1 detach requested, 2 worker finished, 3 released.
+    # The worker calls op 0 as it exits, detach calls op 1, and join calls op 2 after reaping the OS thread. The state
+    # transition takes the process mutex directly from the shared state block. Using shared_heap_enter here would pass
+    # the worker's ICB re-entrancy words from both parent and worker, so a live worker holding that lock could make a
+    # concurrent detach look re-entrant and skip mutex_lock. No nested shared-heap helper runs in this function, so a
+    # direct lock is sufficient. The free itself happens after unlocking because the state block is not being freed.
+    sub thread_record_release( ptr $record, i64 $op ) : returns(void) {
+        my ptr $sh        = Brocken::load_i64( Brocken::ptr_add( $record, 16 ) );
+        my ptr $state_ptr = Brocken::ptr_add( $record, 48 );
+        my i64 $locked    = 0;
+        if ( Brocken::ptr_cmp_eq( $sh, 0 ) == 0 ) {
+            Brocken::mutex_lock( Brocken::ptr_add( $sh, Brocken::icb_shared_lock() ) );
+            $locked = 1;
+        }
+
+        my i64 $state   = Brocken::load_i64($state_ptr);
+        my i64 $release = 0;
+        if ( $op == 0 ) {
+            if ( $state == 0 ) {
+                Brocken::store_i64( $state_ptr, 2 );
+            }
+            elsif ( $state == 1 ) {
+                Brocken::store_i64( $state_ptr, 3 );
+                $release = 1;
+            }
+        }
+        elsif ( $op == 1 ) {
+            if ( $state == 0 ) {
+                Brocken::store_i64( $state_ptr, 1 );
+            }
+            elsif ( $state == 2 ) {
+                Brocken::store_i64( $state_ptr, 3 );
+                $release = 1;
+            }
+        }
+        elsif ( $op == 2 ) {
+            # Join only runs after the OS worker has been reaped, so no later op 0 can arrive. State 0 means the worker
+            # never published completion; the join must still release the record rather than hand it to a dead worker.
+            if ( $state == 0 || $state == 2 ) {
+                Brocken::store_i64( $state_ptr, 3 );
+                $release = 1;
+            }
+        }
+
+        if ( $locked != 0 ) {
+            Brocken::mutex_unlock( Brocken::ptr_add( $sh, Brocken::icb_shared_lock() ) );
+        }
+
+        if ( $release != 0 ) {
+            ffi_free( Brocken::load_i64( Brocken::ptr_add( $record, 8 ) ) );
+            ffi_free( Brocken::load_i64( Brocken::ptr_add( $record, 24 ) ) );
+            ffi_free( Brocken::load_i64( Brocken::ptr_add( $record, 32 ) ) );
+            ffi_free( Brocken::load_i64( Brocken::ptr_add( $record, 40 ) ) );
+            ffi_free($record);
+        }
+        return;
+    }
+
     # Immix block geometry
     # A block is block_size() bytes. Every block begins on a block_size grid anchored at the arena base, i.e. the first block
     # immediately after the ICB. These helpers resolve to Brocken::ICB::BLOCK_* through compiler intrinsics, so the runtime
@@ -252,7 +347,7 @@ package Brocken::Runtime {
     # Base of the block that owns the allocation at $addr. Every block is aligned to a block_size grid anchored at the arena
     # base, so the owning block is the arena-aligned region that contains $addr. Returns 0 for Large Object Space (LOS).
     sub block_of( ptr $hb, ptr $addr ) : returns(ptr) {
-        my ptr $arena      = Brocken::ptr_add( shared_heap($hb), icb_size() );
+        my ptr $arena      = shared_arena_base($hb);
         my i64 $offset     = Brocken::ptr_sub( $addr, $arena );
         my i64 $arena_size = get_arena_size($hb);
         return 0 if Brocken::ptr_cmp_lt( $offset, 0 ) != 0 || Brocken::ptr_cmp_ge( $offset, $arena_size ) != 0;
@@ -295,6 +390,8 @@ package Brocken::Runtime {
     sub _seed_shared_heap( ptr $heap_base, ptr $sh, i64 $heap_size ) {
         set_arena_size( $heap_base, $heap_size );
         set_los_head( $heap_base, Brocken::ptr_add( $sh, $heap_size ) );
+        # Publish the arena base for block_of(). A thread state block may point at an arena that is not adjacent to it.
+        Brocken::store_i64( Brocken::ptr_add( $sh, Brocken::icb_unwind_ip() ), Brocken::ptr_add( $sh, icb_size() ) );
 
         # Block starts after the heap state block (icb_size() bytes). Cannot read current_block from the state yet, it
         # hasn't been initialized, so compute it directly from $sh.

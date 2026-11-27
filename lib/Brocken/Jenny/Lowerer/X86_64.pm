@@ -6,6 +6,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
     use Brocken::Jenny::MIR;
     use Brocken::Jenny::StackGuard;
     use Brocken::Jenny::IsolateHeap;
+    use Brocken::Jenny::ThreadHeap;
     use Brocken::Jenny::Channel;
     use Brocken::Jenny::FCB qw[fcb_layout];
     use Brocken::ICB;
@@ -4633,17 +4634,25 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate') ) {
                     my $callee   = $inst->callee;
-                    my $stack_sz = 64 * 1024;
+                    my $shared   = $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate');
+                    my @ir_args  = $inst->operands->@*;
+                    my $shared_state = $shared ? shift @ir_args : undef;
+                    my $stack_sz = $shared ? Brocken::Jenny::ThreadHeap::STACK_SIZE() : 64 * 1024;
                     my $i64      = Brocken::Lindsay::IR::Type::i64();
                     my $ptr      = Brocken::Lindsay::IR::Type::ptr();
                     my $stack    = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name . '.stk', type => $ptr );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'alloca',
-                            operands => [ $stack, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $stack_sz, type => $i64 ) ],
-                            comment  => 'isolate stack'
-                        )
-                    );
+                    if ($shared) {
+                        Brocken::Jenny::ThreadHeap::alloc( $mbb, $platform, $stack, $stack_sz, $inst->name . ' thread stack' );
+                    }
+                    else {
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'alloca',
+                                operands => [ $stack, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $stack_sz, type => $i64 ) ],
+                                comment  => 'isolate stack'
+                            )
+                        );
+                    }
                     my $fptr = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name . '.fptr', type => $ptr );
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
@@ -4653,13 +4662,19 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                         )
                     );
                     my $fcb = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name . '.fcb', type => $ptr );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'alloca',
-                            operands => [ $fcb, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $fcl->{size}, type => $i64 ) ],
-                            comment  => 'isolate FCB'
-                        )
-                    );
+                    if ($shared) {
+                        Brocken::Jenny::ThreadHeap::alloc( $mbb, $platform, $fcb, $fcl->{size}, $inst->name . ' thread FCB' );
+                        Brocken::Jenny::ThreadHeap::zero( $mbb, $fcb, $fcl->{size}, $inst->name . '.fcb' );
+                    }
+                    else {
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'alloca',
+                                operands => [ $fcb, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $fcl->{size}, type => $i64 ) ],
+                                comment  => 'isolate FCB'
+                            )
+                        );
+                    }
                     my $saved_rsp = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name . '.rsp', type => $i64 );
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
@@ -4754,7 +4769,13 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                         )
                     );
                     my $icb = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name . '.icb', type => $ptr );
-                    Brocken::Jenny::IsolateHeap::emit_create( $mbb, $platform, $icb, $inst->name );
+                    if ($shared) {
+                        my $sh_op = $self->_lower_opnd($shared_state);
+                        Brocken::Jenny::ThreadHeap::emit_view( $mbb, $platform, $icb, $sh_op, $inst->name );
+                    }
+                    else {
+                        Brocken::Jenny::IsolateHeap::emit_create( $mbb, $platform, $icb, $inst->name );
+                    }
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
                             opcode   => 'store',
@@ -4788,35 +4809,93 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                             comment => 'isolate stack limit += stack_sz/4 (16 KiB cushion)'
                         )
                     );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'store',
-                            operands => [
-                                Brocken::Jenny::MIR::MachineOperand->new(
-                                    kind  => 'mem',
-                                    value => { base => $inst->name . '.icb', disp => Brocken::ICB::STACK_LIMIT },
-                                    type  => $i64
-                                ),
-                                $isol_limit
-                            ],
-                            comment => 'ICB.stack_limit = stack + 16 KiB'
-                        )
-                    );
+                    if ($shared) {
+                        # The trampoline runs the worker on the OS thread's own stack, not on the malloc'd region used for
+                        # FCB bookkeeping. A heap-derived limit would look far above the real stack pointer and trip the
+                        # stack guard immediately; zero disables that guard for shared workers.
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'store_imm',
+                                operands => [
+                                    Brocken::Jenny::MIR::MachineOperand->new(
+                                        kind  => 'mem',
+                                        value => { base => $inst->name . '.icb', disp => Brocken::ICB::STACK_LIMIT },
+                                        type  => $i64
+                                    ),
+                                    Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0, type => $i64 )
+                                ],
+                                comment => 'ICB.stack_limit = unlimited (shared worker uses the OS thread stack)'
+                            )
+                        );
+                    }
+                    else {
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'store',
+                                operands => [
+                                    Brocken::Jenny::MIR::MachineOperand->new(
+                                        kind  => 'mem',
+                                        value => { base => $inst->name . '.icb', disp => Brocken::ICB::STACK_LIMIT },
+                                        type  => $i64
+                                    ),
+                                    $isol_limit
+                                ],
+                                comment => 'ICB.stack_limit = stack + 16 KiB'
+                            )
+                        );
+                    }
                     # The trampoline loads arg0..arg5 from offsets 16+. Slot 0 now carries the isolate's ICB, matching the
                     # hidden %__heap_base parameter of a compiled Brocken function, so user operands start at slot 1.
                     my $max_args = 5;
-                    my @ir_args  = $inst->operands->@*;
                     my $num_args = scalar @ir_args;
                     $num_args = $max_args if $num_args > $max_args;
                     my $arg_size = 24 + 8 * $num_args;
                     my $arg      = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name . '.arg', type => $ptr );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'alloca',
-                            operands => [ $arg, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $arg_size, type => $i64 ) ],
-                            comment  => "isolate arg {FCB,ICB,ICB,$num_args args}"
-                        )
-                    );
+                    if ($shared) {
+                        Brocken::Jenny::ThreadHeap::alloc( $mbb, $platform, $arg, $arg_size, $inst->name . ' thread args' );
+                        Brocken::Jenny::ThreadHeap::zero( $mbb, $arg, $arg_size, $inst->name . '.arg' );
+                    }
+                    else {
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'alloca',
+                                operands => [ $arg, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $arg_size, type => $i64 ) ],
+                                comment  => "isolate arg {FCB,ICB,ICB,$num_args args}"
+                            )
+                        );
+                    }
+
+                    # Create the handle record before filling the trampoline argument block: a shared worker receives
+                    # the record as its hidden argument so it can release every process-owned allocation on exit.
+                    my $handle = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name . '.handle', type => $ptr );
+                    if ($shared) {
+                        Brocken::Jenny::ThreadHeap::emit_record(
+                            $mbb, $platform, $handle, $icb, $self->_lower_opnd($shared_state), $stack, $fcb, $arg, $inst->name
+                        );
+                    }
+                    else {
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'alloca',
+                                operands => [ $handle, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 16, type => $i64 ) ],
+                                comment  => 'handle {thread,heap} storage'
+                            )
+                        );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'store',
+                                operands => [
+                                    Brocken::Jenny::MIR::MachineOperand->new(
+                                        kind  => 'mem',
+                                        value => { base => $inst->name . '.handle', disp => 8 },
+                                        type  => $ptr
+                                    ),
+                                    $icb
+                                ],
+                                comment => 'handle.heap = isolate ICB'
+                            )
+                        );
+                    }
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
                             opcode   => 'store',
@@ -4854,9 +4933,9 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                                     value => { base => $inst->name . '.arg', disp => 16 },
                                     type  => $ptr
                                 ),
-                                $icb
+                                $shared ? $handle : $icb
                             ],
-                            comment => 'arg.heap_base (worker %__heap_base)'
+                            comment => $shared ? 'arg.thread_record (worker %__record)' : 'arg.heap_base (worker %__heap_base)'
                         )
                     );
 
@@ -4877,29 +4956,6 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                             opcode   => 'lea_func',
                             operands => [ $tramp, Brocken::Jenny::MIR::MachineOperand->new( kind => 'func', value => '_isolate_trampoline' ) ],
                             comment  => 'load trampoline addr'
-                        )
-                    );
-                    # { thread, heap base }: join receives the record pointer and needs the base to release the mapping.
-                    my $handle = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name . '.handle', type => $ptr );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'alloca',
-                            operands => [ $handle, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 16, type => $i64 ) ],
-                            comment  => 'handle {thread,heap} storage'
-                        )
-                    );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'store',
-                            operands => [
-                                Brocken::Jenny::MIR::MachineOperand->new(
-                                    kind  => 'mem',
-                                    value => { base => $inst->name . '.handle', disp => 8 },
-                                    type  => $ptr
-                                ),
-                                $icb
-                            ],
-                            comment => 'handle.heap = isolate ICB'
                         )
                     );
                     if ( $platform->is_windows ) {
@@ -4997,6 +5053,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateJoin') ) {
                     my $i64     = Brocken::Lindsay::IR::Type::i64();
                     my $ptr     = Brocken::Lindsay::IR::Type::ptr();
+                    my $shared  = $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin');
                     my $isolate = $inst->operands->[0];
                     my $reg     = $self->_lower_opnd($isolate);
                     my $tag     = $inst->name // 'anon' . int($inst);
@@ -5105,7 +5162,13 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                                 comment  => 'CloseHandle'
                             )
                         );
-                        Brocken::Jenny::IsolateHeap::emit_reclaim( $mbb, $platform, $heap, $tag );
+                        if ($shared) {
+                            # The worker publishes completion on exit; join's release call below is the only owner that
+                            # frees the record after GetExitCodeThread copies the result into $tag.rv.
+                        }
+                        else {
+                            Brocken::Jenny::IsolateHeap::emit_reclaim( $mbb, $platform, $heap, $tag );
+                        }
 
                         if ( defined $inst->name ) {
                             my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
@@ -5124,6 +5187,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                                 )
                             );
                         }
+                        Brocken::Jenny::ThreadHeap::emit_release( $mbb, $platform, $reg, 2, $tag ) if $shared;
                     }
                     else {
                         my $retv_slot = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $tag . '.rv', type => $ptr );
@@ -5155,7 +5219,12 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                                 comment  => 'pthread_join'
                             )
                         );
-                        Brocken::Jenny::IsolateHeap::emit_reclaim( $mbb, $platform, $heap, $tag );
+                        if ($shared) {
+                            # Shared workers publish completion on exit; the release call below frees process-owned records exactly once.
+                        }
+                        else {
+                            Brocken::Jenny::IsolateHeap::emit_reclaim( $mbb, $platform, $heap, $tag );
+                        }
                         if ( defined $inst->name ) {
                             my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
                             $mbb->add_instruction(
@@ -5173,7 +5242,16 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                                 )
                             );
                         }
+                        Brocken::Jenny::ThreadHeap::emit_release( $mbb, $platform, $reg, 2, $tag ) if $shared;
                     }
+                }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach') ) {
+                    my $reg = $self->_lower_opnd( $inst->operands->[0] );
+                    Brocken::Jenny::ThreadHeap::emit_detach( $mbb, $platform, $reg, $inst->name // 'detach' );
+                }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId') ) {
+                    my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
+                    Brocken::Jenny::ThreadHeap::emit_id( $mbb, $platform, $dst, $inst->name // 'thread_id' );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Syscall') ) {
                     my @args     = $inst->operands->@*;

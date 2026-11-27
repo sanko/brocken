@@ -590,6 +590,63 @@ class Brocken::Lindsay::IR::Builder v0.0.1 {
         return $insert_block->append_inst($inst);
     }
 
+    method build_thread_create( $callee, $args, $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::ThreadCreate->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::ptr(),
+            opcode   => 'thread_create',
+            callee   => $callee,
+            operands => $args,
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_thread_join( $thread, $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::ThreadJoin->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::i64(),
+            opcode   => 'thread_join',
+            operands => [$thread],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_thread_detach( $thread, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::ThreadDetach->new(
+            name     => $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::void(),
+            opcode   => 'thread_detach',
+            operands => [$thread],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_thread_id( $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::ThreadId->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::i64(),
+            opcode   => 'thread_id',
+            operands => [],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
     method build_chan_create( $capacity, $name = undef, $line = 0, $col = 0 ) {
         my $inst = Brocken::Lindsay::IR::Instruction::ChanCreate->new(
             name     => $name // $self->_next_id(),

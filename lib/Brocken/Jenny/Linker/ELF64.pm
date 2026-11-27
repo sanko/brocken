@@ -258,8 +258,10 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         #   pthread_cond_broadcast = +104 (offset 13, index 13)
         #   _init_tls            = +112 (offset 14, index 14)
         #   _rtld_call_init      = +120 (offset 15, index 15)
+        #   pthread_detach       = +128 (offset 16, index 16)
+        #   pthread_self         = +136 (offset 17, index 17)
         # Slot 0-2 reserved (0, DYNAMIC, LINK_MAP).
-        # Dynamically registered extern functions get slots starting at +128.
+        # Dynamically registered extern functions get slots starting at +144.
         my $fixed_imports = {
             dlopen                 => 24,
             dlsym                  => 32,
@@ -274,7 +276,9 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             pthread_cond_signal    => 96,
             pthread_cond_broadcast => 104,
             _init_tls              => 112,
-            _rtld_call_init        => 120
+            _rtld_call_init        => 120,
+            pthread_detach         => 128,
+            pthread_self           => 136
         };
         my $got_base = $self->layout->get('.got')->{rva};
         return $got_base + $fixed_imports->{$name}       if exists $fixed_imports->{$name};
@@ -665,8 +669,9 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             delete $extern_seen{$_} for grep { $_ eq 'setjmp' || $_ eq 'longjmp' } keys %extern_seen;
         }
 
-        # Allocate GOT slots for extern functions starting at +128 (slot 16+)
-        my $next_got_offset = 128;
+        # Allocate GOT slots for extern functions after the fixed imports (slot 18+, +144). The two shared-memory
+        # thread imports above occupy the first two slots past the old dynamic-extern region.
+        my $next_got_offset = 144;
         for my $name ( sort keys %extern_seen ) {
             $_extern_got_offsets->{$name} = $next_got_offset;
             $next_got_offset += 8;
@@ -889,6 +894,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         my @exports = @{ $self->exported_funcs // [] };
         my @imports = (
             'dlopen',              'dlsym',              'pthread_create',       'pthread_join',
+            'pthread_detach',      'pthread_self',
             $platform->exit_name,  'pthread_mutex_lock', 'pthread_mutex_unlock', 'pthread_cond_wait',
             'pthread_cond_signal', 'pthread_cond_broadcast'
         );
@@ -1147,6 +1153,10 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         push @rela_entries, [ 'pthread_cond_wait',      $sym_indices{'pthread_cond_wait'} ];
         push @rela_entries, [ 'pthread_cond_signal',    $sym_indices{'pthread_cond_signal'} ];
         push @rela_entries, [ 'pthread_cond_broadcast', $sym_indices{'pthread_cond_broadcast'} ];
+
+        # Shared-memory thread runtime calls use the same GOT/PLT path as pthread_create/pthread_join.
+        push @rela_entries, [ 'pthread_detach', $sym_indices{'pthread_detach'} ];
+        push @rela_entries, [ 'pthread_self',   $sym_indices{'pthread_self'} ];
         if ( $platform->is_dragonflybsd ) {
             push @rela_entries, [ '_init_tls',       $sym_indices{'_init_tls'} ];
             push @rela_entries, [ '_rtld_call_init', $sym_indices{'_rtld_call_init'} ];
@@ -1184,7 +1194,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         # GOT layout: [0]=reserved, [1]=DT_DEBUG, [2]=LINK_MAP, [3]=dlopen, [4]=dlsym, [5]=pthread_create, [6]=exit,
         # [7]=pthread_join, [8]=sched_setaffinity, [9]=pthread_mutex_lock, [10]=pthread_mutex_unlock,
         # [11]=pthread_cond_wait, [12]=pthread_cond_signal, [13]=pthread_cond_broadcast, [14]=_init_tls,
-        # [15]=_rtld_call_init, [16+]=dynamic extern functions
+        # [15]=_rtld_call_init, [16]=pthread_detach, [17]=pthread_self, [18+]=dynamic extern functions
         # Compute total GOT slots needed: 3 reserved + max slot index from all imports
         my $max_got_offset = 0;
         for my $name (@imports) {

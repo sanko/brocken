@@ -86,6 +86,17 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
             for my $inst ( $block->instructions->@* ) {
                 my $before_mir = scalar $mbb->instructions->@*;
                 my $opcode     = $inst->opcode;
+
+                # Shared-memory threads reuse the isolate IR shapes, so ThreadCreate/ThreadJoin would otherwise fall
+                # through to the isolate stubs below and silently pretend to work on Wasm. Reject them before any stub
+                # is emitted; the source front end already rejects the intrinsics, but IR can also arrive from a builder
+                # or another lowering pass. Existing isolate diagnostics and lowering stay untouched.
+                if ( $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate') ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin')  ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach') ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId') ) {
+                    $self->_reject_wasm_thread($inst);
+                }
                 if ( $opcode eq 'add' ||
                     $opcode eq 'sub'  ||
                     $opcode eq 'mul'  ||
@@ -3406,6 +3417,23 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
             }
         }
         return undef;
+    }
+
+    # Keep the same diagnostic prefix as the source-level gate. Include whatever identity the IR carries so a dump can
+    # be matched back to the offending instruction, but never skip the rejection just because a hand-built instruction
+    # has no source location.
+    method _reject_wasm_thread($inst) {
+        my @where;
+        my $file = $inst->file // '';
+        push @where, $file if length $file;
+        my $line = $inst->line // 0;
+        my $col  = $inst->col // 0;
+        push @where, 'line ' . $line if $line;
+        push @where, 'col ' . $col  if $col;
+        my $name = $inst->name;
+        push @where, $name if defined $name && length $name;
+        push @where, $inst->opcode unless @where;
+        Carp::croak( 'Shared-memory threads are not supported on Wasm targets at ' . join( ', ', @where ) );
     }
 };
 #

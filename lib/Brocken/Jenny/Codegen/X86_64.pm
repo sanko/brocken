@@ -349,12 +349,19 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         return 0;
     }
 
-    # Check if an IR function contains isolate operations
+    # Check if an IR function contains isolate or shared-memory thread operations. ThreadCreate/ThreadJoin subclass the
+    # isolate ops, and ThreadDetach/ThreadId stand alone, but all four must trigger the trampoline/thunk path so their
+    # runtime imports survive.
     method _has_isolate_ops_ir($func) {
         for my $block ( $func->blocks->@* ) {
             for my $inst ( $block->instructions->@* ) {
                 return 1
-                    if $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate') || $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateJoin');
+                    if $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate')
+                    || $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateJoin')
+                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate')
+                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin')
+                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach')
+                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId');
             }
         }
         return 0;

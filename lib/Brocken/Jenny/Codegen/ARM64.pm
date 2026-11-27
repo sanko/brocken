@@ -187,11 +187,18 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
         return 0;
     }
 
+    # Include every shared-memory thread op here: ThreadDetach/ThreadId have no isolate call of their own, but still
+    # need the trampoline and its runtime imports to be emitted.
     method _has_isolate_ops_ir($func) {
         for my $block ( $func->blocks->@* ) {
             for my $inst ( $block->instructions->@* ) {
                 return 1
-                    if $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate') || $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateJoin');
+                    if $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate')
+                    || $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateJoin')
+                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate')
+                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin')
+                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach')
+                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId');
             }
         }
         return 0;

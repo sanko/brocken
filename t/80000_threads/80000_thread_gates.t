@@ -1,0 +1,196 @@
+use v5.42;
+use Test2::V0 '!subtest';
+use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
+use lib 'lib';
+use Brocken;
+use Test2::Tools::Brocken qw[wasm_platform temp_path run_exec];
+
+no warnings qw[experimental::class experimental::builtin portable];
+use feature qw[class];
+
+sub expect_compile_error ( $label, $src, $pattern ) {
+    my $ok  = eval { Brocken->new->compile($src); 1 };
+    my $err = $@;
+    ok( !$ok, "$label is rejected" );
+    like( $err, $pattern, "$label has the expected diagnostic" );
+    return;
+}
+
+subtest 'all four thread intrinsics require the shared-thread feature' => sub {
+    expect_compile_error(
+        'thread_create',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+sub worker(i64 $v) :returns(i64) { return $v; }
+my i64 $t = Brocken::thread_create(worker, 1);
+BROCKEN
+        qr/Brocken::thread_create requires use feature 'brocken_shared_threads'/
+    );
+    expect_compile_error(
+        'thread_join',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+my i64 $r = Brocken::thread_join(1);
+BROCKEN
+        qr/Brocken::thread_join requires use feature 'brocken_shared_threads'/
+    );
+    expect_compile_error(
+        'thread_detach',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+Brocken::thread_detach(1);
+BROCKEN
+        qr/Brocken::thread_detach requires use feature 'brocken_shared_threads'/
+    );
+    expect_compile_error(
+        'thread_id',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+my i64 $id = Brocken::thread_id();
+BROCKEN
+        qr/Brocken::thread_id requires use feature 'brocken_shared_threads'/
+    );
+};
+
+subtest 'join and detach accept only typed thread handles' => sub {
+    expect_compile_error(
+        'ordinary ptr',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+my ptr $p = Brocken::heap_base();
+my i64 $r = Brocken::thread_join($p);
+BROCKEN
+        qr/Brocken::thread_join expects a typed thread handle/
+    );
+    expect_compile_error(
+        'untyped Any',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+my $any = 7;
+Brocken::thread_detach($any);
+BROCKEN
+        qr/Brocken::thread_detach expects a typed thread handle/
+    );
+    expect_compile_error(
+        'chan handle',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+my chan $q = Brocken::chan_create(1);
+my i64 $r = Brocken::thread_join($q);
+BROCKEN
+        qr/Brocken::thread_join expects a typed thread handle/
+    );
+    expect_compile_error(
+        'class instance',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+class Box { field i64 $x; }
+my ptr $o = Box->new(x => 1);
+Brocken::thread_detach($o);
+BROCKEN
+        qr/Brocken::thread_detach expects a typed thread handle/
+    );
+    expect_compile_error(
+        'integer literal',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+my i64 $r = Brocken::thread_join(7);
+BROCKEN
+        qr/Brocken::thread_join expects a typed thread handle/
+    );
+};
+
+subtest 'every thread intrinsic emits a CAP_SHARED_THREADS check' => sub {
+    my $module = Brocken->new->compile(<<'BROCKEN');
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+sub worker(i64 $v) :returns(i64) { return $v; }
+sub create_it() :returns(ptr) { my thread $t = Brocken::thread_create(worker, 1); return $t; }
+sub join_it(thread $t) :returns(i64) { return Brocken::thread_join($t); }
+sub detach_it(thread $t) { Brocken::thread_detach($t); }
+sub get_id() :returns(i64) { return Brocken::thread_id(); }
+my ptr $handle = create_it();
+my i64 $sum = join_it($handle) + get_id();
+detach_it($handle);
+exit 0;
+BROCKEN
+    my $text = $module->as_string;
+    my @blocks = grep { /^cap_violation_\d+:/ } split /\n/, $text;
+    ok( @blocks >= 4, 'create, join, detach and id each lower a capability check' );
+    like( $text, qr/and i64 \%\d+, 32/, 'the check masks CAP_SHARED_THREADS (bit 32)' );
+};
+
+subtest 'missing CAP_SHARED_THREADS blocks thread_create at runtime' => sub {
+    my $host = Brocken->new->platform;
+SKIP: {
+        skip 'runtime capability check needs a native x86-64 host', 2
+            unless $host->is_native && $host->is_x64 && !$host->is_solaris;
+
+        my $brocken = Brocken->new( capabilities => $Brocken::default_capabilities & ~$Brocken::CAP_SHARED_THREADS );
+        my $module = eval { $brocken->compile(<<'BROCKEN') };
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+sub worker(i64 $v) :returns(i64) { return $v + 1; }
+sub attempt() :returns(ptr) {
+    my thread $t = Brocken::thread_create(worker, 41);
+    return $t;
+}
+my ptr $t = attempt();
+my ptr $hb = Brocken::heap_base();
+my i64 $err = Brocken::load_i64(Brocken::ptr_add($hb, 72));
+exit($err);
+BROCKEN
+        ok( $module, 'compiles with the shared-thread capability removed' ) or diag($@);
+        if ($module) {
+            my $funcs = $brocken->codegen->emit_functions( $module->functions );
+            my $exe   = temp_path('thread_cap') . $brocken->ext;
+            $brocken->linker->write_executable( $exe, $funcs, $brocken->platform );
+            run_exec( $exe, expected_exit => 3, name => 'capability violation sets err_code=3 before spawning' );
+        }
+        else {
+            ok( 0, 'capability violation sets err_code=3 before spawning' );
+        }
+    }
+};
+
+subtest 'Wasm rejects the four source intrinsics with the shared-thread diagnostic' => sub {
+    my $brocken = Brocken->new( platform => wasm_platform() );
+    my @cases = (
+        [ 'thread_create',
+            <<'BROCKEN' ],
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+sub worker(i64 $v) :returns(i64) { return $v; }
+my i64 $t = Brocken::thread_create(worker, 1);
+BROCKEN
+        [ 'thread_join',
+            <<'BROCKEN' ],
+use feature 'brocken_shared_threads';
+my i64 $r = Brocken::thread_join(1);
+BROCKEN
+        [ 'thread_detach',
+            <<'BROCKEN' ],
+use feature 'brocken_shared_threads';
+Brocken::thread_detach(1);
+BROCKEN
+        [ 'thread_id',
+            <<'BROCKEN' ],
+use feature 'brocken_shared_threads';
+my i64 $id = Brocken::thread_id();
+BROCKEN
+    );
+    for my $case (@cases) {
+        my ( $label, $src ) = @$case;
+        my $ok = eval { $brocken->compile($src); 1 };
+        my $err = $@;
+        ok( !$ok, "Wasm rejects $label" );
+        like( $err, qr/^Shared-memory threads are not supported on Wasm targets at /, "$label uses the exact diagnostic prefix" );
+    }
+};
+
+done_testing;

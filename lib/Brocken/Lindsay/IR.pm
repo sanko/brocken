@@ -360,6 +360,35 @@ class Brocken::Lindsay::IR::Instruction::IsolateJoin v0.0.1: isa(Brocken::Lindsa
     }
 };
 
+# Shared-memory threads reuse the isolate backend shape, so these subclass the isolate operations. Existing `isa`
+# checks keep emitting the native thread trampoline while the render spellings stay distinct in IR snapshots and tests.
+class Brocken::Lindsay::IR::Instruction::ThreadCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction::IsolateCreate) {
+    method render() {
+        my $args = join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+        return sprintf '  %s = thread_create @%s(%s)', ( $self->name // '%<anon>' ), $self->callee->name, $args;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::ThreadJoin v0.0.1: isa(Brocken::Lindsay::IR::Instruction::IsolateJoin) {
+    method render() {
+        my $thread = $self->operands->[0];
+        return sprintf '  %s = thread_join %s %s', ( $self->name // '%<anon>' ), $thread->type->as_string, $thread->as_string;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::ThreadDetach v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method render() {
+        my $thread = $self->operands->[0];
+        return sprintf '  thread_detach %s %s', $thread->type->as_string, $thread->as_string;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::ThreadId v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method render() {
+        return sprintf '  %s = thread_id', ( $self->name // '%<anon>' );
+    }
+};
+
 class Brocken::Lindsay::IR::Instruction::FiberTransfer v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
 
     method render() {

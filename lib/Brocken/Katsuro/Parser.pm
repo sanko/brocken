@@ -279,7 +279,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             ? Brocken::Katsuro::Pod->build_document( $pod_blocks, meta_gate => $pod6_meta )
             : undef;
         return Brocken::Katsuro::AST::Program->new( $self->_pos_token( $tokens->[0] // $stmts[0] ), statements => \@stmts,
-            pod => $document, uses_match_state => $uses_match_state );
+            pod => $document, uses_match_state => $uses_match_state, features => { %$features } );
     }
 
     method parse_decl_or_stmt() {

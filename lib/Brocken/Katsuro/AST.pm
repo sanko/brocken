@@ -15,6 +15,7 @@ class Brocken::Katsuro::AST::Program v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $statements : param : reader = [];    # Array of Statement Nodes
     field $pod        : param : reader = undef; # Brocken::Katsuro::Pod::Document, when Pod6 is enabled
     field $uses_match_state : param : reader = 0; # any capture regex or match variable needs the hidden match-record slot
+    field $features   : param : reader = {};     # enabled `use feature '...'` names, mirrored into the lowerer
 
     method pod_for($symbol) { $pod ? $pod->for_symbol($symbol) : undef }
     method pod_data($name)  { $pod ? $pod->data($name) : undef }
