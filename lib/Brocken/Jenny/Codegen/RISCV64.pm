@@ -50,6 +50,7 @@ class Brocken::Jenny::Codegen::RISCV64 v0.0.1 {
     method emit_functions($ir_funcs) {
         state %core_cache;
         my $strip    = Brocken::Jenny::Codegen::output_option( $output, 'strip_runtime_lines' );
+        my $dce      = Brocken::Jenny::Codegen::output_option( $output, 'dce' );
         my $plat_key = join '-', $platform->arch, ( $platform->os // '' ), ( $platform->env // '' ), $strip ? 'strip' : 'lines';
         my @core_ir;
         my @user_ir;
@@ -122,6 +123,7 @@ class Brocken::Jenny::Codegen::RISCV64 v0.0.1 {
             my $gate_mf = $self->_build_gate_dispatch_mf;
             push @result, $self->_emit_single_mf($gate_mf);
         }
+        @result = Brocken::Jenny::Codegen::prune_runtime_blobs(\@result)->@* if $dce;
         return \@result;
     }
 

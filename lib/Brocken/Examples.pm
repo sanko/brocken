@@ -29,9 +29,7 @@ package Brocken::Examples v0.0.1 {
             file   => 'isolates.bkn',
             exit   => 0,
             stdout => join "\n",
-            'isolates: started two workers',
-            'Hi 0', 'Hi 1', 'Hi 2', 'Hi 3', 'Hi 4', 'Hi 5', 'Hi 6', 'Hi 7', 'Hi 8', 'Hi 9', 'Hi 10',
-            'isolates: square result', '36', 'isolates: bump result', '141'
+            'isolates: started two workers', 'isolates: square result', '36', 'isolates: bump result', '141'
         },
         isolate_channels => {
             file   => 'isolate_channels.bkn',

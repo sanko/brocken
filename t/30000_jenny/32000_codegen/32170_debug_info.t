@@ -1,6 +1,7 @@
 use v5.42;
 use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
+use Test2::Tools::Brocken qw[run_exec temp_path executable_targets wasm_validates wasm_runner wasm_entry_value];
 use blib;
 use Brocken;
 use Brocken::Katsuro::Platform;
@@ -349,6 +350,74 @@ subtest 'output options control runtime line records' => sub {
     my @keep_core  = grep { $_->{name} =~ /^Brocken::Runtime::/ } @keep_blobs;
     ok scalar @keep_core, 'opt-out build emitted runtime blobs';
     ok( scalar( grep { ( $_->{line_locs} // [] )->@* } @keep_core ), 'opt-out restores runtime source locations' );
+
+    is Brocken->new->output->{dce}, 0, 'DCE is opt-in';
+    is Brocken->new( output => { dce => 1 } )->output->{dce}, 1, 'DCE can be enabled per compiler';
+    is Brocken::Jenny::Codegen::normalize_output_options({})->{dce}, 0, 'partial output hashes default DCE off';
+
+    my $full = Brocken->new;
+    my @full_blobs = @{ $full->codegen->emit_functions( $full->compile( $src, 'output_dce.brocken' )->functions ) };
+    my $dce = Brocken->new( output => { dce => 1 } );
+    my @dce_blobs = @{ $dce->codegen->emit_functions( $dce->compile( $src, 'output_dce.brocken' )->functions ) };
+    cmp_ok scalar @dce_blobs, '<', scalar @full_blobs, 'DCE emits fewer blobs than the full runtime';
+    ok( scalar( grep { $_->{name} !~ /^Brocken::Runtime::/ } @dce_blobs ), 'DCE keeps every user blob' );
+    ok( scalar( grep { $_->{name} eq '_BROCKEN_ENTRY' } @dce_blobs ), 'DCE keeps the entry blob' );
+    ok( scalar( grep { $_->{name} eq 'Brocken::Runtime::_bt_anchor' } @dce_blobs ), 'DCE keeps the backtrace anchor' );
+    my %dce_names = map { $_->{name} => 1 } @dce_blobs;
+    ok !$dce_names{'Brocken::Runtime::regex_substitute'}, 'unreferenced runtime helper is dropped';
+
+    my $after = Brocken->new;
+    my @after_blobs = @{ $after->codegen->emit_functions( $after->compile( $src, 'output_dce.brocken' )->functions ) };
+    is scalar @after_blobs, scalar @full_blobs, 'DCE does not mutate cached runtime blobs';
+};
+#
+subtest 'DCE follows fixups from intrinsics that lower directly to runtime calls' => sub {
+    my $src = <<'BROCKEN';
+my ptr $c = Brocken::chan_create(2);
+Brocken::chan_send($c, 7);
+my i64 $got = Brocken::chan_recv($c);
+exit $got;
+BROCKEN
+    my $brocken = Brocken->new( output => { dce => 1 } );
+    my $module  = $brocken->compile( $src, 'runtime_dce_chan.brocken' );
+    my $funcs   = $brocken->codegen->emit_functions( $module->functions );
+    my %names   = map { $_->{name} => 1 } @$funcs;
+    ok $names{'Brocken::Runtime::chan_create'}, 'DCE keeps chan_create reached through a lowered fixup';
+    ok $names{'Brocken::Runtime::chan_send'},  'DCE keeps chan_send reached through a lowered fixup';
+    ok $names{'Brocken::Runtime::chan_recv'},  'DCE keeps chan_recv reached through a lowered fixup';
+};
+#
+subtest 'DCE builds runnable images on every available target' => sub {
+    my $src = <<'BROCKEN';
+my i64 $x = 6;
+my i64 $y = 7;
+exit $x * $y;
+BROCKEN
+    for my $target ( executable_targets() ) {
+        my ( $tag, $platform ) = @$target;
+        my $brocken = Brocken->new( ( $platform ? ( platform => $platform ) : () ), output => { dce => 1 } );
+        my $module  = $brocken->compile( $src, 'runtime_dce.brocken' );
+        my $funcs   = $brocken->codegen->emit_functions( $module->functions );
+        my $name    = "DCE program [$tag]";
+        if ( $platform && $platform->arch =~ /^wasm/ ) {
+            require Brocken::Jenny::Linker::Wasm;
+            my $file = temp_path('runtime_dce') . '.wasm';
+            my $linker = Brocken::Jenny::Linker::Wasm->new;
+            $linker->set_process_state_imports( $brocken->linker->uses_process_state );
+            $linker->set_rodata( $module->rodata ) if $module->rodata && keys %{ $module->rodata };
+            $linker->write_executable( $file, $funcs, $platform );
+            SKIP: {
+                skip 'no Wasm runner is available', 2 unless wasm_runner();
+                is wasm_validates($file), 0, "$name validates";
+                my ( $got, $output ) = wasm_entry_value($file);
+                is $got + 0, 42, "$name returns 42" or diag($output);
+            }
+            next;
+        }
+        my $file = temp_path('runtime_dce') . $brocken->ext;
+        $brocken->linker->write_executable( $file, $funcs, $brocken->platform );
+        run_exec( $file, expected_exit => 42, platform => $platform, name => "$name exits 42" );
+    }
 };
 #
 done_testing;

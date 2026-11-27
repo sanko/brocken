@@ -80,6 +80,7 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
     my $pod6 = 0;
     my $pod6_meta = 0;
     my $strip_runtime_lines = 1;
+    my $dce = 0;
     my $help_cmd = 0;
     local @ARGV = @args;
     GetOptions(
@@ -89,6 +90,7 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
         'pod6' => \$pod6,
         'pod6-meta' => \$pod6_meta,
         'strip-runtime-lines!' => \$strip_runtime_lines,
+        'dce!' => \$dce,
         'h|help' => \$help_cmd,
     ) or die "Invalid options for $cmd\n";
     if ($help_cmd) {
@@ -103,6 +105,8 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
                 --strip-runtime-lines   Omit runtime source locations from .brk_line (default)
                 --no-strip-runtime-lines
                                         Keep runtime source locations for backtraces
+                --dce                   Drop unreferenced runtime helpers from the executable
+                --no-dce                Keep the full runtime (default)
                 -o, --output <file>     Output file
                 -h, --help              Show help
             END
@@ -124,7 +128,7 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
     my %opts;
     $opts{pod6} = 1 if $pod6;
     $opts{pod6_meta} = 1 if $pod6_meta;
-    $opts{output} = { strip_runtime_lines => $strip_runtime_lines };
+    $opts{output} = { strip_runtime_lines => $strip_runtime_lines, dce => $dce };
     if ($target) {
         eval {
             require Brocken::Katsuro::Platform;

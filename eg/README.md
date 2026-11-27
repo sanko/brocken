@@ -26,3 +26,14 @@ Brocken source uses the `.bkn` suffix; `.brocken` remains accepted for older pro
 perl eg/run_examples.pl
 prove -Ilib t/60000_examples/60000_examples.t
 ```
+
+The runner mirrors `bkn`'s output-shaping flags, so the same sources can be measured with or without runtime line stripping and DCE:
+
+```sh
+perl eg/run_examples.pl --no-strip-runtime-lines --no-dce
+perl eg/run_examples.pl --no-strip-runtime-lines --dce
+perl eg/run_examples.pl --strip-runtime-lines --no-dce
+perl eg/run_examples.pl --strip-runtime-lines --dce
+```
+
+It prints each executable's size plus a total, making the effect of each flag easy to compare. The compiler defaults `strip_runtime_lines` on and `dce` off; pass the flags explicitly to compare each combination.

@@ -3,7 +3,6 @@
 use feature 'brocken_native_types';
 
 sub square(i64 $value) :returns(i64) {
-    for (0..10) { say "Hi $_";  }
     return $value * $value;
 }
 
@@ -11,9 +10,10 @@ sub bump(i64 $value) :returns(i64) {
     return $value + 100;
 }
 
-say('isolates: started two workers');
 my i64 $first  = Brocken::isolate_create(square, 6);
 my i64 $second = Brocken::isolate_create(bump, 41);
+
+say('isolates: started two workers');
 my i64 $squared = Brocken::isolate_join($first);
 my i64 $bumped  = Brocken::isolate_join($second);
 say('isolates: square result');

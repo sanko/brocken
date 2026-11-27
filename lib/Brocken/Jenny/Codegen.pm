@@ -24,7 +24,7 @@ package Brocken::Jenny::Codegen v0.0.1 {
     # Output customizations are grouped under one compiler option so future image-shaping choices have a stable home.
     # strip_runtime_lines is on by default: runtime source locations dominate .brk_line in small programs, and function
     # names remain in .brk_sym for the backtrace fallback. Pass 0 to restore the old full line table.
-    my %OUTPUT_DEFAULTS = ( strip_runtime_lines => 1 );
+    my %OUTPUT_DEFAULTS = ( strip_runtime_lines => 1, dce => 0 );
 
     sub normalize_output_options($opts = {}) {
         return { %OUTPUT_DEFAULTS, %{ $opts // {} } };
@@ -32,6 +32,68 @@ package Brocken::Jenny::Codegen v0.0.1 {
 
     sub output_option($opts, $name) {
         return normalize_output_options($opts)->{$name};
+    }
+
+    # Conservative DCE over emitted blobs. The blob fixups are the authoritative call graph: several IR opcodes
+    # (channels, fibers, isolates, gates, string helpers) lower straight to named runtime calls and never appear as
+    # IR Call instructions. Everything the caller contributed plus every synthesized trampoline is a root, so this
+    # only sweeps unreferenced Brocken::Runtime:: helpers. Linker, EH, GC dispatch and backtrace anchors are roots too.
+    my %DCE_RUNTIME_ROOT = map { $_ => 1 } qw[
+        Brocken::Runtime::_bt_anchor
+        Brocken::Runtime::__eh_cleanup
+        Brocken::Runtime::__eh_personality
+        Brocken::Runtime::__seh_handler
+        Brocken::Runtime::gc_scan_class
+        Brocken::Runtime::gc_restore_class
+        Brocken::Runtime::gc_destroy_class
+    ];
+
+    sub _dce_root_runtime_name($name) {
+        return 1 if $DCE_RUNTIME_ROOT{$name};
+        return 1 if $name =~ /^Brocken::Runtime::(?:__eh_|__seh_|rt_native_throw$|get_unwind_|set_unwind_)/;
+        return 0;
+    }
+
+    sub prune_runtime_blobs($blobs) {
+        my @blobs = @$blobs;
+        my %by_name;
+        for my $i ( 0 .. $#blobs ) {
+            my $name = $blobs[$i]{name};
+            push @{ $by_name{$name} }, $i if defined $name;
+        }
+
+        my @live = (0) x @blobs;
+        my @work;
+        my $mark_id = sub ($i) {
+            return if $live[$i];
+            $live[$i] = 1;
+            push @work, $i;
+        };
+        my $mark_name = sub ($name) {
+            return unless defined $name;
+            $mark_id->($_) for @{ $by_name{$name} // [] };
+        };
+
+        # User functions, the entry and every synthesized trampoline stay. Exports are registered after compile, so
+        # nothing outside the runtime namespace is ever dropped. Nameless blobs have no fixup identity, so keep them.
+        for my $i ( 0 .. $#blobs ) {
+            my $name = $blobs[$i]{name};
+            $mark_id->($i) if !defined($name) || $name !~ /^Brocken::Runtime::/;
+        }
+        $mark_name->($_) for grep { _dce_root_runtime_name($_) } keys %by_name;
+
+        # Follow symbolic dependencies from live blobs. rodata fixups name data labels, not functions; every other
+        # fixup target that matches an emitted blob is a call/address edge. Imports simply have no matching blob.
+        my $next = 0;
+        while ( $next < @work ) {
+            my $blob = $blobs[ $work[ $next++ ] ];
+            for my $fx ( ( $blob->{fixups} // [] )->@* ) {
+                next if ( $fx->{type} // '' ) =~ /^(?:lea_rodata|rodata_addr)/;
+                $mark_name->( $fx->{target} );
+            }
+        }
+
+        return [ @blobs[ grep { $live[$_] } 0 .. $#blobs ] ];
     }
 
     # Return true when a core-runtime helper belongs to a dispatcher this target cannot use, so the backend skips it.
