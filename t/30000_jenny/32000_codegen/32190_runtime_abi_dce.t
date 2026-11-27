@@ -63,6 +63,20 @@ sub _elf_needed ($path) {
     return @needed;
 }
 
+sub _abi_source {
+    return <<'BROCKEN';
+my ptr $hb = Brocken::heap_base();
+my ptr $a  = "abc";
+my ptr $b  = "abc";
+if (Brocken::Runtime::str_eq($a, $b) == 0) { exit 1; }
+my ptr $n  = Brocken::Runtime::make_box_i64($hb, 42);
+if (Brocken::Runtime::unbox_i64($n) != 42) { exit 2; }
+if (Brocken::Runtime::str_cmp($a, "abd") >= 0) { exit 3; }
+if (Brocken::Runtime::str_len($a) != 3) { exit 4; }
+exit 42;
+BROCKEN
+}
+
 subtest 'ABI-DCE is opt-in and restricted to the safe helper allowlist' => sub {
     is Brocken->new->output->{abi_dce}, 0, 'ABI-DCE is off by default';
     is Brocken->new->output->{runtime_mode}, 'client', 'the default image is a client';
@@ -72,21 +86,32 @@ subtest 'ABI-DCE is opt-in and restricted to the safe helper allowlist' => sub {
 
     my @exports = Brocken::Jenny::Codegen::default_runtime_exports()->@*;
     ok scalar( grep { $_ eq 'Brocken::Runtime::str_cmp' } @exports ), 'pure string helpers are exportable';
+    ok scalar( grep { $_ eq 'Brocken::Runtime::str_eq' } @exports ), 'str_eq is exportable';
+    ok scalar( grep { $_ eq 'Brocken::Runtime::unbox_i64' } @exports ), 'unbox_i64 is exportable';
     ok !scalar( grep { $_ eq 'Brocken::Runtime::heap_cursor' } @exports ), 'heap state is not exportable';
 
     my $marker = Brocken::Jenny::Codegen::runtime_abi_marker();
-    is $marker, 'Brocken::Runtime::abi_v1', 'the compatibility marker carries the ABI version';
-    is Brocken::Jenny::Codegen::runtime_abi_version(), 1, 'the ABI version is explicitly versioned';
+    is $marker, 'Brocken::Runtime::abi_v2', 'the compatibility marker carries the ABI version';
+    is Brocken::Jenny::Codegen::runtime_abi_version(), 2, 'the ABI version is explicitly versioned';
     ok !scalar( grep { $_ eq $marker } @exports ), 'the marker is not part of the narrowing allowlist';
+    ok !scalar( grep { $_ eq 'Brocken::Runtime::abi_v1' } @exports ), 'the superseded v1 marker is not exported';
 
     my $platform = Brocken->new->platform;
     my $narrow = Brocken::Jenny::Codegen::runtime_abi_options(
-        { runtime_exports => ['Brocken::Runtime::str_cmp'] }, $platform );
-    is scalar $narrow->{runtime_exports}->@*, 1, 'a custom export list can narrow the allowlist';
+        { runtime_exports => [
+            'Brocken::Runtime::str_cmp',
+            'Brocken::Runtime::str_eq',
+            'Brocken::Runtime::unbox_i64',
+        ] }, $platform );
+    is scalar $narrow->{runtime_exports}->@*, 3, 'a custom export list can narrow the allowlist';
     like dies {
         Brocken::Jenny::Codegen::runtime_abi_options(
             { runtime_exports => ['Brocken::Runtime::heap_cursor'] }, $platform );
     }, qr/unsupported runtime export 'Brocken::Runtime::heap_cursor'/, 'the allowlist cannot be widened';
+    like dies {
+        Brocken::Jenny::Codegen::runtime_abi_options(
+            { runtime_exports => ['Brocken::Runtime::unbox_ptr'] }, $platform );
+    }, qr/unsupported runtime export 'Brocken::Runtime::unbox_ptr'/, 'nearby image-local helpers stay local';
 
     for my $case (
         [ 'Wasm',   'wasm32-unknown-wasi', qr/shared runtime ABI is not supported for wasm targets/ ],
@@ -108,13 +133,7 @@ subtest 'ABI-DCE imports only allowlisted helpers and never mutates cached blobs
         return;
     }
 
-    my $source = <<'BROCKEN';
-my ptr $a = "abc";
-my ptr $b = "abd";
-if (Brocken::Runtime::str_cmp($a, $b) >= 0) { exit 1; }
-if (Brocken::Runtime::str_len($a) != 3) { exit 2; }
-exit 42;
-BROCKEN
+    my $source = _abi_source();
     my $client = Brocken->new( output => {
         dce             => 1,
         abi_dce         => 1,
@@ -129,9 +148,13 @@ BROCKEN
     } map { ( $_->{fixups} // [] )->@* } @$blobs;
 
     ok !$names{'Brocken::Runtime::str_cmp'}, 'imported str_cmp is removed from the client image';
+    ok !$names{'Brocken::Runtime::str_eq'}, 'imported str_eq is removed from the client image';
     ok !$names{'Brocken::Runtime::str_len'}, 'imported str_len is removed from the client image';
+    ok !$names{'Brocken::Runtime::unbox_i64'}, 'imported unbox_i64 is removed from the client image';
     ok scalar( grep { $_ eq 'Brocken::Runtime::str_cmp' } @imports ), 'str_cmp fixup names the runtime library';
+    ok scalar( grep { $_ eq 'Brocken::Runtime::str_eq' } @imports ), 'str_eq fixup names the runtime library';
     ok scalar( grep { $_ eq 'Brocken::Runtime::str_len' } @imports ), 'str_len fixup names the runtime library';
+    ok scalar( grep { $_ eq 'Brocken::Runtime::unbox_i64' } @imports ), 'unbox_i64 fixup names the runtime library';
     ok scalar( grep { $_ eq Brocken::Jenny::Codegen::runtime_abi_marker() } @imports ),
         'client imports the versioned marker from the runtime library';
     ok !$names{ Brocken::Jenny::Codegen::runtime_abi_marker() }, 'client does not define the marker locally';
@@ -147,7 +170,9 @@ BROCKEN
         ( $fx->{library} // '' ) eq $lib ? $fx->{target} : ();
     } map { ( $_->{fixups} // [] )->@* } @plain_blobs;
     ok scalar( grep { $_->{name} eq 'Brocken::Runtime::str_cmp' } @plain_blobs ),
-        'a later plain compile still has the full cached runtime';
+        'a later plain compile still has str_cmp';
+    ok scalar( grep { $_->{name} eq 'Brocken::Runtime::unbox_i64' } @plain_blobs ),
+        'a later plain compile still has unbox_i64';
     is scalar @plain_imports, 0, 'ABI-DCE does not leak import tags into cached blobs';
 };
 
@@ -171,7 +196,11 @@ subtest 'the versioned marker survives helper allowlist narrowing' => sub {
         ( $fx->{library} // '' ) eq $lib ? $fx->{target} : ();
     } map { ( $_->{fixups} // [] )->@* } @$blobs;
 
-    is scalar( grep { $_ eq 'Brocken::Runtime::str_cmp' } @imports ), 0, 'narrowing away helpers removes their imports';
+    for my $helper ( 'Brocken::Runtime::str_cmp', 'Brocken::Runtime::str_eq',
+        'Brocken::Runtime::str_len', 'Brocken::Runtime::unbox_i64' ) {
+        my ( $short ) = $helper =~ /::([^:]+)\z/;
+        is scalar( grep { $_ eq $helper } @imports ), 0, "narrowing away $short removes its import";
+    }
     ok scalar( grep { $_ eq Brocken::Jenny::Codegen::runtime_abi_marker() } @imports ),
         'the compatibility marker cannot be narrowed away';
 };
@@ -189,16 +218,12 @@ subtest 'an ELF client records the shared runtime in DT_NEEDED' => sub {
     my $exports = $library_brocken->build_runtime_library($libfile);
     ok -e $libfile, 'cross-target shared runtime library was written';
     ok scalar( grep { $_ eq 'Brocken::Runtime::str_cmp' } @$exports ), 'ELF library exports str_cmp';
+    ok scalar( grep { $_ eq 'Brocken::Runtime::str_eq' } @$exports ), 'ELF library exports str_eq';
+    ok scalar( grep { $_ eq 'Brocken::Runtime::unbox_i64' } @$exports ), 'ELF library exports unbox_i64';
     ok scalar( grep { $_ eq Brocken::Jenny::Codegen::runtime_abi_marker() } @$exports ),
         'ELF library exports the versioned marker';
 
-    my $source = <<'BROCKEN';
-my ptr $a = "abc";
-my ptr $b = "abd";
-if (Brocken::Runtime::str_cmp($a, $b) >= 0) { exit 1; }
-if (Brocken::Runtime::str_len($a) != 3) { exit 2; }
-exit 42;
-BROCKEN
+    my $source = _abi_source();
     my $client = Brocken->new(
         platform => $platform,
         output   => { dce => 1, abi_dce => 1, runtime_library => $libname },
@@ -212,8 +237,14 @@ BROCKEN
     my @imports = map { ( $_->{fixups} // [] )->@* } @$blobs;
     ok scalar( grep { $_->{target} eq Brocken::Jenny::Codegen::runtime_abi_marker() } @imports ),
         'ELF client imports the versioned marker';
+    for my $helper ( 'Brocken::Runtime::str_cmp', 'Brocken::Runtime::str_eq', 'Brocken::Runtime::unbox_i64' ) {
+        my ( $short ) = $helper =~ /::([^:]+)\z/;
+        ok scalar( grep { $_->{target} eq $helper } @imports ), "ELF client imports $short";
+    }
     my %names = map { $_->{name} => 1 } @$blobs;
-    ok !$names{'Brocken::Runtime::str_cmp'}, 'ELF client drops the imported helper blob';
+    ok !$names{'Brocken::Runtime::str_cmp'}, 'ELF client drops the imported helper blobs';
+    ok !$names{'Brocken::Runtime::str_eq'}, 'ELF client drops str_eq';
+    ok !$names{'Brocken::Runtime::unbox_i64'}, 'ELF client drops unbox_i64';
 };
 
 subtest 'a shared runtime and its client form a runnable image' => sub {
@@ -232,17 +263,14 @@ subtest 'a shared runtime and its client form a runnable image' => sub {
     my $exports = $library_brocken->build_runtime_library( $libfile, filename => '(runtime library)' );
     ok -e $libfile, 'shared runtime library was written';
     ok scalar( grep { $_ eq 'Brocken::Runtime::str_cmp' } @$exports ), 'library exports str_cmp';
+    ok scalar( grep { $_ eq 'Brocken::Runtime::str_eq' } @$exports ), 'library exports str_eq';
+    ok scalar( grep { $_ eq 'Brocken::Runtime::unbox_i64' } @$exports ), 'library exports unbox_i64';
     ok scalar( grep { $_ eq Brocken::Jenny::Codegen::runtime_abi_marker() } @$exports ),
         'library exports the versioned marker';
+    ok !scalar( grep { $_ eq 'Brocken::Runtime::abi_v1' } @$exports ), 'library does not export the superseded marker';
     ok !scalar( grep { $_ eq 'Brocken::Runtime::heap_cursor' } @$exports ), 'library does not export heap state';
 
-    my $source = <<'BROCKEN';
-my ptr $a = "abc";
-my ptr $b = "abd";
-if (Brocken::Runtime::str_cmp($a, $b) >= 0) { exit 1; }
-if (Brocken::Runtime::str_len($a) != 3) { exit 2; }
-exit 42;
-BROCKEN
+    my $source = _abi_source();
     my $client = Brocken->new( output => {
         dce             => 1,
         abi_dce         => 1,
@@ -252,6 +280,13 @@ BROCKEN
     my $blobs  = $client->codegen->emit_functions( $module->functions );
     $client->linker->write_executable( $exefile, $blobs, $host );
     ok -e $exefile, 'client executable was linked';
+    my %names = map { $_->{name} => 1 } @$blobs;
+    my @imports = map { ( $_->{fixups} // [] )->@* } @$blobs;
+    for my $helper ( 'Brocken::Runtime::str_eq', 'Brocken::Runtime::unbox_i64' ) {
+        my ( $short ) = $helper =~ /::([^:]+)\z/;
+        ok scalar( grep { $_->{target} eq $helper } @imports ), "runnable client imports $short";
+        ok !$names{$helper}, "runnable client does not emit $short locally";
+    }
 
     my %env = $host->format eq 'elf' ? ( LD_LIBRARY_PATH => dirname($libfile) ) : ();
     run_exec(

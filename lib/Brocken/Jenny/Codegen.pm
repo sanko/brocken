@@ -41,15 +41,17 @@ package Brocken::Jenny::Codegen v0.0.1 {
         return normalize_output_options($opts)->{$name};
     }
 
-    # The first ABI-DCE increment externalizes only helpers with a pointer/integer ABI and no image-relative rodata,
-    # class table, or exception state. Everything else stays in the client image; the allowlist can be extended once
-    # the shared runtime owns an explicit heap/ICB ABI.
+    # The shared-runtime allowlist holds only helpers with a pointer/integer ABI and no image-relative rodata, class
+    # table, or exception state. Everything else stays in the client image until the shared runtime owns an explicit
+    # heap/ICB ABI. Adding a helper changes the exported ABI and requires a marker bump below.
     my @DEFAULT_RUNTIME_EXPORTS = qw[
         Brocken::Runtime::box_tag
         Brocken::Runtime::is_truthy
         Brocken::Runtime::str_cmp
+        Brocken::Runtime::str_eq
         Brocken::Runtime::str_len
         Brocken::Runtime::unbox_f64
+        Brocken::Runtime::unbox_i64
         Brocken::Runtime::want_is_list
         Brocken::Runtime::want_is_scalar
         Brocken::Runtime::want_is_void
@@ -60,8 +62,9 @@ package Brocken::Jenny::Codegen v0.0.1 {
     }
 
     # The exported marker is load-bearing, not a helper users may narrow away. Its name carries the ABI version, so a
-    # client built for v1 cannot load a stale runtime that lacks the v1 symbol; bump this when the helper ABI changes.
-    my $RUNTIME_ABI_VERSION = 1;
+    # client cannot load a runtime built for a different helper set; bump this whenever the allowlist or calling
+    # convention changes. v2 adds str_eq and unbox_i64 to the v1 helper set.
+    my $RUNTIME_ABI_VERSION = 2;
 
     sub runtime_abi_version() { $RUNTIME_ABI_VERSION }
 

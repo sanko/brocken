@@ -283,7 +283,9 @@ runtime calls are handled. User functions, exported user names, synthesized tram
 and native exception handlers are always retained; only unreferenced C<Brocken::Runtime::*> blobs are removed.
 
 C<abi_dce> is also disabled by default. It narrows blob DCE further by moving a small allowlist of pure pointer/integer
-helpers into a shared runtime library and rewriting call fixups to import them. C<runtime_library> names that library;
+helpers into a shared runtime library and rewriting call fixups to import them. The current allowlist covers
+C<box_tag>, C<is_truthy>, C<str_cmp>, C<str_eq>, C<str_len>, C<unbox_f64>, C<unbox_i64>, and the three C<want_is_*>
+helpers. C<runtime_library> names that library;
 the default is C<libbrocken_runtime.so> on ELF and C<brocken_runtime.dll> on PE. C<runtime_exports> may only narrow the
 built-in allowlist, never widen it: heap/ICB state, exception handling, GC dispatch, backtraces, fibers, channels,
 isolates, image-relative rodata, and closure-taking helpers must stay in the client image. Mach-O and Wasm reject
@@ -292,7 +294,7 @@ C<bkn build-runtime>. The C<bkn> command exposes these flags as C<--strip-runtim
 C<--dce>/C<--no-dce>, C<--abi-dce>/C<--no-abi-dce>, and C<--runtime-library>.
 
 Every shared runtime exports a versioned marker named by C<Brocken::Jenny::Codegen::runtime_abi_marker> (currently
-C<Brocken::Runtime::abi_v1>), and every C<abi_dce> client imports it through an unreachable call stub. A stale library
+C<Brocken::Runtime::abi_v2>), and every C<abi_dce> client imports it through an unreachable call stub. A stale library
 without that symbol therefore fails at load time instead of silently exporting a different helper ABI. Bump the marker
 whenever the exported helper set or its calling convention changes.
 
