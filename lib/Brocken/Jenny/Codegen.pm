@@ -47,6 +47,7 @@ package Brocken::Jenny::Codegen v0.0.1 {
     my @DEFAULT_RUNTIME_EXPORTS = qw[
         Brocken::Runtime::box_tag
         Brocken::Runtime::is_truthy
+        Brocken::Runtime::load_unaligned_i64
         Brocken::Runtime::str_cmp
         Brocken::Runtime::str_eq
         Brocken::Runtime::str_hash
@@ -56,6 +57,7 @@ package Brocken::Jenny::Codegen v0.0.1 {
         Brocken::Runtime::str_len
         Brocken::Runtime::str_to_i64
         Brocken::Runtime::unbox_f64
+        Brocken::Runtime::unbox_i128_hi
         Brocken::Runtime::unbox_i64
         Brocken::Runtime::unbox_ptr
         Brocken::Runtime::want_is_list
@@ -69,8 +71,8 @@ package Brocken::Jenny::Codegen v0.0.1 {
 
     # The exported marker is load-bearing, not a helper users may narrow away. Its name carries the ABI version, so a
     # client cannot load a runtime built for a different helper set; bump this whenever the allowlist or calling
-    # convention changes. v4 adds the pure string numeric scanners/parsers to the v3 helper set.
-    my $RUNTIME_ABI_VERSION = 4;
+    # convention changes. v5 adds the pure unaligned i64 reader and i128 high-word reader to the v4 helper set.
+    my $RUNTIME_ABI_VERSION = 5;
 
     sub runtime_abi_version() { $RUNTIME_ABI_VERSION }
 

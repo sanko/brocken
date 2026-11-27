@@ -1645,7 +1645,8 @@ package Brocken::Runtime {
         my i64 $v = 0;
         my i64 $i = 0;
         while ( Brocken::ptr_cmp_gt( 8, $i ) ) {
-            $v = Brocken::bor( $v, Brocken::shl( Brocken::load_u8( Brocken::ptr_add( $p, $i ) ), Brocken::shl( $i, 3 ) ) );
+            my i64 $byte = Brocken::load_u8( Brocken::ptr_add( $p, $i ) );
+            $v = Brocken::bor( $v, Brocken::shl( $byte, Brocken::shl( $i, 3 ) ) );
             $i = Brocken::i64_add( $i, 1 );
         }
         return $v;

@@ -86,12 +86,19 @@ if (Brocken::Runtime::str_is_incrementable("Az9") != 1) { exit 13; }
 if (Brocken::Runtime::str_is_incrementable("9Az") != 0) { exit 14; }
 if (Brocken::Runtime::str_is_space(32) != 1) { exit 15; }
 if (Brocken::Runtime::str_is_space(65) != 0) { exit 16; }
+if (Brocken::Runtime::load_unaligned_i64("01234567") != 3978425819141910832) { exit 17; }
+my ptr $wide = Brocken::Runtime::make_box_i128($hb, 7, 9, 0);
+if (Brocken::Runtime::unbox_i128_hi($wide, 0) != 9) { exit 18; }
+my ptr $neg = Brocken::Runtime::make_box_i64($hb, -1);
+if (Brocken::Runtime::unbox_i128_hi($neg, 0) != -1) { exit 19; }
+if (Brocken::Runtime::unbox_i128_hi($neg, 1) != 0) { exit 20; }
 exit 42;
 BROCKEN
 }
 
 sub _abi_helpers {
     return qw[
+        Brocken::Runtime::load_unaligned_i64
         Brocken::Runtime::str_cmp
         Brocken::Runtime::str_eq
         Brocken::Runtime::str_hash
@@ -100,6 +107,7 @@ sub _abi_helpers {
         Brocken::Runtime::str_is_space
         Brocken::Runtime::str_len
         Brocken::Runtime::str_to_i64
+        Brocken::Runtime::unbox_i128_hi
         Brocken::Runtime::unbox_i64
         Brocken::Runtime::unbox_ptr
     ];
@@ -121,10 +129,10 @@ subtest 'ABI-DCE is opt-in and restricted to the safe helper allowlist' => sub {
     ok !scalar( grep { $_ eq 'Brocken::Runtime::heap_cursor' } @exports ), 'heap state is not exportable';
 
     my $marker = Brocken::Jenny::Codegen::runtime_abi_marker();
-    is $marker, 'Brocken::Runtime::abi_v4', 'the compatibility marker carries the ABI version';
-    is Brocken::Jenny::Codegen::runtime_abi_version(), 4, 'the ABI version is explicitly versioned';
+    is $marker, 'Brocken::Runtime::abi_v5', 'the compatibility marker carries the ABI version';
+    is Brocken::Jenny::Codegen::runtime_abi_version(), 5, 'the ABI version is explicitly versioned';
     ok !scalar( grep { $_ eq $marker } @exports ), 'the marker is not part of the narrowing allowlist';
-    ok !scalar( grep { $_ eq 'Brocken::Runtime::abi_v3' } @exports ), 'the superseded v3 marker is not exported';
+    ok !scalar( grep { $_ eq 'Brocken::Runtime::abi_v4' } @exports ), 'the superseded v4 marker is not exported';
 
     my $platform = Brocken->new->platform;
     my $narrow = Brocken::Jenny::Codegen::runtime_abi_options(
@@ -294,7 +302,7 @@ subtest 'a shared runtime and its client form a runnable image' => sub {
     }
     ok scalar( grep { $_ eq Brocken::Jenny::Codegen::runtime_abi_marker() } @$exports ),
         'library exports the versioned marker';
-    ok !scalar( grep { $_ eq 'Brocken::Runtime::abi_v3' } @$exports ), 'library does not export the superseded marker';
+    ok !scalar( grep { $_ eq 'Brocken::Runtime::abi_v4' } @$exports ), 'library does not export the superseded marker';
     ok !scalar( grep { $_ eq 'Brocken::Runtime::heap_cursor' } @$exports ), 'library does not export heap state';
 
     my $source = _abi_source();

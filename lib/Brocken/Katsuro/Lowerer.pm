@@ -8573,6 +8573,67 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return Brocken::Lindsay::IR::Type->new( kind => 'int', bits => $bits, signed => $unsigned ? 0 : 1 );
     }
 
+    # Shift counts follow the documented Perl rule even for the low-level `Brocken::shl` and `Brocken::shr` intrinsics:
+    # a count below zero or at least as wide as the operand yields zero (or sign fill for an arithmetic right shift),
+    # instead of the hardware's masked count. In-range constant counts keep the old single-instruction lowering.
+    method _emit_shift_ir( $op, $lhs, $rhs, $line, $col, $ast, $logical = 0 ) {
+        my $is_shl = $op eq '<<';
+        my $type   = $lhs->type;
+        my $i64    = Brocken::Lindsay::IR::Type::i64();
+        my $count  = $self->maybe_convert_type( $rhs, $i64, $line, $col );
+
+        my $shift = sub {
+            my ( $value, $amount ) = @_;
+            return $builder->build_shl( $value, $amount, undef, $line, $col ) if $is_shl;
+            return $builder->build_lshr( $value, $amount, undef, $line, $col ) if $logical || !$type->is_signed;
+            return $builder->build_ashr( $value, $amount, undef, $line, $col );
+        };
+
+        # A wide shift hands both words and a signed i64 count to one runtime helper. The scalar backends' variable-count
+        # path masks the count, which would wrap a count of 64 into an identity shift.
+        if ( $type->kind eq 'int' && $type->bits == 128 ) {
+            my $helper  = $self->_reflect_runtime( 'shift_i128_words', $ast, $line, $col );
+            my $lo_src  = $builder->build_i128_word( $lhs, 0, undef, $line, $col );
+            my $hi_src  = $builder->build_i128_word( $lhs, 1, undef, $line, $col );
+            my $lo_slot = $builder->build_alloca( $i64, undef, undef, $line, $col );
+            my $hi_slot = $builder->build_alloca( $i64, undef, undef, $line, $col );
+            my $is_shl_c = Brocken::Lindsay::IR::Constant->new( type => $i64, value => $is_shl ? 1 : 0 );
+            my $is_signed = Brocken::Lindsay::IR::Constant->new(
+                type  => $i64,
+                value => !$is_shl && !$logical && $type->is_signed ? 1 : 0
+            );
+            $builder->build_call(
+                $helper, [ $lo_src, $hi_src, $count, $is_shl_c, $is_signed, $lo_slot, $hi_slot ], undef, $line, $col );
+            my $new_lo = $builder->build_load( $i64, $lo_slot, undef, $line, $col );
+            my $new_hi = $builder->build_load( $i64, $hi_slot, undef, $line, $col );
+            return $builder->build_i128( $new_lo, $new_hi, $type, undef, $line, $col );
+        }
+
+        return $shift->( $lhs, $count ) if $type->kind ne 'int' && $type->kind ne 'ptr';
+
+        my $bits = $type->bits || 64;
+        if ( $count->isa('Brocken::Lindsay::IR::Constant')
+            && $count->value >= 0
+            && $count->value < $bits ) {
+            return $shift->( $lhs, $count );
+        }
+
+        my $zero_i64  = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 );
+        my $width_i64 = Brocken::Lindsay::IR::Constant->new( type => $i64, value => $bits );
+        my $too_low   = $builder->build_icmp( 'slt', $count, $zero_i64, undef, $line, $col );
+        my $too_high  = $builder->build_icmp( 'sge', $count, $width_i64, undef, $line, $col );
+        my $out       = $builder->build_or( $too_low, $too_high, undef, $line, $col );
+        my $shifted   = $shift->( $lhs, $count );
+        my $zero      = Brocken::Lindsay::IR::Constant->new( type => $type, value => 0 );
+        my $fill      = $zero;
+        if ( !$is_shl && !$logical && $type->is_signed ) {
+            my $neg  = $builder->build_icmp( 'slt', $lhs, $zero, undef, $line, $col );
+            my $ones = Brocken::Lindsay::IR::Constant->new( type => $type, value => -1 );
+            $fill = $builder->build_select( $neg, $ones, $zero, undef, $line, $col );
+        }
+        return $builder->build_select( $out, $fill, $shifted, undef, $line, $col );
+    }
+
     method _emit_binop_ir( $lhs, $rhs, $op, $line, $col, $ast ) {
         if ( $op eq '.' ) {
             return $self->_lower_concat( $lhs, $rhs, $line, $col, $ast );
@@ -8609,49 +8670,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $rhs = $self->maybe_convert_type( $rhs, $lhs->type );
             }
         }
-        # A wide shift cannot go through the scalar backends' variable-count path: x86 masks the count to six bits, so a
-        # count of 64 or more wrapped to an identity shift and a negative count became a huge one. Hand both words and a
-        # signed i64 count to one runtime helper instead. It implements the documented zero/sign-fill rule for out-of-range
-        # counts and writes the two result words back through stack slots, so no 128-bit return ABI is involved.
-        if ( ( $op eq '<<' || $op eq '>>' ) && $lhs->type->kind eq 'int' && $lhs->type->bits == 128 ) {
-            my $helper = $self->_reflect_runtime( 'shift_i128_words', $ast, $line, $col );
-            my $count  = $self->maybe_convert_type( $rhs, Brocken::Lindsay::IR::Type::i64(), $line, $col );
-            my $lo_src = $builder->build_i128_word( $lhs, 0, undef, $line, $col );
-            my $hi_src = $builder->build_i128_word( $lhs, 1, undef, $line, $col );
-            my $lo_slot = $builder->build_alloca( Brocken::Lindsay::IR::Type::i64(), undef, undef, $line, $col );
-            my $hi_slot = $builder->build_alloca( Brocken::Lindsay::IR::Type::i64(), undef, undef, $line, $col );
-            my $is_shl = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $op eq '<<' ? 1 : 0 );
-            my $is_signed = Brocken::Lindsay::IR::Constant->new(
-                type  => Brocken::Lindsay::IR::Type::i64(),
-                value => $op eq '>>' && $lhs->type->is_signed ? 1 : 0
-            );
-            $builder->build_call(
-                $helper, [ $lo_src, $hi_src, $count, $is_shl, $is_signed, $lo_slot, $hi_slot ], undef, $line, $col );
-            my $new_lo = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $lo_slot, undef, $line, $col );
-            my $new_hi = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $hi_slot, undef, $line, $col );
-            return $builder->build_i128( $new_lo, $new_hi, $lhs->type, undef, $line, $col );
-        }
-        # Narrow shifts still use the backends' normal instructions, but those mask or wrap an out-of-range count. Guard
-        # them with the same rule the wide helper implements so every width follows the documented behavior. The shift
-        # itself still executes with the raw count; the select simply ignores its result when the count is out of range.
         if ( $op eq '<<' || $op eq '>>' ) {
-            my $count     = $self->maybe_convert_type( $rhs, Brocken::Lindsay::IR::Type::i64(), $line, $col );
-            my $zero_i64  = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
-            my $width_i64 = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $lhs->type->bits );
-            my $too_low   = $builder->build_icmp( 'slt', $count, $zero_i64, undef, $line, $col );
-            my $too_high  = $builder->build_icmp( 'sge', $count, $width_i64, undef, $line, $col );
-            my $out       = $builder->build_or( $too_low, $too_high, undef, $line, $col );
-            my $shifted   = $op eq '<<'          ? $builder->build_shl( $lhs, $count, undef, $line, $col ) :
-                            $lhs->type->is_signed ? $builder->build_ashr( $lhs, $count, undef, $line, $col ) :
-                                                    $builder->build_lshr( $lhs, $count, undef, $line, $col );
-            my $zero      = Brocken::Lindsay::IR::Constant->new( type => $lhs->type, value => 0 );
-            my $fill      = $zero;
-            if ( $op eq '>>' && $lhs->type->is_signed ) {
-                my $neg  = $builder->build_icmp( 'slt', $lhs, $zero, undef, $line, $col );
-                my $ones = Brocken::Lindsay::IR::Constant->new( type => $lhs->type, value => -1 );
-                $fill = $builder->build_select( $neg, $ones, $zero, undef, $line, $col );
-            }
-            return $builder->build_select( $out, $fill, $shifted, undef, $line, $col );
+            return $self->_emit_shift_ir( $op, $lhs, $rhs, $line, $col, $ast );
         }
         if ( $lhs->type->kind eq $rhs->type->kind && $lhs->type->bits != $rhs->type->bits && $lhs->type->kind ne 'dynamic' ) {
             if ( $lhs->type->kind eq 'float' ) {
@@ -10537,8 +10557,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_and( $args[0], $args[1], undef, $line, $col )  if $name eq 'band';
         return $builder->build_or( $args[0], $args[1], undef, $line, $col )   if $name eq 'bor';
         return $builder->build_xor( $args[0], $args[1], undef, $line, $col )  if $name eq 'bxor';
-        return $builder->build_shl( $args[0], $args[1], undef, $line, $col )  if $name eq 'shl';
-        return $builder->build_lshr( $args[0], $args[1], undef, $line, $col ) if $name eq 'shr';
+        if ( $name eq 'shl' || $name eq 'shr' ) {
+            return $self->_emit_shift_ir(
+                $name eq 'shl' ? '<<' : '>>', $args[0], $args[1], $line, $col, $ast, $name eq 'shr' ? 1 : 0 );
+        }
 
         if ( $name eq 'syscall' ) {
             $self->_emit_cap_check( $Brocken::CAP_FFI // 16, $line, $col );
