@@ -255,7 +255,9 @@ class Brocken v0.0.1 {
         my @exports = grep {
             $available{$_} && !$seen{$_}++
         } @{ $abi->{runtime_exports} };
-        die "build_runtime_library: no exported runtime helpers available for " . $platform->friendly unless @exports;
+        my $marker = Brocken::Jenny::Codegen::runtime_abi_marker();
+        push @exports, $marker unless grep { $_ eq $marker } @exports;
+        die "build_runtime_library: no exported runtime helpers available for " . $platform->friendly if @exports == 1;
 
         $lib_linker->set_exported_funcs( \@exports );
 

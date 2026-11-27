@@ -291,6 +291,11 @@ C<abi_dce> because this ABI has no import path for them yet. Build the matching 
 C<bkn build-runtime>. The C<bkn> command exposes these flags as C<--strip-runtime-lines>/C<--no-strip-runtime-lines>,
 C<--dce>/C<--no-dce>, C<--abi-dce>/C<--no-abi-dce>, and C<--runtime-library>.
 
+Every shared runtime exports a versioned marker named by C<Brocken::Jenny::Codegen::runtime_abi_marker> (currently
+C<Brocken::Runtime::abi_v1>), and every C<abi_dce> client imports it through an unreachable call stub. A stale library
+without that symbol therefore fails at load time instead of silently exporting a different helper ABI. Bump the marker
+whenever the exported helper set or its calling convention changes.
+
 =head2 C<platform( ... )>
 
     $brocken->platform

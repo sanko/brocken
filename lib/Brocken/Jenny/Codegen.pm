@@ -59,6 +59,14 @@ package Brocken::Jenny::Codegen v0.0.1 {
         return [@DEFAULT_RUNTIME_EXPORTS];
     }
 
+    # The exported marker is load-bearing, not a helper users may narrow away. Its name carries the ABI version, so a
+    # client built for v1 cannot load a stale runtime that lacks the v1 symbol; bump this when the helper ABI changes.
+    my $RUNTIME_ABI_VERSION = 1;
+
+    sub runtime_abi_version() { $RUNTIME_ABI_VERSION }
+
+    sub runtime_abi_marker() { "Brocken::Runtime::abi_v$RUNTIME_ABI_VERSION" }
+
     sub default_runtime_library($platform) {
         my $format = $platform && $platform->can('format') ? $platform->format : '';
         return 'libbrocken_runtime.so' if $format eq 'elf';
@@ -183,7 +191,32 @@ package Brocken::Jenny::Codegen v0.0.1 {
             $mark_fixup->($_) for ( $blob->{fixups} // [] )->@*;
         }
 
-        return [ @blobs[ grep { $live[$_] } 0 .. $#blobs ] ];
+        my @result = @blobs[ grep { $live[$_] } 0 .. $#blobs ];
+
+        # A client imports a versioned marker through a deliberately unreachable call stub. The linker emits the import
+        # and DT_NEEDED/IAT entry, so an older runtime library without this symbol fails to load instead of silently
+        # exporting a different helper ABI. A library exports the marker from an equally inert blob.
+        if ($library) {
+            push @result, {
+                name   => runtime_abi_marker(),
+                bytes  => "\x00" x 8,
+                fixups => [],
+            };
+        }
+        elsif ($abi) {
+            push @result, {
+                name   => 'Brocken::Runtime::__abi_guard_import',
+                bytes  => "\xE8" . ( "\x00" x 7 ),
+                fixups => [ {
+                    offset  => 0,
+                    type    => 'call_rel32',
+                    target  => runtime_abi_marker(),
+                    library => $runtime_library,
+                } ],
+            };
+        }
+
+        return \@result;
     }
 
     # Return true when a core-runtime helper belongs to a dispatcher this target cannot use, so the backend skips it.
