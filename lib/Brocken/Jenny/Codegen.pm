@@ -41,20 +41,36 @@ package Brocken::Jenny::Codegen v0.0.1 {
         return normalize_output_options($opts)->{$name};
     }
 
-    # The shared-runtime allowlist holds only helpers with a pointer/integer ABI and no image-relative rodata, class
-    # table, or exception state. Everything else stays in the client image until the shared runtime owns an explicit
-    # heap/ICB ABI. Adding a helper changes the exported ABI and requires a marker bump below.
+    # The shared-runtime allowlist holds only state-explicit helpers with a pointer/integer ABI and no hidden image
+    # state: no image-relative rodata, class tables, exception state, heap/ICB ownership, or user callbacks. Everything
+    # else stays in the client image until the shared runtime owns an explicit heap/ICB ABI. This is the single
+    # published ABI; any future change to this set or its calling convention requires a marker bump below.
     my @DEFAULT_RUNTIME_EXPORTS = qw[
+        Brocken::Runtime::array_get_i64
+        Brocken::Runtime::array_len
+        Brocken::Runtime::array_pop_i64
+        Brocken::Runtime::array_set_i64
+        Brocken::Runtime::array_shift_i64
         Brocken::Runtime::box_tag
+        Brocken::Runtime::hash_bucket
+        Brocken::Runtime::hash_capacity
+        Brocken::Runtime::hash_find
+        Brocken::Runtime::hash_get
+        Brocken::Runtime::hash_has
+        Brocken::Runtime::hash_len
         Brocken::Runtime::is_truthy
         Brocken::Runtime::load_unaligned_i64
+        Brocken::Runtime::shift_i128_words
         Brocken::Runtime::str_cmp
         Brocken::Runtime::str_eq
         Brocken::Runtime::str_hash
+        Brocken::Runtime::str_index
         Brocken::Runtime::str_is_incrementable
         Brocken::Runtime::str_is_numeric
         Brocken::Runtime::str_is_space
         Brocken::Runtime::str_len
+        Brocken::Runtime::str_rindex
+        Brocken::Runtime::str_rindex_end
         Brocken::Runtime::str_to_i64
         Brocken::Runtime::unbox_f64
         Brocken::Runtime::unbox_i128_hi
@@ -70,9 +86,9 @@ package Brocken::Jenny::Codegen v0.0.1 {
     }
 
     # The exported marker is load-bearing, not a helper users may narrow away. Its name carries the ABI version, so a
-    # client cannot load a runtime built for a different helper set; bump this whenever the allowlist or calling
-    # convention changes. v5 adds the pure unaligned i64 reader and i128 high-word reader to the v4 helper set.
-    my $RUNTIME_ABI_VERSION = 5;
+    # client cannot load a runtime built for a different helper set. The project is unpublished, so the full
+    # state-explicit helper set is the one published v1 ABI; bump this only for a future real ABI change.
+    my $RUNTIME_ABI_VERSION = 1;
 
     sub runtime_abi_version() { $RUNTIME_ABI_VERSION }
 

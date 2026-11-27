@@ -92,20 +92,67 @@ if (Brocken::Runtime::unbox_i128_hi($wide, 0) != 9) { exit 18; }
 my ptr $neg = Brocken::Runtime::make_box_i64($hb, -1);
 if (Brocken::Runtime::unbox_i128_hi($neg, 0) != -1) { exit 19; }
 if (Brocken::Runtime::unbox_i128_hi($neg, 1) != 0) { exit 20; }
+my ptr $slots  = Brocken::Runtime::bump_alloc($hb, 16);
+my ptr $out_lo = $slots;
+my ptr $out_hi = Brocken::ptr_add($slots, 8);
+Brocken::Runtime::shift_i128_words(7, 9, 3, 1, 0, $out_lo, $out_hi);
+if (Brocken::load_i64($out_lo) != 56) { exit 21; }
+if (Brocken::load_i64($out_hi) != 72) { exit 22; }
+Brocken::Runtime::shift_i128_words(7, 9, 128, 1, 0, $out_lo, $out_hi);
+if (Brocken::load_i64($out_lo) != 0) { exit 23; }
+if (Brocken::load_i64($out_hi) != 0) { exit 24; }
+if (Brocken::Runtime::str_index("abcabc", "bc", 0) != 1) { exit 25; }
+if (Brocken::Runtime::str_rindex("abcabc", "bc", 5) != 4) { exit 26; }
+if (Brocken::Runtime::str_rindex_end("abcabc", "bc") != 4) { exit 27; }
+my ptr $arr = Brocken::Runtime::alloc_array($hb, 3, 8);
+if (Brocken::Runtime::array_len($arr) != 3) { exit 28; }
+Brocken::Runtime::array_set_i64($arr, 0, 7);
+Brocken::Runtime::array_set_i64($arr, 1, 8);
+Brocken::Runtime::array_set_i64($arr, 2, 9);
+if (Brocken::Runtime::array_get_i64($arr, 1) != 8) { exit 29; }
+if (Brocken::Runtime::array_pop_i64($arr) != 9) { exit 30; }
+if (Brocken::Runtime::array_len($arr) != 2) { exit 31; }
+if (Brocken::Runtime::array_shift_i64($arr) != 7) { exit 32; }
+if (Brocken::Runtime::array_get_i64($arr, 0) != 8) { exit 33; }
+my ptr $h  = Brocken::Runtime::hash_new($hb);
+my ptr $hv = Brocken::Runtime::make_box_i64($hb, 11);
+$h = Brocken::Runtime::hash_set($hb, $h, "k", $hv);
+if (Brocken::Runtime::hash_capacity($h) != 8) { exit 34; }
+if (Brocken::Runtime::hash_len($h) != 1) { exit 35; }
+if (Brocken::ptr_cmp_eq(Brocken::Runtime::hash_bucket($h, 0), 0)) { exit 36; }
+if (Brocken::Runtime::hash_find($h, "k") < 0) { exit 37; }
+if (Brocken::Runtime::hash_has($h, "k") == 0) { exit 38; }
+if (Brocken::Runtime::hash_has($h, "absent") != 0) { exit 39; }
+if (Brocken::Runtime::unbox_i64(Brocken::Runtime::hash_get($h, "k")) != 11) { exit 40; }
 exit 42;
 BROCKEN
 }
 
 sub _abi_helpers {
     return qw[
+        Brocken::Runtime::array_get_i64
+        Brocken::Runtime::array_len
+        Brocken::Runtime::array_pop_i64
+        Brocken::Runtime::array_set_i64
+        Brocken::Runtime::array_shift_i64
+        Brocken::Runtime::hash_bucket
+        Brocken::Runtime::hash_capacity
+        Brocken::Runtime::hash_find
+        Brocken::Runtime::hash_get
+        Brocken::Runtime::hash_has
+        Brocken::Runtime::hash_len
         Brocken::Runtime::load_unaligned_i64
+        Brocken::Runtime::shift_i128_words
         Brocken::Runtime::str_cmp
         Brocken::Runtime::str_eq
         Brocken::Runtime::str_hash
+        Brocken::Runtime::str_index
         Brocken::Runtime::str_is_incrementable
         Brocken::Runtime::str_is_numeric
         Brocken::Runtime::str_is_space
         Brocken::Runtime::str_len
+        Brocken::Runtime::str_rindex
+        Brocken::Runtime::str_rindex_end
         Brocken::Runtime::str_to_i64
         Brocken::Runtime::unbox_i128_hi
         Brocken::Runtime::unbox_i64
@@ -129,10 +176,10 @@ subtest 'ABI-DCE is opt-in and restricted to the safe helper allowlist' => sub {
     ok !scalar( grep { $_ eq 'Brocken::Runtime::heap_cursor' } @exports ), 'heap state is not exportable';
 
     my $marker = Brocken::Jenny::Codegen::runtime_abi_marker();
-    is $marker, 'Brocken::Runtime::abi_v5', 'the compatibility marker carries the ABI version';
-    is Brocken::Jenny::Codegen::runtime_abi_version(), 5, 'the ABI version is explicitly versioned';
+    is $marker, 'Brocken::Runtime::abi_v1', 'the published compatibility marker is v1';
+    is Brocken::Jenny::Codegen::runtime_abi_version(), 1, 'the ABI version is explicitly versioned';
     ok !scalar( grep { $_ eq $marker } @exports ), 'the marker is not part of the narrowing allowlist';
-    ok !scalar( grep { $_ eq 'Brocken::Runtime::abi_v4' } @exports ), 'the superseded v4 marker is not exported';
+    ok !scalar( grep { /^Brocken::Runtime::abi_v\d+\z/ } @exports ), 'no versioned marker is exportable';
 
     my $platform = Brocken->new->platform;
     my $narrow = Brocken::Jenny::Codegen::runtime_abi_options(
@@ -302,7 +349,8 @@ subtest 'a shared runtime and its client form a runnable image' => sub {
     }
     ok scalar( grep { $_ eq Brocken::Jenny::Codegen::runtime_abi_marker() } @$exports ),
         'library exports the versioned marker';
-    ok !scalar( grep { $_ eq 'Brocken::Runtime::abi_v4' } @$exports ), 'library does not export the superseded marker';
+    ok !scalar( grep { /^Brocken::Runtime::abi_v\d+\z/ && $_ ne Brocken::Jenny::Codegen::runtime_abi_marker() } @$exports ),
+        'library exports no stale versioned marker';
     ok !scalar( grep { $_ eq 'Brocken::Runtime::heap_cursor' } @$exports ), 'library does not export heap state';
 
     my $source = _abi_source();
