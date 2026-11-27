@@ -50,7 +50,11 @@ package Brocken::Jenny::Codegen v0.0.1 {
         Brocken::Runtime::str_cmp
         Brocken::Runtime::str_eq
         Brocken::Runtime::str_hash
+        Brocken::Runtime::str_is_incrementable
+        Brocken::Runtime::str_is_numeric
+        Brocken::Runtime::str_is_space
         Brocken::Runtime::str_len
+        Brocken::Runtime::str_to_i64
         Brocken::Runtime::unbox_f64
         Brocken::Runtime::unbox_i64
         Brocken::Runtime::unbox_ptr
@@ -65,8 +69,8 @@ package Brocken::Jenny::Codegen v0.0.1 {
 
     # The exported marker is load-bearing, not a helper users may narrow away. Its name carries the ABI version, so a
     # client cannot load a runtime built for a different helper set; bump this whenever the allowlist or calling
-    # convention changes. v3 adds str_hash and unbox_ptr to the v2 helper set.
-    my $RUNTIME_ABI_VERSION = 3;
+    # convention changes. v4 adds the pure string numeric scanners/parsers to the v3 helper set.
+    my $RUNTIME_ABI_VERSION = 4;
 
     sub runtime_abi_version() { $RUNTIME_ABI_VERSION }
 
