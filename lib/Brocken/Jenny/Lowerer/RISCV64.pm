@@ -4192,6 +4192,23 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                         )
                     );
 
+                    # The resume parent is dynamic: a target created by another fiber may be awaited by a third fiber.
+                    # Reparent before ctx_swap so yield/return lands back on the fiber that actually resumed it.
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'store',
+                            operands => [
+                                Brocken::Jenny::MIR::MachineOperand->new(
+                                    kind  => 'mem',
+                                    value => { base => $target->value, disp => $fcl->{parent} },
+                                    type  => $i64
+                                ),
+                                $fiber_reg
+                            ],
+                            comment => 'FCB.parent = resuming fiber'
+                        )
+                    );
+
                     # Keep the shared ICB's stack_limit pointing at the fiber that is about to run.
                     Brocken::Jenny::StackGuard::swap_stack_limit( $mbb, $platform, $inst->name // 'xfer', 's11', $target );
                     $mbb->add_instruction(

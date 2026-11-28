@@ -105,6 +105,33 @@ BROCKEN
     );
 };
 
+subtest 'nested fiber_await resumes the awaiting fiber' => sub {
+    run_source(
+        'nested_await',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+our ptr $target = 0;
+my $inner = Brocken::fiber_create(sub {
+    Brocken::fiber_yield(0);
+    return 41;
+});
+my $awaiter = Brocken::fiber_create(sub {
+    my i64 $value = Brocken::fiber_await($target);
+    say('awaiter resumed');
+    return $value + 1;
+});
+$target = $inner;
+Brocken::fiber_call($inner, 0);
+my i64 $final = Brocken::fiber_call($awaiter, 0);
+say('final');
+say($final);
+exit($final == 42 ? 0 : 1);
+BROCKEN
+        0,
+        "awaiter resumed\nfinal\n42\n"
+    );
+};
+
 subtest 'frontend lowers all four public intrinsics' => sub {
     my $module = Brocken->new->compile(<<'BROCKEN');
 my $f = Brocken::fiber_create(sub {

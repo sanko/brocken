@@ -5,6 +5,8 @@ use Brocken::Katsuro;
 use Brocken::Lindsay::IR;
 use Brocken::Lindsay::IR::Builder;
 use Brocken::Jenny::Pass::Fiber;
+use Brocken::Jenny::Lowerer::ARM64;
+use Brocken::Jenny::Lowerer::RISCV64;
 use Brocken::Jenny::Lowerer::X86_64;
 no warnings qw[experimental::class];
 use feature qw[class];
@@ -104,6 +106,37 @@ my $dyn  = Brocken::Lindsay::IR::Type::dynamic();
     }
     ok $opcodes{ctx_swap},                            'fiber_transfer produces ctx_swap';
     ok !$opcodes{ctx_save} && !$opcodes{ctx_restore}, 'fiber_transfer no longer emits ctx_save/ctx_restore';
+}
+
+# 5a. every native backend reparents the target to the fiber that resumed it
+{
+    my @cases = (
+        [ x86_64  => 'x86_64-unknown-linux-gnu',  'Brocken::Jenny::Lowerer::X86_64' ],
+        [ aarch64 => 'aarch64-unknown-linux-gnu', 'Brocken::Jenny::Lowerer::ARM64' ],
+        [ riscv64 => 'riscv64-unknown-linux-gnu', 'Brocken::Jenny::Lowerer::RISCV64' ],
+    );
+
+    for my $case (@cases) {
+        my ( $label, $triple, $class ) = @$case;
+        my $b      = Brocken::Lindsay::IR::Builder->new();
+        my $worker = Brocken::Lindsay::IR::Function->new( name => 'worker', return_type => $void );
+        $b->position_at_end( $worker->append_block('entry') );
+        $b->build_ret();
+        my $main = Brocken::Lindsay::IR::Function->new( name => 'main', return_type => $i32 );
+        $b->position_at_end( $main->append_block('entry') );
+        my $fiber = $b->build_fiber_create( $worker, [], '%f' );
+        $b->build_fiber_transfer( $fiber, Brocken::Lindsay::IR::Constant->new( type => $i32, value => 42 ), '%r' );
+        $b->build_ret( Brocken::Lindsay::IR::Constant->new( type => $i32, value => 0 ) );
+        my $lowerer = $class->new( platform => Brocken::Katsuro::Platform::parse($triple) );
+        my $mf      = $lowerer->lower($main);
+        my $stores  = 0;
+        for my $mbb ( $mf->blocks->@* ) {
+            for my $inst ( $mbb->instructions->@* ) {
+                $stores++ if $inst->opcode eq 'store' && $inst->comment eq 'FCB.parent = resuming fiber';
+            }
+        }
+        ok $stores, "$label fiber_transfer stores the dynamic resume parent";
+    }
 }
 
 # 6. fiber_yield lowered produces ctx_save + ctx_restore

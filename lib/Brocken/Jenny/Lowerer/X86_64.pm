@@ -4346,6 +4346,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                     my ( $fiber, $val ) = $inst->operands->@*;
                     my $fiber_reg = Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => 'r12' );
                     my $ret_reg   = Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => 'rax' );
+                    my $target    = $self->_lower_opnd($fiber);
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
                             opcode   => 'mov',
@@ -4354,14 +4355,31 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                         )
                     );
 
+                    # The resume parent is dynamic: a target created by another fiber may be awaited by a third fiber.
+                    # Reparent before ctx_swap so yield/return lands back on the fiber that actually resumed it.
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'store',
+                            operands => [
+                                Brocken::Jenny::MIR::MachineOperand->new(
+                                    kind  => 'mem',
+                                    value => { base => $target->value, disp => $fcl->{parent} },
+                                    type  => Brocken::Lindsay::IR::Type::i64()
+                                ),
+                                $fiber_reg
+                            ],
+                            comment => 'FCB.parent = resuming fiber'
+                        )
+                    );
+
                     # Keep the shared ICB's stack_limit pointing at the fiber that is about to run.
-                    Brocken::Jenny::StackGuard::swap_stack_limit( $mbb, $platform, $inst->name // 'xfer', 'r12', $self->_lower_opnd($fiber) );
+                    Brocken::Jenny::StackGuard::swap_stack_limit( $mbb, $platform, $inst->name // 'xfer', 'r12', $target );
 
                     # Atomic context switch: save current FCB, restore target FCB, jump
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
                             opcode   => 'ctx_swap',
-                            operands => [ $fiber_reg, $self->_lower_opnd($fiber) ],
+                            operands => [ $fiber_reg, $target ],
                             comment  => 'swap to target FCB'
                         )
                     );
