@@ -690,7 +690,27 @@ Cyclic references are collected via Bacon & Rajan trial deletion.[^trialdeletion
 
 ---
 
-## 11. Concurrency: Isolates, Fibers, and Channels
+## 11. Concurrency: Isolates, Fibers, Threads, and Channels
+
+### 11.0 Model Contract
+
+Brocken keeps three concurrency domains distinct. The compiler and runtime enforce the boundaries; a handle from one domain is not implicitly valid in another.
+
+| Domain | Execution owner | Heap and metadata | Teardown | Explicit handoff |
+|---|---|---|---|---|
+| Isolate | One OS thread with a private pinned ICB | Private Immix heap; reference counting needs no allocator lock | `isolate_join` waits and reclaims the private arena | Named capture-free worker with up to five narrow integer or typed `chan` arguments |
+| Fiber | The OS thread that created it; never migrates | Uses its owner's heap and ICB; owns only a 64 KiB stack and FCB | Explicit `fiber_call`/`fiber_yield`/`fiber_await`; a hidden managed record frees the stack/FCB block when unreachable | One boxed `Any` payload per transfer, plus the target handle for `fiber_await` |
+| Thread | One OS thread with a private ICB view of process-owned state | Process shared heap under `use feature 'brocken_shared_threads';` and `CAP_SHARED_THREADS` | `thread_join` reaps the worker record; `thread_detach` releases it without waiting | Narrow integers or typed `shared` handles only; ordinary isolate-local `ptr`/`Any` values are rejected |
+
+Isolates remain the default because private heaps keep the ordinary reference-counting paths lock-free. A fiber is a thread-local execution context, not a second heap domain: it borrows its owner's ICB and heap and cannot cross a thread boundary. A shared-memory thread is the explicitly gated second domain for workloads that need shared memory; it does not convert an isolate heap into a shared heap, and an isolate does not inherit `CAP_SHARED_THREADS` automatically.
+
+The v1 non-goals are part of this contract:
+
+- **No implicit variable cloning.** Isolate, fiber, and thread entry bodies are static and capture-free. Values cross a boundary only through explicit typed arguments or the single fiber handoff payload; capture is not an implicit copy mechanism.
+- **No automatic shared state.** Managed objects stay in the heap that created them unless they are explicitly allocated or published through the gated shared model. Ordinary `ptr`/`Any` values cannot cross a `thread_create` boundary, and shared channels carry immediate scalars only.
+- **No implicit exception rethrow at `join`.** `isolate_join` and `thread_join` return raw result/status words; no exception object crosses a thread boundary implicitly. Fiber completion likewise carries a value rather than exception cargo, and ordinary `throw`/unwind stays in the current fiber.
+- **No migrating suspended fiber stacks.** An FCB and its 64 KiB stack stay on the thread that created them. `eg/work_stealing.bkn` may steal queued job descriptors, but each worker creates and runs its own fibers.
+- **No ambient scheduler or policy.** The fiber intrinsics stop at creation, explicit transfer, yield, and completion. Timers, cancellation tokens, nurseries, I/O integration, and generic `Future`/`Monitor` objects are policies for Brocken source or an embedder, not native ABI promises.
 
 ### 11.1 Isolates (OS Threads)
 

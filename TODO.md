@@ -417,8 +417,8 @@ Track the read-only tooling layer that consumes attached Pod6 documentation. Thi
 Goal: add explicit, race-free OS threads without importing Perl ithreads' implicit interpreter cloning, shared-scalar locking, or signal-based cancellation. Keep the share-nothing `Isolate` model from §8 as the default; add a distinct `Thread` model where sharing is always explicit.
 
 - [ ] **Design contract & terminology**
-  - [ ] Document `Isolate` vs `Thread` vs `Fiber`: an isolate owns a heap and ICB; a thread shares the process and may opt into a shared arena; a fiber stays thread-local.
-  - [ ] State non-goals: no implicit variable cloning, no automatic shared state, no implicit rethrow of thread exceptions at `join`, and no migrating suspended fiber stacks in v1.
+  - [x] Document `Isolate` vs `Thread` vs `Fiber`: an isolate owns a heap and ICB; a thread shares the process and may opt into a shared arena; a fiber stays thread-local.
+  - [x] State non-goals: no implicit variable cloning, no automatic shared state, no implicit rethrow of thread exceptions at `join`, and no migrating suspended fiber stacks in v1.
   - [ ] Add ICB capability gates such as `CAP_THREAD_CREATE` and `CAP_SHARED_MEMORY`.
 
 - [ ] **Thread lifecycle API**
