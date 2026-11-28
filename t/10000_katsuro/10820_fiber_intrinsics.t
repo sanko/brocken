@@ -40,6 +40,13 @@ sub expect_compile_error ( $label, $src, $pattern ) {
     return;
 }
 
+sub find_function ( $module, $name ) {
+    for my $fn ( $module->functions->@* ) {
+        return $fn if $fn->name eq $name;
+    }
+    return undef;
+}
+
 subtest 'fiber_call carries values both ways, including i128::MIN' => sub {
     run_source(
         'wide_round_trip',
@@ -150,6 +157,37 @@ BROCKEN
     like $text, qr/fiber_done/,                'fiber_await lowers to fiber_done';
 };
 
+subtest 'the hidden fiber record frees its native allocation on destruction' => sub {
+    my $module = eval { Brocken->new->compile(<<'BROCKEN') };
+my $f = Brocken::fiber_create(sub { return 1; });
+exit 0;
+BROCKEN
+    if ($@) {
+        fail('fiber record program compiles');
+        diag($@);
+        return;
+    }
+    pass('fiber record program compiles');
+
+    my $destroy = find_function( $module, '__BrockenFiberRecord::DESTROY' );
+    ok( $destroy, 'hidden fiber record has DESTROY' ) or return;
+    my $text = $destroy->as_string;
+    like $text, qr/getelementptr %__BrockenFiberRecord, ptr %self/,
+        'DESTROY reads the FCB from the record field';
+    like $text, qr/sub ptr \S+, i64 65536/,
+        'DESTROY recovers the allocation base by subtracting the stack size';
+    like $text, qr/\bcall void \@free\(ptr /,
+        'DESTROY frees the combined stack and FCB block';
+
+    my $reclaim = find_function( $module, '__BrockenFiberRecord::__destroy' );
+    ok( $reclaim, 'hidden fiber record has a reclaim thunk' ) or return;
+    my $reclaim_text = $reclaim->as_string;
+    like $reclaim_text, qr/\bcall void \@__BrockenFiberRecord::DESTROY\(/,
+        'reclaim thunk runs DESTROY before freeing the record';
+    like $reclaim_text, qr/\bcall void \@Brocken::Runtime::free_obj\(/,
+        'reclaim thunk frees the managed record itself';
+};
+
 subtest 'frontend rejects unsupported fiber bodies' => sub {
     expect_compile_error(
         'captured body',
@@ -231,6 +269,30 @@ exit($final == 10 ? 0 : 1);
 BROCKEN
         0,
         "10\n"
+    );
+};
+
+subtest 'repeated nested fiber creation stays stable' => sub {
+    run_source(
+        'nested_create_stress',
+        <<'BROCKEN',
+my $outer = Brocken::fiber_create(sub {
+    my i64 $total = 0;
+    my i64 $i     = 0;
+    while ($i < 256) {
+        my $inner = Brocken::fiber_create(sub { return 7; });
+        my i64 $got = Brocken::fiber_call($inner, 0);
+        $total = $total + $got;
+        $i = $i + 1;
+    }
+    return $total;
+});
+my i64 $final = Brocken::fiber_call($outer, 0);
+say($final);
+exit($final == 1792 ? 0 : 1);
+BROCKEN
+        0,
+        "1792\n"
     );
 };
 
