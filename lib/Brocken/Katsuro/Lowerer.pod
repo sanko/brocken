@@ -185,12 +185,13 @@ deep-copy aggregates into the receiving heap.
 
 =head1 THREAD INTRINSICS
 
-C<Brocken::thread_create(worker, ...)>, C<thread_join($handle)>, C<thread_detach($handle)>, C<thread_id()>,
-C<thread_yield()>, C<thread_sleep($duration_ms)>, and C<thread_is_alive($handle)> are the native source-level surface of
-the explicitly gated shared-memory thread domain. Every one of them requires C<use feature 'brocken_shared_threads';>,
-a native target, and C<CAP_SHARED_THREADS>; Wasm rejects the source call and hand-built thread IR with the same
-C<Shared-memory threads are not supported on Wasm targets at> diagnostic. The join, detach, and liveness intrinsics
-accept only a value whose source type is C<thread>. Sleep accepts any 64-bit-or-narrow integer duration.
+C<Brocken::thread_create(worker, ...)>, C<thread_join($handle)>, C<thread_join_result($handle)>,
+C<thread_detach($handle)>, C<thread_id()>, C<thread_yield()>, C<thread_sleep($duration_ms)>, and
+C<thread_is_alive($handle)> are the native source-level surface of the explicitly gated shared-memory thread domain.
+Every one of them requires C<use feature 'brocken_shared_threads';>, a native target, and C<CAP_SHARED_THREADS>; Wasm
+rejects the source call and hand-built thread IR with the same C<Shared-memory threads are not supported on Wasm
+targets at> diagnostic. The join, checked join, detach, and liveness intrinsics accept only a value whose source type is
+C<thread>. Sleep accepts any 64-bit-or-narrow integer duration.
 
 C<thread_yield> takes no operands and lowers to a direct client-owned call: C<nanosleep> with a zeroed two-word
 C<timespec> on POSIX, or C<Sleep(0)> on PE. C<thread_sleep> clamps a negative duration to zero in ordinary IR, then
@@ -198,10 +199,20 @@ splits the clamped millisecond value into seconds, remainder, and nanoseconds be
 backends therefore only emit calls and never reinterpret a negative duration as a large unsigned wait; no runtime
 helper is exported for either operation.
 
+C<thread_join> returns the worker's raw result word. C<thread_join_result> instead consumes the handle into a checked
+join: the synthesized worker wrapper publishes the raw result at record offset 56 and, on unwind, captures the thrown
+box at offset 64 after running the native cleanup helper and popping the handler. The caller must destructure the
+intrinsic in list context, for example C<my ($value, $exception) = Brocken::thread_join_result($t)>; scalar use is a
+compile error. The join boxes the raw result on the joining ICB, so the worker never allocates after its body returns;
+the exception slot is null on a clean exit and its box is transferred to the caller. A checked join never sets C<$@>
+or rethrows across the thread boundary. Backend joins copy the result word and exception reference into caller slots
+and use the consumed-join release op so the record is freed without decrefing the transferred exception; ordinary join
+and detach paths still decref any unconsumed exception box.
+
 C<thread_is_alive> loads the record's release word at offset 48. Join-owned (0) and detach-requested (1) states are
 alive; worker-finished (2) and released (3) states are not. This is an unsynchronized read of one aligned word, and
-the typed-handle contract still applies: C<join> and C<detach> consume the handle, so querying it afterward is invalid.
-All seven intrinsics emit the same capability check before their side effect.
+the typed-handle contract still applies: C<join>, C<join_result>, and C<detach> consume the handle, so querying it
+afterward is invalid. All eight intrinsics emit the same capability check before their side effect.
 
 =head1 CLASSES
 

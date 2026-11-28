@@ -276,16 +276,22 @@ package Brocken::Runtime {
     }
 
     # Exactly-once release for a thread record. Offsets mirror Brocken::Jenny::ThreadHeap's layout: +16 is the shared
-    # state block and +48 is a small ownership state:
+    # state block, +48 is a small ownership state, +56 is the raw result word, and +64 is the boxed exception:
     #   0 join-owned, 1 detach requested, 2 worker finished, 3 released.
-    # The worker calls op 0 as it exits, detach calls op 1, and join calls op 2 after reaping the OS thread. The state
+    # The worker calls op 0 as it exits, detach calls op 1, scalar join calls op 2, and checked join calls op 4 after
+    # copying the result word and taking ownership of the exception box. Op 4 differs from op 2 only in ownership:
+    # the exception box has already moved to the joiner, so the helper frees the record without releasing it again.
+    # The result is a plain i64 that the joiner boxes on its own ICB, never a reference the record owns. The state
     # transition takes the process mutex directly from the shared state block. Using shared_heap_enter here would pass
     # the worker's ICB re-entrancy words from both parent and worker, so a live worker holding that lock could make a
-    # concurrent detach look re-entrant and skip mutex_lock. No nested shared-heap helper runs in this function, so a
-    # direct lock is sufficient. The free itself happens after unlocking because the state block is not being freed.
+    # concurrent detach look re-entrant and skip mutex_lock. No nested shared-heap helper runs inside the locked
+    # region, so a direct lock is sufficient. The record free and the unconsumed exception decref happen after
+    # unlocking.
     sub thread_record_release( ptr $record, i64 $op ) : returns(void) {
         my ptr $sh        = Brocken::load_i64( Brocken::ptr_add( $record, 16 ) );
+        my ptr $hb        = Brocken::load_i64( Brocken::ptr_add( $record, 8 ) );
         my ptr $state_ptr = Brocken::ptr_add( $record, 48 );
+        my ptr $exc_box = Brocken::load_i64( Brocken::ptr_add( $record, 64 ) );
         my i64 $locked    = 0;
         if ( Brocken::ptr_cmp_eq( $sh, 0 ) == 0 ) {
             Brocken::mutex_lock( Brocken::ptr_add( $sh, Brocken::icb_shared_lock() ) );
@@ -312,9 +318,11 @@ package Brocken::Runtime {
                 $release = 1;
             }
         }
-        elsif ( $op == 2 ) {
+        elsif ( $op == 2 || $op == 4 ) {
             # Join only runs after the OS worker has been reaped, so no later op 0 can arrive. State 0 means the worker
             # never published completion; the join must still release the record rather than hand it to a dead worker.
+            # Op 4 is the checked join: its caller has already taken the exception box from +64 and read the raw
+            # result word from +56.
             if ( $state == 0 || $state == 2 ) {
                 Brocken::store_i64( $state_ptr, 3 );
                 $release = 1;
@@ -326,6 +334,13 @@ package Brocken::Runtime {
         }
 
         if ( $release != 0 ) {
+            # A consumed join owns the exception box now. Every other release path -- scalar join, detach racing a
+            # finishing worker, or a worker that finds detach already requested -- drops the record's exception
+            # reference here. The result word is not a reference. decref enters the shared heap itself, so it must
+            # run after the process-lock release above.
+            if ( $op != 4 && Brocken::ptr_cmp_eq( $exc_box, 0 ) == 0 ) {
+                decref( $exc_box, $hb );
+            }
             ffi_free( Brocken::load_i64( Brocken::ptr_add( $record, 8 ) ) );
             ffi_free( Brocken::load_i64( Brocken::ptr_add( $record, 24 ) ) );
             ffi_free( Brocken::load_i64( Brocken::ptr_add( $record, 32 ) ) );

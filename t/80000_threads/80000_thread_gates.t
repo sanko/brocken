@@ -16,7 +16,7 @@ sub expect_compile_error ( $label, $src, $pattern ) {
     return;
 }
 
-subtest 'all seven thread intrinsics require the shared-thread feature' => sub {
+subtest 'all eight thread intrinsics require the shared-thread feature' => sub {
     expect_compile_error(
         'thread_create',
         <<'BROCKEN',
@@ -33,6 +33,14 @@ use feature 'brocken_native_types';
 my i64 $r = Brocken::thread_join(1);
 BROCKEN
         qr/Brocken::thread_join requires use feature 'brocken_shared_threads'/
+    );
+    expect_compile_error(
+        'thread_join_result',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+my ($value, $exception) = Brocken::thread_join_result(1);
+BROCKEN
+        qr/Brocken::thread_join_result requires use feature 'brocken_shared_threads'/
     );
     expect_compile_error(
         'thread_detach',
@@ -76,7 +84,7 @@ BROCKEN
     );
 };
 
-subtest 'join, detach and is_alive accept only typed thread handles' => sub {
+subtest 'join, checked join, detach and is_alive accept only typed thread handles' => sub {
     expect_compile_error(
         'ordinary ptr',
         <<'BROCKEN',
@@ -86,6 +94,16 @@ my ptr $p = Brocken::heap_base();
 my i64 $r = Brocken::thread_join($p);
 BROCKEN
         qr/Brocken::thread_join expects a typed thread handle/
+    );
+    expect_compile_error(
+        'checked join with ordinary ptr',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+my ptr $p = Brocken::heap_base();
+my ($value, $exception) = Brocken::thread_join_result($p);
+BROCKEN
+        qr/Brocken::thread_join_result expects a typed thread handle/
     );
     expect_compile_error(
         'untyped Any',
@@ -177,6 +195,40 @@ my i64 $alive = Brocken::thread_is_alive();
 BROCKEN
         qr/Brocken::thread_is_alive expects one thread handle/
     );
+    expect_compile_error(
+        'checked join needs one handle',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+my ($value, $exception) = Brocken::thread_join_result();
+BROCKEN
+        qr/Brocken::thread_join_result expects one thread handle/
+    );
+};
+
+subtest 'checked join produces a list and has no scalar meaning' => sub {
+    expect_compile_error(
+        'scalar assignment',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+sub worker(i64 $v) :returns(i64) { return $v; }
+my thread $t = Brocken::thread_create(worker, 1);
+my $pair = Brocken::thread_join_result($t);
+BROCKEN
+        qr/Brocken::thread_join_result returns a \(value, exception\) pair and must be used in list context/
+    );
+    expect_compile_error(
+        'void context',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+sub worker(i64 $v) :returns(i64) { return $v; }
+my thread $t = Brocken::thread_create(worker, 1);
+Brocken::thread_join_result($t);
+BROCKEN
+        qr/Brocken::thread_join_result returns a \(value, exception\) pair and must be used in list context/
+    );
 };
 
 subtest 'inline thread worker bodies require explicit captures' => sub {
@@ -219,6 +271,9 @@ use feature 'brocken_shared_threads';
 sub worker(i64 $v) :returns(i64) { return $v; }
 sub create_it() :returns(ptr) { my thread $t = Brocken::thread_create(worker, 1); return $t; }
 sub join_it(thread $t) :returns(i64) { return Brocken::thread_join($t); }
+sub checked_join_it(thread $t) {
+    my ($value, $exception) = Brocken::thread_join_result($t);
+}
 sub detach_it(thread $t) { Brocken::thread_detach($t); }
 sub get_id() :returns(i64) { return Brocken::thread_id(); }
 sub yield_it() { Brocken::thread_yield(); }
@@ -227,6 +282,7 @@ sub alive_it(thread $t) :returns(i64) { return Brocken::thread_is_alive($t); }
 my ptr $handle = create_it();
 my i64 $alive = alive_it($handle);
 my i64 $sum = join_it($handle) + get_id() + $alive;
+checked_join_it($handle);
 detach_it($handle);
 yield_it();
 sleep_it();
@@ -234,7 +290,7 @@ exit 0;
 BROCKEN
     my $text = $module->as_string;
     my @blocks = grep { /^cap_violation_\d+:/ } split /\n/, $text;
-    ok( @blocks >= 7, 'all seven thread intrinsics lower a capability check' );
+    ok( @blocks >= 8, 'all eight thread intrinsics lower a capability check' );
     like( $text, qr/and i64 \%\d+, 32/, 'the check masks CAP_SHARED_THREADS (bit 32)' );
 };
 
@@ -271,7 +327,7 @@ BROCKEN
     }
 };
 
-subtest 'Wasm rejects all seven source intrinsics with the shared-thread diagnostic' => sub {
+subtest 'Wasm rejects all eight source intrinsics with the shared-thread diagnostic' => sub {
     my $brocken = Brocken->new( platform => wasm_platform() );
     my @cases = (
         [ 'thread_create',
@@ -285,6 +341,11 @@ BROCKEN
             <<'BROCKEN' ],
 use feature 'brocken_shared_threads';
 my i64 $r = Brocken::thread_join(1);
+BROCKEN
+        [ 'thread_join_result',
+            <<'BROCKEN' ],
+use feature 'brocken_shared_threads';
+my ($value, $exception) = Brocken::thread_join_result(1);
 BROCKEN
         [ 'thread_detach',
             <<'BROCKEN' ],

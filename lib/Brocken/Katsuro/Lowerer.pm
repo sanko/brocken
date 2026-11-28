@@ -779,6 +779,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return 'ptr' if $name eq 'ptr_add' || $name eq 'ptr_sub' || $name eq 'heap_base' || $name eq 'frame_addr';
             return 'chan' if $name eq 'chan_create' || $name eq 'chan_create_shared';
             return 'thread' if $name eq 'thread_create';
+            return 'ptr' if $name eq 'thread_join_result';   # a tag-7 (value, exception) list pointer
             return 'i64' if $name eq 'isolate_create' || $name eq 'isolate_join' || $name eq 'thread_join' || $name eq 'thread_id'
                 || $name eq 'thread_is_alive'
                 || $name eq 'atomic_load_i64' || $name eq 'atomic_exchange_i64'
@@ -10852,11 +10853,76 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $wb->build_store( Brocken::Lindsay::IR::Constant->new( type => $i64, value => $value ), $addr );
         }
 
+        # Exception containment happens in the synthesized wrapper, not at join. The worker pushes a catch-capable
+        # dispatch node onto its own handler chain so a bare `die` cannot take down the process; the landing publishes
+        # the boxed thrown value into the record for an explicit checked join. The node lives on the worker stack:
+        # rt_push_handler would allocate it from the process-shared heap, which a detached parent can exit before the
+        # worker returns. Join never touches the joining thread's ICB thrown_value or handler chain.
+        my $native_eh = $self->_native_eh_active;
+        my $coerce_box   = $self->_reflect_runtime( 'coerce_thrown_box', undef, $line, $col );
+        my $set_thrown   = $self->_reflect_runtime( 'set_thrown_value', undef, $line, $col );
+        my $native_cleanup = $native_eh
+            ? $self->_reflect_runtime( $self->_native_cleanup_helper, undef, $line, $col ) : undef;
+        $self->_ensure_setjmp() unless $native_eh;
+
+        my $zero_i64 = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 );
+        my $one_i64  = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 );
+        my $zero_ptr = Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 );
+        my $handler_offset = Brocken::Lindsay::IR::Constant->new(
+            type => $i64, value => Brocken::ICB::EXCEPTION_HANDLER_STACK()
+        );
+        my $call_block    = $wrapper->append_block( 'thread_worker_call' );
+        my $landing_block = $wrapper->append_block( 'thread_worker_landing' );
+        my $finish_block  = $wrapper->append_block( 'thread_worker_finish' );
+
+        # The record pointer, handler node, jmp_buf, and raw result/state words live in allocas: longjmp invalidates
+        # values computed after setjmp, and a native unwind may repurpose caller-saved registers before the landing runs.
+        my $record_slot = $wb->build_alloca( $ptr, $self->unique_value_name('%__thread_record.addr'), undef, $line, $col );
+        my $ret_slot    = $wb->build_alloca( $i64, $self->unique_value_name('%__thread_ret.addr'), undef, $line, $col );
+        my $state_slot  = $wb->build_alloca( $i64, $self->unique_value_name('%__thread_state.addr'), undef, $line, $col );
+        $wb->build_store( $record, $record_slot, $line, $col );
+
+        # A handler node is { next ptr, jmp_buf ptr, has_catch i64 }; rt_native_throw only reads has_catch, while the
+        # SJLJ path also needs the 256-byte buffer. Both are stack storage owned by this call frame.
+        my $handler = $wb->build_alloca( $i64, $self->unique_value_name('%__thread_handler'), 3, $line, $col );
+        my $head_addr = $wb->build_add( $icb, $handler_offset, undef, $line, $col );
+        my $prev_head = $wb->build_load( $ptr, $head_addr, undef, $line, $col );
+        $wb->build_store( $prev_head, $handler, $line, $col );
+        my $jmp_buf = $native_eh
+            ? undef
+            : $wb->build_alloca( $i64, $self->unique_value_name('%__thread_jmp_buf'), 32, $line, $col );
+        $wb->build_store( $jmp_buf // $zero_ptr,
+            $wb->build_add( $handler, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 8 ), undef, $line, $col ),
+            $line, $col );
+        $wb->build_store( $one_i64,
+            $wb->build_add( $handler, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 16 ), undef, $line, $col ),
+            $line, $col );
+        $wb->build_store( $handler, $head_addr, $line, $col );
+
+        my $pop_handler = sub ($hb) {
+            my $addr = $wb->build_add( $hb, $handler_offset, undef, $line, $col );
+            my $head = $wb->build_load( $ptr, $addr, undef, $line, $col );
+            my $next = $wb->build_load( $ptr, $head, undef, $line, $col );
+            $wb->build_store( $next, $addr, $line, $col );
+            return;
+        };
+
+        if ($native_eh) {
+            $wb->build_br( $call_block, $line, $col );
+        }
+        else {
+            my $sj_ret  = $wb->build_call( $functions->{'setjmp'}, [$jmp_buf], undef, $line, $col );
+            my $is_exc  = $wb->build_icmp( 'ne', $sj_ret, $zero_i64, undef, $line, $col );
+            $wb->build_cond_br( $is_exc, $landing_block, $call_block, $line, $col );
+        }
+
+        # --- normal worker exit ---
+        $wb->position_at_end($call_block);
         my $result = $wb->build_call( $callee, \@call_args, undef, $line, $col );
         my $ret_type = $callee->return_type // Brocken::Lindsay::IR::Type::void();
         my $ret;
         if ( $ret_type->kind eq 'void' ) {
-            $ret = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 );
+            $ret = $zero_i64;
         }
         elsif ( $ret_type->kind eq 'int' && $ret_type->bits <= 64 ) {
             $ret = $ret_type->bits == 64 ? $result :
@@ -10869,26 +10935,86 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 . $self->_loc($ast) );
         }
 
+        my $result_addr = $wb->build_add(
+            $record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 56 ), undef, $line, $col
+        );
+        $wb->build_store( $ret, $result_addr, $line, $col );
+        $wb->build_store( $ret, $ret_slot, $line, $col );
+        $pop_handler->($icb);
+        $wb->build_br( $finish_block, $line, $col );
+
+        # --- exception landing ---
+        $wb->position_at_end($landing_block);
+        my $landing_record = $wb->build_load( $ptr, $record_slot, undef, $line, $col );
+        my $landing_icb_addr = $wb->build_add(
+            $landing_record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 8 ), undef, $line, $col
+        );
+        my $landing_icb = $wb->build_load( $ptr, $landing_icb_addr, undef, $line, $col );
+        if ($native_eh) {
+            # The personality publishes the native exception object in the ICB; free the wrapper before reusing the
+            # boxed payload that the throw site parked in thrown_value.
+            my $exc_addr = $wb->build_add(
+                $landing_icb,
+                Brocken::Lindsay::IR::Constant->new( type => $i64, value => Brocken::ICB::UNWIND_EXCEPTION ),
+                undef, $line, $col
+            );
+            my $exc = $wb->build_load( $ptr, $exc_addr, undef, $line, $col );
+            $wb->build_call( $native_cleanup, [ $zero_i64, $exc ], undef, $line, $col );
+        }
+        my $thrown_box = $wb->build_call( $coerce_box, [$landing_icb], undef, $line, $col );
+        $pop_handler->($landing_icb);
+        # Transfer the ICB's thrown-box reference into the record: op 4 hands it to a checked join and op 2 drops it
+        # for an unconsumed join. Clearing without decref is intentional because the record now owns that reference.
+        $wb->build_call( $set_thrown, [ $landing_icb, $zero_i64 ], undef, $line, $col );
+        my $landing_result_addr = $wb->build_add(
+            $landing_record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 56 ), undef, $line, $col
+        );
+        my $landing_exception_addr = $wb->build_add(
+            $landing_record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 64 ), undef, $line, $col
+        );
+        $wb->build_store( $zero_i64, $landing_result_addr, $line, $col );
+        $wb->build_store( $thrown_box, $landing_exception_addr, $line, $col );
+        $wb->build_store( $zero_i64, $ret_slot, $line, $col );
+        $wb->build_br( $finish_block, $line, $col );
+
+        if ($native_eh) {
+            $wrapper->add_unwind_region(
+                {
+                    body_blocks => [ $call_block->name ],
+                    landing     => $landing_block->name,
+                    merge       => $finish_block->name,
+                    has_catch   => 1,
+                    has_finally => 0,
+                    line        => $line,
+                    col         => $col,
+                }
+            );
+        }
+
+        # --- shared release path ---
+        $wb->position_at_end($finish_block);
+        my $finish_record = $wb->build_load( $ptr, $record_slot, undef, $line, $col );
+        my $finish_ret    = $wb->build_load( $i64, $ret_slot, undef, $line, $col );
+        my $finish_state_addr = $wb->build_add(
+            $finish_record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 48 ), undef, $line, $col
+        );
+        my $state_before = $wb->build_load( $i64, $finish_state_addr, undef, $line, $col );
+        $wb->build_store( $state_before, $state_slot, $line, $col );
+
         # Save the result and the pre-release ownership state across the release call (which may clobber the return
         # register and, for a detached worker, free the record). A joined worker returns its result for
         # pthread_join/GetExitCodeThread. A detached worker returns 0: the raw PE entry stub turns the last exiting
         # thread's status into the process status, so returning a user value could overwrite the program's exit code.
         my $release = $functions->{'Brocken::Runtime::thread_record_release'}
             or Carp::croak( "thread_create requires the shared-heap runtime at " . $self->_loc($ast) );
-        my $ret_slot = $wb->build_alloca( $i64, $self->unique_value_name('%__thread_ret.addr'), undef, $line, $col );
-        my $state_slot = $wb->build_alloca( $i64, $self->unique_value_name('%__thread_state.addr'), undef, $line, $col );
-        my $state_addr = $wb->build_add(
-            $record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 48 ), undef, $line, $col
+        $wb->build_call( $release, [ $finish_record, $zero_i64 ], undef, $line, $col );
+        $finish_ret = $wb->build_load( $i64, $ret_slot, undef, $line, $col );
+        my $state    = $wb->build_load( $i64, $state_slot, undef, $line, $col );
+        my $detached = $wb->build_icmp(
+            'eq', $state, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ), undef, $line, $col
         );
-        my $state_before = $wb->build_load( $i64, $state_addr, undef, $line, $col );
-        $wb->build_store( $ret,   $ret_slot,   $line, $col );
-        $wb->build_store( $state_before, $state_slot, $line, $col );
-        $wb->build_call( $release, [ $record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ) ], undef, $line, $col );
-        $ret          = $wb->build_load( $i64, $ret_slot, undef, $line, $col );
-        my $state     = $wb->build_load( $i64, $state_slot, undef, $line, $col );
-        my $detached  = $wb->build_icmp( 'eq', $state, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ), undef, $line, $col );
-        $ret          = $wb->build_select( $detached, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ), $ret, undef, $line, $col );
-        $wb->build_ret($ret);
+        $finish_ret = $wb->build_select( $detached, $zero_i64, $finish_ret, undef, $line, $col );
+        $wb->build_ret($finish_ret);
 
         $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
         my $init = $functions->{'Brocken::Runtime::thread_shared_state_init'}
@@ -10909,6 +11035,40 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $handle = $self->_thread_require_handle( $ast->args->[0], $args->[0], 'thread_join' );
         $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
         return $builder->build_thread_join( $handle, undef, $line, $col );
+    }
+
+    # Checked join: consume the handle and return a tag-7 list of two boxed `Any` values -- the worker result and an
+    # optional exception box (null when the worker exited normally). The list is built here from caller-side slots the
+    # native backend fills, so no extra multi-result ABI is needed. Like tuple calls, it has no scalar meaning.
+    method _lower_thread_join_result($ast, $args) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_thread_require_feature( 'thread_join_result', $ast );
+        $self->_thread_require_native($ast);
+        Carp::croak( "Brocken::thread_join_result expects one thread handle at " . $self->_loc($ast) )
+            unless @$args == 1;
+        my $handle = $self->_thread_require_handle( $ast->args->[0], $args->[0], 'thread_join_result' );
+        Carp::croak( "Brocken::thread_join_result returns a (value, exception) pair and must be used in list context at "
+            . $self->_loc($ast) )
+            unless $_list_ctx;
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+
+        my $i64_type = Brocken::Lindsay::IR::Type::i64();
+        my $ptr_type = Brocken::Lindsay::IR::Type::ptr();
+        my $value_slot = $builder->build_alloca( $i64_type, $self->unique_value_name('%thread.join.value.addr'), undef, $line, $col );
+        my $exception_slot = $builder->build_alloca( $ptr_type, $self->unique_value_name('%thread.join.exception.addr'), undef, $line, $col );
+        $builder->build_thread_join_result( $handle, $value_slot, $exception_slot, $line, $col );
+
+        # The worker publishes a raw result word; boxing it here keeps the boxing cost and ownership on the joining
+        # ICB, so a detached worker never allocates after its body returns. The exception box pointer is transferred
+        # from the record; reinterpret it without taking a second reference, just like a tuple result slot.
+        my $raw_value = $builder->build_load( $i64_type, $value_slot, undef, $line, $col );
+        my $make_box  = $self->_reflect_runtime( 'make_box_i64', $ast, $line, $col );
+        my $value_box = $builder->build_call( $make_box, [ $self->_hash_heap_base($line, $col), $raw_value ], undef, $line, $col );
+        my $value     = $self->_reinterpret_dynamic( $value_box, $line, $col );
+        my $exception = $self->_reinterpret_dynamic(
+            $builder->build_load( $ptr_type, $exception_slot, undef, $line, $col ), $line, $col
+        );
+        return $self->_build_list_ptr_from_values( [ $value, $exception ], $line, $col );
     }
 
     method _lower_thread_detach($ast, $args) {
@@ -11083,8 +11243,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # rodata pointers before validation.
         return $self->_lower_atomic( $ast, $name )
             if $name =~ /^atomic_(?:load_i64|store_i64|exchange_i64|cmpxchg_i64|fetch_add_i64|fence)$/;
+        # A checked join is a list-producing intrinsic, so its own context has to survive lowering the handle argument;
+        # lowering a plain variable clears `_list_ctx`. Restore it only for this op so the scalar intrinsics below keep
+        # their existing context behavior.
+        my $thread_join_result_ctx = $_list_ctx;
         for my $arg ( $ast->args->@* ) {
             push @args, $self->lower_expression($arg);
+        }
+        if ( $name eq 'thread_join_result' ) {
+            $_list_ctx = $thread_join_result_ctx;
+            return $self->_lower_thread_join_result( $ast, \@args );
         }
         return $self->_lower_fiber_call( $ast, \@args )  if $name eq 'fiber_call';
         return $self->_lower_fiber_yield( $ast, \@args ) if $name eq 'fiber_yield';

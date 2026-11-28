@@ -376,6 +376,17 @@ class Brocken::Lindsay::IR::Instruction::ThreadJoin v0.0.1: isa(Brocken::Lindsay
     }
 };
 
+# The checked form of join writes the worker's raw result word and optional exception box into caller-provided slots
+# instead of returning the raw thread status word. It stays a ThreadJoin subclass so native backends keep the shared
+# record path while Wasm rejects it with the same shared-memory diagnostic.
+class Brocken::Lindsay::IR::Instruction::ThreadJoinResult v0.0.1: isa(Brocken::Lindsay::IR::Instruction::ThreadJoin) {
+    method render() {
+        my ( $thread, $value_slot, $exception_slot ) = $self->operands->@*;
+        return sprintf '  thread_join_result %s %s, %s, %s', $thread->type->as_string, $thread->as_string,
+            $value_slot->as_string, $exception_slot->as_string;
+    }
+};
+
 class Brocken::Lindsay::IR::Instruction::ThreadDetach v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
     method render() {
         my $thread = $self->operands->[0];

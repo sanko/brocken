@@ -6,6 +6,7 @@ use Brocken;
 use Brocken::Katsuro::Platform;
 use Brocken::Lindsay::IR;
 use Brocken::Lindsay::IR::Builder;
+use Brocken::Jenny::ThreadHeap;
 use Brocken::Jenny::Lowerer::Wasm;
 use Brocken::Jenny::Lowerer::X86_64;
 use Brocken::Jenny::Lowerer::ARM64;
@@ -29,7 +30,9 @@ my i64 $result = Brocken::thread_join($joined);
 my i64 $id = Brocken::thread_id();
 my thread $detached = Brocken::thread_create(worker, 7);
 Brocken::thread_detach($detached);
-exit($result == 42 && $id != 0 && ($alive == 0 || $alive == 1) ? 0 : 1);
+my thread $checked = Brocken::thread_create(worker, 11);
+my ($boxed_value, $boxed_exception) = Brocken::thread_join_result($checked);
+exit(defined($boxed_exception) ? 1 : ($result == 42 && $id != 0 && ($alive == 0 || $alive == 1) ? 0 : 1));
 BROCKEN
 
 sub mir_comments ($mf) {
@@ -45,7 +48,7 @@ sub wasm_lower_error ($build) {
     return eval { Brocken::Jenny::Lowerer::Wasm->new->lower($func); 1 } ? '' : $@;
 }
 
-subtest 'IR builders produce the seven distinct thread instruction classes' => sub {
+subtest 'IR builders produce the eight distinct thread instruction classes' => sub {
     my $b    = Brocken::Lindsay::IR::Builder->new();
     my $main = Brocken::Lindsay::IR::Function->new( name => 'main', return_type => $i64 );
     my $callee = Brocken::Lindsay::IR::Function->new( name => 'worker', return_type => $i64 );
@@ -55,6 +58,9 @@ subtest 'IR builders produce the seven distinct thread instruction classes' => s
 
     my $create = $b->build_thread_create( $callee, [$zero], '%t', 3, 7 );
     my $join   = $b->build_thread_join( $create, '%rv', 4, 2 );
+    my $value_slot     = $b->build_alloca( $ptr, '%join.value.addr' );
+    my $exception_slot = $b->build_alloca( $ptr, '%join.exception.addr' );
+    my $checked = $b->build_thread_join_result( $create, $value_slot, $exception_slot, 4, 3 );
     my $detach = $b->build_thread_detach( $create, 5, 1 );
     my $id     = $b->build_thread_id( '%id', 6, 9 );
     my $yield  = $b->build_thread_yield( 7, 4 );
@@ -64,6 +70,8 @@ subtest 'IR builders produce the seven distinct thread instruction classes' => s
 
     ok( $create->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate'), 'thread_create has its own IR class' );
     ok( $join->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin'),     'thread_join has its own IR class' );
+    ok( $checked->isa('Brocken::Lindsay::IR::Instruction::ThreadJoinResult'), 'checked join has its own IR class' );
+    ok( $checked->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin'), 'checked join inherits the shared join shape' );
     ok( $detach->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach'), 'thread_detach has its own IR class' );
     ok( $id->isa('Brocken::Lindsay::IR::Instruction::ThreadId'),         'thread_id has its own IR class' );
     ok( $yield->isa('Brocken::Lindsay::IR::Instruction::ThreadYield'),   'thread_yield has its own IR class' );
@@ -74,6 +82,8 @@ subtest 'IR builders produce the seven distinct thread instruction classes' => s
     ok( !$yield->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate'), 'lifecycle ops do not borrow the isolate shape' );
     like( $create->render, qr/thread_create \@worker/, 'create renders with its callee' );
     like( $join->render,   qr/%rv = thread_join ptr /,  'join renders with a typed handle' );
+    like( $checked->render, qr/^\s*thread_join_result ptr %t, %join\.value\.addr, %join\.exception\.addr$/,
+        'checked join renders its handle and both result slots' );
     like( $detach->render, qr/thread_detach ptr /,      'detach renders with a typed handle' );
     like( $id->render,     qr/%id = thread_id/,         'id renders as a value-producing op' );
     like( $yield->render,  qr/^\s*thread_yield$/,       'yield renders as a void op' );
@@ -81,7 +91,7 @@ subtest 'IR builders produce the seven distinct thread instruction classes' => s
     like( $alive->render,  qr/^\s*%alive = thread_is_alive ptr /, 'is_alive renders with a typed handle' );
 };
 
-subtest 'Wasm IR lowering rejects all seven thread ops before the isolate stubs' => sub {
+subtest 'Wasm IR lowering rejects all eight thread ops before the isolate stubs' => sub {
     my @cases = (
         [ 'thread_create',
             sub { my ( $b, $f ) = @_; $b->build_thread_create( $f, [], '%t', 3, 7 ) },
@@ -92,6 +102,15 @@ subtest 'Wasm IR lowering rejects all seven thread ops before the isolate stubs'
                 $b->build_thread_join( Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 ), '%rv', 4, 2 );
             },
             qr/^Shared-memory threads are not supported on Wasm targets at line 4, col 2, %rv/ ],
+        [ 'thread_join_result',
+            sub {
+                my ( $b, $f ) = @_;
+                my $value = $b->build_alloca( $ptr, '%join.value.addr' );
+                my $exception = $b->build_alloca( $ptr, '%join.exception.addr' );
+                $b->build_thread_join_result( Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 ),
+                    $value, $exception, 4, 3 );
+            },
+            qr/^Shared-memory threads are not supported on Wasm targets at line 4, col 3/ ],
         [ 'thread_detach',
             sub {
                 my ( $b, $f ) = @_;
@@ -133,13 +152,14 @@ subtest 'Wasm IR lowering rejects all seven thread ops before the isolate stubs'
     is( $err, '', 'ordinary isolate ops still lower on Wasm' );
 };
 
-subtest 'native source emits the seven thread IR shapes' => sub {
+subtest 'native source emits the eight thread IR shapes' => sub {
     my $platform = Brocken::Katsuro::Platform::parse('x86_64-unknown-linux-gnu');
     my $module   = Brocken->new( platform => $platform )->compile($THREAD_SOURCE);
     my $text     = $module->as_string;
 
     like( $text, qr/thread_create \@__thread_0\(ptr /, 'create names the synthesized static wrapper' );
     like( $text, qr/= thread_join ptr /,               'join lowers to thread_join' );
+    like( $text, qr/^\s*thread_join_result ptr /m,     'checked join lowers to thread_join_result with result slots' );
     like( $text, qr/thread_detach ptr /,               'detach lowers to thread_detach' );
     like( $text, qr/= thread_id\b/,                    'id lowers to thread_id' );
     like( $text, qr/^\s*thread_yield$/m,               'yield lowers to thread_yield' );
@@ -147,8 +167,19 @@ subtest 'native source emits the seven thread IR shapes' => sub {
     like( $text, qr/= thread_is_alive ptr /,           'is_alive lowers to thread_is_alive' );
     like( $text, qr/define i64 \@__thread_0\(ptr \%__record, i64 \%arg0\)/, 'wrapper takes a hidden process-owned record' );
     like( $text, qr/call ptr \@Brocken::Runtime::thread_shared_state_init/, 'create publishes the process state block' );
-    like( $text, qr/call void \@Brocken::Runtime::thread_record_release\(ptr \%__record, i64 0\)/,
+    like( $text, qr/call void \@Brocken::Runtime::thread_record_release\(ptr \%\w+, i64 0\)/,
         'worker releases its record with op 0' );
+    like( $text, qr/call ptr \@Brocken::Runtime::make_box_i64/, 'checked join boxes the raw result on the joining ICB' );
+    my ($worker_call) = $text =~ /(thread_worker_call:.*?thread_worker_finish:)/s;
+    unlike( $worker_call // '', qr/make_box_i64/, 'the worker post-call path does not allocate a result box' );
+    like( $text, qr/call ptr \@Brocken::Runtime::coerce_thrown_box/, 'worker landing captures an explicit exception box' );
+    like( $text, qr/call void \@Brocken::Runtime::set_thrown_value\(ptr \%\w+, i64 0\)/,
+        'worker transfers the thrown box reference into the record' );
+    my ($wrapper_text) = $text =~ /(define i64 \@__thread_0\(.*?\n\})/s;
+    like( $wrapper_text // '', qr/%__thread_handler\.\d+ = alloca i64, i64 3/,
+        'worker keeps its catch-capable handler node on the stack' );
+    unlike( $wrapper_text // '', qr/\@Brocken::Runtime::rt_(?:push|pop)_handler/,
+        'worker does not allocate handler nodes from the process-shared heap' );
     unlike( $text, qr/isolate_create \@__isolate/, 'shared threads do not reuse an isolate wrapper' );
 };
 
@@ -184,7 +215,10 @@ subtest 'shared records use process storage and converge on thread_record_releas
     ok( !grep( { /isolate region/ } @comments ),      'no IsolateHeap::emit_reclaim path runs for a shared record' );
 
     ok( grep( { /release: op=2/ } @comments ), 'join releases the record with op 2' );
+    ok( grep( { /release: op=4/ } @comments ), 'checked join releases the record with op 4' );
     ok( grep( { /release: op=1/ } @comments ), 'detach releases the record with op 1' );
+    ok( grep( { /join: load raw result/ } @comments ), 'checked join loads the raw result word at +56' );
+    ok( grep( { /join: load exception box/ } @comments ), 'checked join loads the exception box at +64' );
     ok( grep( { /call \@Brocken::Runtime::thread_record_release/ } @comments ), 'worker calls the shared release helper too' );
 
     ok( grep( { /sleep: nanosleep/ } @comments ), 'sleep lowers to a client-owned nanosleep call' );
@@ -218,7 +252,15 @@ subtest 'every native backend lowers the lifecycle ops to direct calls' => sub {
         ok( grep( { /\Q$call\E/ } @comments ), "$triple lowers sleep/yield to $call" );
         ok( grep( { /alive: load release state/ } @comments ), "$triple lowers is_alive to a record-state load" );
         ok( grep( { /alive result/ } @comments ), "$triple materializes the liveness result" );
+        ok( grep( { /join: load raw result/ } @comments ), "$triple lowers checked join to a raw result transfer" );
     }
+};
+
+subtest 'checked join record slots are explicit' => sub {
+    is( Brocken::Jenny::ThreadHeap::RECORD_SIZE(), 80, 'the record has room for the boxed pair' );
+    is( Brocken::Jenny::ThreadHeap::RESULT_OFFSET(), 56, 'the raw result word lives at +56' );
+    is( Brocken::Jenny::ThreadHeap::EXCEPTION_OFFSET(), 64, 'the exception box lives at +64' );
+    is( Brocken::Jenny::ThreadHeap::RELEASE_JOIN_CONSUMED(), 4, 'checked join uses the consumed release op' );
 };
 
 subtest 'the shared-runtime ABI is not changed by this slice' => sub {

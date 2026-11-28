@@ -5073,9 +5073,13 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                     my $i64     = Brocken::Lindsay::IR::Type::i64();
                     my $ptr     = Brocken::Lindsay::IR::Type::ptr();
                     my $shared  = $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin');
+                    my $checked = $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoinResult');
                     my $isolate = $inst->operands->[0];
                     my $reg     = $self->_lower_opnd($isolate);
                     my $tag     = $inst->name // 'anon' . int($inst);
+                    my $value_slot     = $checked ? $self->_lower_opnd($inst->operands->[1]) : undef;
+                    my $exception_slot = $checked ? $self->_lower_opnd($inst->operands->[2]) : undef;
+                    my $release_op = $checked ? Brocken::Jenny::ThreadHeap::RELEASE_JOIN_CONSUMED() : 2;
 
                     # $reg is the handle record from isolate_create: { thread, heap base }. Load both halves now; the
                     # base is only released once the OS thread has been reaped.
@@ -5189,7 +5193,12 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                             Brocken::Jenny::IsolateHeap::emit_reclaim( $mbb, $platform, $heap, $tag );
                         }
 
-                        if ( defined $inst->name ) {
+                        if ($checked) {
+                            Brocken::Jenny::ThreadHeap::emit_join_boxes(
+                                $mbb, $platform, $reg, $value_slot, $exception_slot, $tag
+                            );
+                        }
+                        elsif ( defined $inst->name ) {
                             my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
                             $mbb->add_instruction(
                                 Brocken::Jenny::MIR::MachineInstruction->new(
@@ -5206,7 +5215,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                                 )
                             );
                         }
-                        Brocken::Jenny::ThreadHeap::emit_release( $mbb, $platform, $reg, 2, $tag ) if $shared;
+                        Brocken::Jenny::ThreadHeap::emit_release( $mbb, $platform, $reg, $release_op, $tag ) if $shared;
                     }
                     else {
                         my $retv_slot = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $tag . '.rv', type => $ptr );
@@ -5244,7 +5253,12 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                         else {
                             Brocken::Jenny::IsolateHeap::emit_reclaim( $mbb, $platform, $heap, $tag );
                         }
-                        if ( defined $inst->name ) {
+                        if ($checked) {
+                            Brocken::Jenny::ThreadHeap::emit_join_boxes(
+                                $mbb, $platform, $reg, $value_slot, $exception_slot, $tag
+                            );
+                        }
+                        elsif ( defined $inst->name ) {
                             my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
                             $mbb->add_instruction(
                                 Brocken::Jenny::MIR::MachineInstruction->new(
@@ -5261,7 +5275,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                                 )
                             );
                         }
-                        Brocken::Jenny::ThreadHeap::emit_release( $mbb, $platform, $reg, 2, $tag ) if $shared;
+                        Brocken::Jenny::ThreadHeap::emit_release( $mbb, $platform, $reg, $release_op, $tag ) if $shared;
                     }
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach') ) {

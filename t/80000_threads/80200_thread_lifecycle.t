@@ -32,6 +32,53 @@ BROCKEN
     }
 };
 
+subtest 'checked join returns a boxed value with a null exception' => sub {
+    my $why = skip_reason();
+SKIP: {
+        skip $why, 1 if $why;
+        answers( <<'BROCKEN', 0, 'checked join transfers value and explicit exception slots', basename => 'thread_join_checked_clean', targets => [ [ 'host', undef ] ] );
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+sub worker(i64 $value) :returns(i64) {
+    return $value + 1;
+}
+my thread $t = Brocken::thread_create(worker, 41);
+my ($value, $exception) = Brocken::thread_join_result($t);
+exit(defined($exception) ? 1 : ($value == 42 ? 0 : 2));
+BROCKEN
+    }
+};
+
+subtest 'a worker exception is data, not a join-time rethrow' => sub {
+    my $why = skip_reason();
+SKIP: {
+        skip $why, 2 if $why;
+        answers( <<'BROCKEN', 0, 'the exception box is returned and does not exit the process', basename => 'thread_join_checked_exception', targets => [ [ 'host', undef ] ] );
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+sub worker(i64 $value) :returns(i64) {
+    die "boom";
+    return 0;
+}
+my thread $t = Brocken::thread_create(worker, 41);
+my ($value, $exception) = Brocken::thread_join_result($t);
+exit($value == 0 && defined($exception) && $exception eq "boom" ? 0 : 1);
+BROCKEN
+        answers( <<'BROCKEN', 0, 'the joining thread keeps its own $@', basename => 'thread_join_checked_eval_error', targets => [ [ 'host', undef ] ] );
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+sub worker(i64 $value) :returns(i64) {
+    die "boom";
+    return 0;
+}
+try { throw 1; } catch ($ignored) { }
+my thread $t = Brocken::thread_create(worker, 41);
+my ($value, $exception) = Brocken::thread_join_result($t);
+exit(defined($exception) && $exception eq "boom" && $@ eq "1" ? 0 : 1);
+BROCKEN
+    }
+};
+
 subtest 'detach does not crash the parent' => sub {
     my $why = skip_reason();
 SKIP: {

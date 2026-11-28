@@ -14,7 +14,13 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
     use Brocken::Jenny::MIR;
 
     use constant STACK_SIZE => 64 * 1024;
-    use constant RECORD_SIZE => 64;
+    use constant RECORD_SIZE => 80;
+    use constant RESULT_OFFSET => 56;
+    use constant EXCEPTION_OFFSET => 64;
+
+    # The release op is separate from the published state: 4 is a join that has already read the raw result word and
+    # taken ownership of the exception box, so the helper frees the record without releasing that box again.
+    use constant RELEASE_JOIN_CONSUMED => 4;
 
     sub _mi ( $opcode, $operands, $comment ) {
         return Brocken::Jenny::MIR::MachineInstruction->new(
@@ -85,8 +91,8 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
     }
 
     # Record layout: +0 OS thread handle, +8 ICB view, +16 shared state, +24 stack, +32 FCB, +40 argument block,
-    # +48 release state. Join/detach load the handle before calling thread_record_release; that helper is the only
-    # place that frees the record and its process-owned fields.
+    # +48 release state, +56 raw result word, +64 boxed exception. Join/detach load the handle before calling
+    # thread_record_release; that helper is the only place that frees the record and its process-owned fields.
     sub emit_record ( $mbb, $platform, $record, $view, $shared, $stack, $fcb, $arg, $tag ) {
         my $ptr = Brocken::Lindsay::IR::Type::ptr();
         alloc( $mbb, $platform, $record, RECORD_SIZE(), "$tag record" );
@@ -110,6 +116,30 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
         $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), $record ], "$tag release: record" ) );
         $mbb->add_instruction( _mi( 'mov', [ _phys( $args[1] ), _imm($op) ], "$tag release: op=$op" ) );
         $mbb->add_instruction( _mi( 'call_func', [ _func('Brocken::Runtime::thread_record_release') ], "$tag release" ) );
+        return 1;
+    }
+
+    # Checked join transfers the record's raw result word and its optional exception box into caller slots. Only the
+    # exception box is record-owned: release op 4 skips decrefing it because the joiner took that reference, while
+    # ordinary scalar joins use op 2 so the helper releases an exception nobody consumed. The joiner boxes the raw
+    # result on its own ICB.
+    sub emit_join_boxes ( $mbb, $platform, $record, $value_slot, $exception_slot, $tag ) {
+        my $i64       = Brocken::Lindsay::IR::Type::i64();
+        my $ptr       = Brocken::Lindsay::IR::Type::ptr();
+        my $value     = _vreg( "$tag.join.value", $i64 );
+        my $exception = _vreg( "$tag.join.exception", $ptr );
+        $mbb->add_instruction(
+            _mi( 'load', [ $value, _mem( $record, RESULT_OFFSET(), $i64 ) ], "$tag join: load raw result" )
+        );
+        $mbb->add_instruction(
+            _mi( 'load', [ $exception, _mem( $record, EXCEPTION_OFFSET(), $ptr ) ], "$tag join: load exception box" )
+        );
+        $mbb->add_instruction(
+            _mi( 'store', [ _mem( $value_slot, 0, $i64 ), $value ], "$tag join: store raw result" )
+        );
+        $mbb->add_instruction(
+            _mi( 'store', [ _mem( $exception_slot, 0, $ptr ), $exception ], "$tag join: store exception box" )
+        );
         return 1;
     }
 
