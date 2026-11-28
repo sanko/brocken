@@ -296,4 +296,34 @@ BROCKEN
     );
 };
 
+subtest 'nested fiber creation under explicit GC pressure stays stable' => sub {
+    run_source(
+        'nested_create_gc_pressure',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+my i64 $final = 0;
+{
+    my $outer = Brocken::fiber_create(sub {
+        my ptr $hb    = Brocken::heap_base();
+        my i64 $total = 0;
+        my i64 $i     = 0;
+        while ($i < 128) {
+            my $inner = Brocken::fiber_create(sub { return 7; });
+            Brocken::Runtime::gc_drain($hb);
+            my i64 $got = Brocken::fiber_call($inner, 0);
+            $total = $total + $got;
+            $i = $i + 1;
+        }
+        return $total;
+    });
+    $final = Brocken::fiber_call($outer, 0);
+}
+say($final);
+exit($final == 896 ? 0 : 1);
+BROCKEN
+        0,
+        "896\n"
+    );
+};
+
 done_testing;
