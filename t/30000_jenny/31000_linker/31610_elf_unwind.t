@@ -66,7 +66,7 @@ sub _needed_libs ($raw, $elf) {
 
 my $host = Brocken->new->platform;
 SKIP: {
-    skip 'production .eh_frame is wired to the x86_64 frame descriptors', 2 unless $host->is_native && $host->is_x64;
+    skip 'production .eh_frame is wired to the x86_64 frame descriptors', 3 unless $host->is_native && $host->is_x64;
 
     subtest 'normal ELF links emit mapped .eh_frame and PT_GNU_EH_FRAME' => sub {
         my $source = <<'BROCKEN';
@@ -186,6 +186,51 @@ BROCKEN
         my @needed = _needed_libs( $raw, $elf );
         ok scalar(@needed) > 0, 'ELF has DT_NEEDED entries';
         ok grep { $_ eq 'libgcc_s.so.1' } @needed, 'native EH helpers pull in libgcc_s.so.1';
+
+        unlink $output;
+    };
+
+    subtest 'rodata fixups resolve past .eh_frame into .rodata' => sub {
+        my $platform = Brocken::Katsuro::Platform::parse('x86_64-pc-linux-gnu');
+        my $brocken  = Brocken->new( platform => $platform );
+        my $module   = $brocken->compile(<<'BROCKEN');
+my String $s = "rodata marker";
+say($s);
+exit 0;
+BROCKEN
+        my $funcs  = $brocken->codegen->emit_functions( $module->functions );
+        my $linker = Brocken::Jenny::Linker::ELF64->new;
+        $linker->set_rodata( $module->rodata );
+        my $output = $brocken->tmpdir . '/rodata_fixup_elf';
+        $linker->write_executable( $output, $funcs, $platform );
+
+        my $raw = _raw_file($output);
+        ok defined $raw && length($raw) > 0, 'ELF with rodata fixups was written';
+        my $elf    = _elf_info($raw);
+        my $text   = $elf->{sections}{'.text'};
+        my $rodata = $elf->{sections}{'.rodata'};
+        ok $elf->{sections}{'.eh_frame'}, '.eh_frame sits between .text and .rodata';
+        ok $rodata, '.rodata section is present' or return;
+
+        # The linker patches each 4-byte RIP-relative displacement in its own copy of the text. Recompute the final
+        # target from the emitted fixup offsets so this catches a rodata RVA that skips the mapped unwind sections.
+        my $entry_size = $linker->entry_stub_len($platform);
+        my $func_base  = 0;
+        my @targets;
+        for my $fd ( $funcs->@* ) {
+            for my $fx ( $fd->{fixups}->@* ) {
+                next unless $fx->{type} eq 'lea_rodata_rel32' && $fx->{target} =~ /^__str_/;
+                my $pos = $entry_size + $func_base + $fx->{offset};
+                my $rel = unpack 'l<', substr( $raw, $text->{offset} + $pos, 4 );
+                push @targets, $text->{addr} + $pos + 4 + $rel;
+            }
+            $func_base += length( $fd->{bytes} );
+        }
+        cmp_ok scalar(@targets), '>', 0, 'at least one string rodata fixup was linked';
+        my $inside = grep {
+            $_ >= $rodata->{addr} && $_ < $rodata->{addr} + $rodata->{size}
+        } @targets;
+        is $inside, scalar @targets, 'every string rodata fixup lands inside .rodata';
 
         unlink $output;
     };

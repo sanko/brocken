@@ -711,21 +711,11 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             $func_offsets{ $ff->{target} } = $stub_ofs - $entry_size;
         }
         $self->layout->get('.text')->{size} = length($text);
-        if ( my $rodata_sec = $self->layout->get('.rodata') ) {
-            my $text_sec      = $self->layout->get('.text');
-            my $section_align = $self->layout->section_align;
-            my $rva           = $text_sec->{rva} + ( ( $text_sec->{size} + $section_align - 1 ) & ~( $section_align - 1 ) );
-            $rva += 2 * $section_align if $platform->is_dragonflybsd;
-            $rodata_sec->{rva} = $rva;
-            $rva += ( $rodata_sec->{size} + $section_align - 1 ) & ~( $section_align - 1 );
-            if ( my $bs_sec = $self->layout->get('.brk_sym') ) {
-                $bs_sec->{rva} = $rva;
-                $rva += ( $bs_sec->{size} + $section_align - 1 ) & ~( $section_align - 1 );
-            }
-            if ( my $bl_sec = $self->layout->get('.brk_line') ) {
-                $bl_sec->{rva} = $rva;
-            }
-        }
+
+        # The entry stub and import stubs have grown .text since the layout was first calculated. Recalculate through the
+        # layout rather than assigning RVAs by hand: on x86-64 the mapped .eh_frame sections sit between .text and .rodata,
+        # and a hand-rolled "rodata immediately after text" address made every lea_rodata fixup point into .eh_frame.
+        $self->layout->calculate($page_align);
 
         # Resolve cross-function call fixups at link time
         for my $ff (@func_fixups) {
