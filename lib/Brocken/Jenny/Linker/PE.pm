@@ -413,7 +413,7 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
 
         # Generate import stubs for undefined external functions
         my @kernel32_imports = qw(CreateThread WaitForSingleObject CloseHandle SetThreadAffinityMask GetExitCodeThread
-            GetCurrentThreadId VirtualAlloc VirtualFree RaiseException RtlUnwindEx
+            GetCurrentThreadId Sleep VirtualAlloc VirtualFree RaiseException RtlUnwindEx
             AcquireSRWLockExclusive ReleaseSRWLockExclusive InitializeConditionVariable
             SleepConditionVariableSRW WakeConditionVariable WakeAllConditionVariable);
         my %kernel32_imports = map { $_ => 1 } @kernel32_imports;

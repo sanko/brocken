@@ -183,6 +183,26 @@ channels accept only immediate scalar payloads: C<chan_send> drops pointer-shape
 them, because the channel cannot keep a worker heap alive after C<isolate_join>. Ordinary C<chan_create> channels still
 deep-copy aggregates into the receiving heap.
 
+=head1 THREAD INTRINSICS
+
+C<Brocken::thread_create(worker, ...)>, C<thread_join($handle)>, C<thread_detach($handle)>, C<thread_id()>,
+C<thread_yield()>, C<thread_sleep($duration_ms)>, and C<thread_is_alive($handle)> are the native source-level surface of
+the explicitly gated shared-memory thread domain. Every one of them requires C<use feature 'brocken_shared_threads';>,
+a native target, and C<CAP_SHARED_THREADS>; Wasm rejects the source call and hand-built thread IR with the same
+C<Shared-memory threads are not supported on Wasm targets at> diagnostic. The join, detach, and liveness intrinsics
+accept only a value whose source type is C<thread>. Sleep accepts any 64-bit-or-narrow integer duration.
+
+C<thread_yield> takes no operands and lowers to a direct client-owned call: C<nanosleep> with a zeroed two-word
+C<timespec> on POSIX, or C<Sleep(0)> on PE. C<thread_sleep> clamps a negative duration to zero in ordinary IR, then
+splits the clamped millisecond value into seconds, remainder, and nanoseconds before emitting C<thread_sleep>. The
+backends therefore only emit calls and never reinterpret a negative duration as a large unsigned wait; no runtime
+helper is exported for either operation.
+
+C<thread_is_alive> loads the record's release word at offset 48. Join-owned (0) and detach-requested (1) states are
+alive; worker-finished (2) and released (3) states are not. This is an unsynchronized read of one aligned word, and
+the typed-handle contract still applies: C<join> and C<detach> consume the handle, so querying it afterward is invalid.
+All seven intrinsics emit the same capability check before their side effect.
+
 =head1 CLASSES
 
 A class declaration is lowered to a struct: the fields are laid out in declaration order with their natural alignment,

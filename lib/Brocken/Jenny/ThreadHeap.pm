@@ -151,6 +151,72 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
         }
         return $dst;
     }
+
+    # Sleep and yield stay client-owned calls. POSIX uses nanosleep with a stack-local timespec; Windows uses the
+    # millisecond Sleep API. The source lowerer has already clamped negative durations to zero, so neither call can
+    # turn a negative i64 into an effectively infinite wait.
+    sub emit_sleep ( $mbb, $platform, $ms, $seconds, $nanos, $tag ) {
+        my @args = $platform->abi->argument_locations( ['int'] )->@*;
+        if ( $platform->is_windows ) {
+            $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), $ms ], "$tag sleep: Sleep arg" ) );
+            $mbb->add_instruction( _mi( 'call_func', [ _func('Sleep') ], "$tag sleep: Sleep" ) );
+            return 1;
+        }
+
+        my $i64 = Brocken::Lindsay::IR::Type::i64();
+        my $ptr = Brocken::Lindsay::IR::Type::ptr();
+        my $ts  = _vreg( "$tag.sleep.ts", $ptr );
+        $mbb->add_instruction( _mi( 'alloca', [ $ts, _imm(16) ], "$tag sleep timespec" ) );
+        $mbb->add_instruction( _mi( 'store', [ _mem( $ts, 0, $i64 ), $seconds ], "$tag sleep seconds" ) );
+        $mbb->add_instruction( _mi( 'store', [ _mem( $ts, 8, $i64 ), $nanos ], "$tag sleep nanoseconds" ) );
+        $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), $ts ], "$tag sleep: nanosleep arg" ) );
+        $mbb->add_instruction( _mi( 'call_func', [ _func('nanosleep') ], "$tag sleep: nanosleep" ) );
+        return 1;
+    }
+
+    sub emit_yield ( $mbb, $platform, $tag ) {
+        my @args = $platform->abi->argument_locations( ['int'] )->@*;
+        if ( $platform->is_windows ) {
+            $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), _imm(0) ], "$tag yield: Sleep(0) arg" ) );
+            $mbb->add_instruction( _mi( 'call_func', [ _func('Sleep') ], "$tag yield: Sleep(0)" ) );
+            return 1;
+        }
+
+        my $ptr = Brocken::Lindsay::IR::Type::ptr();
+        my $ts  = _vreg( "$tag.yield.ts", $ptr );
+        $mbb->add_instruction( _mi( 'alloca', [ $ts, _imm(16) ], "$tag yield timespec" ) );
+        zero( $mbb, $ts, 16, "$tag.yield" );
+        $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), $ts ], "$tag yield: nanosleep arg" ) );
+        $mbb->add_instruction( _mi( 'call_func', [ _func('nanosleep') ], "$tag yield: nanosleep(0)" ) );
+        return 1;
+    }
+
+    # Liveness is derived from the release state the worker publishes at +48. Values 0 and 1 are still-running states;
+    # 2 is worker-finished and 3 is released. Reading the word is intentionally unsynchronized: it is one aligned word,
+    # and join/detach consume the handle, so a caller that queries after releasing its handle is already outside the
+    # typed-handle contract.
+    sub emit_is_alive ( $mbb, $platform, $record, $dst, $tag ) {
+        my $i64   = Brocken::Lindsay::IR::Type::i64();
+        my $state = _vreg( "$tag.alive.state", $i64 );
+        my $two   = _imm(2);
+        $mbb->add_instruction( _mi( 'load', [ $state, _mem( $record, 48, $i64 ) ], "$tag alive: load release state" ) );
+
+        if ( $platform->is_x64 ) {
+            # setb writes only the low byte, so seed the full destination word first.
+            $mbb->add_instruction( _mi( 'mov',  [ $dst, _imm(0) ], "$tag alive result zero" ) );
+            $mbb->add_instruction( _mi( 'cmp',  [ $state, $two ], "$tag alive: state < 2" ) );
+            $mbb->add_instruction( _mi( 'setb', [$dst],            "$tag alive result" ) );
+        }
+        elsif ( $platform->is_arm64 ) {
+            $mbb->add_instruction( _mi( 'cmp', [ $state, $two ], "$tag alive: state < 2" ) );
+            $mbb->add_instruction( _mi( 'cset_cc', [$dst], "$tag alive result" ) );
+        }
+        else {
+            $mbb->add_instruction( _mi( 'mv', [ $dst, $state ], "$tag alive: mv state" ) );
+            $mbb->add_instruction( _mi( 'sltiu', [ $dst, $two ], "$tag alive result" ) );
+        }
+        return $dst;
+    }
 }
 #
 1;

@@ -350,8 +350,8 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
     }
 
     # Check if an IR function contains isolate or shared-memory thread operations. ThreadCreate/ThreadJoin subclass the
-    # isolate ops, and ThreadDetach/ThreadId stand alone, but all four must trigger the trampoline/thunk path so their
-    # runtime imports survive.
+    # isolate ops, and ThreadDetach/ThreadId stand alone; those four must trigger the trampoline/thunk path so their
+    # runtime imports survive. The newer yield/sleep/is_alive ops emit direct calls and need no trampoline.
     method _has_isolate_ops_ir($func) {
         for my $block ( $func->blocks->@* ) {
             for my $inst ( $block->instructions->@* ) {

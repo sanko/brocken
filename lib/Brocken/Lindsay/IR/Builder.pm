@@ -647,6 +647,50 @@ class Brocken::Lindsay::IR::Builder v0.0.1 {
         return $insert_block->append_inst($inst);
     }
 
+    method build_thread_yield( $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::ThreadYield->new(
+            name     => $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::void(),
+            opcode   => 'thread_yield',
+            operands => [],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    # The source lowerer clamps the duration to non-negative milliseconds and derives the POSIX timespec split once, so
+    # every native backend consumes the same three canonical operands. Windows uses only the first one.
+    method build_thread_sleep( $ms, $seconds, $nanos, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::ThreadSleep->new(
+            name     => $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::void(),
+            opcode   => 'thread_sleep',
+            operands => [ $ms, $seconds, $nanos ],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_thread_is_alive( $thread, $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::ThreadIsAlive->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::i64(),
+            opcode   => 'thread_is_alive',
+            operands => [$thread],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
     # The first operand is the process-owned shared state block published by thread_shared_state_init. Native backends
     # derive the process mutex from it; keeping it as an operand keeps the publishing call live through DCE.
     method build_atomic_load_i64( $state, $ptr, $order, $name = undef, $line = 0, $col = 0 ) {

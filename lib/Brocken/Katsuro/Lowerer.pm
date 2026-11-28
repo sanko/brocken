@@ -255,7 +255,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     my %VOID_INTRINSICS = map { $_ => 1 } qw[
         store_i64 store_i8 store_u8 store_i32 store_u32 store_f64 store_u16
         mutex_init mutex_lock mutex_unlock cond_init cond_wait cond_signal cond_broadcast
-        chan_send chan_close thread_detach atomic_store_i64 atomic_fence
+        chan_send chan_close thread_detach thread_yield thread_sleep atomic_store_i64 atomic_fence
     ];
 
     method _loc($ast) {
@@ -780,6 +780,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return 'chan' if $name eq 'chan_create' || $name eq 'chan_create_shared';
             return 'thread' if $name eq 'thread_create';
             return 'i64' if $name eq 'isolate_create' || $name eq 'isolate_join' || $name eq 'thread_join' || $name eq 'thread_id'
+                || $name eq 'thread_is_alive'
                 || $name eq 'atomic_load_i64' || $name eq 'atomic_exchange_i64'
                 || $name eq 'atomic_cmpxchg_i64' || $name eq 'atomic_fetch_add_i64';
             return 'Any' if $name eq 'fiber_call' || $name eq 'fiber_yield' || $name eq 'fiber_await';
@@ -10930,6 +10931,46 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_thread_id( undef, $line, $col );
     }
 
+    method _lower_thread_yield($ast, $args) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_thread_require_feature( 'thread_yield', $ast );
+        $self->_thread_require_native($ast);
+        Carp::croak( "Brocken::thread_yield expects no arguments at " . $self->_loc($ast) ) if @$args;
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        return $builder->build_thread_yield( $line, $col );
+    }
+
+    method _lower_thread_sleep($ast, $args) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_thread_require_feature( 'thread_sleep', $ast );
+        $self->_thread_require_native($ast);
+        Carp::croak( "Brocken::thread_sleep expects one duration argument at " . $self->_loc($ast) )
+            unless @$args == 1;
+        my $ms = $self->_atomic_require_i64( $ast->args->[0], $args->[0], 'thread_sleep' );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+
+        # A negative duration is a no-op rather than a huge unsigned wait. Derive the POSIX timespec split here so every
+        # backend consumes the same canonical operands; Windows uses only the clamped millisecond operand.
+        my $zero     = $self->_const_i64(0);
+        my $negative = $builder->build_icmp( 'slt', $ms, $zero, undef, $line, $col );
+        my $clamped  = $builder->build_select( $negative, $zero, $ms, undef, $line, $col );
+        my $seconds  = $builder->build_div( $clamped, $self->_const_i64(1000), undef, $line, $col );
+        my $rest     = $builder->build_rem( $clamped, $self->_const_i64(1000), undef, $line, $col );
+        my $nanos    = $builder->build_mul( $rest, $self->_const_i64(1000000), undef, $line, $col );
+        return $builder->build_thread_sleep( $clamped, $seconds, $nanos, $line, $col );
+    }
+
+    method _lower_thread_is_alive($ast, $args) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_thread_require_feature( 'thread_is_alive', $ast );
+        $self->_thread_require_native($ast);
+        Carp::croak( "Brocken::thread_is_alive expects one thread handle at " . $self->_loc($ast) )
+            unless @$args == 1;
+        my $handle = $self->_thread_require_handle( $ast->args->[0], $args->[0], 'thread_is_alive' );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        return $builder->build_thread_is_alive( $handle, undef, $line, $col );
+    }
+
     method _atomic_require_feature($name, $ast) {
         Carp::croak( "Brocken::$name requires use feature 'brocken_shared_threads' at " . $self->_loc($ast) )
             unless $features->{'brocken_shared_threads'};
@@ -11052,6 +11093,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $self->_lower_thread_join( $ast, \@args )  if $name eq 'thread_join';
         return $self->_lower_thread_detach( $ast, \@args ) if $name eq 'thread_detach';
         return $self->_lower_thread_id( $ast, \@args )     if $name eq 'thread_id';
+        return $self->_lower_thread_yield( $ast, \@args )  if $name eq 'thread_yield';
+        return $self->_lower_thread_sleep( $ast, \@args )  if $name eq 'thread_sleep';
+        return $self->_lower_thread_is_alive( $ast, \@args ) if $name eq 'thread_is_alive';
 
         # Pointer arithmetic is typed `ptr` regardless of its operands: the result is an address, not the untagged fat
         # scalar the left operand's `dynamic` type would otherwise make it. Without the explicit result type,

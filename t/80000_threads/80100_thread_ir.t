@@ -8,6 +8,8 @@ use Brocken::Lindsay::IR;
 use Brocken::Lindsay::IR::Builder;
 use Brocken::Jenny::Lowerer::Wasm;
 use Brocken::Jenny::Lowerer::X86_64;
+use Brocken::Jenny::Lowerer::ARM64;
+use Brocken::Jenny::Lowerer::RISCV64;
 
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
@@ -20,11 +22,14 @@ use feature 'brocken_native_types';
 use feature 'brocken_shared_threads';
 sub worker(i64 $v) :returns(i64) { return $v + 1; }
 my thread $joined = Brocken::thread_create(worker, 41);
+my i64 $alive = Brocken::thread_is_alive($joined);
+Brocken::thread_yield();
+Brocken::thread_sleep(1);
 my i64 $result = Brocken::thread_join($joined);
 my i64 $id = Brocken::thread_id();
 my thread $detached = Brocken::thread_create(worker, 7);
 Brocken::thread_detach($detached);
-exit($result == 42 && $id != 0 ? 0 : 1);
+exit($result == 42 && $id != 0 && ($alive == 0 || $alive == 1) ? 0 : 1);
 BROCKEN
 
 sub mir_comments ($mf) {
@@ -40,32 +45,43 @@ sub wasm_lower_error ($build) {
     return eval { Brocken::Jenny::Lowerer::Wasm->new->lower($func); 1 } ? '' : $@;
 }
 
-subtest 'IR builders produce the four distinct thread instruction classes' => sub {
+subtest 'IR builders produce the seven distinct thread instruction classes' => sub {
     my $b    = Brocken::Lindsay::IR::Builder->new();
     my $main = Brocken::Lindsay::IR::Function->new( name => 'main', return_type => $i64 );
     my $callee = Brocken::Lindsay::IR::Function->new( name => 'worker', return_type => $i64 );
     $b->position_at_end( $main->append_block('entry') );
-    my $zero = Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 );
+    my $zero    = Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 );
+    my $zero_i64 = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 );
 
     my $create = $b->build_thread_create( $callee, [$zero], '%t', 3, 7 );
     my $join   = $b->build_thread_join( $create, '%rv', 4, 2 );
     my $detach = $b->build_thread_detach( $create, 5, 1 );
     my $id     = $b->build_thread_id( '%id', 6, 9 );
+    my $yield  = $b->build_thread_yield( 7, 4 );
+    my $sleep  = $b->build_thread_sleep( $zero_i64, $zero_i64, $zero_i64, 8, 6 );
+    my $alive  = $b->build_thread_is_alive( $create, '%alive', 9, 5 );
     $b->build_ret( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ) );
 
     ok( $create->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate'), 'thread_create has its own IR class' );
     ok( $join->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin'),     'thread_join has its own IR class' );
     ok( $detach->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach'), 'thread_detach has its own IR class' );
     ok( $id->isa('Brocken::Lindsay::IR::Instruction::ThreadId'),         'thread_id has its own IR class' );
+    ok( $yield->isa('Brocken::Lindsay::IR::Instruction::ThreadYield'),   'thread_yield has its own IR class' );
+    ok( $sleep->isa('Brocken::Lindsay::IR::Instruction::ThreadSleep'),   'thread_sleep has its own IR class' );
+    ok( $alive->isa('Brocken::Lindsay::IR::Instruction::ThreadIsAlive'), 'thread_is_alive has its own IR class' );
     ok( $create->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate'), 'create still shares the isolate IR shape' );
     ok( $join->isa('Brocken::Lindsay::IR::Instruction::IsolateJoin'),     'join still shares the isolate IR shape' );
+    ok( !$yield->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate'), 'lifecycle ops do not borrow the isolate shape' );
     like( $create->render, qr/thread_create \@worker/, 'create renders with its callee' );
     like( $join->render,   qr/%rv = thread_join ptr /,  'join renders with a typed handle' );
     like( $detach->render, qr/thread_detach ptr /,      'detach renders with a typed handle' );
     like( $id->render,     qr/%id = thread_id/,         'id renders as a value-producing op' );
+    like( $yield->render,  qr/^\s*thread_yield$/,       'yield renders as a void op' );
+    like( $sleep->render,  qr/^\s*thread_sleep i64 0, i64 0, i64 0$/, 'sleep renders with canonical duration operands' );
+    like( $alive->render,  qr/^\s*%alive = thread_is_alive ptr /, 'is_alive renders with a typed handle' );
 };
 
-subtest 'Wasm IR lowering rejects all four thread ops before the isolate stubs' => sub {
+subtest 'Wasm IR lowering rejects all seven thread ops before the isolate stubs' => sub {
     my @cases = (
         [ 'thread_create',
             sub { my ( $b, $f ) = @_; $b->build_thread_create( $f, [], '%t', 3, 7 ) },
@@ -85,6 +101,22 @@ subtest 'Wasm IR lowering rejects all four thread ops before the isolate stubs' 
         [ 'thread_id',
             sub { my ( $b, $f ) = @_; $b->build_thread_id( '%id', 6, 9 ) },
             qr/^Shared-memory threads are not supported on Wasm targets at line 6, col 9, %id/ ],
+        [ 'thread_yield',
+            sub { my ( $b, $f ) = @_; $b->build_thread_yield( 7, 4 ) },
+            qr/^Shared-memory threads are not supported on Wasm targets at line 7, col 4/ ],
+        [ 'thread_sleep',
+            sub {
+                my ( $b, $f ) = @_;
+                my $z = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 );
+                $b->build_thread_sleep( $z, $z, $z, 8, 6 );
+            },
+            qr/^Shared-memory threads are not supported on Wasm targets at line 8, col 6/ ],
+        [ 'thread_is_alive',
+            sub {
+                my ( $b, $f ) = @_;
+                $b->build_thread_is_alive( Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 ), '%alive', 9, 5 );
+            },
+            qr/^Shared-memory threads are not supported on Wasm targets at line 9, col 5, %alive/ ],
     );
     for my $case (@cases) {
         my ( $label, $build, $pattern ) = @$case;
@@ -101,7 +133,7 @@ subtest 'Wasm IR lowering rejects all four thread ops before the isolate stubs' 
     is( $err, '', 'ordinary isolate ops still lower on Wasm' );
 };
 
-subtest 'native source emits the four thread IR shapes' => sub {
+subtest 'native source emits the seven thread IR shapes' => sub {
     my $platform = Brocken::Katsuro::Platform::parse('x86_64-unknown-linux-gnu');
     my $module   = Brocken->new( platform => $platform )->compile($THREAD_SOURCE);
     my $text     = $module->as_string;
@@ -110,11 +142,29 @@ subtest 'native source emits the four thread IR shapes' => sub {
     like( $text, qr/= thread_join ptr /,               'join lowers to thread_join' );
     like( $text, qr/thread_detach ptr /,               'detach lowers to thread_detach' );
     like( $text, qr/= thread_id\b/,                    'id lowers to thread_id' );
+    like( $text, qr/^\s*thread_yield$/m,               'yield lowers to thread_yield' );
+    like( $text, qr/thread_sleep i64 /,                'sleep lowers to a canonical three-operand thread_sleep' );
+    like( $text, qr/= thread_is_alive ptr /,           'is_alive lowers to thread_is_alive' );
     like( $text, qr/define i64 \@__thread_0\(ptr \%__record, i64 \%arg0\)/, 'wrapper takes a hidden process-owned record' );
     like( $text, qr/call ptr \@Brocken::Runtime::thread_shared_state_init/, 'create publishes the process state block' );
     like( $text, qr/call void \@Brocken::Runtime::thread_record_release\(ptr \%__record, i64 0\)/,
         'worker releases its record with op 0' );
     unlike( $text, qr/isolate_create \@__isolate/, 'shared threads do not reuse an isolate wrapper' );
+};
+
+subtest 'thread_sleep clamps and splits its duration before backend lowering' => sub {
+    my $text = Brocken->new->compile(<<'BROCKEN')->as_string;
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+Brocken::thread_sleep(-1);
+exit 0;
+BROCKEN
+    like( $text, qr/icmp slt i64 %\d+, 0/,                 'a negative duration is detected with a signed compare' );
+    like( $text, qr/select i1 %\d+, i64 0, i64 %\d+/,      'the compare selects zero instead of the negative value' );
+    like( $text, qr/div i64 %\d+, 1000/,                   'the clamped milliseconds are split into seconds' );
+    like( $text, qr/rem i64 %\d+, 1000/,                   'the clamped milliseconds are split into a remainder' );
+    like( $text, qr/mul i64 %\d+, 1000000/,                'the remainder becomes POSIX nanoseconds' );
+    like( $text, qr/thread_sleep i64 %\d+, i64 %\d+, i64 %\d+/, 'the backend sees the canonical three operands' );
 };
 
 subtest 'shared records use process storage and converge on thread_record_release' => sub {
@@ -137,11 +187,38 @@ subtest 'shared records use process storage and converge on thread_record_releas
     ok( grep( { /release: op=1/ } @comments ), 'detach releases the record with op 1' );
     ok( grep( { /call \@Brocken::Runtime::thread_record_release/ } @comments ), 'worker calls the shared release helper too' );
 
+    ok( grep( { /sleep: nanosleep/ } @comments ), 'sleep lowers to a client-owned nanosleep call' );
+    ok( grep( { /yield: nanosleep\(0\)/ } @comments ), 'yield lowers to a zero-duration nanosleep call' );
+    ok( grep( { /alive: load release state/ } @comments ), 'is_alive reads the record release state at +48' );
+    ok( grep( { /alive result zero/ } @comments ), 'x86 liveness zero-seeds the destination before setb' );
+
     my @calls = map {
         my $ops = $_->operands;
         $ops->@* && $ops->[0]->kind eq 'func' ? $ops->[0]->value : ();
     } map { $_->instructions->@* } map { $_->blocks->@* } @mfs;
     ok( !grep( { $_ eq 'munmap' || $_ eq 'VirtualFree' } @calls ), 'shared records are never unmapped like isolate arenas' );
+};
+
+subtest 'every native backend lowers the lifecycle ops to direct calls' => sub {
+    my @backends = (
+        [ 'x86_64-unknown-linux-gnu', 'Brocken::Jenny::Lowerer::X86_64',  'nanosleep' ],
+        [ 'x86_64-pc-windows-msvc',   'Brocken::Jenny::Lowerer::X86_64',  'Sleep' ],
+        [ 'aarch64-unknown-linux-gnu','Brocken::Jenny::Lowerer::ARM64',   'nanosleep' ],
+        [ 'riscv64-unknown-linux-gnu','Brocken::Jenny::Lowerer::RISCV64', 'nanosleep' ],
+    );
+    for my $spec (@backends) {
+        my ( $triple, $class, $call ) = @$spec;
+        my $platform = Brocken::Katsuro::Platform::parse($triple);
+        my $module   = Brocken->new( platform => $platform )->compile($THREAD_SOURCE);
+        my $lowerer  = $class->new( platform => $platform );
+        my @comments = map { mir_comments($_) }
+            map { $lowerer->lower($_) }
+            grep { $_->name eq '_BROCKEN_ENTRY' || $_->name =~ /^__thread_\d+$/ } $module->functions->@*;
+
+        ok( grep( { /\Q$call\E/ } @comments ), "$triple lowers sleep/yield to $call" );
+        ok( grep( { /alive: load release state/ } @comments ), "$triple lowers is_alive to a record-state load" );
+        ok( grep( { /alive result/ } @comments ), "$triple materializes the liveness result" );
+    }
 };
 
 subtest 'the shared-runtime ABI is not changed by this slice' => sub {

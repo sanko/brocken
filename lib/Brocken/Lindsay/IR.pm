@@ -389,6 +389,26 @@ class Brocken::Lindsay::IR::Instruction::ThreadId v0.0.1: isa(Brocken::Lindsay::
     }
 };
 
+class Brocken::Lindsay::IR::Instruction::ThreadYield v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method render() {
+        return '  thread_yield';
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::ThreadSleep v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method render() {
+        my $args = join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+        return sprintf '  thread_sleep %s', $args;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::ThreadIsAlive v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method render() {
+        my $thread = $self->operands->[0];
+        return sprintf '  %s = thread_is_alive %s %s', ( $self->name // '%<anon>' ), $thread->type->as_string, $thread->as_string;
+    }
+};
+
 # Shared-memory atomic scalar operations. The order is part of the IR value rather than encoded in the opcode so a
 # backend can lower relaxed/acquire/release/acq_rel/seq_cst independently while snapshots stay readable.
 class Brocken::Lindsay::IR::Instruction::AtomicOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {

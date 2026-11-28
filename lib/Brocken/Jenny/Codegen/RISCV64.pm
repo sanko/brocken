@@ -172,8 +172,8 @@ class Brocken::Jenny::Codegen::RISCV64 v0.0.1 {
         return 0;
     }
 
-    # Include every shared-memory thread op here: ThreadDetach/ThreadId have no isolate call of their own, but still
-    # need the trampoline and its runtime imports to be emitted.
+    # Include the worker-lifecycle ops here: ThreadDetach/ThreadId have no isolate call of their own, but still need
+    # the trampoline and its runtime imports to be emitted. Yield/sleep/is_alive emit direct calls instead.
     method _has_isolate_ops_ir($func) {
         for my $block ( $func->blocks->@* ) {
             for my $inst ( $block->instructions->@* ) {

@@ -5458,6 +5458,18 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
                     Brocken::Jenny::ThreadHeap::emit_id( $mbb, $platform, $dst, $inst->name // 'thread_id' );
                 }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadYield') ) {
+                    Brocken::Jenny::ThreadHeap::emit_yield( $mbb, $platform, $inst->name // 'thread_yield' );
+                }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadSleep') ) {
+                    my ( $ms, $seconds, $nanos ) = map { $self->_lower_opnd($_) } $inst->operands->@*;
+                    Brocken::Jenny::ThreadHeap::emit_sleep( $mbb, $platform, $ms, $seconds, $nanos, $inst->name // 'thread_sleep' );
+                }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadIsAlive') ) {
+                    my $record = $self->_lower_opnd( $inst->operands->[0] );
+                    my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
+                    Brocken::Jenny::ThreadHeap::emit_is_alive( $mbb, $platform, $record, $dst, $inst->name // 'thread_is_alive' );
+                }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::AtomicOp') ) {
                     my @ops = map { $self->_lower_opnd($_) } $inst->operands->@*;
                     Brocken::Jenny::Atomic::emit( $mbb, $platform, $inst, \@ops );
