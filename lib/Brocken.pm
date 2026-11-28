@@ -179,6 +179,7 @@ class Brocken v0.0.1 {
                     capabilities    => $capabilities,
                     target_is_wasm  => $target_is_wasm,
                     target_platform => $self->platform,
+                    add_fiber_record_class => 0,
                 );
                 my $core_module = $core_lowerer->lower_program($core_program);
                 $snapshot = $core_lowerer->core_snapshot($core_module);
@@ -197,6 +198,10 @@ class Brocken v0.0.1 {
             target_is_wasm      => $target_is_wasm,
             target_platform     => $self->platform,
             uses_process_state  => $snapshot ? $snapshot->{uses_process_state} : 0,
+
+            # Only programs that actually create fibers need the hidden GC record class. Keeping it demand-driven
+            # leaves the shared runtime's class ids and function counts unchanged for every other compile.
+            add_fiber_record_class => ( $source =~ /\bfiber_create\b/ ? 1 : 0 ),
         );
         $lowerer->restore_core_snapshot($snapshot) if $snapshot;
 

@@ -46,6 +46,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $block_id                  = 0;
     field $value_id                  = 0;     # monotonic counter making local SSA storage names unique
     field $fiber_wrapper_id          = 0;     # monotonic counter for synthesized static fiber entry functions
+    field $add_fiber_record_class : param = 1; # user modules get the GC-owned fiber record; the core snapshot does not
     field $isolate_wrapper_id        = 0;     # monotonic counter for synthesized static isolate entry functions
     field $thread_wrapper_id         = 0;     # monotonic counter for synthesized static shared-thread entry functions
     field $var_class                 = {};    # var_name -> class_name (for ptr vars from constructors)
@@ -524,6 +525,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # construction is the one class-typed return shape that is unambiguously owned: the constructor writes refcount 1
     # and no other local holds a second reference.
     method _is_fresh_construction($expr) {
+        if ( ref $expr && $expr->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $expr->name eq 'fiber_create' ) {
+            return exists $classes->{'__BrockenFiberRecord'} ? '__BrockenFiberRecord' : 0;
+        }
         return 0 unless ref $expr && $expr->isa('Brocken::Katsuro::AST::Expr::MethodCall');
         return 0 unless $expr->method eq 'new';
         return 0 unless $expr->obj->isa('Brocken::Katsuro::AST::Expr::Ident');
@@ -763,14 +767,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # fallback below would call every intrinsic `Any`, and a runtime helper whose body ends in one
         # (`rt_write_stderr`'s trailing `Brocken::libc("write", ...)`) would be inferred `Any` and classified as
         # handing back an owned reference -- the bug that made a discarded `warn` emit a malformed `decref`.
-        # Fiber transfers are the exception: their payload is one boxed `Any` value in both directions.
+        # Fiber transfers are the exception: their payload is one boxed `Any` value in both directions. `fiber_create`
+        # is the other exception: its handle is a hidden class instance whose RC owns the malloc'd stack/FCB block.
         # (`builtin::` helpers are excluded: some of them yield a string or a list, so they keep the conservative
         # fallback rather than being mistaken for an integer.)
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $expr->name !~ /^builtin::/ ) {
             my $name = $expr->name;
             return 'f64' if $name eq 'load_f64';
-            return 'ptr' if $name eq 'ptr_add' || $name eq 'ptr_sub' || $name eq 'heap_base' || $name eq 'frame_addr'
-                || $name eq 'fiber_create';
+            return '__BrockenFiberRecord' if $name eq 'fiber_create';
+            return 'ptr' if $name eq 'ptr_add' || $name eq 'ptr_sub' || $name eq 'heap_base' || $name eq 'frame_addr';
             return 'chan' if $name eq 'chan_create' || $name eq 'chan_create_shared';
             return 'thread' if $name eq 'thread_create';
             return 'i64' if $name eq 'isolate_create' || $name eq 'isolate_join' || $name eq 'thread_join' || $name eq 'thread_id'
@@ -1076,8 +1081,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( defined $decl_type && $decl_type ne 'Any' && $self->is_class_type_name($decl_type) ) {
             $class = $self->_resolve_class_ident($decl_type);
         }
-        if ( !$class && $self->_is_fresh_construction($init) ) {
-            $class = $self->_resolve_class_ident( $init->obj->name );
+        if ( !$class && ( my $fresh = $self->_is_fresh_construction($init) ) ) {
+            $class = $fresh eq '1' ? $self->_resolve_class_ident( $init->obj->name ) : $fresh;
         }
         if ( !$class ) {
             my $owned = eval { $self->_owned_class_call($init) };
@@ -1259,6 +1264,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # return it. Classifying the argument as an escaping value would keep a fresh instance out of the owned
             # set, so `weaken` could not release the reference it is meant to drop.
             return if $expr->name =~ /^builtin::(?:weaken|unweaken|is_weak)$/;
+
+            # `fiber_call`/`fiber_await` only borrow the handle; the caller keeps ownership and remains responsible for
+            # releasing the managed record. The payload of `fiber_call` is still consumed as a value.
+            if ( $expr->name eq 'fiber_call' || $expr->name eq 'fiber_await' ) {
+                my @args = $expr->args->@*;
+                shift @args;
+                $self->_scan_value_escapes($_) for @args;
+                return;
+            }
             $self->_scan_value_escapes($_) for $expr->args->@*;
         }
         elsif ( $expr->isa('Brocken::Katsuro::AST::Expr::List') ) {
@@ -1671,6 +1685,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my @role_decls;
         $self->collect_decls( $ast->statements, \@decls, \@top_stmts, \@role_decls );
 
+        # User modules own a hidden GC class whose destructor releases the process-owned stack/FCB block allocated by
+        # native `fiber_create`. It is synthesized before class registration so it gets the normal layout, dense id,
+        # reclaim thunk, and GC destroy dispatch. The core snapshot is lowered separately and must not carry it.
+        if ($add_fiber_record_class) {
+            push @decls, $self->_build_fiber_record_class;
+        }
+
         # Roles are compile-time fragments. Register and flatten them before any other pass reads a class body, so
         # role fields participate in layout and constructor generation and role methods take part in closure hoisting
         # and return-type inference exactly like methods written directly in the class.
@@ -1764,8 +1785,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # hands to the generated class scan/restore dispatch (see `generate_gc_dispatch`). Id 0 is reserved for
         # "not a class instance" -- the value a boxed `ptr` carries -- so the shared tag byte never collides.
         {
+            my @names = grep { $_ ne '__BrockenFiberRecord' } sort keys %$classes;
+            push @names, '__BrockenFiberRecord' if exists $classes->{'__BrockenFiberRecord'};
             my $id = 1;
-            for my $name ( sort keys %$classes ) {
+            for my $name (@names) {
                 $classes->{$name}{id} = $id++;
             }
         }
@@ -1831,6 +1854,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $self->lower_function($stmt);
             }
         }
+
         return $module;
     }
 
@@ -4161,7 +4185,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     # constructor already wrote, exactly like an inlined `Class->new`: record the class so later
                     # field/method access on the local resolves, and let the scope-exit release finalize it.
                     $var_class->{ $ast->name } = $owned_class;
-                    $fresh_class = $owned_class if $ir_type->kind eq 'ptr';
+                    $fresh_class = $owned_class
+                        if $ir_type->kind eq 'ptr' || $owned_class eq '__BrockenFiberRecord';
+                }
+                elsif ( $ast->init->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $ast->init->name eq 'fiber_create' ) {
+
+                    # The record is already a class instance even though its IR value is presented as `Any`, so an
+                    # untyped local still owns it and must release it through the hidden class destructor.
+                    $var_class->{ $ast->name } = '__BrockenFiberRecord';
+                    $fresh_class = '__BrockenFiberRecord';
                 }
                 elsif ( $ast->init->isa('Brocken::Katsuro::AST::Expr::FieldAccess') ) {
 
@@ -10201,6 +10233,35 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Unknown string builtin '$name' at " . $self->_loc($ast) );
     }
 
+    # Build the hidden class whose managed instance is the fiber handle. Its first field sits at offset 8 -- the same
+    # slot a boxed pointer uses -- and holds the raw FCB, so the intrinsics can read it with one payload load. The
+    # field is a plain `ptr`, deliberately outside the GC's owned-field table: the collector must never decref an
+    # FCB. DESTROY reconstructs the malloc base by subtracting the fixed 64 KiB stack; putting the free here (rather
+    # than only in the reclaim thunk) also covers fibers collected as cycles.
+    method _build_fiber_record_class() {
+        my $fcb   = Brocken::Katsuro::AST::Expr::Var->new( sigil => '$', name => 'fcb' );
+        my $block = Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+            name => 'ptr_sub',
+            args => [
+                $fcb,
+                Brocken::Katsuro::AST::Expr::Const->new( value => 65536, type => 'Int' ),
+            ]
+        );
+        my $free = Brocken::Katsuro::AST::Expr::Call->new(
+            func_name => 'Brocken::Runtime::ffi_free',
+            args      => [ $block ]
+        );
+        my $destroy = Brocken::Katsuro::AST::Stmt::Adjust->new(
+            body => Brocken::Katsuro::AST::Stmt::Block->new( statements => [ $free ] )
+        );
+        my $field = Brocken::Katsuro::AST::Stmt::FieldDecl->new( type => 'ptr', name => 'fcb' );
+        return Brocken::Katsuro::AST::Stmt::ClassDecl->new(
+            name     => '__BrockenFiberRecord',
+            fields   => [ $field ],
+            destroys => [ $destroy ]
+        );
+    }
+
     # The anonymous-sub expression behind `fiber_create`, accepting both `sub { ... }` and `\(sub { ... })`.
     method _fiber_body_anon($expr) {
         return $expr if $expr->isa('Brocken::Katsuro::AST::Expr::AnonSub');
@@ -10222,6 +10283,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _lower_fiber_create($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_fiber_require_native($ast);
+
         my $arg_ast = $ast->args;
         Carp::croak( "Brocken::fiber_create expects one anonymous sub at " . $self->_loc($ast) )
             unless $arg_ast->@* == 1;
@@ -10269,7 +10331,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $wb->build_fiber_yield( $undef, '%fiber.done.yield', $line, $col );
         $wb->build_br( $done_block, $line, $col );
 
-        return $builder->build_fiber_create(
+        my $fcb = $builder->build_fiber_create(
             $wrapper,
             [
                 Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ),
@@ -10277,6 +10339,26 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             ],
             undef, $line, $col
         );
+
+        # The backend hands back the raw FCB. Box it exactly as before, then retag the 16-byte box as an instance of
+        # the hidden class: the payload slot at +8 is the class's only field and still holds the FCB. GC and refcount
+        # release therefore see a real class instance with a destructor, while `fiber_call`/`fiber_await` keep using
+        # the same single payload load as before.
+        my $cd = $classes->{'__BrockenFiberRecord'}
+            or Carp::croak( "Fiber record class was not registered at " . $self->_loc($ast) );
+        my $hb_sym = $symbols->{'__heap_base'}
+            or Carp::croak( "Fiber create needs a heap base at " . $self->_loc($ast) );
+        my $heap_base = $builder->build_load( $ptr, $hb_sym, undef, $line, $col );
+        my $handle = $builder->build_box( $fcb, undef, $line, $col, $heap_base );
+        my $class_id    = $cd->{id} // 0;
+        my $has_dynamic = scalar grep { $self->_field_is_owned_ref($_) } $cd->{fields}->@*;
+        my $gc_flags    = $has_dynamic ? 0 : 4;
+        my $header_val  = 1 | ( $gc_flags << 16 ) | ( 4 << 24 ) | ( $class_id << 32 );
+        $builder->build_store(
+            Brocken::Lindsay::IR::Constant->new( type => $i64, value => $header_val ),
+            $handle, $line, $col
+        );
+        return $handle;
     }
 
     method _lower_fiber_call($ast, $args) {
@@ -10284,8 +10366,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_fiber_require_native($ast);
         Carp::croak( "Brocken::fiber_call expects a fiber and a value at " . $self->_loc($ast) )
             unless @$args == 2;
-        # The FCB handle is an `Any` at source level, so unbox its payload rather than handing the tagged box pointer to
-        # the backend's context-switch code.
+        # A handle is a managed record whose first field is the raw FCB. An `Any` handle therefore needs one payload
+        # load; a `ptr` slot already holds that FCB because assigning the handle to one unboxing-loads it.
         my $fiber = $self->maybe_convert_type( $args->[0], Brocken::Lindsay::IR::Type::ptr(), $line, $col, 1 );
         my $value = $self->_box_owned_value( $args->[1], $line, $col );
         return $builder->build_fiber_transfer( $fiber, $value, undef, $line, $col );

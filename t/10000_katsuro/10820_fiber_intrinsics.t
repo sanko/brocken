@@ -175,4 +175,63 @@ BROCKEN
     );
 };
 
+subtest 'fiber bodies can create and call another fiber' => sub {
+    run_source(
+        'nested_create',
+        <<'BROCKEN',
+my $outer = Brocken::fiber_create(sub {
+    my $inner = Brocken::fiber_create(sub { return 41; });
+    my i64 $got = Brocken::fiber_call($inner, 0);
+    return $got + 1;
+});
+my i64 $final = Brocken::fiber_call($outer, 0);
+say('outer resumed');
+say($final);
+exit($final == 42 ? 0 : 1);
+BROCKEN
+        0,
+        "outer resumed\n42\n"
+    );
+};
+
+subtest 'a closure nested in a fiber body can create a fiber' => sub {
+    run_source(
+        'nested_closure_create',
+        <<'BROCKEN',
+my $outer = Brocken::fiber_create(sub {
+    my $make = sub { return Brocken::fiber_create(sub { return 7; }); };
+    my $inner = $make();
+    my i64 $got = Brocken::fiber_call($inner, 0);
+    return $got + 1;
+});
+my i64 $final = Brocken::fiber_call($outer, 0);
+say($final);
+exit($final == 8 ? 0 : 1);
+BROCKEN
+        0,
+        "8\n"
+    );
+};
+
+subtest 'a helper called from a fiber body can create a fiber' => sub {
+    run_source(
+        'nested_helper_create',
+        <<'BROCKEN',
+sub make_inner() {
+    return Brocken::fiber_create(sub { return 9; });
+}
+my $outer = Brocken::fiber_create(sub {
+    my $inner = make_inner();
+    my i64 $got = Brocken::fiber_call($inner, 0);
+    return $got + 1;
+});
+my i64 $final = Brocken::fiber_call($outer, 0);
+say($final);
+exit($final == 10 ? 0 : 1);
+BROCKEN
+        0,
+        "10\n"
+    );
+};
+
 done_testing;

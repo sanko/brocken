@@ -139,6 +139,45 @@ my $dyn  = Brocken::Lindsay::IR::Type::dynamic();
     }
 }
 
+# 5b. fiber stacks and FCBs are process-owned storage, not carved from the creating frame
+{
+    my @cases = (
+        [ x86_64  => 'x86_64-unknown-linux-gnu',  'Brocken::Jenny::Lowerer::X86_64' ],
+        [ aarch64 => 'aarch64-unknown-linux-gnu', 'Brocken::Jenny::Lowerer::ARM64' ],
+        [ riscv64 => 'riscv64-unknown-linux-gnu', 'Brocken::Jenny::Lowerer::RISCV64' ],
+    );
+
+    for my $case (@cases) {
+        my ( $label, $triple, $class ) = @$case;
+        my $b      = Brocken::Lindsay::IR::Builder->new();
+        my $worker = Brocken::Lindsay::IR::Function->new( name => 'worker', return_type => $void );
+        $b->position_at_end( $worker->append_block('entry') );
+        $b->build_ret();
+        my $main = Brocken::Lindsay::IR::Function->new( name => 'main', return_type => $i32 );
+        $b->position_at_end( $main->append_block('entry') );
+        $b->build_fiber_create( $worker, [], '%f' );
+        $b->build_ret( Brocken::Lindsay::IR::Constant->new( type => $i32, value => 0 ) );
+        my $lowerer = $class->new( platform => Brocken::Katsuro::Platform::parse($triple) );
+        my $mf      = $lowerer->lower($main);
+        my @comments;
+        my $mallocs  = 0;
+        my $fcb_base = 0;
+        my $fcb_off  = 0;
+        for my $mbb ( $mf->blocks->@* ) {
+            for my $inst ( $mbb->instructions->@* ) {
+                push @comments, $inst->comment if defined $inst->comment;
+                $mallocs++  if $inst->opcode eq 'call_func' && ( $inst->comment // '' ) =~ /fiber block: malloc\z/;
+                $fcb_base++ if $inst->opcode eq 'mov' && $inst->comment eq 'fiber FCB = block';
+                $fcb_off++  if $inst->opcode eq 'add' && $inst->comment eq 'fiber FCB += stack_sz';
+            }
+        }
+        ok $mallocs,  "$label fiber_create mallocs one stack/FCB block";
+        ok $fcb_base, "$label fiber FCB starts at the owned block";
+        ok $fcb_off,  "$label fiber FCB is offset from the owned block";
+        ok !grep( { $_ eq 'fiber stack' || $_ eq 'fiber FCB' } @comments ), "$label fiber storage is not alloca'd";
+    }
+}
+
 # 6. fiber_yield lowered produces ctx_save + ctx_restore
 {
     my $b    = Brocken::Lindsay::IR::Builder->new();

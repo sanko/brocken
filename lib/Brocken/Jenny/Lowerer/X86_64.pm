@@ -4067,19 +4067,11 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                         value => $inst->name . '.stk',
                         type  => Brocken::Lindsay::IR::Type::ptr()
                     );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'alloca',
-                            operands => [
-                                $stack,
-                                Brocken::Jenny::MIR::MachineOperand->new(
-                                    kind  => 'imm',
-                                    value => $stack_sz,
-                                    type  => Brocken::Lindsay::IR::Type::i64()
-                                )
-                            ],
-                            comment => 'fiber stack'
-                        )
+                    # The stack and FCB are one process-owned allocation. A nested create runs on another fiber's
+                    # stack, so carving either object out of that fixed 64 KiB frame would overwrite live parent state.
+                    # The managed fiber record owns this block and frees it from its destructor.
+                    Brocken::Jenny::ThreadHeap::alloc(
+                        $mbb, $platform, $stack, $stack_sz + $fcl->{size}, $inst->name . ' fiber block'
                     );
                     my $fptr = Brocken::Jenny::MIR::MachineOperand->new(
                         kind  => 'virt_reg',
@@ -4100,18 +4092,26 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                     );
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'alloca',
+                            opcode   => 'mov',
+                            operands => [ $fcb, $stack ],
+                            comment  => 'fiber FCB = block'
+                        )
+                    );
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'add',
                             operands => [
                                 $fcb,
                                 Brocken::Jenny::MIR::MachineOperand->new(
                                     kind  => 'imm',
-                                    value => $fcl->{size},
+                                    value => $stack_sz,
                                     type  => Brocken::Lindsay::IR::Type::i64()
                                 )
                             ],
-                            comment => 'fiber FCB'
+                            comment => 'fiber FCB += stack_sz'
                         )
                     );
+                    Brocken::Jenny::ThreadHeap::zero( $mbb, $fcb, $fcl->{size}, $inst->name . '.fcb' );
                     my $saved_rsp = Brocken::Jenny::MIR::MachineOperand->new(
                         kind  => 'virt_reg',
                         value => $inst->name . '.rsp',
@@ -4152,7 +4152,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                     );
 
                     # Zero-initialize callee-save slots before setting specific values.
-                    # The alloca does not zero memory, so uninitialized slots would load garbage into callee registers
+                    # malloc does not zero memory, so uninitialized slots would load garbage into callee registers
                     # on the fiber's first entry.
                     # Zero every spilled callee slot except saved_sp, which was just seeded; the named fields are
                     # written explicitly below. The list comes from the shared FCB layout so it always covers the
