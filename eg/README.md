@@ -9,6 +9,7 @@ These are real Brocken source programs, not Perl drivers around the compiler. Ea
 | `ffi.brocken` | Typed Affix declarations calling the real C `abs` symbol | `perl bin/bkn run eg/ffi.brocken` |
 | `isolates.bkn` | `isolate_create` / `isolate_join` fan-out to share-nothing OS threads | `perl bin/bkn run eg/isolates.bkn` |
 | `isolate_channels.bkn` | A shared typed `chan` handle passed into two isolates, with scalar results received after both workers are joined | `perl bin/bkn run eg/isolate_channels.bkn` |
+| `work_stealing.bkn` | Two shared-memory workers claim job descriptors from per-worker queues, steal from a tail, and run each job in a local fiber | `perl bin/bkn run eg/work_stealing.bkn` |
 
 To build instead of run, pass `-o`:
 
@@ -16,7 +17,7 @@ To build instead of run, pass `-o`:
 perl bin/bkn build -o fibers eg/fibers.brocken
 ```
 
-Brocken source uses the `.bkn` suffix; `.brocken` remains accepted for older programs. Fibers and isolates are native-only, and Affix declarations name native shared libraries, so these examples are host programs. On Wasm there is no CRT to route `libc()`/`libm()` to: those declarations fold to zero, preserving the runtime's managed-arena fallbacks. Importing arbitrary native symbols into a Wasm module is not supported yet. The isolate examples return scalar `i64` results through `isolate_join` and carry scalar values through a shared typed `chan` handle whose CCB is process-owned on native targets. They do not imply a shared-memory `Thread` API; boxed cross-heap payloads are refused by shared channels rather than left dangling after a worker heap is reclaimed.
+Brocken source uses the `.bkn` suffix; `.brocken` remains accepted for older programs. Fibers, isolates, and shared-memory threads are native-only, and Affix declarations name native shared libraries, so these examples are host programs. On Wasm there is no CRT to route `libc()`/`libm()` to: those declarations fold to zero, preserving the runtime's managed-arena fallbacks. Importing arbitrary native symbols into a Wasm module is not supported yet. The isolate examples return scalar `i64` results through `isolate_join` and carry scalar values through a shared typed `chan` handle whose CCB is process-owned on native targets. They do not imply a shared-memory `Thread` API; boxed cross-heap payloads are refused by shared channels rather than left dangling after a worker heap is reclaimed. `work_stealing.bkn` uses the gated shared-memory thread and atomic intrinsics instead: its queues carry scalar job descriptors, and each claiming worker creates its own fiber so no live FCB crosses a thread boundary.
 
 ## Verifying all examples
 

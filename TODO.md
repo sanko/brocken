@@ -435,7 +435,7 @@ Goal: add explicit, race-free OS threads without importing Perl ithreads' implic
 - [ ] **Synchronization**
   - [ ] Runtime `Mutex`, `RwLock`, `Condvar`, `Barrier`, `Once`, and `Semaphore` objects allocated in the shared arena.
   - [ ] `lock ($mu) { ... }` sugar that releases on `return`/exception and rejects or warns on holding a lock across a fiber yield.
-  - [ ] Atomic intrinsics: `load`, `store`, `fetch_add`, `compare_exchange`, with documented ordering names.
+  - [x] Atomic intrinsics: `load`, `store`, `exchange`, `compare_exchange`, `fetch_add`, and `fence` with documented ordering names, distinct IR classes, native lock-serialized lowering, and explicit Wasm rejection.
 
 - [ ] **Channels and share-nothing interop**
   - [ ] Reuse the deep-copy CCB channel path for safe handoff into a new thread's isolate.
@@ -444,7 +444,7 @@ Goal: add explicit, race-free OS threads without importing Perl ithreads' implic
 - [ ] **Scheduler and fiber interaction**
   - [ ] Each OS thread owns its ICB, heap, and fiber scheduler; fiber stacks never migrate in v1.
   - [ ] Keep `ctx_swap`, stack guards, and ICB register pinning thread-local.
-  - [ ] Defer work stealing: steal only runnable closures with owned arguments, never suspended FCBs.
+  - [x] Work stealing stays at the job-descriptor layer: `eg/work_stealing.bkn` claims scalar jobs with atomic cursors and creates each fiber locally; suspended FCBs are never migrated.
 
 - [ ] **Cancellation and failure**
   - [ ] Cooperative cancellation tokens checked at safepoints (loop back-edges, calls, channel operations); no forced thread kill.
@@ -486,6 +486,6 @@ Goal: show a functioning compiler system with small Brocken programs that compil
   - [x] **Boundary enforcement:** `thread_create` accepts only narrow integer scalars or typed `shared` handles, rejecting ordinary `ptr`/`Any` values; `thread_join`/`thread_detach` require a typed `thread` handle. All four `thread_*` intrinsics emit a `CAP_SHARED_THREADS` check before their side effect, and Wasm rejects hand-built thread IR before the isolate stubs.
   - [x] **Thread primitives:** `thread_create` / `thread_join` / `thread_detach` / `thread_id` lower to distinct IR classes and run on process-owned records with a shared ICB view: no private arena reclamation, no parent-frame-owned handles, and worker-side completion publication so `thread_record_release` can free detached workers on exit and join-owned records after reaping. `t/80000_threads/` pins the native lifecycle smoke cases with graceful skips.
   - [x] **Atomics:** `atomic_load_i64` / `atomic_store_i64` / `atomic_exchange_i64` / `atomic_cmpxchg_i64` / `atomic_fetch_add_i64` / `atomic_fence` lower to distinct atomic IR classes and run under the published process mutex on the native x86-64, ARM64, and RISC-V64 backends. String-literal orders are validated at source, atomics emit a `CAP_SHARED_THREADS` check, Wasm rejects source calls and hand-built atomic IR with the shared-thread diagnostic, and no exported ABI helper was added. `t/80000_threads/` pins gates, IR shapes, capability enforcement, main-thread semantics, and cross-worker read-modify-write behavior.
-- [ ] **Work-stealing fiber demo:** After threads and synchronization land, add `eg/work_stealing.bkn` with one fiber run queue per worker and deterministic collected job results. Steal queued jobs, not suspended fiber stacks; migrating a live FCB needs its own ABI decision.
+- [x] **Work-stealing fiber demo:** `eg/work_stealing.bkn` gives each shared worker a run queue of job descriptors, claims them with atomic head/tail cursors, and creates a fresh fiber on the claiming worker for each job. Fixed budgets make the collected results deterministic, and no live FCB migrates between threads.
 - [ ] **Nested fiber await:** `fiber_await` drives a target from its caller, but awaiting from inside a suspended fiber returns control to the main fiber when the target finishes. Add scheduler support before claiming a second fiber can await the first.
 - [x] **Typed FFI signatures:** Affix-style `sub` declarations take their ABI from the signature. `libc()`/`libm()` route through the platform CRT on native targets; PE also accepts a string DLL name such as `user32.dll` for a platform-gated `MessageBoxA` demo. Arbitrary dylibs are rejected on ELF/MachO until ordinal-aware binding exists. On Wasm, `libc()`/`libm()` declarations fold to zero so the runtime's managed-arena paths keep working; importing native symbols into Wasm remains unsupported.

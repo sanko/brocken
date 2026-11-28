@@ -36,6 +36,12 @@ package Brocken::Examples v0.0.1 {
             exit   => 0,
             stdout => join "\n",
             'channels: started two workers', 'channels: joined workers', '0', 'channels: received from workers', '56', 'channels: closed'
+        },
+        work_stealing => {
+            file   => 'work_stealing.bkn',
+            exit   => 0,
+            stdout => join "\n",
+            'work stealing: started two workers', 'work stealing: joined workers', '91', '294', 'work stealing: total', '385'
         }
     );
 
