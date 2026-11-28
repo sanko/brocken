@@ -429,9 +429,8 @@ Goal: add explicit, race-free OS threads without importing Perl ithreads' implic
 
 - [ ] **Memory model**
   - [ ] Keep per-isolate Immix heaps private. Add a shared arena only for objects explicitly marked `shared`.
-  - [ ] Use atomic refcounts and a shared-object header bit/tag; Perceus borrow cancellation must not cross ownership domains.
-  - [ ] Decide cycle collection for shared objects: forbid shared cycles in v1 or use a locked trial-deletion ring; document the choice.
-  - [ ] Add typed `Atomic<T>` slots for `i64`/`u64`/`bool`/`ptr` with explicit memory orderings; never make `Any` implicitly atomic.
+  - [x] **v1 shared-cycle policy:** shared cycles are forbidden. A typed `shared` slot, `shared` parameter, thread argument, or atomic cell accepts only a raw process-owned handle or an immediate scalar cell; the lowerer rejects managed `Any` boxes, class instances, arrays/hashes, references, and closures with `Brocken::shared storage cannot hold a managed box, object, or aggregate at ...`. Atomic refcounts, a shared-object header bit/tag, Perceus ownership-domain checks, and locked trial deletion stay open for a later shared-object model.
+  - [ ] Add typed `Atomic<T>` slots for `i64`/`u64`/`bool`/`ptr` with explicit memory orderings; the shipped `atomic_*i64` scalar intrinsics are lock-serialized, and `Any` is never implicitly atomic.
 
 - [ ] **Synchronization**
   - [ ] Runtime `Mutex`, `RwLock`, `Condvar`, `Barrier`, `Once`, and `Semaphore` objects allocated in the shared arena.
@@ -459,7 +458,7 @@ Goal: add explicit, race-free OS threads without importing Perl ithreads' implic
   - [ ] Extend the ICB with thread id, shared-arena root, and cancellation flags.
 
 - [ ] **Testing and tooling**
-  - [x] Add a `t/80000_threads/` band covering the feature gate, typed handles and durations, capability checks, native IR shapes, Wasm source and IR rejection, shared-record lifecycle boundaries, and deterministic create/join/detach/id/yield/sleep/is_alive smoke with graceful skips.
+  - [x] Add a `t/80000_threads/` band covering the feature gate, typed handles and durations, capability checks, native IR shapes, Wasm source and IR rejection, shared-record lifecycle boundaries, deterministic create/join/detach/id/yield/sleep/is_alive smoke with graceful skips, and the v1 acyclic shared-value diagnostics (`80600_shared_model.t`).
   - [ ] Extend the band with atomic counter, mutex contention, channel handoff, cancellation, and exception-containment cases as those surfaces land.
   - [ ] Stress tests under TSAN/ASAN where available, plus a deterministic scheduler mode for reproducible interleavings.
   - [ ] Guardrails: existing isolate/channel tests stay unchanged, no implicit sharing is introduced, and default Brocken programs remain single-threaded.

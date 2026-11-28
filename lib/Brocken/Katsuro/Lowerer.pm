@@ -53,6 +53,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $function_return_class     = {};    # func_name -> class_name (for functions returning a class ptr)
     field $function_tuple_returns    = {};    # func_name -> [ IR type, ... ] for a multi-value `:returns(...)`
     field $function_tuple_type_names = {};    # func_name -> [ surface type name, ... ] for `want(TYPE)`
+    field $function_param_types      = {};    # func_name -> [ declared source type name, ... ] for user parameters
     field $param_defaults            = {};    # "name" -> [ {name, default}, ... ] per user parameter, for omitted trailing args
     field $param_ref_shapes          = {};    # func_name -> [ ref metadata or undef, ... ] per user parameter
     field $needs_rc                  = {};    # var_name -> 1 (RC-tracked variable: an Any box or a class instance)
@@ -1961,6 +1962,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             function_return_class     => { %$function_return_class },
             function_tuple_returns    => { %$function_tuple_returns },
             function_tuple_type_names => { %$function_tuple_type_names },
+            function_param_types      => { %$function_param_types },
             param_defaults            => { %$param_defaults },
             param_ref_shapes          => { %$param_ref_shapes },
             returns_owned             => { %$returns_owned },
@@ -2001,6 +2003,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $function_return_class     = { %{ $snap->{function_return_class} } };
         $function_tuple_returns    = { %{ $snap->{function_tuple_returns} } };
         $function_tuple_type_names = { %{ $snap->{function_tuple_type_names} } };
+        $function_param_types      = { %{ $snap->{function_param_types} } };
         $param_defaults            = { %{ $snap->{param_defaults} } };
         $param_ref_shapes          = { %{ $snap->{param_ref_shapes} } };
         $returns_owned             = { %{ $snap->{returns_owned} } };
@@ -2767,6 +2770,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $param_ref_shapes->{$name} = \@shapes if grep { defined $_ } @shapes;
     }
 
+    # Declarations have a source type but the IR function only carries pointer bits. Keep the declared spelling so a
+    # call site can reject a managed value entering a `shared` parameter, just as a declaration/assignment can.
+    method _record_param_source_types( $name, $params_ast ) {
+        $function_param_types->{$name} = [ map { $_->{type} // 'Any' } $params_ast->@* ];
+    }
+
     # Seed a callee's reference-variable metadata from its annotated parameters. The shape is compile-time metadata on
     # the pointer, not a runtime tag, so a parameter that will be postdereferenced must start the body already knowing
     # what its pointer addresses.
@@ -2821,6 +2830,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $module->add_function($fn);
         $functions->{$name}             = $fn;
         $function_return_class->{$name} = undef;
+        $self->_record_param_source_types( $name, $ast->params );
         return $fn;
     }
 
@@ -2879,6 +2889,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         $self->_record_named_params( $name, $ast->params );
         $self->_record_param_ref_shapes( $name, $ast->params );
+        $self->_record_param_source_types( $name, $ast->params );
 
         # Only a callable with at least one default needs its parameter names bound while its arguments are lowered, so
         # that a later default can read an earlier argument. Seeding the list for a default-less callable made the
@@ -2958,6 +2969,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         $self->_record_named_params( $name, $params_ast );
         $self->_record_param_ref_shapes( $name, $params_ast );
+        $self->_record_param_source_types( $name, $params_ast );
 
         # A method written without a parameter list (`method f { ... }`) is variadic like a free sub: the arguments
         # travel as a hidden `%__args` array pointer after `$self`, and the prologue binds them to `@_`.
@@ -4274,6 +4286,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     $var_class->{ $ast->name } = $field_class if defined $field_class;
                 }
                 my $raw_val = $self->lower_expression( $ast->init );
+                $self->_shared_require_unmanaged( $ast->init, $raw_val ) if ( $ast->type // '' ) eq 'shared';
                 my $val     = $self->maybe_convert_type( $raw_val, $ir_type, $line, $col, 1 );
 
                 # A native slot handed a value whose static type is unknown (`Any`, a call, an element read) keeps its
@@ -4556,6 +4569,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $raw_val;
         if ( $ast->op eq '=' || $ast->op eq '//=' || $ast->op eq '||=' ) {
             $raw_val = $self->lower_expression( $ast->expr );
+            if ( $target->isa('Brocken::Katsuro::AST::Expr::Var') && $target->sigil eq '$' &&
+                ( $source_types->{ $target->name } // '' ) eq 'shared' ) {
+                $self->_shared_require_unmanaged( $ast->expr, $raw_val );
+            }
         }
         else {
             # Single-evaluation compound assignment handling
@@ -9937,6 +9954,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         for my $di ( 0 .. $#positional ) {
             my $arg = $positional[$di];
             my $val = $self->_lower_in_list_context($arg);
+            $self->_shared_require_unmanaged( $arg, $val )
+                if ( ( $function_param_types->{$name} // [] )->[$di] // '' ) eq 'shared';
             $self->_check_ref_arg_slot( $shapes, $di, $arg, $callee->params->[ $base + $di ], $name, $self->_loc($ast) );
             $val = $convert->( $val, $di );
             $slot[$di] = $val;
@@ -9957,6 +9976,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 if defined $slot[$di];
             my $arg = $pair->{value};
             my $val = $self->_lower_in_list_context($arg);
+            $self->_shared_require_unmanaged( $arg, $val )
+                if ( ( $function_param_types->{$name} // [] )->[$di] // '' ) eq 'shared';
             $self->_check_ref_arg_slot( $shapes, $di, $arg, $callee->params->[ $base + $di ], $name, $self->_loc($ast) );
             $val = $convert->( $val, $di );
             $slot[$di] = $val;
@@ -10150,7 +10171,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # restored afterwards so they never leak into the caller's scope.
             for my $arg ( $ast->args->@* ) {
                 my $val = $self->_lower_in_list_context($arg);
-                $self->_check_ref_arg_slot( $shapes, $param_idx - $hidden_prefix, $arg, $callee->params->[$param_idx], $resolved,
+                my $di  = $param_idx - $hidden_prefix;
+                $self->_shared_require_unmanaged( $arg, $val )
+                    if ( ( $function_param_types->{$resolved} // [] )->[$di] // '' ) eq 'shared';
+                $self->_check_ref_arg_slot( $shapes, $di, $arg, $callee->params->[$param_idx], $resolved,
                     $self->_loc($ast) );
                 if ( $param_idx < $callee->params->@* ) {
 
@@ -10686,6 +10710,69 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_isolate_join( $handle, undef, $line, $col );
     }
 
+    # v1 forbids shared cycles. A typed `shared` slot is a raw pointer to process-owned storage or an immediate scalar
+    # cell, never a Brocken box, class instance, aggregate, or closure. All of those lower to plain pointer bits, so the
+    # ownership decision has to be made here from the AST and the source-type metadata before the value is stored.
+    method _shared_value_is_managed($ast, $value) {
+        return 1 if defined $value && $value->type && $value->type->kind eq 'dynamic';
+        return 0 unless defined $ast && ref $ast;
+
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::Paren') ) {
+            return $self->_shared_value_is_managed( $ast->expr, $value );
+        }
+        return 1 if $ast->isa('Brocken::Katsuro::AST::Expr::AnonSub')
+            || $ast->isa('Brocken::Katsuro::AST::Expr::Ref')
+            || $ast->isa('Brocken::Katsuro::AST::Expr::List')
+            || $ast->isa('Brocken::Katsuro::AST::Expr::ListOp')
+            || $ast->isa('Brocken::Katsuro::AST::Expr::Hash')
+            || $ast->isa('Brocken::Katsuro::AST::Expr::ArrayIndex')
+            || $ast->isa('Brocken::Katsuro::AST::Expr::ArraySlice')
+            || $ast->isa('Brocken::Katsuro::AST::Expr::HashIndex')
+            || $ast->isa('Brocken::Katsuro::AST::Expr::HashSlice')
+            || $ast->isa('Brocken::Katsuro::AST::Expr::FieldAccess');
+
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::Var') ) {
+            my $name = $ast->name;
+            return 1 if $ast->sigil ne '$';
+            return 1 if $var_class->{$name} || $needs_rc->{$name} || $ref_info->{$name} || $hash_var->{$name};
+            my $src = $source_types->{$name};
+            return 0 unless defined $src;
+            return 1 if $src eq 'Any' || $src eq 'String';
+            return 1 if $self->is_class_type_name($src);
+            return 0;
+        }
+
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') ) {
+            return 1 if $ast->name eq 'fiber_create' || $ast->name eq 'thread_join_result';
+            return 0;
+        }
+
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::MethodCall') ) {
+            my $class = eval { $self->_expr_class($ast) };
+            return 1 if defined $class && $classes->{$class};
+            return 1 if $ast->method eq 'new' && $ast->obj->isa('Brocken::Katsuro::AST::Expr::Ident');
+            return 0;
+        }
+
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::Call') ) {
+            my $name = $ast->func_name;
+            my $full = exists $function_return_class->{$name} ? $name :
+                ( defined $current_package && exists $function_return_class->{ $current_package . '::' . $name }
+                    ? $current_package . '::' . $name : undef );
+            my $class = defined $full ? $function_return_class->{$full} : undef;
+            return 1 if defined $class && $classes->{$class};
+            return 0;
+        }
+
+        return 0;
+    }
+
+    method _shared_require_unmanaged($ast, $value) {
+        Carp::croak( "Brocken::shared storage cannot hold a managed box, object, or aggregate at " . $self->_loc($ast) )
+            if $self->_shared_value_is_managed($ast, $value);
+        return $value;
+    }
+
     method _thread_require_feature($name, $ast) {
         Carp::croak( "Brocken::$name requires use feature 'brocken_shared_threads' at " . $self->_loc($ast) )
             unless $features->{'brocken_shared_threads'};
@@ -10749,8 +10836,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         my (@args, @arg_srcs);
         for my $i ( 1 .. $#$arg_asts ) {
-            push @args, $self->lower_expression( $arg_asts->[$i] );
-            push @arg_srcs, $self->_thread_source_type( $arg_asts->[$i] );
+            my $value = $self->lower_expression( $arg_asts->[$i] );
+            my $src   = $self->_thread_source_type( $arg_asts->[$i] );
+            $self->_shared_require_unmanaged( $arg_asts->[$i], $value ) if defined $src && $src eq 'shared';
+            push @args, $value;
+            push @arg_srcs, $src;
         }
         my $i64 = Brocken::Lindsay::IR::Type::i64();
         my $ptr = Brocken::Lindsay::IR::Type::ptr();
@@ -11163,6 +11253,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $src = $self->_atomic_source_type($ast_arg);
         Carp::croak( "Brocken::$op expects a typed shared cell at " . $self->_loc($ast_arg) )
             unless defined $src && $src eq 'shared' && $lowered->type && $lowered->type->kind eq 'ptr';
+        $self->_shared_require_unmanaged( $ast_arg, $lowered );
         return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(),
             $ast_arg->line, $ast_arg->col, 1 );
     }
@@ -12757,7 +12848,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         else {
             for my $arg ( $ast->args->@* ) {
                 my $val = $self->_lower_in_list_context($arg);
-                $self->_check_ref_arg_slot( $shapes, $param_idx - 3, $arg, $callee->params->[$param_idx], $full_name, $self->_loc($ast) );
+                my $di  = $param_idx - 3;
+                $self->_shared_require_unmanaged( $arg, $val )
+                    if ( ( $function_param_types->{$full_name} // [] )->[$di] // '' ) eq 'shared';
+                $self->_check_ref_arg_slot( $shapes, $di, $arg, $callee->params->[$param_idx], $full_name, $self->_loc($ast) );
                 if ( $param_idx < $callee->params->@* ) {
 
                     # As at a plain call: a `ptr`-shaped user parameter (`String`/class/`ptr`) takes the box's payload.

@@ -193,6 +193,11 @@ rejects the source call and hand-built thread IR with the same C<Shared-memory t
 targets at> diagnostic. The join, checked join, detach, and liveness intrinsics accept only a value whose source type is
 C<thread>. Sleep accepts any 64-bit-or-narrow integer duration.
 
+Shared cycles are forbidden in v1. A C<shared> local, parameter, thread argument, or atomic cell holds a raw
+process-owned handle or an immediate scalar cell; a managed C<Any> box, class instance, array, hash, reference, or
+closure is rejected with C<Brocken::shared storage cannot hold a managed box, object, or aggregate at ...>. The check
+is source-level because those values already lower to ordinary pointer bits.
+
 C<thread_yield> takes no operands and lowers to a direct client-owned call: C<nanosleep> with a zeroed two-word
 C<timespec> on POSIX, or C<Sleep(0)> on PE. C<thread_sleep> clamps a negative duration to zero in ordinary IR, then
 splits the clamped millisecond value into seconds, remainder, and nanoseconds before emitting C<thread_sleep>. The
