@@ -99,4 +99,24 @@ BROCKEN
     }
 };
 
+subtest 'inline worker bodies capture a typed shared handle explicitly' => sub {
+    my $why = skip_reason();
+SKIP: {
+        skip $why, 1 if $why;
+        answers( <<'BROCKEN', 0, 'an inline worker captures one shared cell', basename => 'atomic_inline_capture', targets => [ [ 'host', undef ] ] );
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+my shared $counter = Brocken::Runtime::ffi_malloc(16);
+Brocken::atomic_store_i64($counter, 0, 'seq_cst');
+my thread $t = Brocken::thread_create(sub {
+    my i64 $old = Brocken::atomic_fetch_add_i64($counter, 1, 'acq_rel');
+    return $old;
+}, $counter);
+my i64 $old = Brocken::thread_join($t);
+my i64 $final = Brocken::atomic_load_i64($counter, 'acquire');
+exit( ( $old == 0 && $final == 1 ) ? 0 : 1 );
+BROCKEN
+    }
+};
+
 done_testing;

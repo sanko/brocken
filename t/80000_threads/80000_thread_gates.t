@@ -105,6 +105,39 @@ BROCKEN
     );
 };
 
+subtest 'inline thread worker bodies require explicit captures' => sub {
+    expect_compile_error(
+        'implicit scalar capture',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+my i64 $x = 1;
+my thread $t = Brocken::thread_create(sub { return $x; });
+BROCKEN
+        qr/Inline thread worker capture '\$x' must be passed explicitly/
+    );
+    expect_compile_error(
+        'parameterized inline body',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+my i64 $x = 1;
+my thread $t = Brocken::thread_create(sub (i64 $value) { return $value; }, $x);
+BROCKEN
+        qr/Inline thread worker bodies do not take parameters/
+    );
+    expect_compile_error(
+        'ordinary pointer capture',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+my ptr $p = Brocken::heap_base();
+my thread $t = Brocken::thread_create(sub { my ptr $q = $p; return 1; }, $p);
+BROCKEN
+        qr/Thread arguments must be 64-bit-or-narrow integer scalars or typed shared handles/
+    );
+};
+
 subtest 'every thread intrinsic emits a CAP_SHARED_THREADS check' => sub {
     my $module = Brocken->new->compile(<<'BROCKEN');
 use feature 'brocken_native_types';

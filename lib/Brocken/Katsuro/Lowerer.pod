@@ -162,13 +162,21 @@ of fuel are indistinguishable in the control flow and differ only in the error c
 =head1 ISOLATE INTRINSICS
 
 C<Brocken::isolate_create(worker, ...)> and C<Brocken::isolate_join($handle)> are the native source-level surface of the
-share-nothing isolate machinery. The worker is a statically named sub, spelled as a bare name or a string literal, with
-at most five 64-bit-or-narrow integer or typed C<chan> arguments and an i64-compatible integer return. The lowerer emits
-a small wrapper that accepts the isolate ICB in the hidden C<%__heap_base> slot, passes scalar context as C<%__want>,
-seeds the private ICB's fuel, memory limit, and capability words, then forwards the wrapper's own arguments. Forwarding
-the wrapper parameters rather than the parent block's lowered values is what lets a variable-backed channel handle
-arrive intact. C<isolate_join> waits for the thread, reclaims the arena, and yields the worker's single raw result word;
-on Windows that word is a 32-bit thread exit code. Wasm rejects both intrinsics with an explicit diagnostic.
+share-nothing isolate machinery. The worker is a statically named sub, spelled as a bare name or a string literal, or
+an inline C<sub { ... }> body with explicit scalar captures. It takes at most five 64-bit-or-narrow integer or typed
+C<chan> arguments and returns an i64-compatible integer. The lowerer emits a small wrapper that accepts the isolate ICB
+in the hidden C<%__heap_base> slot, passes scalar context as C<%__want>, seeds the private ICB's fuel, memory limit, and
+capability words, then forwards the wrapper's own arguments. Forwarding the wrapper parameters rather than the parent
+block's lowered values is what lets a variable-backed channel handle arrive intact. C<isolate_join> waits for the thread,
+reclaims the arena, and yields the worker's single raw result word; on Windows that word is a 32-bit thread exit code.
+Wasm rejects both intrinsics with an explicit diagnostic.
+
+An inline worker body has no parameter list and no closure environment. Every scalar lexical it reads must also appear
+as a trailing argument, in the same order; each argument must name a free lexical and carry a narrow integer or typed
+C<chan> source type. The hoist pass turns those names into typed parameters of a hidden static function, so no parent
+heap environment is created. A missing, non-variable, unused, repeated, or non-boundary-safe capture is rejected at
+compile time. Typed channels retain the existing shared-CCB or deep-copy receive path; no aggregate or boxed value is
+implicitly captured.
 
 C<Brocken::chan_create_shared($capacity)> lowers to a runtime helper that marks the CCB as cross-isolate safe. Shared
 channels accept only immediate scalar payloads: C<chan_send> drops pointer-shaped values and C<chan_try_send> refuses

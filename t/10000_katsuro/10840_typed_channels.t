@@ -172,6 +172,33 @@ BROCKEN
     );
 };
 
+subtest 'an inline isolate worker captures a typed channel explicitly' => sub {
+    my $host = Brocken->new->platform;
+    skip 'Cross-isolate channels only on native hosts', 4 unless $host->is_native;
+    skip 'Isolate spawn segfaults on illumos',           4 if $host->is_solaris;
+
+    run_source(
+        'inline_shared_handoff',
+        <<'BROCKEN',
+use feature 'brocken_native_types';
+my chan $results = Brocken::chan_create_shared(2);
+my i64 $value = 21;
+my i64 $iso = Brocken::isolate_create(sub {
+    Brocken::chan_send($results, $value * 2);
+    return 0;
+}, $results, $value);
+my i64 $status = Brocken::isolate_join($iso);
+my i64 $got = Brocken::chan_recv($results);
+say($status);
+say($got);
+Brocken::chan_close($results);
+exit 0;
+BROCKEN
+        0,
+        "0\n42\n"
+    );
+};
+
 subtest 'a CCB created inside an isolate survives join' => sub {
     my $host = Brocken->new->platform;
     skip 'Isolate channels only on native hosts', 4 unless $host->is_native;

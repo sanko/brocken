@@ -101,6 +101,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $captured_cell     = {};     # var_name -> 1 (in the function being lowered: names that live in an immortal heap cell)
     field $anon_counter      = 0;      # monotonic counter naming synthesized hidden closure functions
     field $closure_arity     = {};     # var_name -> N (user-parameter count of the closure currently bound to a variable)
+    field $worker_bodies     = {};     # refaddr(AnonSub) -> inline isolate/thread worker metadata for the hoist pass
     field $state_decls      = {};     # slot -> { ast, type } for every persistent declaration in the program
     field $state_slot_count = 0;      # number of persistent-state cells this program needs
     field $state_var        = {};     # var_name -> 1 for persistent variables visible in the function being lowered
@@ -1455,6 +1456,39 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return;
     }
 
+    # An inline `sub { ... }` passed directly to `isolate_create`/`thread_create` is a static worker body, not a
+    # closure value. Record its explicit capture arguments before the hoist pass so the body can be synthesized as a
+    # normal function with those names as parameters instead of environment cells. Fibers are deliberately absent:
+    # their capture restriction stays exactly as it was.
+    method _mark_worker_bodies($decls) {
+        for my $stmt ( @$decls ) {
+            $self->_mark_worker_bodies_in($stmt);
+        }
+        return;
+    }
+
+    method _mark_worker_bodies_in($node) {
+        return unless defined $node && ref $node;
+        if ( $node->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') ) {
+            my $kind = $node->name eq 'isolate_create' ? 'isolate' :
+                       $node->name eq 'thread_create'   ? 'thread'   : undef;
+            if ($kind) {
+                my $args = $node->args;
+                if ( @$args && $args->[0]->isa('Brocken::Katsuro::AST::Expr::AnonSub') ) {
+                    my $anon = $args->[0];
+                    Carp::croak( "Inline $kind worker bodies do not take parameters at " . $self->_loc($anon) )
+                        if $anon->params->@*;
+                    $worker_bodies->{ refaddr($anon) } = {
+                        kind => $kind,
+                        args => [ @$args[ 1 .. $#$args ] ],
+                    };
+                }
+            }
+        }
+        $self->_mark_worker_bodies_in($_) for $self->_closure_children($node);
+        return;
+    }
+
     # Hoist every anonymous sub in `$body` to a synthesized top-level function and record which of `$func_name`'s
     # names must live in a cell. `$available` is the name -> Brocken type map the enclosing function can supply;
     # a free variable that appears there is captured, anything else is a reference to a global and is left alone.
@@ -1466,25 +1500,55 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 Carp::croak( "Default parameter values on an anonymous sub are not supported at " . $self->_loc($anon) );
             }
             my $free = $self->_closure_free($anon);
+            my $worker = $worker_bodies->{ refaddr($anon) };
+            my %free_available = map { $_ => $available->{$_} } grep { exists $available->{$_} } keys %$free;
             my @captures;
-            for my $name ( sort keys %$free ) {
-                next unless exists $available->{$name};
-                push @captures, { name => $name, sigil => '$', type => $available->{$name} };
+            if ($worker) {
+                my %seen;
+                for my $arg ( $worker->{args}->@* ) {
+                    my $is_scalar_var = $arg->isa('Brocken::Katsuro::AST::Expr::Var') && $arg->sigil eq '$';
+                    Carp::croak( "Inline $worker->{kind} worker captures must name a lexical scalar at "
+                        . $self->_loc($arg) )
+                        unless $is_scalar_var;
+                    my $name = $arg->name;
+                    Carp::croak( "Inline $worker->{kind} worker capture '\$$name' is not used by the body at "
+                        . $self->_loc($arg) )
+                        unless exists $free_available{$name};
+                    Carp::croak( "Inline $worker->{kind} worker capture '\$$name' is passed more than once at "
+                        . $self->_loc($arg) )
+                        if $seen{$name}++;
+                    push @captures, { name => $name, sigil => '$', type => $free_available{$name} };
+                }
+                for my $name ( sort keys %free_available ) {
+                    Carp::croak( "Inline $worker->{kind} worker capture '\$$name' must be passed explicitly as a "
+                        . "typed argument at " . $self->_loc($anon) )
+                        unless $seen{$name};
+                }
             }
-            my $hidden = '__closure_' . $anon_counter++;
-            $anon->set_closure( $hidden, \@captures );
-            $closure_cells->{$func_name}{ $_->{name} } = 1 for @captures;
-
+            else {
+                push @captures, { name => $_, sigil => '$', type => $available->{$_} }
+                    for sort keys %free_available;
+            }
+            my $hidden = $worker ? '__inline_' . $worker->{kind} . '_' . $anon_counter++
+                                 : '__closure_' . $anon_counter++;
+            $anon->set_closure( $hidden, $worker ? [] : \@captures );
+            if ( !$worker ) {
+                $closure_cells->{$func_name}{ $_->{name} } = 1 for @captures;
+            }
             # Inside the hidden function the same names are visible: its own locals, its parameters, and the names it
-            # binds from its environment (so a nested closure can close over a transitive capture). The hidden
-            # function's own parameters are all `Any`: an anonymous sub is called through a value whose static
-            # signature the caller does not know, so the ABI is uniform and every argument and result is a boxed
-            # `Any`. A `$` parameter's declared type is therefore dropped here.
-            my @hidden_params = map { $_->{sigil} eq '$' ? { %$_, type => 'Any' } : $_ } $anon->params->@*;
+            # binds from its environment (so a nested closure can close over a transitive capture). An ordinary
+            # anonymous sub is called through a value whose static signature the caller does not know, so its own
+            # parameters are uniform boxed `Any`. An inline worker is called directly by its synthesized wrapper,
+            # so its explicit captures keep their declared types and it returns the worker's raw `i64` word.
+            my @hidden_params = $worker
+                ? map { { name => $_->{name}, sigil => '$', type => $_->{type}, default => undef } } @captures
+                : map { $_->{sigil} eq '$' ? { %$_, type => 'Any' } : $_ } $anon->params->@*;
             my %inner;
             $self->_closure_locals( $anon->body, \%inner );
             $inner{ $_->{name} } = $_->{type} // 'Any' for grep { $_->{sigil} eq '$' } @hidden_params;
-            $inner{ $_->{name} } = $_->{type} for @captures;
+            if ( !$worker ) {
+                $inner{ $_->{name} } = $_->{type} for @captures;
+            }
 
             push @$new_decls, Brocken::Katsuro::AST::Stmt::SubDecl->new(
                 file        => $anon->file,
@@ -1493,10 +1557,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 package     => undef,
                 name        => $hidden,
                 params      => \@hidden_params,
-                return_type => 'Any',
+                return_type => $worker ? 'i64' : 'Any',
                 body        => $anon->body,
-                closure_env => 1,
-                captures    => \@captures,
+                closure_env => $worker ? 0 : 1,
+                captures    => $worker ? [] : \@captures,
                 class       => $class,
             );
             $self->_hoist_closures( $anon->body, $hidden, \%inner, $new_decls, $class );
@@ -1680,6 +1744,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $pod_table_value     = undef;
         $features            = $ast->features // {};
         $source_types        = {};
+        $worker_bodies       = {};
         my @decls;
         my @top_stmts;
         my @role_decls;
@@ -1708,6 +1773,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 = Brocken::Katsuro::AST::Stmt::SubDecl->new( name => '_BROCKEN_ENTRY', return_type => 'i64', params => [], body => $main_body );
             unshift @decls, $main_sub;
         }
+
+        # Inline isolate/thread worker bodies are static handoff sites, not closure values. Mark them before the
+        # generic hoist so their explicit captures become typed parameters instead of private-heap environment cells.
+        $self->_mark_worker_bodies( \@decls );
 
         # Pass 0.4: Hoist every anonymous sub to a synthesized top-level function and record, per function, which of
         # its locals and parameters must live in a heap cell so a closure outlives the scope that declared it. Runs
@@ -10413,6 +10482,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Isolates are not supported on Wasm targets at " . $self->_loc($ast) );
     }
 
+    # The source-domain type of an isolate argument. Keeping this separate from the lowered IR type lets inline worker
+    # captures reject an ordinary pointer even though it has the same machine shape as a typed chan handle.
+    method _isolate_source_type($ast) {
+        return 'chan' if $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall')
+            && ( $ast->name eq 'chan_create' || $ast->name eq 'chan_create_shared' );
+        return $source_types->{ $ast->name } if $ast->isa('Brocken::Katsuro::AST::Expr::Var');
+        return undef;
+    }
+
     # Isolate workers use the raw native ABI: slot 0 is the isolate ICB (which doubles as the hidden %__heap_base of a
     # compiled Brocken sub) and user operands follow from slot 1. A source-defined worker also carries the ordinary
     # hidden %__want, so synthesize a static wrapper that drops it and forwards only the user arguments. This keeps
@@ -10426,7 +10504,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         my $name_ast = $arg_asts->[0];
         my $name;
-        if ( $name_ast->isa('Brocken::Katsuro::AST::Expr::Ident') ) {
+        my $worker_label;
+        my $inline_worker = 0;
+        if ( $name_ast->isa('Brocken::Katsuro::AST::Expr::AnonSub') ) {
+            my $meta = $worker_bodies->{ refaddr($name_ast) }
+                or Carp::croak( "Inline isolate worker was not hoisted at " . $self->_loc($name_ast) );
+            $name = $name_ast->hidden_name;
+            Carp::croak( "Inline isolate worker was not hoisted at " . $self->_loc($name_ast) )
+                unless defined $name && length $name;
+            $worker_label  = 'inline isolate worker';
+            $inline_worker = 1;
+        }
+        elsif ( $name_ast->isa('Brocken::Katsuro::AST::Expr::Ident') ) {
             $name = $name_ast->name;
         }
         elsif ( $name_ast->isa('Brocken::Katsuro::AST::Expr::Call') && !$name_ast->args->@* ) {
@@ -10440,22 +10529,34 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         else {
             Carp::croak( "First argument to Brocken::isolate_create must be a sub name at " . $self->_loc($ast) );
         }
+        $worker_label //= "Isolate worker '$name'";
+        my $unknown_label = $inline_worker ? $worker_label : "isolate worker '$name'";
         my $callee = $self->_resolve_callee_function($name);
-        Carp::croak( "Unknown isolate worker '$name' at " . $self->_loc($ast) ) unless $callee;
+        Carp::croak( "Unknown $unknown_label at " . $self->_loc($ast) ) unless $callee;
 
-        my @args;
+        my (@args, @arg_srcs);
         for my $i ( 1 .. $#$arg_asts ) {
             push @args, $self->lower_expression( $arg_asts->[$i] );
+            push @arg_srcs, $self->_isolate_source_type( $arg_asts->[$i] );
         }
         my $i64 = Brocken::Lindsay::IR::Type::i64();
         my $ptr = Brocken::Lindsay::IR::Type::ptr();
-        for my $arg (@args) {
+        for my $i ( 0 .. $#args ) {
+            my $arg = $args[$i];
             my $ty = $arg->type;
             my $is_integer = $ty && $ty->kind eq 'int' && $ty->bits <= 64;
             my $is_channel = $ty && $ty->kind eq 'ptr' && $ty->bits <= 64;
             Carp::croak( "Isolate arguments must be 64-bit-or-narrow integer scalars or typed chan handles at "
                 . $self->_loc($ast) )
                 unless $is_integer || $is_channel;
+            if ($inline_worker) {
+                my $src = $arg_srcs[$i];
+                my $src_integer = defined $src && $TYPE_MAP{$src}
+                    && $TYPE_MAP{$src}->kind eq 'int' && $TYPE_MAP{$src}->bits <= 64;
+                Carp::croak( "Isolate capture $i must be a narrow integer scalar or typed chan handle at "
+                    . $self->_loc($ast) )
+                    unless defined $src && ( $src eq 'chan' || $src_integer );
+            }
         }
 
         my @params = ( Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__icb' ) );
@@ -10481,12 +10582,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 shift @callee_params;
             }
             for my $p (@callee_params) {
-                Carp::croak( "Isolate worker '$name' must not be variadic, closure-based, or tuple-returning at "
+                Carp::croak( "$worker_label must not be variadic, closure-based, or tuple-returning at "
                     . $self->_loc($ast) )
                     if $p->name eq '%__args' || $p->name eq '%__env' || $p->name =~ /^%__ret\d+$/;
             }
         }
-        Carp::croak( "Isolate worker '$name' expects " . scalar(@callee_params) . " argument(s), got " . scalar(@args)
+        Carp::croak( "$worker_label expects " . scalar(@callee_params) . " argument(s), got " . scalar(@args)
             . " at " . $self->_loc($ast) )
             unless @callee_params == @args;
 
@@ -10566,7 +10667,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             }
         }
         else {
-            Carp::croak( "Isolate worker '$name' must return an integer scalar compatible with i64 at "
+            Carp::croak( "$worker_label must return an integer scalar compatible with i64 at "
                 . $self->_loc($ast) );
         }
         $wb->build_ret($ret);
@@ -10617,7 +10718,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         my $name_ast = $arg_asts->[0];
         my $name;
-        if ( $name_ast->isa('Brocken::Katsuro::AST::Expr::Ident') ) {
+        my $worker_label;
+        if ( $name_ast->isa('Brocken::Katsuro::AST::Expr::AnonSub') ) {
+            my $meta = $worker_bodies->{ refaddr($name_ast) }
+                or Carp::croak( "Inline thread worker was not hoisted at " . $self->_loc($name_ast) );
+            $name = $name_ast->hidden_name;
+            Carp::croak( "Inline thread worker was not hoisted at " . $self->_loc($name_ast) )
+                unless defined $name && length $name;
+            $worker_label = 'inline thread worker';
+        }
+        elsif ( $name_ast->isa('Brocken::Katsuro::AST::Expr::Ident') ) {
             $name = $name_ast->name;
         }
         elsif ( $name_ast->isa('Brocken::Katsuro::AST::Expr::Call') && !$name_ast->args->@* ) {
@@ -10629,8 +10739,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         else {
             Carp::croak( "First argument to Brocken::thread_create must be a sub name at " . $self->_loc($ast) );
         }
+        $worker_label //= "Thread worker '$name'";
+        my $unknown_label = $name_ast->isa('Brocken::Katsuro::AST::Expr::AnonSub')
+            ? $worker_label : "thread worker '$name'";
         my $callee = $self->_resolve_callee_function($name);
-        Carp::croak( "Unknown thread worker '$name' at " . $self->_loc($ast) ) unless $callee;
+        Carp::croak( "Unknown $unknown_label at " . $self->_loc($ast) ) unless $callee;
 
         my (@args, @arg_srcs);
         for my $i ( 1 .. $#$arg_asts ) {
@@ -10683,12 +10796,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 shift @callee_params;
             }
             for my $p (@callee_params) {
-                Carp::croak( "Thread worker '$name' must not be variadic, closure-based, or tuple-returning at "
+                Carp::croak( "$worker_label must not be variadic, closure-based, or tuple-returning at "
                     . $self->_loc($ast) )
                     if $p->name eq '%__args' || $p->name eq '%__env' || $p->name =~ /^%__ret\d+$/;
             }
         }
-        Carp::croak( "Thread worker '$name' expects " . scalar(@callee_params) . " argument(s), got " . scalar(@args)
+        Carp::croak( "$worker_label expects " . scalar(@callee_params) . " argument(s), got " . scalar(@args)
             . " at " . $self->_loc($ast) )
             unless @callee_params == @args;
 
@@ -10751,7 +10864,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     $wb->build_zext( $result, $i64, undef, $line, $col ) );
         }
         else {
-            Carp::croak( "Thread worker '$name' must return an integer scalar compatible with i64 at "
+            Carp::croak( "$worker_label must return an integer scalar compatible with i64 at "
                 . $self->_loc($ast) );
         }
 
