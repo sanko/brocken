@@ -492,8 +492,15 @@ say render2 'Alex';          # same as say( render2('Alex') )
 ```
 A comma immediately after the name ends its (empty) argument list, so `say render, render2 'Alex'` is
 `say( render(), render2('Alex') )`. The argument list is syntactic, not inferred from the signature: `render 'Test'` on a
-zero-parameter sub is an ordinary arity error. A known sub name stays a bareword before `(`, `->`, `{`/`}`, `[`/`]`, and
-`=>`. `say`/`print` may likewise drop their parentheses and take a bare list.
+zero-parameter sub is an ordinary arity error. A type keyword may be a sub name (`sub i64() { ... }`) and follows the
+same rules.
+
+A known sub followed by `[...]` uses Perl's bracketed array-reference call form: `Mutex[i64]` is `Mutex([i64()])`, and
+`RwLock[Array[i64]]` nests the same way. The brackets are an anonymous arrayref argument rather than a subscript on
+the bareword; the callee decides what the argument means, so no type syntax is added to the parser. A known sub name
+stays a bareword before `(`, `->`, `{`/`}`, and `=>`; a `]` ends a bracketed argument list and makes a known sub a
+zero-argument call, as with `i64` inside `Mutex[i64]`. `say`/`print` may likewise drop their parentheses and take a
+bare list.
 
 **Parameter Defaults:**
 ```perl

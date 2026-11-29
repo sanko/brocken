@@ -1476,6 +1476,100 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return grep { defined } @kids;
     }
 
+    # `sub Mutex($type)` with `Mutex[i64]` is an ordinary Perl signature: the brackets pass one anonymous arrayref.
+    # A Brocken postderef needs to know the pointer's shape, so infer a reference annotation for an unannotated `$`
+    # parameter from either of two Perl-ish signals: the body dereferences it, or every call site passes an anonymous
+    # list reference. The inference is deliberately conservative -- explicit annotations, named reference annotations,
+    # and declared types win -- so an ordinary scalar parameter is not silently turned into a pointer.
+    method _anonymous_list_ref_shape($expr) {
+        return undef unless $expr->isa('Brocken::Katsuro::AST::Expr::Ref');
+        my $operand = $expr->operand;
+        return undef unless $operand->isa('Brocken::Katsuro::AST::Expr::List');
+        return { sigil => '@', elem_type => 'Any', count => undef, is_heap => 1, anonymous => 1 };
+    }
+
+    # A body that dereferences `$x` is the clearest statement that `$x` is a reference. Anonymous subs are skipped
+    # here because hoisting gives each of them its own declaration (and therefore its own pass); a captured `$x`
+    # is inferred on the hoisted function's synthesized parameter instead. These are methods rather than recursive
+    # lexical closures: a self-referencing closure would leak the lowerer (and every IR function it owns).
+    method _scan_bracket_body_refs( $node, $fq, $body_ref ) {
+        return unless defined $node && ref $node;
+        return if $node->isa('Brocken::Katsuro::AST::Expr::AnonSub');
+        if ( $node->isa('Brocken::Katsuro::AST::Expr::PostDeref') ) {
+            my $operand = $node->operand;
+            if ( $operand->isa('Brocken::Katsuro::AST::Expr::Var') && $operand->sigil eq '$' ) {
+                my $form = $node->form // '';
+                my $ref = $form =~ /^@/ ? { sigil => '@', elem_type => 'Any' }
+                        : $form =~ /^%/ ? { sigil => '%' }
+                        : $form eq '$*'  ? { sigil => '$', type => 'Any' }
+                        :                  undef;
+                $body_ref->{$fq}{ $operand->name } //= $ref if $ref;
+            }
+        }
+        $self->_scan_bracket_body_refs( $_, $fq, $body_ref ) for $self->_closure_children($node);
+        return;
+    }
+
+    method _walk_bracket_call_args( $node, $declared, $slots ) {
+        return unless defined $node && ref $node;
+        if ( $node->isa('Brocken::Katsuro::AST::Expr::Call') ) {
+            my $fq = $self->_qualify( $node->func_name, $node->package );
+            if ( $declared->{$fq} ) {
+                for my $di ( 0 .. $#{ $node->args } ) {
+                    my $shape = $self->_anonymous_list_ref_shape( $node->args->[$di] );
+                    my $slot = ( $slots->{$fq}{$di} //= { all_list_ref => 1 } );
+                    $slot->{all_list_ref} = 0 unless $shape;
+                    $slot->{shape} //= $shape if $shape;
+                }
+            }
+        }
+        $self->_walk_bracket_call_args( $_, $declared, $slots ) for $self->_closure_children($node);
+        return;
+    }
+
+    method _infer_bracket_call_ref_params($decls) {
+        my %declared;
+        for my $stmt (@$decls) {
+            next unless $stmt->isa('Brocken::Katsuro::AST::Stmt::SubDecl');
+            next if $stmt->prototype;
+            $declared{ $self->_qualify( $stmt->name, $stmt->package ) } = $stmt;
+        }
+
+        my %body_ref;
+        for my $stmt (@$decls) {
+            next unless $stmt->isa('Brocken::Katsuro::AST::Stmt::SubDecl');
+            next if $stmt->prototype;
+            my $fq = $self->_qualify( $stmt->name, $stmt->package );
+            $self->_scan_bracket_body_refs( $stmt->body, $fq, \%body_ref );
+        }
+
+        my %slots;
+        $self->_walk_bracket_call_args( $_, \%declared, \%slots ) for @$decls;
+
+        for my $fq ( keys %slots ) {
+            my $decl = $declared{$fq} // next;
+            for my $di ( keys %{ $slots{$fq} } ) {
+                my $slot  = $slots{$fq}{$di};
+                next unless $slot->{all_list_ref} && $slot->{shape};
+                my $param = $decl->params->[$di] // next;
+                next unless $param->{sigil} eq '$' && !$param->{ref};
+                next unless ( $param->{type} // 'Any' ) eq 'Any';
+                $param->{ref} = { sigil => '@', elem_type => 'Any' };
+            }
+        }
+
+        for my $fq ( keys %body_ref ) {
+            my $decl = $declared{$fq} // next;
+            for my $param ( $decl->params->@* ) {
+                next unless $param->{sigil} eq '$' && !$param->{ref};
+                next unless ( $param->{type} // 'Any' ) eq 'Any';
+                my $ref = $body_ref{$fq}{ $param->{name} } // next;
+                $param->{ref} = $ref;
+            }
+        }
+        return;
+    }
+
     # Scalar names a body declares (`my $x`, a `for my $i` target, a list-decl target, a `catch $e`), mapped to the
     # Brocken type they were declared with. A nested anonymous sub's own declarations are its own and are not
     # descended into -- the `$symbols` table is function-scoped, so everything declared anywhere else in *this*
@@ -1874,6 +1968,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # before registration so the hidden functions are registered alongside the named ones; the entry body is
         # included, since a top-level `my $f = sub { ... }` closes over the entry's own locals.
         push @decls, $self->hoist_all_closures( \@decls );
+
+        # Pass 0.5: infer reference-parameter shapes from Perl-style bracketed calls (`Mutex[i64]`). This must see the
+        # hoisted functions too, and must run before registration so an inferred reference shape changes both the
+        # callee's IR parameter type and the call-site shape check.
+        $self->_infer_bracket_call_ref_params( \@decls );
 
         # Pass 0: collect every class name before any declaration is registered, so a class-typed field or parameter
         # may name a class declared later in the file. `type_from_name` consults this set to treat the name as `ptr`.

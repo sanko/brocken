@@ -226,6 +226,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # Every `sub NAME` in the token stream, collected the same way as the class names. A flat scan rather than a
     # declaration-order registry is what lets a paren-less call name a sub declared later in the file: `say render2
     # 'Alex'` resolves even before `sub render2` is reached, so no prototype is needed for the forward reference.
+    # Type keywords are valid sub names too: Perl-ish type constructors are ordinary subs, so `sub i64() { ... }`
+    # must be recognized by the same scan as `sub render2 { ... }`.
     method _sub_names() {
         $_sub_names //= do {
             my %names;
@@ -234,7 +236,11 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 my $t = $tokens->[$i];
                 if ( $t && $t->{type} eq 'KEYWORD' && $t->{value} eq 'sub' ) {
                     my $n = $tokens->[ $i + 1 ];
-                    $names{ $n->{value} } = 1 if $n && $n->{type} eq 'IDENT';
+                    if ($n) {
+                        $names{ $n->{value} } = 1
+                            if $n->{type} eq 'IDENT'
+                            || ( $n->{type} eq 'KEYWORD' && $TYPE_KEYWORDS{ $n->{value} } );
+                    }
                 }
                 $i++;
             }
@@ -278,14 +284,17 @@ class Brocken::Katsuro::Parser v0.0.1 {
     }
 
     # Whether a known sub name at this position is a paren-less call rather than a bareword. A following `(` is the
-    # parenthesised call, `->` a method/field access, `{`/`[` (and their closers) a subscript, and `=>` a hash key, so
-    # those keep the name a bareword. Everywhere else -- a term (which becomes the arguments), or a list terminator
-    # such as `,`/`;`/`)` (a zero-argument call) -- the name is called.
+    # parenthesised call, `->` a method/field access, `{` a subscript, and `=>` a hash key, so those keep the name a
+    # bareword. A following `[` is handled earlier as Perl's bracketed arrayref argument form. Everywhere else -- a
+    # term (which becomes the arguments), or a list terminator such as `,`/`;`/`)`/`]` (a zero-argument call) -- the
+    # name is called.
     method _is_parenless_call($next) {
         return 0 unless $next;
         return 0 if $next->{type} eq '(';
         return 0 if $next->{type} eq '{' || $next->{type} eq '}';
-        return 0 if $next->{type} eq '[' || $next->{type} eq ']';
+        return 0 if $next->{type} eq '[';
+        # `]` ends the enclosing bracketed argument list, so a known sub before it is a zero-argument call: `Mutex[i64]`
+        # is `Mutex([i64()])`, exactly as Perl parses it.
         return 0 if $next->{type} eq 'OP' && ( $next->{value} eq '->' || $next->{value} eq '=>' );
         return 1;
     }
@@ -307,6 +316,32 @@ class Brocken::Katsuro::Parser v0.0.1 {
 
     method parse_parenless_call( $name, $token ) {
         return Brocken::Katsuro::AST::Expr::Call->new( $self->_pos_token($token), func_name => $name, args => $self->parse_parenless_args );
+    }
+
+    # Perl parses `sub Mutex($type)` followed by `Mutex[i64]` as `Mutex([i64()])`: the brackets are an anonymous
+    # array reference passed as the one argument, not a subscript on the bareword. Keeping that as a general call form
+    # (rather than type syntax) is what lets capitalized subs act as Affix-style type constructors in Brocken.
+    method parse_bracket_call( $name, $token ) {
+        $self->consume('[');
+        my @elements;
+        until ( $self->check(']') || $self->check('EOF') ) {
+            if (@elements) {
+                last if $self->check(']');
+                $self->consume(',');
+            }
+            push @elements, $self->parse_expression(0);
+        }
+        $self->consume(']');
+
+        my $list = Brocken::Katsuro::AST::Expr::List->new(
+            $self->_pos_token($token), elements => \@elements
+        );
+        my $array_ref = Brocken::Katsuro::AST::Expr::Ref->new(
+            $self->_pos_token($token), operand => $list
+        );
+        return Brocken::Katsuro::AST::Expr::Call->new(
+            $self->_pos_token($token), func_name => $name, args => [$array_ref]
+        );
     }
 
     # === Top level ===
@@ -1553,9 +1588,18 @@ class Brocken::Katsuro::Parser v0.0.1 {
     }
 
     # === Sub declarations ===
+    method _peek_sub_name_token() {
+        my $token = $self->peek() // return undef;
+        return $token if $token->{type} eq 'IDENT';
+        return $token if $token->{type} eq 'KEYWORD' && $TYPE_KEYWORDS{ $token->{value} };
+        return undef;
+    }
+
     method parse_sub_decl() {
         my $sub_token  = $self->advance();
-        my $name_token = $self->consume( 'IDENT', undef, "Expected subroutine name after 'sub'" );
+        my $name_token = $self->_peek_sub_name_token();
+        Carp::croak( "Expected subroutine name after 'sub' at " . $self->_loc() ) unless $name_token;
+        $self->advance();
         my ( $params, $has_parens ) = $self->_parse_params();
         my ( $return_type, $attrs ) = $self->parse_sub_attributes();
 
@@ -2137,6 +2181,10 @@ class Brocken::Katsuro::Parser v0.0.1 {
         if ( $token->{type} eq 'IDENT' ) {
             my $name = $token->{value};
 
+            # Perl parses a known sub followed by brackets as a call with one arrayref argument (`Mutex[i64]` is
+            # `Mutex([i64()])`). That check must precede the ordinary paren-less-call and bareword paths.
+            return $self->parse_bracket_call( $name, $token )
+                if $self->_sub_names->{$name} && $self->check('[');
             # A known sub may be called without parentheses: `render2 'Alex'`. The name is left a bareword when a
             # parenthesised call, a method/field access, or a subscript follows (see `_is_parenless_call`).
             return $self->parse_parenless_call( $name, $token ) if $self->_sub_names->{$name} && $self->_is_parenless_call( $self->peek() );
@@ -2191,6 +2239,15 @@ class Brocken::Katsuro::Parser v0.0.1 {
             return Brocken::Katsuro::AST::Expr::List->new( $self->_pos_token($token), elements => [ map { $_->{value} } @elements ] );
         }
         if ( $token->{type} eq 'KEYWORD' ) {
+            # Type keywords can be ordinary sub names in Perl-ish source (`sub i64() { ... }`). In expression
+            # position they behave exactly like IDENT sub names, including the bracketed arrayref call form. This
+            # only applies when the name is actually declared as a sub, so `my i64 $x` and casts stay type syntax.
+            my $kw = $token->{value};
+            if ( $TYPE_KEYWORDS{$kw} && $self->_sub_names->{$kw} ) {
+                return $self->parse_bracket_call( $kw, $token ) if $self->check('[');
+                return $self->parse_parenless_call( $kw, $token ) if $self->_is_parenless_call( $self->peek() );
+                return Brocken::Katsuro::AST::Expr::Ident->new( $self->_pos_token($token), name => $kw );
+            }
             return $self->parse_anon_sub($token) if $token->{value} eq 'sub';
             return Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => 1, type => 'Bool' ) if $token->{value} =~ /^true$/i;
             return Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => 0, type => 'Bool' ) if $token->{value} =~ /^false$/i;

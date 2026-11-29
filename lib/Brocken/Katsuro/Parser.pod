@@ -219,15 +219,21 @@ render2(1, 2) >>. A comma immediately after the name ends its (empty) argument l
 >> is C<< say( render(), render2('Alex') ) >> -- the comma belongs to the enclosing list.
 
 The set of known subs is collected by a flat scan of the whole token stream (the same way class names are), so a call
-may name a sub declared later in the file; no prototype is required for the forward reference.
+may name a sub declared later in the file; no prototype is required for the forward reference. A type keyword may be a
+sub name too (C<sub i64() { ... }>), so it takes part in exactly the same rules as an ordinary identifier.
+
+A known sub followed by C<[...]> uses Perl's bracketed array-reference call form: C<< Mutex[i64] >> parses as
+C<< Mutex([i64()]) >>, and C<< RwLock[Array[i64]] >> nests the same way. This is ordinary call syntax, not type
+parsing: the brackets build one anonymous arrayref argument and the callee decides what it means. The name is still a
+bareword before C<(>, C<< -> >>, C<{>/C<}>, and C<< => >>, where those tokens introduce a parenthesised call, a
+method/field access, a subscript, or a hash key respectively.
 
 The argument list is syntactic, not inferred from the signature. C<< render 'Test' >> on a zero-parameter sub parses
 the same way as any other paren-less call and is then an ordinary arity error. Whether a name is called at all is
-decided by what follows it: a following C<(> is the parenthesised call, C<< -> >> a method or field access, C<{>/C<}>
-or C<[>/C<]> a subscript, and C<< => >> a hash key, so in each of those positions the name stays a bareword. Everywhere
-else -- a term, which becomes the arguments, or a list terminator such as C<,>, C<;>, or C<)>, which makes it a
-zero-argument call -- the name is called. Because a known sub name is special in this way, an unknown bareword is not
-silently turned into a call; it remains an identifier and is rejected later if it is not a valid expression.
+decided by what follows it: C<[> starts the bracketed arrayref call above; a list terminator such as C<,>, C<;>,
+C<)>, or C<]> makes it a zero-argument call -- the C<i64> in C<< Mutex[i64] >> is called this way. Everywhere else a
+term becomes the arguments. Because a known sub name is special in this way, an unknown bareword is not silently
+turned into a call; it remains an identifier and is rejected later if it is not a valid expression.
 
 =head1 FEATURE GATES
 
