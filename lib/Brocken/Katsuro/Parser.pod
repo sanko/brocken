@@ -233,8 +233,10 @@ silently turned into a call; it remains an identifier and is rejected later if i
 
 Two groups of type names are behind feature gates rather than being unconditionally present. C<i128> and C<u128> are
 recognized as type keywords only when the source has asked for the C<brocken_native_types> feature with C<use feature
-"brocken_native_types">. C<thread> and C<shared> are recognized only with C<use feature "brocken_shared_threads">.
-Otherwise C<is_type> declines to treat them as types, and the declaration parse fails.
+"brocken_native_types">. C<thread>, C<shared>, and the parameterized C<Atomic<T>> cell type are recognized only with
+C<use feature "brocken_shared_threads">. Otherwise C<is_type> declines to treat the plain names as types, and the
+declaration parse fails. C<Atomic<T>> is the one parameterized source type in v1 and accepts only C<i64>, C<u64>,
+C<bool>, and C<ptr> as its element; other spellings are rejected with a dedicated diagnostic.
 
 The error for using a gated type without its feature is not very good:
 

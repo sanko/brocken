@@ -219,6 +219,15 @@ alive; worker-finished (2) and released (3) states are not. This is an unsynchro
 the typed-handle contract still applies: C<join>, C<join_result>, and C<detach> consume the handle, so querying it
 afterward is invalid. All eight intrinsics emit the same capability check before their side effect.
 
+C<Atomic<T>> is a feature-gated source type for C<i64>, C<u64>, C<bool>, and C<ptr> cells. It lowers to pointer bits
+like C<shared>, but the lowerer keeps the element spelling as source-type metadata. The generic
+C<atomic_load>/C<atomic_store>/C<atomic_exchange>/C<atomic_cmpxchg>/C<atomic_fetch_add> intrinsics accept only those
+typed cells and emit atomic IR carrying the element type; C<fetch_add> is limited to C<Atomic<i64>> and
+C<Atomic<u64>>. The legacy C<atomic_*_i64> cell intrinsics still accept plain C<shared> cells or C<Atomic<i64>> cells.
+Every atomic emits the capability check and publishes the shared state block before the operation, and every accepted
+order is serialized by the process mutex on native targets. Wasm rejects both the source calls and hand-built atomic
+IR. No atomic helper is exported from the runtime, so C<Brocken::Runtime::abi_v1> is unchanged.
+
 =head1 CLASSES
 
 A class declaration is lowered to a struct: the fields are laid out in declaration order with their natural alignment,

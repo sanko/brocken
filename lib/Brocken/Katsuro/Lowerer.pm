@@ -143,7 +143,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
     # Source type names for the gated shared-memory thread domain. They lower to ordinary pointer bits, but keeping the
     # names here lets the lowerer reject the whole domain on Wasm until native thread primitives land.
-    my %SHARED_THREAD_TYPES = map { $_ => 1 } qw[thread shared];
+    my %ATOMIC_ELEMENT_TYPES = map { $_ => 1 } qw[i64 u64 bool ptr];
+    my %SHARED_THREAD_TYPES = map { $_ => 1 } qw[
+        thread shared Atomic<i64> Atomic<u64> Atomic<bool> Atomic<ptr>
+    ];
 
     # Explicit memory orders for the shared-memory atomic scalar surface. Loads cannot release, stores cannot acquire,
     # and RMW/fence operations accept the full C++-style set. The order is validated at source and carried into IR;
@@ -177,7 +180,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         chan   => Brocken::Lindsay::IR::Type::ptr(),
         thread => Brocken::Lindsay::IR::Type::ptr(),
         shared => Brocken::Lindsay::IR::Type::ptr(),
-        String => Brocken::Lindsay::IR::Type::ptr()
+        String => Brocken::Lindsay::IR::Type::ptr(),
+        'Atomic<i64>' => Brocken::Lindsay::IR::Type::ptr(),
+        'Atomic<u64>' => Brocken::Lindsay::IR::Type::ptr(),
+        'Atomic<bool>' => Brocken::Lindsay::IR::Type::ptr(),
+        'Atomic<ptr>' => Brocken::Lindsay::IR::Type::ptr()
     );
 
     # Native representation types for constants (never dynamic/boxed)
@@ -205,7 +212,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         thread => Brocken::Lindsay::IR::Type::ptr(),
         shared => Brocken::Lindsay::IR::Type::ptr(),
         ptr    => Brocken::Lindsay::IR::Type::ptr(),
-        void   => Brocken::Lindsay::IR::Type::void()
+        void   => Brocken::Lindsay::IR::Type::void(),
+        'Atomic<i64>' => Brocken::Lindsay::IR::Type::ptr(),
+        'Atomic<u64>' => Brocken::Lindsay::IR::Type::ptr(),
+        'Atomic<bool>' => Brocken::Lindsay::IR::Type::ptr(),
+        'Atomic<ptr>' => Brocken::Lindsay::IR::Type::ptr()
     );
 
     # The native type names, grouped by the kind of value each holds. A declared native type is a hint, not a
@@ -256,7 +267,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     my %VOID_INTRINSICS = map { $_ => 1 } qw[
         store_i64 store_i8 store_u8 store_i32 store_u32 store_f64 store_u16
         mutex_init mutex_lock mutex_unlock cond_init cond_wait cond_signal cond_broadcast
-        chan_send chan_close thread_detach thread_yield thread_sleep atomic_store_i64 atomic_fence
+        chan_send chan_close thread_detach thread_yield thread_sleep atomic_store atomic_store_i64 atomic_fence
     ];
 
     method _loc($ast) {
@@ -266,9 +277,33 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $f ? "$f line $l, col $c" : "line $l, col $c";
     }
 
+    # The element spelling of an `Atomic<T>` source type. `undef` means the source name is not an atomic cell; the
+    # parser accepts only the four element types below, but the lowerer also sees hand-built ASTs and offset cells.
+    method _atomic_element_type($name) {
+        return undef unless defined $name && $name =~ /^Atomic<(.+)>$/;
+        my $element = $1;
+        return $ATOMIC_ELEMENT_TYPES{$element} ? $element : undef;
+    }
+
+    method _is_shared_source_type($name) {
+        return 1 if defined $name && $name eq 'shared';
+        return defined $self->_atomic_element_type($name) ? 1 : 0;
+    }
+
+    method _atomic_ir_type($element) {
+        return Brocken::Lindsay::IR::Type::i64()  if $element eq 'i64';
+        return Brocken::Lindsay::IR::Type::u64()  if $element eq 'u64';
+        return Brocken::Lindsay::IR::Type::i1()   if $element eq 'bool';
+        return Brocken::Lindsay::IR::Type::ptr()  if $element eq 'ptr';
+        Carp::croak("Unknown atomic element type '$element'");
+    }
+
     method _reject_shared_thread_type($name) {
         return unless defined $name && $SHARED_THREAD_TYPES{$name};
-        Carp::croak("Shared-memory thread types are not supported on Wasm targets ('$name')") if $target_is_wasm;
+        return unless $target_is_wasm;
+        Carp::croak("Shared-memory threads are not supported on Wasm targets at $name")
+            if $self->_atomic_element_type($name);
+        Carp::croak("Shared-memory thread types are not supported on Wasm targets ('$name')");
     }
 
     method type_from_name($name) {
@@ -330,7 +365,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return undef unless defined $name;
         return 'int'     if $name =~ /^(?:i1|i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|int|bool|Bool)$/;
         return 'float'   if $name eq 'f32' || $name eq 'f64';
-        return 'ptr'     if $name eq 'ptr' || $name eq 'chan' || $name eq 'thread' || $name eq 'shared';
+        return 'ptr'     if $name eq 'ptr' || $name eq 'chan' || $name eq 'thread' || $name eq 'shared'
+            || $self->_atomic_element_type($name);
         return 'string'  if $name eq 'String';
         return 'dynamic' if $name eq 'Any';
         return 'reference';
@@ -758,6 +794,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return @types;
     }
 
+    # Generic atomics take their result type from the declared cell. A hand-built or untyped cell falls back to i64,
+    # matching the legacy `atomic_*_i64` surface rather than widening the inferred return to `Any`.
+    method _atomic_result_source_type($expr) {
+        my $cell = $expr->args->[0] // return 'i64';
+        my $src  = $self->_atomic_source_type($cell);
+        my $element = $self->_atomic_element_type($src) // return 'i64';
+        return $element;
+    }
+
     method _infer_expr_type( $expr, $var_types ) {
         return undef unless defined $expr;
 
@@ -781,6 +826,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return 'chan' if $name eq 'chan_create' || $name eq 'chan_create_shared';
             return 'thread' if $name eq 'thread_create';
             return 'ptr' if $name eq 'thread_join_result';   # a tag-7 (value, exception) list pointer
+            return $self->_atomic_result_source_type($expr)
+                if $name eq 'atomic_load' || $name eq 'atomic_exchange'
+                || $name eq 'atomic_cmpxchg' || $name eq 'atomic_fetch_add';
             return 'i64' if $name eq 'isolate_create' || $name eq 'isolate_join' || $name eq 'thread_join' || $name eq 'thread_id'
                 || $name eq 'thread_is_alive'
                 || $name eq 'atomic_load_i64' || $name eq 'atomic_exchange_i64'
@@ -4286,7 +4334,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     $var_class->{ $ast->name } = $field_class if defined $field_class;
                 }
                 my $raw_val = $self->lower_expression( $ast->init );
-                $self->_shared_require_unmanaged( $ast->init, $raw_val ) if ( $ast->type // '' ) eq 'shared';
+                $self->_shared_require_unmanaged( $ast->init, $raw_val )
+                    if $self->_is_shared_source_type( $ast->type // '' );
                 my $val     = $self->maybe_convert_type( $raw_val, $ir_type, $line, $col, 1 );
 
                 # A native slot handed a value whose static type is unknown (`Any`, a call, an element read) keeps its
@@ -4570,7 +4619,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $ast->op eq '=' || $ast->op eq '//=' || $ast->op eq '||=' ) {
             $raw_val = $self->lower_expression( $ast->expr );
             if ( $target->isa('Brocken::Katsuro::AST::Expr::Var') && $target->sigil eq '$' &&
-                ( $source_types->{ $target->name } // '' ) eq 'shared' ) {
+                $self->_is_shared_source_type( $source_types->{ $target->name } // '' ) ) {
                 $self->_shared_require_unmanaged( $ast->expr, $raw_val );
             }
         }
@@ -9955,7 +10004,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $arg = $positional[$di];
             my $val = $self->_lower_in_list_context($arg);
             $self->_shared_require_unmanaged( $arg, $val )
-                if ( ( $function_param_types->{$name} // [] )->[$di] // '' ) eq 'shared';
+                if $self->_is_shared_source_type( ( $function_param_types->{$name} // [] )->[$di] // '' );
             $self->_check_ref_arg_slot( $shapes, $di, $arg, $callee->params->[ $base + $di ], $name, $self->_loc($ast) );
             $val = $convert->( $val, $di );
             $slot[$di] = $val;
@@ -9977,7 +10026,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $arg = $pair->{value};
             my $val = $self->_lower_in_list_context($arg);
             $self->_shared_require_unmanaged( $arg, $val )
-                if ( ( $function_param_types->{$name} // [] )->[$di] // '' ) eq 'shared';
+                if $self->_is_shared_source_type( ( $function_param_types->{$name} // [] )->[$di] // '' );
             $self->_check_ref_arg_slot( $shapes, $di, $arg, $callee->params->[ $base + $di ], $name, $self->_loc($ast) );
             $val = $convert->( $val, $di );
             $slot[$di] = $val;
@@ -10173,7 +10222,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 my $val = $self->_lower_in_list_context($arg);
                 my $di  = $param_idx - $hidden_prefix;
                 $self->_shared_require_unmanaged( $arg, $val )
-                    if ( ( $function_param_types->{$resolved} // [] )->[$di] // '' ) eq 'shared';
+                    if $self->_is_shared_source_type( ( $function_param_types->{$resolved} // [] )->[$di] // '' );
                 $self->_check_ref_arg_slot( $shapes, $di, $arg, $callee->params->[$param_idx], $resolved,
                     $self->_loc($ast) );
                 if ( $param_idx < $callee->params->@* ) {
@@ -10838,7 +10887,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         for my $i ( 1 .. $#$arg_asts ) {
             my $value = $self->lower_expression( $arg_asts->[$i] );
             my $src   = $self->_thread_source_type( $arg_asts->[$i] );
-            $self->_shared_require_unmanaged( $arg_asts->[$i], $value ) if defined $src && $src eq 'shared';
+            $self->_shared_require_unmanaged( $arg_asts->[$i], $value )
+                if defined $src && $self->_is_shared_source_type($src);
             push @args, $value;
             push @arg_srcs, $src;
         }
@@ -10848,7 +10898,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $ty  = $args[$i]->type;
             my $src = $arg_srcs[$i];
             my $is_integer = $ty && $ty->kind eq 'int' && $ty->bits <= 64;
-            my $is_shared  = defined $src && $src eq 'shared' && $ty && $ty->kind eq 'ptr';
+            my $is_shared  = defined $src && $self->_is_shared_source_type($src) && $ty && $ty->kind eq 'ptr';
             Carp::croak( "Thread arguments must be 64-bit-or-narrow integer scalars or typed shared handles at "
                 . $self->_loc($ast) )
                 unless $is_integer || $is_shared;
@@ -11196,7 +11246,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_thread_require_native($ast);
         Carp::croak( "Brocken::thread_sleep expects one duration argument at " . $self->_loc($ast) )
             unless @$args == 1;
-        my $ms = $self->_atomic_require_i64( $ast->args->[0], $args->[0], 'thread_sleep' );
+        my $ms = $self->_atomic_require_value( $ast->args->[0], $args->[0], 'i64', 'thread_sleep' );
         $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
 
         # A negative duration is a no-op rather than a huge unsigned wait. Derive the POSIX timespec split here so every
@@ -11251,18 +11301,31 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     method _atomic_require_shared_cell($ast_arg, $lowered, $op) {
         my $src = $self->_atomic_source_type($ast_arg);
-        Carp::croak( "Brocken::$op expects a typed shared cell at " . $self->_loc($ast_arg) )
-            unless defined $src && $src eq 'shared' && $lowered->type && $lowered->type->kind eq 'ptr';
+        my $element = $self->_atomic_element_type($src);
+        my $is_generic = $op =~ /^atomic_(?:load|store|exchange|cmpxchg|fetch_add)$/;
+        my $accepts_cell = $is_generic
+            ? defined $element
+            : ( ( defined $src && $src eq 'shared' ) || ( defined $element && $element eq 'i64' ) );
+        my $valid = $lowered->type && $lowered->type->kind eq 'ptr' && $accepts_cell;
+        Carp::croak( "Brocken::$op expects a typed shared cell at " . $self->_loc($ast_arg) ) unless $valid;
         $self->_shared_require_unmanaged( $ast_arg, $lowered );
         return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(),
             $ast_arg->line, $ast_arg->col, 1 );
     }
 
-    method _atomic_require_i64($ast_arg, $lowered, $op) {
-        Carp::croak( "Brocken::$op expects a 64-bit-or-narrow integer value at " . $self->_loc($ast_arg) )
-            unless $lowered->type && $lowered->type->kind eq 'int' && $lowered->type->bits <= 64;
-        return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::i64(),
-            $ast_arg->line, $ast_arg->col, 1 );
+    method _atomic_require_value($ast_arg, $lowered, $element, $op) {
+        my $target = $self->_atomic_ir_type($element);
+        if ( $element eq 'ptr' ) {
+            my $ok = $lowered->type
+                && ( $lowered->type->kind eq 'ptr'
+                    || ( $lowered->type->kind eq 'int' && $lowered->type->bits <= 64 ) );
+            Carp::croak( "Brocken::$op expects a pointer value at " . $self->_loc($ast_arg) ) unless $ok;
+        }
+        else {
+            Carp::croak( "Brocken::$op expects a 64-bit-or-narrow integer value at " . $self->_loc($ast_arg) )
+                unless $lowered->type && $lowered->type->kind eq 'int' && $lowered->type->bits <= 64;
+        }
+        return $self->maybe_convert_type( $lowered, $target, $ast_arg->line, $ast_arg->col, 1 );
     }
 
     method _lower_atomic($ast, $name) {
@@ -11271,6 +11334,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_thread_require_native($ast);
 
         my %specs = (
+            atomic_load          => { args => [0],       order => 1, allowed => \%ATOMIC_LOAD_ORDERS },
+            atomic_store         => { args => [0, 1],    order => 2, allowed => \%ATOMIC_STORE_ORDERS },
+            atomic_exchange      => { args => [0, 1],    order => 2, allowed => \%ATOMIC_RMW_ORDERS },
+            atomic_cmpxchg       => { args => [0, 1, 2], order => 3, allowed => \%ATOMIC_RMW_ORDERS },
+            atomic_fetch_add     => { args => [0, 1],    order => 2, allowed => \%ATOMIC_RMW_ORDERS },
             atomic_load_i64      => { args => [0],       order => 1, allowed => \%ATOMIC_LOAD_ORDERS },
             atomic_store_i64     => { args => [0, 1],    order => 2, allowed => \%ATOMIC_STORE_ORDERS },
             atomic_exchange_i64  => { args => [0, 1],    order => 2, allowed => \%ATOMIC_RMW_ORDERS },
@@ -11284,6 +11352,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Brocken::$name expects $expected argument(s) at " . $self->_loc($ast) )
             unless @$arg_asts == $expected;
 
+        my $cell_src = @$arg_asts ? $self->_atomic_source_type( $arg_asts->[0] ) : undef;
+        my $element  = $self->_atomic_element_type($cell_src) // 'i64';
+        if ( $name eq 'atomic_fetch_add' && ( $element eq 'bool' || $element eq 'ptr' ) ) {
+            Carp::croak( "Brocken::$name requires an Atomic<i64> or Atomic<u64> cell at " . $self->_loc($ast) );
+        }
+
         my $order = $self->_atomic_order( $ast, $spec->{order}, $name, $spec->{allowed} );
         my @values;
         for my $index ( $spec->{args}->@* ) {
@@ -11293,7 +11367,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 push @values, $self->_atomic_require_shared_cell( $arg_ast, $value, $name );
             }
             else {
-                push @values, $self->_atomic_require_i64( $arg_ast, $value, $name );
+                push @values, $self->_atomic_require_value( $arg_ast, $value, $element, $name );
             }
         }
 
@@ -11308,6 +11382,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             or Carp::croak( "Brocken::$name requires a heap base at " . $self->_loc($ast) );
         my $hb    = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_sym, undef, $line, $col );
         my $state = $builder->build_call( $init, [$hb], undef, $line, $col );
+        my $value_type = $self->_atomic_ir_type($element);
 
         return $builder->build_atomic_load_i64( $state, $values[0], $order, undef, $line, $col ) if $name eq 'atomic_load_i64';
         return $builder->build_atomic_store_i64( $state, $values[0], $values[1], $order, $line, $col )
@@ -11318,6 +11393,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             if $name eq 'atomic_cmpxchg_i64';
         return $builder->build_atomic_fetch_add_i64( $state, $values[0], $values[1], $order, undef, $line, $col )
             if $name eq 'atomic_fetch_add_i64';
+        return $builder->build_atomic_load( $state, $values[0], $value_type, $order, undef, $line, $col )
+            if $name eq 'atomic_load';
+        return $builder->build_atomic_store( $state, $values[0], $values[1], $value_type, $order, $line, $col )
+            if $name eq 'atomic_store';
+        return $builder->build_atomic_exchange( $state, $values[0], $values[1], $value_type, $order, undef, $line, $col )
+            if $name eq 'atomic_exchange';
+        return $builder->build_atomic_cmpxchg( $state, $values[0], $values[1], $values[2], $value_type, $order, undef, $line, $col )
+            if $name eq 'atomic_cmpxchg';
+        return $builder->build_atomic_fetch_add( $state, $values[0], $values[1], $value_type, $order, undef, $line, $col )
+            if $name eq 'atomic_fetch_add';
         return $builder->build_atomic_fence( $state, $order, $line, $col ) if $name eq 'atomic_fence';
         Carp::croak( "Unknown atomic intrinsic '$name' at " . $self->_loc($ast) );
     }
@@ -11333,7 +11418,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # Atomic orders are string constants; dispatch before generic argument lowering so they are not interned as
         # rodata pointers before validation.
         return $self->_lower_atomic( $ast, $name )
-            if $name =~ /^atomic_(?:load_i64|store_i64|exchange_i64|cmpxchg_i64|fetch_add_i64|fence)$/;
+            if $name =~ /^atomic_(?:load|store|exchange|cmpxchg|fetch_add|load_i64|store_i64|exchange_i64|cmpxchg_i64|fetch_add_i64|fence)$/;
         # A checked join is a list-producing intrinsic, so its own context has to survive lowering the handle argument;
         # lowering a plain variable clears `_list_ctx`. Restore it only for this op so the scalar intrinsics below keep
         # their existing context behavior.
@@ -12850,7 +12935,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 my $val = $self->_lower_in_list_context($arg);
                 my $di  = $param_idx - 3;
                 $self->_shared_require_unmanaged( $arg, $val )
-                    if ( ( $function_param_types->{$full_name} // [] )->[$di] // '' ) eq 'shared';
+                    if $self->_is_shared_source_type( ( $function_param_types->{$full_name} // [] )->[$di] // '' );
                 $self->_check_ref_arg_slot( $shapes, $di, $arg, $callee->params->[$param_idx], $full_name, $self->_loc($ast) );
                 if ( $param_idx < $callee->params->@* ) {
 

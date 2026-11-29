@@ -50,6 +50,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         thread => 'brocken_shared_threads',
         shared => 'brocken_shared_threads'
     );
+    my %ATOMIC_ELEMENT_TYPES = map { $_ => 1 } qw[i64 u64 bool ptr];
 
     # Perl pragmas that historical source expects to see, but which have no effect on Brocken's strict lexical model.
     # They are recorded in $pragmas so a future feature gate can inspect them without re-parsing the header.
@@ -156,6 +157,47 @@ class Brocken::Katsuro::Parser v0.0.1 {
         # field or parameter may name a class declared later in the file.
         return 1 if $token->{type} eq 'IDENT' && $self->_class_type_names->{ $token->{value} };
         return 0;
+    }
+
+    # `Atomic<T>` is the one parameterized source type in v1. It stays behind the shared-thread feature and accepts
+    # only immediate scalar/pointer payloads; the lowerer carries the element spelling as source-type metadata while
+    # the cell itself lowers to an ordinary pointer. Keeping this narrow avoids introducing a general generic type
+    # system just to describe lock-serialized shared slots.
+    method _is_atomic_type_at($offset = 0) {
+        my $head = $self->peek_at($offset) // return 0;
+        return 0 unless $head->{type} eq 'IDENT' && $head->{value} eq 'Atomic';
+        my $lt = $self->peek_at( $offset + 1 );
+        return 0 unless $lt && $lt->{type} eq 'OP' && $lt->{value} eq '<';
+        Carp::croak( "Atomic<T> requires use feature 'brocken_shared_threads' at " . $self->_loc($head) )
+            unless $features->{'brocken_shared_threads'};
+
+        my $param = $self->peek_at( $offset + 2 );
+        Carp::croak( "Atomic<T> accepts only i64, u64, bool, or ptr at " . $self->_loc($param) )
+            unless $param && $param->{type} eq 'KEYWORD' && $ATOMIC_ELEMENT_TYPES{ $param->{value} };
+
+        my $gt = $self->peek_at( $offset + 3 );
+        Carp::croak( "Expected '>' after Atomic<T> at " . $self->_loc($gt) )
+            unless $gt && $gt->{type} eq 'OP' && $gt->{value} eq '>';
+        return 1;
+    }
+
+    method _has_type() {
+        return 1 if $self->_is_atomic_type_at();
+        return $self->is_type( $self->peek() ) ? 1 : 0;
+    }
+
+    method _consume_type($msg = undef) {
+        if ( $self->_is_atomic_type_at() ) {
+            $self->advance();                       # Atomic
+            $self->consume( 'OP', '<' );
+            my $param = $self->advance()->{value};
+            $self->consume( 'OP', '>' );
+            return "Atomic<$param>";
+        }
+        return $self->advance()->{value} if $self->is_type( $self->peek() );
+        my $tok = $self->peek();
+        $msg //= 'Expected type';
+        Carp::croak( $msg . ' at ' . $self->_loc($tok) );
     }
 
     # Every `class NAME` in the token stream, whether or not the declaration has been reached yet. A string or a
@@ -565,8 +607,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
             return $self->check('[') ? $self->parse_array_decl() : $self->parse_list_var_decl();
         }
         my $type = 'Any';
-        if ( $self->is_type( $self->peek() ) ) {
-            $type = $self->advance()->{value};
+        if ( $self->_has_type() ) {
+            $type = $self->_consume_type();
         }
         if ( $keyword eq 'local' ) {
             my $next = $self->peek();
@@ -608,8 +650,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
         $self->advance();
         my $type_tok = $self->peek();
         Carp::croak( 'A const declaration requires an explicit type at ' . $self->_loc($type_tok) )
-            unless $self->is_type($type_tok);
-        my $type = $self->advance()->{value};
+            unless $self->_has_type();
+        my $type = $self->_consume_type();
         my $var  = $self->consume( 'VAR', undef, "Expected scalar variable name after 'const $type'" );
         my $spelling = $var->{value};
         Carp::croak("'const' currently supports scalar variables only at " . $self->_loc($var))
@@ -765,7 +807,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
     }
 
     method _coerce_const_type( $const, $type, $spelling, $token ) {
-        if ( $type eq 'Any' || $type eq 'ptr' || $type eq 'chan' || $type eq 'thread' || $type eq 'shared' ) {
+        if ( $type eq 'Any' || $type eq 'ptr' || $type eq 'chan' || $type eq 'thread' || $type eq 'shared'
+            || $type =~ /^Atomic<(?:i64|u64|bool|ptr)>$/ ) {
             Carp::croak( "const $spelling cannot hold a raw $type value at " . $self->_loc($token) );
         }
         if ( $type eq 'String' ) {
@@ -807,8 +850,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 $self->consume(',');
             }
             my $type = 'Any';
-            if ( $self->is_type( $self->peek() ) ) {
-                $type = $self->advance()->{value};
+            if ( $self->_has_type() ) {
+                $type = $self->_consume_type();
             }
             my $var_token = $self->consume( 'VAR', undef, "Expected variable name" );
             my $sigil     = substr( $var_token->{value}, 0, 1 );
@@ -828,8 +871,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
     method parse_array_decl() {
         $self->consume('[');
         my $elem_type = 'Any';
-        if ( $self->is_type( $self->peek() ) ) {
-            $elem_type = $self->advance()->{value};
+        if ( $self->_has_type() ) {
+            $elem_type = $self->_consume_type();
         }
         my $size_expr = undef;
         if ( $self->check(';') ) {
@@ -973,8 +1016,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # produces so the lowerer can bind them with the same code.
     method parse_for_target() {
         my $type = 'Any';
-        if ( $self->is_type( $self->peek() ) ) {
-            $type = $self->advance()->{value};
+        if ( $self->_has_type() ) {
+            $type = $self->_consume_type();
         }
         my $var_token = $self->consume( 'VAR', undef, 'Expected a loop variable' );
         return { sigil => substr( $var_token->{value}, 0, 1 ), name => substr( $var_token->{value}, 1 ), type => $type };
@@ -1374,7 +1417,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     }
 
     method _parse_type_name($msg) {
-        return $self->advance()->{value} if $self->is_type( $self->peek() );
+        return $self->_consume_type($msg) if $self->_has_type();
         return $self->consume( 'IDENT', undef, $msg )->{value};
     }
 
@@ -1411,8 +1454,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 if $seen_named && !$named;
             $seen_named ||= $named;
             my $ptype = 'Any';
-            if ( $self->is_type( $self->peek() ) ) {
-                $ptype = $self->advance()->{value};
+            if ( $self->_has_type() ) {
+                $ptype = $self->_consume_type();
             }
             my $var_token = $self->consume( 'VAR', undef, "Expected parameter variable" );
             my $psigil    = substr( $var_token->{value}, 0, 1 );
@@ -1720,7 +1763,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         if ( $self->check('[') ) {
             $self->advance();
             my $elem = 'Any';
-            $elem = $self->advance()->{value} if $self->is_type( $self->peek() );
+            $elem = $self->_consume_type() if $self->_has_type();
             $self->consume( ';', undef, "Expected ';' between element type and size in inline array field" );
             my $size = $self->parse_expression(0);
             $self->consume( ']', undef, "Expected ']' after inline array field type" );
@@ -1738,8 +1781,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
             );
         }
         my $ft = $self->peek();
-        Carp::croak("Expected field type, got $ft->{type} '$ft->{value}' at line $ft->{line}, col $ft->{col}") unless $self->is_type($ft);
-        my $ftype      = $self->advance()->{value};
+        Carp::croak("Expected field type, got $ft->{type} '$ft->{value}' at line $ft->{line}, col $ft->{col}") unless $self->_has_type();
+        my $ftype      = $self->_consume_type();
         my $fvar_token = $self->consume( 'VAR', undef, "Expected field name" );
         my $fname      = substr( $fvar_token->{value}, 1 );
         my $sigil      = substr( $fvar_token->{value}, 0, 1 );

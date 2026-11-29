@@ -424,9 +424,21 @@ class Brocken::Lindsay::IR::Instruction::ThreadIsAlive v0.0.1: isa(Brocken::Lind
 # backend can lower relaxed/acquire/release/acq_rel/seq_cst independently while snapshots stay readable.
 class Brocken::Lindsay::IR::Instruction::AtomicOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
     field $order : reader : param;
+    field $element_type : reader : param = undef;
 
     method _render_operands() {
         return join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+    }
+
+    # Store/fence instructions are `void`, so their element type comes from the value operand (or i64 for a fence).
+    # This is also what the native emitter uses to pick load/store width and signedness.
+    method value_type() {
+        return $self->element_type if defined $self->element_type;
+        my $type = $self->type;
+        return $type if $type && $type->kind ne 'void';
+        my $value = $self->operands->[2];
+        return $value->type if $value && $value->type;
+        return Brocken::Lindsay::IR::Type::i64();
     }
 };
 
@@ -467,6 +479,43 @@ class Brocken::Lindsay::IR::Instruction::AtomicFetchAddI64 v0.0.1: isa(Brocken::
 class Brocken::Lindsay::IR::Instruction::AtomicFence v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
     method render() {
         return sprintf '  atomic_fence %s', $self->order;
+    }
+};
+
+# Typed `Atomic<T>` counterparts. They share the lock-serialized native emitter with the six legacy i64 classes; the
+# element type is carried on the instruction result (or store value) so each backend can choose the right memory width.
+class Brocken::Lindsay::IR::Instruction::AtomicLoad v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  %s = atomic_load.%s %s, %s',
+            ( $self->name // '%<anon>' ), $self->value_type->as_string, $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicStore v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  atomic_store.%s %s, %s',
+            $self->value_type->as_string, $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicExchange v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  %s = atomic_exchange.%s %s, %s',
+            ( $self->name // '%<anon>' ), $self->value_type->as_string, $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicCmpxchg v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  %s = atomic_cmpxchg.%s %s, %s',
+            ( $self->name // '%<anon>' ), $self->value_type->as_string, $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicFetchAdd v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  %s = atomic_fetch_add.%s %s, %s',
+            ( $self->name // '%<anon>' ), $self->value_type->as_string, $self->order, $self->_render_operands;
     }
 };
 
