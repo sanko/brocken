@@ -68,6 +68,9 @@ C<parse_statement> dispatches on the first keyword of the statement:
     return      -> parse_return
     throw       -> parse_throw
     try         -> parse_trycatch
+    channel     -> parse_channel_scope
+    parallel    -> parse_parallel
+    rendezvous  -> parse_rendezvous
     last, next  -> parse_loop_control
     say, print  -> parse_builtin_print
 
@@ -139,6 +142,20 @@ or a postfix C<if>/C<unless> modifier (C<return if $x>); only otherwise is an ex
 C<try> with a body, an optional C<catch> block, and an optional C<finally> block. Either of the last two may be absent,
 so a C<try>/C<finally> with no handler is expressible and a C<try>/C<catch> with no C<finally> is the common case. The
 body is required.
+
+=head2 C<channel>, C<parallel>, and C<rendezvous>
+
+C<< channel ($c) { ... } >> is safe-tier scope sugar. It copies a simple scalar channel handle into a hidden local before
+the body runs, then closes that snapshot in a hidden C<try>/C<finally>. A reassignment inside the body or an early exit
+therefore cannot make the cleanup close a different handle. A non-variable handle is rejected because the parser wants
+one named scalar to snapshot.
+
+C<< parallel (N) { ... } >> is the safe collective scope. C<N> must be a positive integer literal no greater than 64.
+The parser generates one static worker sub, one barrier, N worker handles, and a hidden C<try>/C<finally> that joins
+every handle. The worker sub is appended as a top-level declaration with the implicit barrier as its only parameter, so
+it does not capture parent state. C<rendezvous();> is legal only in that body and lowers to a wait on the implicit
+barrier; it has no user-supplied participant count. These forms do not add runtime helpers and are rejected on Wasm by
+the existing shared-thread guard.
 
 =head2 C<last> and C<next>
 
@@ -286,8 +303,9 @@ declared types and all compile, even though the values they describe are opaque 
 language can inspect.
 
 The C<use> statement is recognized only in the C<use feature "NAME"> form, and the features it sets are consulted in
-exactly one place, C<is_type>, for the two gated type groups. A feature that is neither C<brocken_native_types> nor
-C<brocken_shared_threads> is accepted and ignored.
+C<is_type> for the two gated type groups. C<parallel> also records C<brocken_shared_threads> so its generated barrier
+and thread intrinsics pass the lowerer gate; it does not expose those raw handles to the programmer. A feature that is
+neither C<brocken_native_types> nor C<brocken_shared_threads> is accepted and ignored.
 
 There is no C<do> or C<until> loop form, so C<While> nodes are always a plain C<while> in practice, and no C<unless>
 conditional even though the lexer has the keyword.

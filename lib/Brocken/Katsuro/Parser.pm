@@ -23,6 +23,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
     field $constants     = {};          # source spelling (`$NAME`) -> folded Expr::Const for each `const` declaration
     field $io_builtins;                  # cached builtin-name set, with user `sub` declarations removed
     field $uses_match_state = 0;         # a capture regex or match variable needs the hidden match-record slot
+    field $generated_decls  = [];        # hidden worker subs created by safe concurrency scope sugar
+    field $safe_scope_counter = 0;       # stable unique suffix for generated concurrency names
+    field $rendezvous_handle;            # barrier variable name while parsing a `parallel` worker body
 
     # Precedence constants
     use constant {
@@ -347,6 +350,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # === Top level ===
     method parse_program() {
         $uses_match_state = 0;
+        $generated_decls  = [];
+        $safe_scope_counter = 0;
+        $rendezvous_handle  = undef;
         my @stmts;
         while ( !$self->check('EOF') ) {
             if ( $self->check('POD') || $self->check('DATA') ) {
@@ -359,6 +365,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $document = @$pod_blocks
             ? Brocken::Katsuro::Pod->build_document( $pod_blocks, meta_gate => $pod6_meta )
             : undef;
+        push @stmts, @$generated_decls;
         return Brocken::Katsuro::AST::Program->new( $self->_pos_token( $tokens->[0] // $stmts[0] ), statements => \@stmts,
             pod => $document, uses_match_state => $uses_match_state, features => { %$features } );
     }
@@ -477,6 +484,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $self->parse_trycatch()     if $self->check( 'KEYWORD', 'try' );
         return $self->parse_lock()         if $self->check( 'KEYWORD', 'lock' )
             || $self->check( 'KEYWORD', 'read_lock' ) || $self->check( 'KEYWORD', 'write_lock' );
+        return $self->parse_channel_scope() if $self->check( 'KEYWORD', 'channel' );
+        return $self->parse_parallel()     if $self->check( 'KEYWORD', 'parallel' );
+        return $self->parse_rendezvous()   if $self->check( 'KEYWORD', 'rendezvous' );
         return $self->parse_loop_control() if $self->check( 'KEYWORD', 'last' ) || $self->check( 'KEYWORD', 'next' );
 
         if ( $self->check( 'KEYWORD', 'say' ) || $self->check( 'KEYWORD', 'print' ) ) {
@@ -1233,6 +1243,191 @@ class Brocken::Katsuro::Parser v0.0.1 {
             expr => $expr,
             body => $body
         );
+    }
+
+    # Safe-tier scopes are parser sugar over the existing intrinsic surface. Generated nodes do not pass through
+    # parse_statement, so stamp them with the package in force at the source location just as real statements are.
+    method _stamp_generated($node) {
+        $node->set_package($current_package)
+            if defined $current_package && $node->isa('Brocken::Katsuro::AST::Node');
+        return $node;
+    }
+
+    # `channel ($c) { ... }` closes a channel handle on every exit path. The handle is copied into a hidden local
+    # before the body runs, so a reassignment inside the body cannot make the finally close the wrong channel. The
+    # close is installed in a hidden finally, matching the cleanup shape used by `lock`, so an early `return`,
+    # `last`/`next`, or exception cannot leak the handle.
+    method parse_channel_scope() {
+        my $token = $self->advance();
+        $self->consume('(');
+        my $handle_token = $self->peek();
+        my $handle = $self->parse_expression(0);
+        $self->consume(')');
+        Carp::croak( "channel expects a simple scalar handle at " . $self->_loc($handle_token) )
+            unless $handle->isa('Brocken::Katsuro::AST::Expr::Var') && $handle->sigil eq '$';
+
+        my $id      = $safe_scope_counter++;
+        my $guarded = '__bkn_channel_scope_' . $id;
+        my $body    = $self->parse_block();
+        my $snapshot = $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::VarDecl->new(
+                $self->_pos_token($token),
+                sigil => '$', name => $guarded, type => 'chan', init => $handle
+            )
+        );
+        my $guarded_var = Brocken::Katsuro::AST::Expr::Var->new(
+            $self->_pos_token($token), sigil => '$', name => $guarded
+        );
+        my $close = $self->_stamp_generated(
+            Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+                $self->_pos_token($token), name => 'chan_close', args => [$guarded_var]
+            )
+        );
+        my $finally = $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::Block->new(
+                $self->_pos_token($token), statements => [$close]
+            )
+        );
+        my $scope = $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::TryCatch->new(
+                $self->_pos_token($token),
+                try_body     => $body,
+                catch_var    => undef,
+                catch_body   => undef,
+                finally_body => $finally
+            )
+        );
+        return $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::Block->new(
+                $self->_pos_token($token), statements => [ $snapshot, $scope ]
+            )
+        );
+    }
+
+    # `parallel (N) { ... }` is the safe collective scope. It creates one barrier, spawns N static workers that all
+    # execute the block, and joins every handle in a hidden finally. `rendezvous()` inside the block waits on the
+    # implicit barrier, so membership is derived from N instead of being passed to `barrier_create` by hand. The worker
+    # body is a generated top-level sub with the barrier as its only parameter; it cannot silently close over parent
+    # heap state. The raw thread/barrier intrinsics remain available only under `brocken_shared_threads`.
+    method parse_parallel() {
+        my $token = $self->advance();
+        $self->consume('(');
+        my $count_token = $self->peek();
+        my $count_ast = $self->parse_expression(0);
+        $self->consume(')');
+        Carp::croak( "parallel expects a positive integer literal count at " . $self->_loc($count_token) )
+            unless $count_ast->isa('Brocken::Katsuro::AST::Expr::Const')
+                && $count_ast->type eq 'Int'
+                && 0 + $count_ast->value > 0;
+        my $count = 0 + $count_ast->value;
+        Carp::croak( "parallel count must not exceed 64 at " . $self->_loc($count_token) ) if $count > 64;
+
+        my $id      = $safe_scope_counter++;
+        my $bar     = '__bkn_parallel_barrier_' . $id;
+        my $worker  = '__bkn_parallel_worker_'  . $id;
+        my $previous = $rendezvous_handle;
+        $rendezvous_handle = $bar;
+        my $body = $self->parse_block();
+        $rendezvous_handle = $previous;
+
+        push $body->statements->@*, $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::Return->new(
+                $self->_pos_token($token),
+                expr => Brocken::Katsuro::AST::Expr::Const->new(
+                    $self->_pos_token($token), value => 0, type => 'Int'
+                )
+            )
+        );
+        push @$generated_decls, $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::SubDecl->new(
+                $self->_pos_token($token),
+                name        => $worker,
+                params      => [ { type => 'barrier', sigil => '$', name => $bar, default => undef } ],
+                return_type => 'i64',
+                body        => $body
+            )
+        );
+
+        my $barrier_var = Brocken::Katsuro::AST::Expr::Var->new(
+            $self->_pos_token($token), sigil => '$', name => $bar
+        );
+        my @statements = $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::VarDecl->new(
+                $self->_pos_token($token),
+                sigil => '$', name => $bar, type => 'barrier',
+                init  => Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+                    $self->_pos_token($token), name => 'barrier_create', args => [$count_ast]
+                )
+            )
+        );
+
+        my @joins;
+        for my $i ( 0 .. $count - 1 ) {
+            my $name = '__bkn_parallel_thread_' . $id . '_' . $i;
+            push @statements, $self->_stamp_generated(
+                Brocken::Katsuro::AST::Stmt::VarDecl->new(
+                    $self->_pos_token($token),
+                    sigil => '$', name => $name, type => 'thread',
+                    init  => Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+                        $self->_pos_token($token),
+                        name => 'thread_create',
+                        args => [
+                            Brocken::Katsuro::AST::Expr::Ident->new( $self->_pos_token($token), name => $worker ),
+                            $barrier_var
+                        ]
+                    )
+                )
+            );
+            push @joins, $self->_stamp_generated(
+                Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+                    $self->_pos_token($token),
+                    name => 'thread_join',
+                    args => [ Brocken::Katsuro::AST::Expr::Var->new(
+                        $self->_pos_token($token), sigil => '$', name => $name
+                    ) ]
+                )
+            );
+        }
+
+        my $finally = Brocken::Katsuro::AST::Stmt::Block->new(
+            $self->_pos_token($token), statements => \@joins
+        );
+        push @statements, $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::TryCatch->new(
+                $self->_pos_token($token),
+                try_body     => Brocken::Katsuro::AST::Stmt::Block->new( $self->_pos_token($token), statements => [] ),
+                catch_var    => undef,
+                catch_body   => undef,
+                finally_body => $self->_stamp_generated($finally)
+            )
+        );
+
+        # The safe construct opts its generated intrinsics into the shared-thread source gate. Programmers still need
+        # the gate for raw thread/mutex/condvar/rwlock/barrier calls; `parallel` itself does not expose those handles.
+        $features->{'brocken_shared_threads'} = 1;
+        return $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::Block->new(
+                $self->_pos_token($token), statements => \@statements
+            )
+        );
+    }
+
+    # `rendezvous()` is only meaningful inside the worker body of a `parallel` scope. It lowers directly to a wait on
+    # the generated barrier handle; there is no user-supplied participant count to drift out of sync with the group.
+    method parse_rendezvous() {
+        my $token = $self->advance();
+        Carp::croak( "rendezvous requires a parallel scope at " . $self->_loc($token) )
+            unless defined $rendezvous_handle;
+        $self->consume('(');
+        $self->consume(')');
+        my $wait = Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+            $self->_pos_token($token),
+            name => 'barrier_wait',
+            args => [ Brocken::Katsuro::AST::Expr::Var->new(
+                $self->_pos_token($token), sigil => '$', name => $rendezvous_handle
+            ) ]
+        );
+        return $self->_end_statement( $wait, "Expected ';' after rendezvous" );
     }
 
     # Parse (expr, expr, ...) as a list expression
