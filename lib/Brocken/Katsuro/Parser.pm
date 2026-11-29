@@ -43,14 +43,15 @@ class Brocken::Katsuro::Parser v0.0.1 {
         PREC_CALL    => 60,
         PREC_DEREF   => 65
     };
-    my %TYPE_KEYWORDS = map { $_ => 1 } qw[Int String Any Bool chan ptr thread shared mutex condvar int bool i1 i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64];
+    my %TYPE_KEYWORDS = map { $_ => 1 } qw[Int String Any Bool chan ptr thread shared mutex condvar rwlock int bool i1 i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64];
     my %FEATURE_TYPES = (
         i128    => 'brocken_native_types',
         u128    => 'brocken_native_types',
         thread  => 'brocken_shared_threads',
         shared  => 'brocken_shared_threads',
         mutex   => 'brocken_shared_threads',
-        condvar => 'brocken_shared_threads'
+        condvar => 'brocken_shared_threads',
+        rwlock  => 'brocken_shared_threads'
     );
     my %ATOMIC_ELEMENT_TYPES = map { $_ => 1 } qw[i64 u64 bool ptr];
 
@@ -438,7 +439,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $self->parse_warn()         if $self->check( 'KEYWORD', 'warn' );
         return $self->parse_die()          if $self->check( 'KEYWORD', 'die' );
         return $self->parse_trycatch()     if $self->check( 'KEYWORD', 'try' );
-        return $self->parse_lock()         if $self->check( 'KEYWORD', 'lock' );
+        return $self->parse_lock()         if $self->check( 'KEYWORD', 'lock' )
+            || $self->check( 'KEYWORD', 'read_lock' ) || $self->check( 'KEYWORD', 'write_lock' );
         return $self->parse_loop_control() if $self->check( 'KEYWORD', 'last' ) || $self->check( 'KEYWORD', 'next' );
 
         if ( $self->check( 'KEYWORD', 'say' ) || $self->check( 'KEYWORD', 'print' ) ) {
@@ -811,7 +813,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
 
     method _coerce_const_type( $const, $type, $spelling, $token ) {
         if ( $type eq 'Any' || $type eq 'ptr' || $type eq 'chan' || $type eq 'thread' || $type eq 'shared'
-            || $type eq 'mutex' || $type eq 'condvar' || $type =~ /^Atomic<(?:i64|u64|bool|ptr)>$/ ) {
+            || $type eq 'mutex' || $type eq 'condvar' || $type eq 'rwlock'
+            || $type =~ /^Atomic<(?:i64|u64|bool|ptr)>$/ ) {
             Carp::croak( "const $spelling cannot hold a raw $type value at " . $self->_loc($token) );
         }
         if ( $type eq 'String' ) {
@@ -1175,11 +1178,14 @@ class Brocken::Katsuro::Parser v0.0.1 {
         );
     }
 
-    # `lock ($mu) { ... }` is the scoped form of mutex_acquire/mutex_release. It is a statement rather than a
-    # compound expression so cleanup on return/throw remains a property of the protected block, not of a value.
+    # `lock ($mu)`, `read_lock ($rw)`, and `write_lock ($rw)` are the scoped forms of the acquire/release pairs. They
+    # are statements rather than compound expressions so cleanup on return/throw remains a property of the protected
+    # block, not of a value. One AST node carries a mode so the existing walkers need no duplication.
     method parse_lock() {
         my $lock_token = $self->advance();
-        Carp::croak( "lock requires use feature 'brocken_shared_threads' at " . $self->_loc($lock_token) )
+        my $keyword = $lock_token->{value};
+        my $mode = $keyword eq 'read_lock' ? 'read' : $keyword eq 'write_lock' ? 'write' : 'mutex';
+        Carp::croak( "$keyword requires use feature 'brocken_shared_threads' at " . $self->_loc($lock_token) )
             unless $features->{'brocken_shared_threads'};
         $self->consume('(');
         my $expr = $self->parse_expression(0);
@@ -1187,6 +1193,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $body = $self->parse_block();
         return Brocken::Katsuro::AST::Stmt::Lock->new(
             $self->_pos_token($lock_token),
+            mode => $mode,
             expr => $expr,
             body => $body
         );

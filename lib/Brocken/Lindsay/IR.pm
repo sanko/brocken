@@ -479,6 +479,44 @@ class Brocken::Lindsay::IR::Instruction::CondvarBroadcast v0.0.1: isa(Brocken::L
     }
 };
 
+# Process-owned reader-writer locks. A separate instruction family keeps Wasm rejection total and lets native backends
+# choose the shared or exclusive primitive from the opcode without carrying source types into code generation.
+class Brocken::Lindsay::IR::Instruction::RwLockOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method _render_operands() {
+        return join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::RwLockCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction::RwLockOp) {
+    method render() {
+        return sprintf '  %s = rwlock_create', ( $self->name // '%<anon>' );
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::RwLockReadLock v0.0.1: isa(Brocken::Lindsay::IR::Instruction::RwLockOp) {
+    method render() {
+        return sprintf '  rwlock_read_lock %s', $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::RwLockReadUnlock v0.0.1: isa(Brocken::Lindsay::IR::Instruction::RwLockOp) {
+    method render() {
+        return sprintf '  rwlock_read_unlock %s', $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::RwLockWriteLock v0.0.1: isa(Brocken::Lindsay::IR::Instruction::RwLockOp) {
+    method render() {
+        return sprintf '  rwlock_write_lock %s', $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::RwLockWriteUnlock v0.0.1: isa(Brocken::Lindsay::IR::Instruction::RwLockOp) {
+    method render() {
+        return sprintf '  rwlock_write_unlock %s', $self->_render_operands;
+    }
+};
+
 # Shared-memory atomic scalar operations. The order is part of the IR value rather than encoded in the opcode so a
 # backend can lower relaxed/acquire/release/acq_rel/seq_cst independently while snapshots stay readable.
 class Brocken::Lindsay::IR::Instruction::AtomicOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {

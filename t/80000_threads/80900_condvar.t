@@ -125,7 +125,8 @@ subtest 'condvar handles are typed and const declarations reject raw values' => 
 subtest 'condvar_wait requires the matching active lock handle' => sub {
     my $setup = $HEADER . "my condvar \$cv = Brocken::condvar_create();\n"
         . "my mutex \$mu = Brocken::mutex_create();\n"
-        . "my mutex \$other = Brocken::mutex_create();\n";
+        . "my mutex \$other = Brocken::mutex_create();\n"
+        . "my rwlock \$rw = Brocken::rwlock_create();\n";
     expect_compile_error(
         'wait outside a lock',
         $setup . "Brocken::condvar_wait(\$cv, \$mu);\n",
@@ -147,6 +148,13 @@ subtest 'condvar_wait requires the matching active lock handle' => sub {
         $setup . "lock (\$mu) { Brocken::condvar_wait(\$cv, \$other); }\n",
         qr/Brocken::condvar_wait mutex must be the active lock handle/
     );
+    for my $keyword (qw[read_lock write_lock]) {
+        expect_compile_error(
+            "wait rejects a $keyword scope",
+            $setup . "$keyword (\$rw) { Brocken::condvar_wait(\$cv, \$mu); }\n",
+            qr/Brocken::condvar_wait requires a mutex lock scope/
+        );
+    }
     expect_compile_ok(
         'wait accepts the matching lock mutex',
         $setup . "lock (\$mu) { Brocken::condvar_wait(\$cv, \$mu); }\nexit 0;\n"

@@ -920,4 +920,31 @@ BROCKEN
     my $err = dies { $c->parse("my condvar \$cv;\n") };
     like( $err, qr/Expected variable name after 'my'/, 'condvar is not a type without the shared-thread feature' );
 };
+subtest 'rwlock declarations and scoped read/write locks parse' => sub {
+    my $c = Brocken->new;
+    my $prog = $c->parse(<<'BROCKEN');
+use feature 'brocken_shared_threads';
+my rwlock $rw = Brocken::rwlock_create();
+read_lock ($rw) {
+    my i64 $x = 1;
+}
+write_lock ($rw) {
+    my i64 $y = 2;
+}
+BROCKEN
+    my ( $decl, $read, $write ) = $prog->statements->@*;
+    isa_ok( $decl, ['Brocken::Katsuro::AST::Stmt::VarDecl'] );
+    is( $decl->type, 'rwlock', 'declaration keeps the rwlock source type' );
+    isa_ok( $read, ['Brocken::Katsuro::AST::Stmt::Lock'] );
+    is( $read->mode, 'read', 'read_lock carries the read mode' );
+    is( $read->expr->name, 'rw', 'read_lock expression names the rwlock' );
+    isa_ok( $write, ['Brocken::Katsuro::AST::Stmt::Lock'] );
+    is( $write->mode, 'write', 'write_lock carries the write mode' );
+    is( $write->body->statements->@*, 1, 'protected block keeps its statements' );
+
+    for my $keyword (qw[read_lock write_lock]) {
+        my $err = dies { $c->parse("$keyword (\$rw) { }\n") };
+        like( $err, qr/$keyword requires use feature 'brocken_shared_threads'/, "$keyword is feature-gated" );
+    }
+};
 done_testing;

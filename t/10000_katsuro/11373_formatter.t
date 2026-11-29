@@ -38,20 +38,30 @@ subtest 'mutex declarations and lock statements get canonical spacing' => sub {
 use feature 'brocken_shared_threads';
 my mutex $mu=Brocken::mutex_create();
 my condvar $cv=Brocken::condvar_create();
+my rwlock $rw=Brocken::rwlock_create();
 lock($mu){my i64 $x=1;Brocken::condvar_wait($cv,$mu);}
+read_lock($rw){my i64 $r=1;}
+write_lock($rw){my i64 $w=2;}
 BROCKEN
     my $expected = <<'BROCKEN';
 use feature 'brocken_shared_threads';
 my mutex $mu = Brocken::mutex_create();
 my condvar $cv = Brocken::condvar_create();
+my rwlock $rw = Brocken::rwlock_create();
 lock ($mu) {
     my i64 $x = 1;
     Brocken::condvar_wait($cv, $mu);
 }
+read_lock ($rw) {
+    my i64 $r = 1;
+}
+write_lock ($rw) {
+    my i64 $w = 2;
+}
 BROCKEN
     my $formatted = format_source($source);
-    is $formatted, $expected, 'mutex, condvar, and lock are formatted canonically';
-    is format_source($formatted), $formatted, 'condvar and lock formatting is idempotent';
+    is $formatted, $expected, 'mutex, condvar, rwlock, and scoped locks are formatted canonically';
+    is format_source($formatted), $formatted, 'rwlock and lock formatting is idempotent';
 };
 
 subtest 'strings, comments, and quote-like literals stay opaque' => sub {

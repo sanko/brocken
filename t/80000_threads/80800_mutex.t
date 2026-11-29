@@ -134,7 +134,7 @@ subtest 'lock rejects fiber suspension while the mutex is held' => sub {
             $HEADER . "my mutex \$mu = Brocken::mutex_create();\n"
                 . "my \$f = Brocken::fiber_create(sub { return 0; });\n"
                 . "lock (\$mu) { Brocken::$op($arg); }\n",
-            qr/^$op cannot suspend while a mutex lock is active/
+            qr/^$op cannot suspend while a mutex or rwlock lock is active/
         );
     }
     expect_compile_ok(

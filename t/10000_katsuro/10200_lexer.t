@@ -162,13 +162,18 @@ subtest 'invalid octal digits are rejected' => sub {
         like( $err, qr/Invalid octal digit '8'/, "$bad names the bad digit" ) if $err;
     }
 };
-subtest 'mutex, condvar, and lock are keywords' => sub {
-    my $lexer  = Brocken::Katsuro::Lexer->new( source => 'my mutex $mu; my condvar $cv; lock ($mu) { }' );
+subtest 'mutex, condvar, rwlock, and lock keywords' => sub {
+    my $lexer = Brocken::Katsuro::Lexer->new(
+        source => 'my mutex $mu; my condvar $cv; my rwlock $rw; lock ($mu) { } read_lock ($rw) { } write_lock ($rw) { }'
+    );
     my $tokens = $lexer->lex();
     my @keywords = map { $_->{value} } grep { $_->{type} eq 'KEYWORD' } @$tokens;
-    ok( ( grep { $_ eq 'mutex' } @keywords ),   'mutex lexes as a type keyword' );
-    ok( ( grep { $_ eq 'condvar' } @keywords ), 'condvar lexes as a type keyword' );
-    ok( ( grep { $_ eq 'lock' } @keywords ),    'lock lexes as a statement keyword' );
+    ok( ( grep { $_ eq 'mutex' } @keywords ),     'mutex lexes as a type keyword' );
+    ok( ( grep { $_ eq 'condvar' } @keywords ),   'condvar lexes as a type keyword' );
+    ok( ( grep { $_ eq 'rwlock' } @keywords ),    'rwlock lexes as a type keyword' );
+    ok( ( grep { $_ eq 'lock' } @keywords ),      'lock lexes as a statement keyword' );
+    ok( ( grep { $_ eq 'read_lock' } @keywords ), 'read_lock lexes as a statement keyword' );
+    ok( ( grep { $_ eq 'write_lock' } @keywords ), 'write_lock lexes as a statement keyword' );
 };
 #
 done_testing;

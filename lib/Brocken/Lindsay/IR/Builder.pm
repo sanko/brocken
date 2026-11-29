@@ -808,6 +808,78 @@ class Brocken::Lindsay::IR::Builder v0.0.1 {
         return $insert_block->append_inst($inst);
     }
 
+    # RwLock storage is process-owned like mutex and condvar storage. Create allocates and zeroes a platform-sized
+    # block before the native backend initializes it; the four lock/unlock builders carry only the handle.
+    method build_rwlock_create( $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::RwLockCreate->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::ptr(),
+            opcode   => 'rwlock_create',
+            operands => [],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_rwlock_read_lock( $rwlock, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::RwLockReadLock->new(
+            name     => $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::void(),
+            opcode   => 'rwlock_read_lock',
+            operands => [$rwlock],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_rwlock_read_unlock( $rwlock, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::RwLockReadUnlock->new(
+            name     => $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::void(),
+            opcode   => 'rwlock_read_unlock',
+            operands => [$rwlock],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_rwlock_write_lock( $rwlock, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::RwLockWriteLock->new(
+            name     => $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::void(),
+            opcode   => 'rwlock_write_lock',
+            operands => [$rwlock],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_rwlock_write_unlock( $rwlock, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::RwLockWriteUnlock->new(
+            name     => $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::void(),
+            opcode   => 'rwlock_write_unlock',
+            operands => [$rwlock],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
     # The first operand is the process-owned shared state block published by thread_shared_state_init. Native backends
     # derive the process mutex from it; keeping it as an operand keeps the publishing call live through DCE.
     method build_atomic_load_i64( $state, $ptr, $order, $name = undef, $line = 0, $col = 0 ) {
