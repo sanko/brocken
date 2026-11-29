@@ -26,6 +26,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
     field $generated_decls  = [];        # hidden worker subs created by safe concurrency scope sugar
     field $safe_scope_counter = 0;       # stable unique suffix for generated concurrency names
     field $rendezvous_handle;            # barrier variable name while parsing a `parallel` worker body
+    field $guarded_names = [];           # payload names currently visible inside a `guard` block
+    field $guard_payload_names = {};     # every payload name introduced by a `guard` in this parse
+    field $known_names = {};             # lexical names already declared in source order, for shadow checks
 
     # Precedence constants
     use constant {
@@ -58,6 +61,10 @@ class Brocken::Katsuro::Parser v0.0.1 {
         barrier => 'brocken_shared_threads'
     );
     my %ATOMIC_ELEMENT_TYPES = map { $_ => 1 } qw[i64 u64 bool ptr];
+
+    # `guard` binds an immediate scalar to a hidden mutex. Managed values and lock pointers stay behind the raw
+    # typed-handle APIs, so the safe form cannot accidentally make a boxed aggregate cross a thread boundary.
+    my %GUARD_TYPES = map { $_ => 1 } qw[int bool i1 i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64];
 
     # Perl pragmas that historical source expects to see, but which have no effect on Brocken's strict lexical model.
     # They are recorded in $pragmas so a future feature gate can inspect them without re-parsing the header.
@@ -353,6 +360,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
         $generated_decls  = [];
         $safe_scope_counter = 0;
         $rendezvous_handle  = undef;
+        $guarded_names      = [];
+        $guard_payload_names = {};
+        $known_names        = {};
         my @stmts;
         while ( !$self->check('EOF') ) {
             if ( $self->check('POD') || $self->check('DATA') ) {
@@ -484,6 +494,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $self->parse_trycatch()     if $self->check( 'KEYWORD', 'try' );
         return $self->parse_lock()         if $self->check( 'KEYWORD', 'lock' )
             || $self->check( 'KEYWORD', 'read_lock' ) || $self->check( 'KEYWORD', 'write_lock' );
+        return $self->parse_guard()        if $self->check( 'KEYWORD', 'guard' );
         return $self->parse_channel_scope() if $self->check( 'KEYWORD', 'channel' );
         return $self->parse_parallel()     if $self->check( 'KEYWORD', 'parallel' );
         return $self->parse_rendezvous()   if $self->check( 'KEYWORD', 'rendezvous' );
@@ -673,6 +684,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $name      = substr( $var_token->{value}, 1 );
         Carp::croak("'$keyword' currently supports scalar variables only at " . $self->_loc())
             if ( $keyword eq 'state' || $keyword eq 'our' || $keyword eq 'local' ) && $sigil ne '$';
+        Carp::croak( "Variable '$sigil$name' shadows a guarded state payload at " . $self->_loc($var_token) )
+            if $guard_payload_names->{$name};
+        $known_names->{$name} = 1;
         my $attrs   = $self->parse_attrs();
         my $init    = undef;
         my $init_op = '=';
@@ -1245,6 +1259,85 @@ class Brocken::Katsuro::Parser v0.0.1 {
         );
     }
 
+    # `guard (i64 $state = 0) { ... }` is safe-tier state sugar. It creates a hidden mutex, acquires it with the
+    # existing `lock` node, and declares the typed payload as the first statement in the protected block. The payload
+    # name is therefore out of scope on exit, while the existing lock cleanup runs on return, loop exit, and throw.
+    method parse_guard() {
+        my $token = $self->advance();
+        $self->consume('(');
+        my $type_token = $self->peek();
+        Carp::croak( "guard requires an explicit scalar type at " . $self->_loc($type_token) )
+            unless $self->_has_type();
+        my $type = $self->_consume_type();
+        Carp::croak( "guard supports only immediate scalar types at " . $self->_loc($type_token) )
+            unless $GUARD_TYPES{$type};
+
+        my $var_token = $self->peek();
+        my $var       = $self->consume( 'VAR', undef, 'Expected scalar variable name in guard' );
+        my $sigil     = substr( $var->{value}, 0, 1 );
+        my $name      = substr( $var->{value}, 1 );
+        Carp::croak( "guard expects a scalar variable at " . $self->_loc($var) )
+            unless $sigil eq '$';
+        Carp::croak( "guard payload '\$$name' shadows an existing lexical at " . $self->_loc($var) )
+            if $known_names->{$name} || grep( { $_ eq $name } $guarded_names->@* );
+        $guard_payload_names->{$name} = 1;
+
+        $self->consume( 'OP', '=', "Expected '=' initializer in guard" );
+        my $init = $self->parse_expression(0);
+        $self->consume(')');
+
+        # The payload is a lexical binding of its own block. Track it at parse time because the lowerer keeps a flat
+        # symbol table for plain lexical slots; without this guard a read after the block would still name the stale
+        # alloca instead of being rejected.
+        push $guarded_names->@*, $name;
+        my $body = eval { $self->parse_block() };
+        my $parse_error = $@;
+        pop $guarded_names->@*;
+        die $parse_error if $parse_error;
+
+        # Only the generated internals opt into the shared-thread gate. Raw spellings written by the programmer
+        # still need their own `use feature 'brocken_shared_threads';`.
+        $features->{'brocken_shared_threads'} = 1;
+
+        my $id     = $safe_scope_counter++;
+        my $handle = '__bkn_guard_lock_' . $id;
+        my $handle_expr = $self->_stamp_generated(
+            Brocken::Katsuro::AST::Expr::Var->new(
+                $self->_pos_token($token), sigil => '$', name => $handle
+            )
+        );
+        my $lock_decl = $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::VarDecl->new(
+                $self->_pos_token($token),
+                sigil => '$', name => $handle, type => 'mutex',
+                init  => $self->_stamp_generated(
+                    Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+                        $self->_pos_token($token), name => 'mutex_create', args => []
+                    )
+                )
+            )
+        );
+        my $state_decl = $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::VarDecl->new(
+                $self->_pos_token($var_token),
+                sigil => '$', name => $name, type => $type, init => $init
+            )
+        );
+        unshift $body->statements->@*, $state_decl;
+        $body = $self->_stamp_generated($body);
+
+        my $lock = $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::Lock->new(
+                $self->_pos_token($token), mode => 'mutex', expr => $handle_expr, body => $body
+            )
+        );
+        return $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::Block->new(
+                $self->_pos_token($token), statements => [ $lock_decl, $lock ]
+            )
+        );
+    }
+
     # Safe-tier scopes are parser sugar over the existing intrinsic surface. Generated nodes do not pass through
     # parse_statement, so stamp them with the package in force at the source location just as real statements are.
     method _stamp_generated($node) {
@@ -1718,6 +1811,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
             my $var_token = $self->consume( 'VAR', undef, "Expected parameter variable" );
             my $psigil    = substr( $var_token->{value}, 0, 1 );
             my $pname     = substr( $var_token->{value}, 1 );
+            Carp::croak( "Parameter '$psigil$pname' shadows a guarded state payload at " . $self->_loc($var_token) )
+                if $guard_payload_names->{$pname};
+            $known_names->{$pname} = 1;
             my $default   = undef;
             if ( $self->check( 'OP', '=' ) ) {
                 $self->advance();
@@ -2202,6 +2298,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
             if ( $token->{type} // 'VAR' ) eq 'SPECIAL';
         my $sigil = substr( $spelling, 0, 1 );
         my $name  = substr( $spelling, 1 );
+        Carp::croak( "Guarded variable '$spelling' is only visible inside its guard block at " . $self->_loc($token) )
+            if $sigil eq '$' && $guard_payload_names->{$name} && !grep( { $_ eq $name } $guarded_names->@* );
         return Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => $sigil, name => $name );
     }
 

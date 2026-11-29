@@ -68,6 +68,7 @@ C<parse_statement> dispatches on the first keyword of the statement:
     return      -> parse_return
     throw       -> parse_throw
     try         -> parse_trycatch
+    guard       -> parse_guard
     channel     -> parse_channel_scope
     parallel    -> parse_parallel
     rendezvous  -> parse_rendezvous
@@ -143,12 +144,20 @@ C<try> with a body, an optional C<catch> block, and an optional C<finally> block
 so a C<try>/C<finally> with no handler is expressible and a C<try>/C<catch> with no C<finally> is the common case. The
 body is required.
 
-=head2 C<channel>, C<parallel>, and C<rendezvous>
+=head2 C<channel>, C<guard>, C<parallel>, and C<rendezvous>
 
 C<< channel ($c) { ... } >> is safe-tier scope sugar. It copies a simple scalar channel handle into a hidden local before
 the body runs, then closes that snapshot in a hidden C<try>/C<finally>. A reassignment inside the body or an early exit
 therefore cannot make the cleanup close a different handle. A non-variable handle is rejected because the parser wants
 one named scalar to snapshot.
+
+C<< guard (TYPE $name = EXPR) { ... } >> is safe-tier guarded state. TYPE must be an immediate scalar type; managed
+types and raw lock handles stay with the explicit typed-handle APIs. The parser creates a hidden mutex, binds C<$name>
+as the first statement of the protected block, and wraps the body in the existing C<lock> node. The payload name is
+visible only inside that block: reading it after the block, shadowing an outer lexical, or declaring the same name
+later is a compile error. The hidden mutex is acquired before the initializer is bound and released on normal exit,
+C<return>, loop exit, and exception unwind. As with C<lock>, C<fiber_yield>, C<fiber_call>, and C<fiber_await> are
+rejected while the payload is locked. Wasm rejects the generated mutex through the shared-thread guard.
 
 C<< parallel (N) { ... } >> is the safe collective scope. C<N> must be a positive integer literal no greater than 64.
 The parser generates one static worker sub, one barrier, N worker handles, and a hidden C<try>/C<finally> that joins
