@@ -95,6 +95,7 @@ the machine's name:
     mutex   => ptr      a gated process-owned synchronization handle (Wasm rejects it)
     condvar => ptr      a gated process-owned condition-variable handle (Wasm rejects it)
     rwlock  => ptr      a gated process-owned reader-writer lock handle (Wasm rejects it)
+    barrier => ptr      a gated process-owned barrier handle (Wasm and macOS reject it)
     Any     => dynamic
 
 C<Any> becoming C<dynamic> rather than a pointer is what makes an untyped variable need reference counting: the lowerer

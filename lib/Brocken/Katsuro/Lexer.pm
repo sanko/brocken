@@ -14,7 +14,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         my our state local const type sub method class role requires adjoin has field ADJUST DESTROY package
         return exit fiber yield transfer try catch finally throw defer die warn
         if elsif else unless while until for foreach next last redo map say print
-        true false True False __CLASS__ __PACKAGE__ __LINE__ __FILE__ want caller Int String Any Bool chan ptr thread shared mutex condvar rwlock lock read_lock write_lock int bool i1 i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64
+        true false True False __CLASS__ __PACKAGE__ __LINE__ __FILE__ want caller Int String Any Bool chan ptr thread shared mutex condvar rwlock barrier lock read_lock write_lock int bool i1 i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64
         eq ne lt gt le ge cmp
         length
         exists

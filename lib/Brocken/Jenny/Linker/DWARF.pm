@@ -198,7 +198,7 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
         my $CU_HEADER_SIZE = 12;
         my $type_off       = {};
 
-        for my $t ( [ 'Int', 5 ], [ 'Bool', 2 ], [ 'String', 1 ], [ 'Any', 1 ], [ 'chan', 1 ], [ 'thread', 1 ], [ 'shared', 1 ], [ 'mutex', 1 ], [ 'condvar', 1 ], [ 'rwlock', 1 ], [ 'ptr', 1 ], [ 'Array', 1 ],
+        for my $t ( [ 'Int', 5 ], [ 'Bool', 2 ], [ 'String', 1 ], [ 'Any', 1 ], [ 'chan', 1 ], [ 'thread', 1 ], [ 'shared', 1 ], [ 'mutex', 1 ], [ 'condvar', 1 ], [ 'rwlock', 1 ], [ 'barrier', 1 ], [ 'ptr', 1 ], [ 'Array', 1 ],
             [ 'Atomic<i64>', 1 ], [ 'Atomic<u64>', 1 ], [ 'Atomic<bool>', 1 ], [ 'Atomic<ptr>', 1 ] ) {
             $type_off->{ $t->[0] } = $CU_HEADER_SIZE + length($cu_body);
             $cu_body .= $self->_uleb(2) . "$t->[0]\0" . pack( 'CC', 8, $t->[1] );

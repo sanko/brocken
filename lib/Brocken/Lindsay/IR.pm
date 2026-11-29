@@ -517,6 +517,26 @@ class Brocken::Lindsay::IR::Instruction::RwLockWriteUnlock v0.0.1: isa(Brocken::
     }
 };
 
+# Process-owned barriers. A separate instruction family keeps Wasm rejection total and lets native backends choose
+# the platform primitive from the opcode while carrying the participant count on create.
+class Brocken::Lindsay::IR::Instruction::BarrierOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method _render_operands() {
+        return join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::BarrierCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction::BarrierOp) {
+    method render() {
+        return sprintf '  %s = barrier_create %s', ( $self->name // '%<anon>' ), $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::BarrierWait v0.0.1: isa(Brocken::Lindsay::IR::Instruction::BarrierOp) {
+    method render() {
+        return sprintf '  barrier_wait %s', $self->_render_operands;
+    }
+};
+
 # Shared-memory atomic scalar operations. The order is part of the IR value rather than encoded in the opcode so a
 # backend can lower relaxed/acquire/release/acq_rel/seq_cst independently while snapshots stay readable.
 class Brocken::Lindsay::IR::Instruction::AtomicOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {

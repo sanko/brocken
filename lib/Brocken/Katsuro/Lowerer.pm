@@ -149,7 +149,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # names here lets the lowerer reject the whole domain on Wasm until native thread primitives land.
     my %ATOMIC_ELEMENT_TYPES = map { $_ => 1 } qw[i64 u64 bool ptr];
     my %SHARED_THREAD_TYPES = map { $_ => 1 } qw[
-        thread shared mutex condvar rwlock Atomic<i64> Atomic<u64> Atomic<bool> Atomic<ptr>
+        thread shared mutex condvar rwlock barrier Atomic<i64> Atomic<u64> Atomic<bool> Atomic<ptr>
     ];
 
     # Explicit memory orders for the shared-memory atomic scalar surface. Loads cannot release, stores cannot acquire,
@@ -187,6 +187,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         mutex   => Brocken::Lindsay::IR::Type::ptr(),
         condvar => Brocken::Lindsay::IR::Type::ptr(),
         rwlock  => Brocken::Lindsay::IR::Type::ptr(),
+        barrier => Brocken::Lindsay::IR::Type::ptr(),
         String  => Brocken::Lindsay::IR::Type::ptr(),
         'Atomic<i64>' => Brocken::Lindsay::IR::Type::ptr(),
         'Atomic<u64>' => Brocken::Lindsay::IR::Type::ptr(),
@@ -221,6 +222,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         mutex   => Brocken::Lindsay::IR::Type::ptr(),
         condvar => Brocken::Lindsay::IR::Type::ptr(),
         rwlock  => Brocken::Lindsay::IR::Type::ptr(),
+        barrier => Brocken::Lindsay::IR::Type::ptr(),
         ptr     => Brocken::Lindsay::IR::Type::ptr(),
         void   => Brocken::Lindsay::IR::Type::void(),
         'Atomic<i64>' => Brocken::Lindsay::IR::Type::ptr(),
@@ -256,6 +258,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         mutex   => 'ptr',
         condvar => 'ptr',
         rwlock  => 'ptr',
+        barrier => 'ptr',
         ptr     => 'ptr'
     );
 
@@ -282,7 +285,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         mutex_init mutex_lock mutex_unlock cond_init cond_wait cond_signal cond_broadcast
         chan_send chan_close thread_detach thread_yield thread_sleep atomic_store atomic_store_i64 atomic_fence
         mutex_acquire mutex_release condvar_wait condvar_signal condvar_broadcast
-        rwlock_read_lock rwlock_read_unlock rwlock_write_lock rwlock_write_unlock
+        rwlock_read_lock rwlock_read_unlock rwlock_write_lock rwlock_write_unlock barrier_wait
     ];
 
     method _loc($ast) {
@@ -301,7 +304,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
 
     method _is_shared_source_type($name) {
-        return 1 if defined $name && ( $name eq 'shared' || $name eq 'mutex' || $name eq 'condvar' || $name eq 'rwlock' );
+        return 1 if defined $name && ( $name eq 'shared' || $name eq 'mutex' || $name eq 'condvar' || $name eq 'rwlock' || $name eq 'barrier' );
         return defined $self->_atomic_element_type($name) ? 1 : 0;
     }
 
@@ -381,7 +384,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return 'int'     if $name =~ /^(?:i1|i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|int|bool|Bool)$/;
         return 'float'   if $name eq 'f32' || $name eq 'f64';
         return 'ptr'     if $name eq 'ptr' || $name eq 'chan' || $name eq 'thread' || $name eq 'shared'
-            || $name eq 'mutex' || $name eq 'condvar' || $name eq 'rwlock' || $self->_atomic_element_type($name);
+            || $name eq 'mutex' || $name eq 'condvar' || $name eq 'rwlock' || $name eq 'barrier'
+            || $self->_atomic_element_type($name);
         return 'string'  if $name eq 'String';
         return 'dynamic' if $name eq 'Any';
         return 'reference';
@@ -849,6 +853,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return 'mutex' if $name eq 'mutex_create';
             return 'condvar' if $name eq 'condvar_create';
             return 'rwlock' if $name eq 'rwlock_create';
+            return 'barrier' if $name eq 'barrier_create';
             return 'ptr' if $name eq 'thread_join_result';   # a tag-7 (value, exception) list pointer
             return $self->_atomic_result_source_type($expr)
                 if $name eq 'atomic_load' || $name eq 'atomic_exchange'
@@ -11060,6 +11065,72 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_rwlock_write_unlock( $handle, $line, $col );
     }
 
+    # Barriers follow the same typed-handle discipline as the other synchronization handles: pointer-shaped IR alone is
+    # not enough, because an untyped `ptr` or `shared` cell must not be passed to a barrier wait. Counts are ordinary
+    # narrow integers, but they are validated here rather than left to the platform primitive.
+    method _barrier_source_type($ast) {
+        return 'barrier' if $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $ast->name eq 'barrier_create';
+        return $source_types->{ $ast->name } if $ast->isa('Brocken::Katsuro::AST::Expr::Var');
+        return undef;
+    }
+
+    method _barrier_require_handle($ast, $lowered, $op) {
+        my $src = $self->_barrier_source_type($ast);
+        Carp::croak( "Brocken::$op expects a typed barrier handle at " . $self->_loc($ast) )
+            unless defined $src && $src eq 'barrier';
+        return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(), $ast->line, $ast->col, 1 );
+    }
+
+    method _barrier_require_count($ast, $lowered, $op) {
+        Carp::croak( "Brocken::$op expects a 64-bit-or-narrow integer count at " . $self->_loc($ast) )
+            unless $lowered->type && $lowered->type->kind eq 'int' && $lowered->type->bits <= 64;
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::Const')
+            && $ast->type =~ /\A(?:Int|int|i\d+|u\d+)\z/
+            && 0 + $ast->value <= 0 ) {
+            Carp::croak( "Brocken::$op count must be positive at " . $self->_loc($ast) );
+        }
+        return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::i64(), $ast->line, $ast->col, 1 );
+    }
+
+    method _barrier_require_feature($name, $ast) {
+        Carp::croak( "Brocken::$name requires use feature 'brocken_shared_threads' at " . $self->_loc($ast) )
+            unless $features->{'brocken_shared_threads'};
+        return;
+    }
+
+    # Darwin never shipped the POSIX barrier API. Rejecting here gives source programs a precise diagnostic; the native
+    # emitter separately rejects hand-built Barrier IR so an unavailable symbol cannot reach a Mach-O image.
+    method _barrier_require_platform($name, $ast) {
+        Carp::croak( "Brocken::$name is not supported on macOS targets at " . $self->_loc($ast) )
+            if $target_platform && $target_platform->is_macos;
+        return;
+    }
+
+    method _lower_barrier_create($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_barrier_require_feature( 'barrier_create', $ast );
+        $self->_thread_require_native($ast);
+        $self->_barrier_require_platform( 'barrier_create', $ast );
+        Carp::croak( "Brocken::barrier_create expects one count at " . $self->_loc($ast) )
+            unless $ast->args->@* == 1;
+        my $count_ast = $ast->args->[0];
+        my $count = $self->_barrier_require_count( $count_ast, $self->lower_expression($count_ast), 'barrier_create' );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        return $builder->build_barrier_create( $count, undef, $line, $col );
+    }
+
+    method _lower_barrier_wait($ast, $args) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_barrier_require_feature( 'barrier_wait', $ast );
+        $self->_thread_require_native($ast);
+        $self->_barrier_require_platform( 'barrier_wait', $ast );
+        Carp::croak( "Brocken::barrier_wait expects one barrier handle at " . $self->_loc($ast) )
+            unless @$args == 1;
+        my $barrier = $self->_barrier_require_handle( $ast->args->[0], $args->[0], 'barrier_wait' );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        return $builder->build_barrier_wait( $barrier, $line, $col );
+    }
+
     # `lock`, `read_lock`, and `write_lock` become an acquire, a hidden try/finally over the original body, and a
     # release in the finalizer. Routing cleanup through the existing try machinery is what makes `return`, `last`,
     # `next`, and `throw` release the lock on every exit. The handle is lowered once and captured as an
@@ -11696,6 +11767,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $self->_lower_mutex_create($ast)   if $name eq 'mutex_create';
         return $self->_lower_condvar_create($ast) if $name eq 'condvar_create';
         return $self->_lower_rwlock_create($ast)  if $name eq 'rwlock_create';
+        return $self->_lower_barrier_create($ast) if $name eq 'barrier_create';
         # Atomic orders are string constants; dispatch before generic argument lowering so they are not interned as
         # rodata pointers before validation.
         return $self->_lower_atomic( $ast, $name )
@@ -11720,6 +11792,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $self->_lower_rwlock_op( $ast, \@args, 'rwlock_read_unlock' )  if $name eq 'rwlock_read_unlock';
         return $self->_lower_rwlock_op( $ast, \@args, 'rwlock_write_lock' )   if $name eq 'rwlock_write_lock';
         return $self->_lower_rwlock_op( $ast, \@args, 'rwlock_write_unlock' ) if $name eq 'rwlock_write_unlock';
+        return $self->_lower_barrier_wait( $ast, \@args )                     if $name eq 'barrier_wait';
         return $self->_lower_fiber_call( $ast, \@args )  if $name eq 'fiber_call';
         return $self->_lower_fiber_yield( $ast, \@args ) if $name eq 'fiber_yield';
         return $self->_lower_fiber_await( $ast, \@args ) if $name eq 'fiber_await';

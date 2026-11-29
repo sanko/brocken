@@ -39,15 +39,18 @@ use feature 'brocken_shared_threads';
 my mutex $mu=Brocken::mutex_create();
 my condvar $cv=Brocken::condvar_create();
 my rwlock $rw=Brocken::rwlock_create();
+my barrier $bar=Brocken::barrier_create(3);
 lock($mu){my i64 $x=1;Brocken::condvar_wait($cv,$mu);}
 read_lock($rw){my i64 $r=1;}
 write_lock($rw){my i64 $w=2;}
+Brocken::barrier_wait($bar);
 BROCKEN
     my $expected = <<'BROCKEN';
 use feature 'brocken_shared_threads';
 my mutex $mu = Brocken::mutex_create();
 my condvar $cv = Brocken::condvar_create();
 my rwlock $rw = Brocken::rwlock_create();
+my barrier $bar = Brocken::barrier_create(3);
 lock ($mu) {
     my i64 $x = 1;
     Brocken::condvar_wait($cv, $mu);
@@ -58,10 +61,11 @@ read_lock ($rw) {
 write_lock ($rw) {
     my i64 $w = 2;
 }
+Brocken::barrier_wait($bar);
 BROCKEN
     my $formatted = format_source($source);
-    is $formatted, $expected, 'mutex, condvar, rwlock, and scoped locks are formatted canonically';
-    is format_source($formatted), $formatted, 'rwlock and lock formatting is idempotent';
+    is $formatted, $expected, 'mutex, condvar, rwlock, barrier, and scoped locks are formatted canonically';
+    is format_source($formatted), $formatted, 'barrier, rwlock, and lock formatting is idempotent';
 };
 
 subtest 'strings, comments, and quote-like literals stay opaque' => sub {

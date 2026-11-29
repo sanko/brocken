@@ -25,6 +25,7 @@ package Brocken::Layout v0.0.1 {
         mutex   => 8,
         condvar => 8,
         rwlock  => 8,
+        barrier => 8,
         ptr     => 8
     );
     my %SIZE = (
@@ -47,6 +48,7 @@ package Brocken::Layout v0.0.1 {
         mutex   => 8,
         condvar => 8,
         rwlock  => 8,
+        barrier => 8,
         ptr     => 8
     );
 

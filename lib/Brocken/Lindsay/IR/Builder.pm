@@ -880,6 +880,37 @@ class Brocken::Lindsay::IR::Builder v0.0.1 {
         return $insert_block->append_inst($inst);
     }
 
+    # Barrier storage is process-owned like the other synchronization handles. Create carries the participant count as
+    # a narrow integer operand so the native backend can pass it to the platform initializer; wait carries only the
+    # handle and yields no value.
+    method build_barrier_create( $count, $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::BarrierCreate->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::ptr(),
+            opcode   => 'barrier_create',
+            operands => [$count],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_barrier_wait( $barrier, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::BarrierWait->new(
+            name     => $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::void(),
+            opcode   => 'barrier_wait',
+            operands => [$barrier],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
     # The first operand is the process-owned shared state block published by thread_shared_state_init. Native backends
     # derive the process mutex from it; keeping it as an operand keeps the publishing call live through DCE.
     method build_atomic_load_i64( $state, $ptr, $order, $name = undef, $line = 0, $col = 0 ) {

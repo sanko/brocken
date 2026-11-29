@@ -415,7 +415,8 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
         my @kernel32_imports = qw(CreateThread WaitForSingleObject CloseHandle SetThreadAffinityMask GetExitCodeThread
             GetCurrentThreadId Sleep VirtualAlloc VirtualFree RaiseException RtlUnwindEx
             AcquireSRWLockExclusive ReleaseSRWLockExclusive AcquireSRWLockShared ReleaseSRWLockShared
-            InitializeConditionVariable SleepConditionVariableSRW WakeConditionVariable WakeAllConditionVariable);
+            InitializeConditionVariable SleepConditionVariableSRW WakeConditionVariable WakeAllConditionVariable
+            InitializeSynchronizationBarrier EnterSynchronizationBarrier);
         my %kernel32_imports = map { $_ => 1 } @kernel32_imports;
 
         # The IR names a CRT call the way a POSIX linker sees it, and this table spells the few that msvcrt exposes

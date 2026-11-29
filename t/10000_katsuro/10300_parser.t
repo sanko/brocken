@@ -947,4 +947,23 @@ BROCKEN
         like( $err, qr/$keyword requires use feature 'brocken_shared_threads'/, "$keyword is feature-gated" );
     }
 };
+subtest 'barrier declarations parse as a feature-gated type' => sub {
+    my $c = Brocken->new;
+    my $prog = $c->parse(<<'BROCKEN');
+use feature 'brocken_shared_threads';
+my barrier $bar = Brocken::barrier_create(3);
+Brocken::barrier_wait($bar);
+BROCKEN
+    my ( $decl, $wait ) = $prog->statements->@*;
+    isa_ok( $decl, ['Brocken::Katsuro::AST::Stmt::VarDecl'] );
+    is( $decl->type, 'barrier', 'declaration keeps the barrier source type' );
+    isa_ok( $decl->init, ['Brocken::Katsuro::AST::Expr::IntrinsicCall'] );
+    is( $decl->init->name, 'barrier_create', 'initializer names the barrier intrinsic' );
+    is( $decl->init->args->@*, 1, 'create keeps its count argument' );
+    isa_ok( $wait, ['Brocken::Katsuro::AST::Expr::IntrinsicCall'] );
+    is( $wait->name, 'barrier_wait', 'wait stays an intrinsic call statement' );
+
+    my $err = dies { $c->parse("my barrier \$bar;\n") };
+    like( $err, qr/Expected variable name after 'my'/, 'barrier is not a type without the shared-thread feature' );
+};
 done_testing;
