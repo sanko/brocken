@@ -435,6 +435,7 @@ Goal: add explicit, race-free OS threads without importing Perl ithreads' implic
 - [ ] **Synchronization**
   - [ ] Runtime `RwLock`, `Condvar`, `Barrier`, `Once`, and `Semaphore` objects allocated in the shared arena. Shared-arena allocation of `Mutex` handles itself remains open; v1 uses process-owned malloc storage.
   - [x] Typed `mutex` handles with `Brocken::mutex_create/acquire/release` plus `lock ($mu) { ... }` sugar that releases on `return`/loop exit/exception and rejects holding a lock across a fiber yield/call/await.
+  - [x] Typed `condvar` handles with `Brocken::condvar_create/wait/signal/broadcast`; `wait` statically requires the matching active `lock ($mu)` and raw `Brocken::cond_*` channel plumbing stays unchanged.
   - [x] Atomic intrinsics: legacy `atomic_*_i64` plus generic `atomic_load/store/exchange/cmpxchg/fetch_add/fence` with documented ordering names, distinct IR classes for each family, native lock-serialized lowering, and explicit Wasm rejection.
 
 - [ ] **Channels and share-nothing interop**
@@ -459,7 +460,7 @@ Goal: add explicit, race-free OS threads without importing Perl ithreads' implic
 
 - [ ] **Testing and tooling**
   - [x] Add a `t/80000_threads/` band covering the feature gate, typed handles and durations, capability checks, native IR shapes, Wasm source and IR rejection, shared-record lifecycle boundaries, deterministic create/join/detach/id/yield/sleep/is_alive smoke with graceful skips, and the v1 acyclic shared-value diagnostics (`80600_shared_model.t`).
-  - [ ] Extend the band with channel handoff, cancellation, and exception-containment cases as those surfaces land; `80300`–`80800` now cover atomic gates, IR, lifecycle, the v1 shared boundary, typed `Atomic<T>` cells, and typed mutex/lock gates, IR, native lowering, cleanup paths, and contention.
+  - [ ] Extend the band with channel handoff, cancellation, and exception-containment cases as those surfaces land; `80300`–`80900` now cover atomic gates, IR, lifecycle, the v1 shared boundary, typed `Atomic<T>` cells, typed mutex/lock gates, IR, native lowering, cleanup paths, and contention, and typed condvar gates, IR, active-lock ownership, native lowering, and producer/consumer wakeups.
   - [ ] Stress tests under TSAN/ASAN where available, plus a deterministic scheduler mode for reproducible interleavings.
   - [ ] Guardrails: existing isolate/channel tests stay unchanged, no implicit sharing is introduced, and default Brocken programs remain single-threaded.
 

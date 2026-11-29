@@ -21,9 +21,10 @@ package Brocken::Layout v0.0.1 {
         f64  => 8,
         chan   => 8,
         thread => 8,
-        shared => 8,
-        mutex  => 8,
-        ptr    => 8
+        shared  => 8,
+        mutex   => 8,
+        condvar => 8,
+        ptr     => 8
     );
     my %SIZE = (
         i1   => 1,
@@ -41,9 +42,10 @@ package Brocken::Layout v0.0.1 {
         f64  => 8,
         chan   => 8,
         thread => 8,
-        shared => 8,
-        mutex  => 8,
-        ptr    => 8
+        shared  => 8,
+        mutex   => 8,
+        condvar => 8,
+        ptr     => 8
     );
 
     sub align ( $offset, $alignment ) {

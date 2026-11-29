@@ -93,6 +93,7 @@ the machine's name:
     thread  => ptr      a gated shared-thread handle (Wasm rejects it)
     shared  => ptr      a gated pointer into the process shared heap
     mutex   => ptr      a gated process-owned synchronization handle (Wasm rejects it)
+    condvar => ptr      a gated process-owned condition-variable handle (Wasm rejects it)
     Any     => dynamic
 
 C<Any> becoming C<dynamic> rather than a pointer is what makes an untyped variable need reference counting: the lowerer

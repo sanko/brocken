@@ -162,12 +162,13 @@ subtest 'invalid octal digits are rejected' => sub {
         like( $err, qr/Invalid octal digit '8'/, "$bad names the bad digit" ) if $err;
     }
 };
-subtest 'mutex and lock are keywords' => sub {
-    my $lexer  = Brocken::Katsuro::Lexer->new( source => 'my mutex $mu; lock ($mu) { }' );
+subtest 'mutex, condvar, and lock are keywords' => sub {
+    my $lexer  = Brocken::Katsuro::Lexer->new( source => 'my mutex $mu; my condvar $cv; lock ($mu) { }' );
     my $tokens = $lexer->lex();
     my @keywords = map { $_->{value} } grep { $_->{type} eq 'KEYWORD' } @$tokens;
-    ok( ( grep { $_ eq 'mutex' } @keywords ), 'mutex lexes as a type keyword' );
-    ok( ( grep { $_ eq 'lock' } @keywords ),  'lock lexes as a statement keyword' );
+    ok( ( grep { $_ eq 'mutex' } @keywords ),   'mutex lexes as a type keyword' );
+    ok( ( grep { $_ eq 'condvar' } @keywords ), 'condvar lexes as a type keyword' );
+    ok( ( grep { $_ eq 'lock' } @keywords ),    'lock lexes as a statement keyword' );
 };
 #
 done_testing;

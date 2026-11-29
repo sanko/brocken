@@ -100,7 +100,8 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                     $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadSleep') ||
                     $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadIsAlive') ||
                     $inst->isa('Brocken::Lindsay::IR::Instruction::AtomicOp') ||
-                    $inst->isa('Brocken::Lindsay::IR::Instruction::MutexOp') ) {
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::MutexOp') ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::CondvarOp') ) {
                     $self->_reject_wasm_thread($inst);
                 }
                 if ( $opcode eq 'add' ||

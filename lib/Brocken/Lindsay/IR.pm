@@ -446,6 +446,39 @@ class Brocken::Lindsay::IR::Instruction::MutexRelease v0.0.1: isa(Brocken::Linds
     }
 };
 
+# Process-owned condition variables. The distinct instruction family lets Wasm reject the whole condvar domain before
+# opcode dispatch, while native backends lower create/wait/signal/broadcast to the platform's condition-variable calls.
+# Wait carries both the condvar and the exact mutex handle held by the enclosing `lock`.
+class Brocken::Lindsay::IR::Instruction::CondvarOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method _render_operands() {
+        return join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::CondvarCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction::CondvarOp) {
+    method render() {
+        return sprintf '  %s = condvar_create', ( $self->name // '%<anon>' );
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::CondvarWait v0.0.1: isa(Brocken::Lindsay::IR::Instruction::CondvarOp) {
+    method render() {
+        return sprintf '  condvar_wait %s', $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::CondvarSignal v0.0.1: isa(Brocken::Lindsay::IR::Instruction::CondvarOp) {
+    method render() {
+        return sprintf '  condvar_signal %s', $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::CondvarBroadcast v0.0.1: isa(Brocken::Lindsay::IR::Instruction::CondvarOp) {
+    method render() {
+        return sprintf '  condvar_broadcast %s', $self->_render_operands;
+    }
+};
+
 # Shared-memory atomic scalar operations. The order is part of the IR value rather than encoded in the opcode so a
 # backend can lower relaxed/acquire/release/acq_rel/seq_cst independently while snapshots stay readable.
 class Brocken::Lindsay::IR::Instruction::AtomicOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {

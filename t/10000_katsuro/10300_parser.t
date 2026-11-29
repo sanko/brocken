@@ -905,4 +905,19 @@ BROCKEN
     my $err = dies { $c->parse("lock (\$mu) { }\n") };
     like( $err, qr/lock requires use feature 'brocken_shared_threads'/, 'lock is feature-gated' );
 };
+subtest 'condvar declarations parse as a feature-gated type' => sub {
+    my $c = Brocken->new;
+    my $prog = $c->parse(<<'BROCKEN');
+use feature 'brocken_shared_threads';
+my condvar $cv = Brocken::condvar_create();
+BROCKEN
+    my $decl = $prog->statements->[0];
+    isa_ok( $decl, ['Brocken::Katsuro::AST::Stmt::VarDecl'] );
+    is( $decl->type, 'condvar', 'declaration keeps the condvar source type' );
+    isa_ok( $decl->init, ['Brocken::Katsuro::AST::Expr::IntrinsicCall'] );
+    is( $decl->init->name, 'condvar_create', 'initializer names the condvar intrinsic' );
+
+    my $err = dies { $c->parse("my condvar \$cv;\n") };
+    like( $err, qr/Expected variable name after 'my'/, 'condvar is not a type without the shared-thread feature' );
+};
 done_testing;
