@@ -23,7 +23,6 @@ BROCKEN
 my $HANDLE_DIAG = qr/Brocken::barrier_wait expects a typed barrier handle/;
 my $WASM_DIAG   = qr/^Shared-memory threads are not supported on Wasm targets at /;
 my $WASM_TYPE_DIAG = qr/^Shared-memory thread types are not supported on Wasm targets \('barrier'\)/;
-my $MACOS_DIAG     = qr/Brocken::barrier_(?:create|wait) is not supported on macOS targets at /;
 
 sub expect_compile_error ( $label, $src, $pattern ) {
     my $ok  = eval { Brocken->new->compile($src); 1 };
@@ -41,8 +40,8 @@ sub expect_compile_ok ( $label, $src ) {
 
 sub skip_reason {
     my $host = Brocken->new->platform;
-    return 'barriers run only on native x86-64 POSIX hosts (not Darwin)'
-        unless $host->is_native && $host->is_x64 && !$host->is_macos && !$host->is_solaris;
+    return 'barriers run only on native x86-64 hosts (not Solaris)'
+        unless $host->is_native && $host->is_x64 && !$host->is_solaris;
     return undef;
 }
 
@@ -127,12 +126,11 @@ subtest 'barrier handles and counts are statically checked' => sub {
     );
 };
 
-subtest 'macOS rejects barriers at source and IR lowering' => sub {
+subtest 'macOS lowers barriers to a mutex/condvar fallback' => sub {
     my $mac = Brocken::Katsuro::Platform::parse('x86_64-apple-darwin');
     my $src = $HEADER . "my barrier \$bar = Brocken::barrier_create(3);\nBrocken::barrier_wait(\$bar);\n";
     my $ok = eval { Brocken->new( platform => $mac )->compile($src); 1 };
-    ok( !$ok, 'macOS rejects the barrier source calls' ) or diag($@);
-    like( $@, $MACOS_DIAG, 'macOS diagnostic names the unsupported barrier operation' );
+    ok( $ok, 'macOS compiles the barrier source calls' ) or diag($@);
 
     my $i64 = Brocken::Lindsay::IR::Type::i64();
     my $b   = Brocken::Lindsay::IR::Builder->new();
@@ -142,9 +140,24 @@ subtest 'macOS rejects barriers at source and IR lowering' => sub {
     my $bar   = $b->build_barrier_create( $count, '%bar', 1, 1 );
     $b->build_barrier_wait( $bar, 2, 2 );
     $b->build_ret( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ) );
-    my $lowered = eval { Brocken::Jenny::Lowerer::X86_64->new( platform => $mac )->lower($func); 1 };
-    ok( !$lowered, 'macOS rejects hand-built barrier IR' ) or diag($@);
-    like( $@, qr/Barriers are not supported on macOS targets/, 'IR diagnostic is explicit' );
+
+    my $lowerer  = Brocken::Jenny::Lowerer::X86_64->new( platform => $mac );
+    my @mir      = map { $lowerer->lower($_) } ($func);
+    my @comments = map { mir_comments($_) } @mir;
+    ok( !grep( { /pthread_barrier_/ } @comments ), 'macOS does not emit unavailable POSIX barrier calls' );
+    ok( grep( { /barrier_create: malloc/ } @comments ), 'macOS fallback allocates barrier storage' );
+    ok( grep( { /barrier_create\.barrier\.zero\[0\]/ } @comments ), 'macOS fallback zeroes barrier storage' );
+    ok( grep( { /barrier_create\.barrier mutex/ } @comments ), 'macOS fallback builds a mutex address' );
+    ok( grep( { /barrier_create\.barrier condvar/ } @comments ), 'macOS fallback builds a condvar address' );
+    ok( grep( { /barrier_create pthread_mutex_init arg0/ } @comments ), 'macOS fallback initializes a mutex' );
+    ok( grep( { /barrier_create pthread_cond_init arg0/ } @comments ), 'macOS fallback initializes a condvar' );
+    ok( grep( { /barrier_create\.barrier participants/ } @comments ), 'macOS fallback stores the participant count' );
+    ok( grep( { /barrier_wait pthread_mutex_lock arg0/ } @comments ), 'macOS wait locks the fallback mutex' );
+    ok( grep( { /barrier_wait pthread_cond_wait arg0/ } @comments ), 'macOS wait passes the fallback condvar' );
+    ok( grep( { /barrier_wait pthread_cond_wait arg1/ } @comments ), 'macOS wait passes the fallback mutex' );
+    ok( grep( { /barrier_wait pthread_cond_broadcast arg0/ } @comments ), 'macOS wait broadcasts the generation change' );
+    ok( grep( { /barrier_wait pthread_mutex_unlock arg0/ } @comments ), 'macOS wait unlocks the fallback mutex' );
+    ok( grep( { /barrier_wait.*wait: loop/ } @comments ), 'macOS wait rechecks the generation in a loop' );
 };
 
 subtest 'barrier source lowers to distinct IR with a capability check' => sub {
@@ -217,17 +230,19 @@ subtest 'Wasm rejects barrier source calls and hand-built IR' => sub {
 
 subtest 'all native backends lower barrier IR to platform primitives' => sub {
     my @cases = (
-        [ linux_x86_64  => 'x86_64-unknown-linux-gnu',   'Brocken::Jenny::Lowerer::X86_64',  0,
+        [ linux_x86_64  => 'x86_64-unknown-linux-gnu',   'Brocken::Jenny::Lowerer::X86_64',  'posix',
             'pthread_barrier_init', 'pthread_barrier_wait' ],
-        [ windows_x64   => 'x86_64-pc-windows-msvc',     'Brocken::Jenny::Lowerer::X86_64',  1,
+        [ windows_x64   => 'x86_64-pc-windows-msvc',     'Brocken::Jenny::Lowerer::X86_64',  'windows',
             'InitializeSynchronizationBarrier', 'EnterSynchronizationBarrier' ],
-        [ linux_aarch64 => 'aarch64-unknown-linux-gnu',  'Brocken::Jenny::Lowerer::ARM64',   0,
+        [ macos_x64     => 'x86_64-apple-darwin',        'Brocken::Jenny::Lowerer::X86_64',  'macos' ],
+        [ linux_aarch64 => 'aarch64-unknown-linux-gnu',  'Brocken::Jenny::Lowerer::ARM64',   'posix',
             'pthread_barrier_init', 'pthread_barrier_wait' ],
-        [ linux_riscv64 => 'riscv64-unknown-linux-gnu',  'Brocken::Jenny::Lowerer::RISCV64', 0,
+        [ macos_arm64   => 'aarch64-apple-darwin',       'Brocken::Jenny::Lowerer::ARM64',   'macos' ],
+        [ linux_riscv64 => 'riscv64-unknown-linux-gnu',  'Brocken::Jenny::Lowerer::RISCV64', 'posix',
             'pthread_barrier_init', 'pthread_barrier_wait' ],
     );
     for my $case (@cases) {
-        my ( $label, $triple, $class, $is_windows, $init, $wait ) = @$case;
+        my ( $label, $triple, $class, $kind, $init, $wait ) = @$case;
         my $b = Brocken::Lindsay::IR::Builder->new();
         my $i64 = Brocken::Lindsay::IR::Type::i64();
         my $func = Brocken::Lindsay::IR::Function->new( name => 'probe', return_type => $i64 );
@@ -244,7 +259,7 @@ subtest 'all native backends lower barrier IR to platform primitives' => sub {
         my @insts    = map { $_->instructions->@* } map { $_->blocks->@* } @mir;
         ok( grep( { /barrier_create: malloc/ } @comments ), "$label allocates barrier storage" );
         ok( grep( { /barrier_create\.barrier\.zero\[0\]/ } @comments ), "$label zeroes barrier storage" );
-        if ($is_windows) {
+        if ( $kind eq 'windows' ) {
             ok( !grep( { /pthread_barrier_/ } @comments ), "$label does not emit POSIX barrier calls" );
             ok( grep( { /\Q$init\E arg1/ } @comments ), "$label calls $init with the count" );
             ok( grep( { /\Q$wait\E arg0/ } @comments ), "$label passes the barrier to $wait" );
@@ -255,6 +270,14 @@ subtest 'all native backends lower barrier IR to platform primitives' => sub {
                 is( $value->kind, 'imm', "$label flags word is an immediate" );
                 is( $value->value, 0, "$label flags word is zero, not a leaked argument" );
             }
+        }
+        elsif ( $kind eq 'macos' ) {
+            ok( !grep( { /pthread_barrier_/ } @comments ), "$label does not emit unavailable POSIX barrier calls" );
+            ok( grep( { /barrier_create pthread_mutex_init arg0/ } @comments ), "$label initializes a fallback mutex" );
+            ok( grep( { /barrier_create pthread_cond_init arg0/ } @comments ), "$label initializes a fallback condvar" );
+            ok( grep( { /barrier_wait pthread_cond_wait arg1/ } @comments ), "$label waits on a mutex-held condvar" );
+            ok( grep( { /barrier_wait pthread_cond_broadcast arg0/ } @comments ), "$label broadcasts the generation change" );
+            ok( grep( { /barrier_wait pthread_mutex_unlock arg0/ } @comments ), "$label releases the fallback mutex" );
         }
         else {
             ok( grep( { /\Q$init\E arg2/ } @comments ), "$label calls $init with the count" );

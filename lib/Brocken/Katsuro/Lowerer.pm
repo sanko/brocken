@@ -11098,19 +11098,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return;
     }
 
-    # Darwin never shipped the POSIX barrier API. Rejecting here gives source programs a precise diagnostic; the native
-    # emitter separately rejects hand-built Barrier IR so an unavailable symbol cannot reach a Mach-O image.
-    method _barrier_require_platform($name, $ast) {
-        Carp::croak( "Brocken::$name is not supported on macOS targets at " . $self->_loc($ast) )
-            if $target_platform && $target_platform->is_macos;
-        return;
-    }
-
     method _lower_barrier_create($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_barrier_require_feature( 'barrier_create', $ast );
         $self->_thread_require_native($ast);
-        $self->_barrier_require_platform( 'barrier_create', $ast );
         Carp::croak( "Brocken::barrier_create expects one count at " . $self->_loc($ast) )
             unless $ast->args->@* == 1;
         my $count_ast = $ast->args->[0];
@@ -11123,7 +11114,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_barrier_require_feature( 'barrier_wait', $ast );
         $self->_thread_require_native($ast);
-        $self->_barrier_require_platform( 'barrier_wait', $ast );
         Carp::croak( "Brocken::barrier_wait expects one barrier handle at " . $self->_loc($ast) )
             unless @$args == 1;
         my $barrier = $self->_barrier_require_handle( $ast->args->[0], $args->[0], 'barrier_wait' );
