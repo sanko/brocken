@@ -705,6 +705,51 @@ class Brocken::Lindsay::IR::Builder v0.0.1 {
         return $insert_block->append_inst($inst);
     }
 
+    # Mutex handles are process-owned storage, so create allocates and zeroes a platform-sized block before the native
+    # backend initializes it. Acquire/release carry only the handle; the matching pair is emitted by `lock` as well as
+    # by the explicit intrinsics.
+    method build_mutex_create( $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::MutexCreate->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::ptr(),
+            opcode   => 'mutex_create',
+            operands => [],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_mutex_acquire( $mutex, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::MutexAcquire->new(
+            name     => $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::void(),
+            opcode   => 'mutex_acquire',
+            operands => [$mutex],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_mutex_release( $mutex, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::MutexRelease->new(
+            name     => $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::void(),
+            opcode   => 'mutex_release',
+            operands => [$mutex],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
     # The first operand is the process-owned shared state block published by thread_shared_state_init. Native backends
     # derive the process mutex from it; keeping it as an operand keeps the publishing call live through DCE.
     method build_atomic_load_i64( $state, $ptr, $order, $name = undef, $line = 0, $col = 0 ) {

@@ -886,4 +886,23 @@ BROCKEN
     is( $outer->adjoins->[0]->name, 'Base' );
     is( $class->adjoins->[0]->name, 'Outer' );
 };
+subtest 'lock statement parses its expression and protected block' => sub {
+    my $c = Brocken->new;
+    my $prog = $c->parse(<<'BROCKEN');
+use feature 'brocken_shared_threads';
+my mutex $mu = Brocken::mutex_create();
+lock ($mu) {
+    my i64 $x = 1;
+}
+BROCKEN
+    my $lock = $prog->statements->[1];
+    isa_ok( $lock, ['Brocken::Katsuro::AST::Stmt::Lock'] );
+    isa_ok( $lock->expr, ['Brocken::Katsuro::AST::Expr::Var'] );
+    is( $lock->expr->name, 'mu', 'lock expression names the mutex' );
+    isa_ok( $lock->body, ['Brocken::Katsuro::AST::Stmt::Block'] );
+    is( $lock->body->statements->@*, 1, 'protected block keeps its statements' );
+
+    my $err = dies { $c->parse("lock (\$mu) { }\n") };
+    like( $err, qr/lock requires use feature 'brocken_shared_threads'/, 'lock is feature-gated' );
+};
 done_testing;

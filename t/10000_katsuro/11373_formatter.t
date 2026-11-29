@@ -33,6 +33,24 @@ BROCKEN
     is format_source($formatted), $formatted, 'formatter output is idempotent';
 };
 
+subtest 'mutex declarations and lock statements get canonical spacing' => sub {
+    my $source = <<'BROCKEN';
+use feature 'brocken_shared_threads';
+my mutex $mu=Brocken::mutex_create();
+lock($mu){my i64 $x=1;}
+BROCKEN
+    my $expected = <<'BROCKEN';
+use feature 'brocken_shared_threads';
+my mutex $mu = Brocken::mutex_create();
+lock ($mu) {
+    my i64 $x = 1;
+}
+BROCKEN
+    my $formatted = format_source($source);
+    is $formatted, $expected, 'mutex and lock are formatted as a typed declaration and control statement';
+    is format_source($formatted), $formatted, 'lock formatting is idempotent';
+};
+
 subtest 'strings, comments, and quote-like literals stay opaque' => sub {
     my $source = <<'BROCKEN';
 #   keep this # and its spacing

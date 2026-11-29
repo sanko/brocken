@@ -420,6 +420,32 @@ class Brocken::Lindsay::IR::Instruction::ThreadIsAlive v0.0.1: isa(Brocken::Lind
     }
 };
 
+# Process-owned mutex handles. A distinct instruction family keeps hand-built IR rejectable on Wasm in the same place
+# as the other shared-memory operations, while native backends lower all three to the platform sync primitives.
+class Brocken::Lindsay::IR::Instruction::MutexOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method _render_operands() {
+        return join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::MutexCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction::MutexOp) {
+    method render() {
+        return sprintf '  %s = mutex_create', ( $self->name // '%<anon>' );
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::MutexAcquire v0.0.1: isa(Brocken::Lindsay::IR::Instruction::MutexOp) {
+    method render() {
+        return sprintf '  mutex_acquire %s', $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::MutexRelease v0.0.1: isa(Brocken::Lindsay::IR::Instruction::MutexOp) {
+    method render() {
+        return sprintf '  mutex_release %s', $self->_render_operands;
+    }
+};
+
 # Shared-memory atomic scalar operations. The order is part of the IR value rather than encoded in the opcode so a
 # backend can lower relaxed/acquire/release/acq_rel/seq_cst independently while snapshots stay readable.
 class Brocken::Lindsay::IR::Instruction::AtomicOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {

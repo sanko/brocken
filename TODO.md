@@ -433,8 +433,8 @@ Goal: add explicit, race-free OS threads without importing Perl ithreads' implic
   - [x] **Typed `Atomic<T>` slots:** `Atomic<i64>`, `Atomic<u64>`, `Atomic<bool>`, and `Atomic<ptr>` parse only under `use feature 'brocken_shared_threads';` and lower to pointer cells carrying their element type as source metadata. Generic `atomic_load/store/exchange/cmpxchg/fetch_add` intrinsics take those cells, keep the existing string-literal orders, emit typed atomic IR, and reuse the lock-serialized native emitter; the six legacy `atomic_*` intrinsics remain unchanged, and `Any` is never implicitly atomic.
 
 - [ ] **Synchronization**
-  - [ ] Runtime `Mutex`, `RwLock`, `Condvar`, `Barrier`, `Once`, and `Semaphore` objects allocated in the shared arena.
-  - [ ] `lock ($mu) { ... }` sugar that releases on `return`/exception and rejects or warns on holding a lock across a fiber yield.
+  - [ ] Runtime `RwLock`, `Condvar`, `Barrier`, `Once`, and `Semaphore` objects allocated in the shared arena. Shared-arena allocation of `Mutex` handles itself remains open; v1 uses process-owned malloc storage.
+  - [x] Typed `mutex` handles with `Brocken::mutex_create/acquire/release` plus `lock ($mu) { ... }` sugar that releases on `return`/loop exit/exception and rejects holding a lock across a fiber yield/call/await.
   - [x] Atomic intrinsics: legacy `atomic_*_i64` plus generic `atomic_load/store/exchange/cmpxchg/fetch_add/fence` with documented ordering names, distinct IR classes for each family, native lock-serialized lowering, and explicit Wasm rejection.
 
 - [ ] **Channels and share-nothing interop**
@@ -459,7 +459,7 @@ Goal: add explicit, race-free OS threads without importing Perl ithreads' implic
 
 - [ ] **Testing and tooling**
   - [x] Add a `t/80000_threads/` band covering the feature gate, typed handles and durations, capability checks, native IR shapes, Wasm source and IR rejection, shared-record lifecycle boundaries, deterministic create/join/detach/id/yield/sleep/is_alive smoke with graceful skips, and the v1 acyclic shared-value diagnostics (`80600_shared_model.t`).
-  - [ ] Extend the band with mutex contention, channel handoff, cancellation, and exception-containment cases as those surfaces land; `80300`–`80700` now cover atomic gates, IR, lifecycle, the v1 shared boundary, and typed `Atomic<T>` cells.
+  - [ ] Extend the band with channel handoff, cancellation, and exception-containment cases as those surfaces land; `80300`–`80800` now cover atomic gates, IR, lifecycle, the v1 shared boundary, typed `Atomic<T>` cells, and typed mutex/lock gates, IR, native lowering, cleanup paths, and contention.
   - [ ] Stress tests under TSAN/ASAN where available, plus a deterministic scheduler mode for reproducible interleavings.
   - [ ] Guardrails: existing isolate/channel tests stay unchanged, no implicit sharing is introduced, and default Brocken programs remain single-threaded.
 

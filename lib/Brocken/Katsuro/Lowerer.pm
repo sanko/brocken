@@ -95,6 +95,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $_local_unwind_records = []; # declaration-order saves for the function's hidden cross-frame cleanup
     field $_local_unwind_handler = 0;  # a cleanup-kind SJLJ handler was pushed for this function's locals
     field $_local_unwind_landing_block; # hidden landing block shared by native EH and SJLJ local cleanup
+    field $_active_lock_depth = 0;      # compile-time lock scopes around the statement being lowered
+    field $_mutex_lowered_handles = {}; # refaddr(IR value) -> 1 for handles captured by a synthesized `lock` cleanup
     field $fuel_exit_block;            # set in lower_function, used by call-site fuel checks
     field $_want_override = undef;     # i64 mask forced on a call while lowering a list-consuming position (a `for` iterable or an argument list)
     field $_list_ctx      = 0;         # 1 while lowering an expression that sits in list context (a slice there yields its list, not its last element)
@@ -145,7 +147,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # names here lets the lowerer reject the whole domain on Wasm until native thread primitives land.
     my %ATOMIC_ELEMENT_TYPES = map { $_ => 1 } qw[i64 u64 bool ptr];
     my %SHARED_THREAD_TYPES = map { $_ => 1 } qw[
-        thread shared Atomic<i64> Atomic<u64> Atomic<bool> Atomic<ptr>
+        thread shared mutex Atomic<i64> Atomic<u64> Atomic<bool> Atomic<ptr>
     ];
 
     # Explicit memory orders for the shared-memory atomic scalar surface. Loads cannot release, stores cannot acquire,
@@ -180,6 +182,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         chan   => Brocken::Lindsay::IR::Type::ptr(),
         thread => Brocken::Lindsay::IR::Type::ptr(),
         shared => Brocken::Lindsay::IR::Type::ptr(),
+        mutex  => Brocken::Lindsay::IR::Type::ptr(),
         String => Brocken::Lindsay::IR::Type::ptr(),
         'Atomic<i64>' => Brocken::Lindsay::IR::Type::ptr(),
         'Atomic<u64>' => Brocken::Lindsay::IR::Type::ptr(),
@@ -211,6 +214,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         chan   => Brocken::Lindsay::IR::Type::ptr(),
         thread => Brocken::Lindsay::IR::Type::ptr(),
         shared => Brocken::Lindsay::IR::Type::ptr(),
+        mutex  => Brocken::Lindsay::IR::Type::ptr(),
         ptr    => Brocken::Lindsay::IR::Type::ptr(),
         void   => Brocken::Lindsay::IR::Type::void(),
         'Atomic<i64>' => Brocken::Lindsay::IR::Type::ptr(),
@@ -243,6 +247,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         chan   => 'ptr',
         thread => 'ptr',
         shared => 'ptr',
+        mutex  => 'ptr',
         ptr    => 'ptr'
     );
 
@@ -268,6 +273,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         store_i64 store_i8 store_u8 store_i32 store_u32 store_f64 store_u16
         mutex_init mutex_lock mutex_unlock cond_init cond_wait cond_signal cond_broadcast
         chan_send chan_close thread_detach thread_yield thread_sleep atomic_store atomic_store_i64 atomic_fence
+        mutex_acquire mutex_release
     ];
 
     method _loc($ast) {
@@ -286,7 +292,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
 
     method _is_shared_source_type($name) {
-        return 1 if defined $name && $name eq 'shared';
+        return 1 if defined $name && ( $name eq 'shared' || $name eq 'mutex' );
         return defined $self->_atomic_element_type($name) ? 1 : 0;
     }
 
@@ -366,7 +372,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return 'int'     if $name =~ /^(?:i1|i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|int|bool|Bool)$/;
         return 'float'   if $name eq 'f32' || $name eq 'f64';
         return 'ptr'     if $name eq 'ptr' || $name eq 'chan' || $name eq 'thread' || $name eq 'shared'
-            || $self->_atomic_element_type($name);
+            || $name eq 'mutex' || $self->_atomic_element_type($name);
         return 'string'  if $name eq 'String';
         return 'dynamic' if $name eq 'Any';
         return 'reference';
@@ -481,6 +487,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Block') ) {
                 $self->_scan_function_body( $stmt, $assigned, $locals, $returns, $fresh );
             }
+            elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Lock') ) {
+                $self->_scan_function_body( $stmt->body, $assigned, $locals, $returns, $fresh );
+            }
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::If') ) {
                 $self->_scan_function_body( $stmt->then, $assigned, $locals, $returns, $fresh );
                 for my $e ( $stmt->elsif->@* ) { $self->_scan_function_body( $e->[1], $assigned, $locals, $returns, $fresh ); }
@@ -515,6 +524,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $self->_collect_local_decl_nodes( $stmt->else, $out ) if $stmt->else;
             }
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::While') || $stmt->isa('Brocken::Katsuro::AST::Stmt::For') ) {
+                $self->_collect_local_decl_nodes( $stmt->body, $out );
+            }
+            elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Lock') ) {
                 $self->_collect_local_decl_nodes( $stmt->body, $out );
             }
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::TryCatch') ) {
@@ -825,6 +837,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return 'ptr' if $name eq 'ptr_add' || $name eq 'ptr_sub' || $name eq 'heap_base' || $name eq 'frame_addr';
             return 'chan' if $name eq 'chan_create' || $name eq 'chan_create_shared';
             return 'thread' if $name eq 'thread_create';
+            return 'mutex' if $name eq 'mutex_create';
             return 'ptr' if $name eq 'thread_join_result';   # a tag-7 (value, exception) list pointer
             return $self->_atomic_result_source_type($expr)
                 if $name eq 'atomic_load' || $name eq 'atomic_exchange'
@@ -934,6 +947,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Block') ) {
                 my %t = %$types;
                 $self->_scan_promotions_block( $stmt, \%t, $promoted );
+            }
+            elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Lock') ) {
+                my %t = %$types;
+                $self->_scan_promotions_block( $stmt->body, \%t, $promoted );
             }
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::TryCatch') ) {
                 my %t = %$types;
@@ -1236,6 +1253,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Block') ) {
             $self->_scan_escapes($stmt);
         }
+        elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Lock') ) {
+            $self->_scan_value_escapes( $stmt->expr );
+            $self->_scan_escapes( $stmt->body );
+        }
         elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::TryCatch') ) {
             $self->_scan_escapes( $stmt->try_body );
             $self->_scan_escapes( $stmt->catch_body )   if defined $stmt->catch_body;
@@ -1388,6 +1409,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             push @kids, $node->try_body;
             push @kids, $node->catch_body   if defined $node->catch_body;
             push @kids, $node->finally_body if defined $node->finally_body;
+        }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Lock') ) {
+            push @kids, $node->expr, $node->body;
         }
         elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::ListVarDecl') ) { push @kids, $node->expr }
         elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::PackageDecl') ) { push @kids, $node->body if defined $node->body }
@@ -3092,6 +3116,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $_local_unwind_records = [];
         $_local_unwind_handler = 0;
         $_local_unwind_landing_block = undef;
+        $_active_lock_depth = 0;
+        $_mutex_lowered_handles = {};
         my $name = $self->_qualify( $ast->name, $ast->package );
         $current_package = $ast->package;
 
@@ -3632,6 +3658,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Warn') )        { return $self->lower_warn($stmt); }
         if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Die') )         { return $self->lower_die($stmt); }
         if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::TryCatch') )    { return $self->lower_trycatch($stmt); }
+        if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Lock') )        { return $self->lower_lock($stmt); }
         if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::If') )          { return $self->lower_if($stmt); }
         if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::While') )       { return $self->lower_while($stmt); }
         if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::For') )         { return $self->lower_for($stmt); }
@@ -10507,6 +10534,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     method _lower_fiber_call($ast, $args) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
+        Carp::croak( "fiber_call cannot suspend while a mutex lock is active at " . $self->_loc($ast) )
+            if $_active_lock_depth > 0;
         $self->_fiber_require_native($ast);
         Carp::croak( "Brocken::fiber_call expects a fiber and a value at " . $self->_loc($ast) )
             unless @$args == 2;
@@ -10519,6 +10548,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     method _lower_fiber_yield($ast, $args) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
+        Carp::croak( "fiber_yield cannot suspend while a mutex lock is active at " . $self->_loc($ast) )
+            if $_active_lock_depth > 0;
         $self->_fiber_require_native($ast);
         Carp::croak( "Brocken::fiber_yield expects one value at " . $self->_loc($ast) )
             unless @$args == 1;
@@ -10528,6 +10559,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     method _lower_fiber_await($ast, $args) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
+        Carp::croak( "fiber_await cannot suspend while a mutex lock is active at " . $self->_loc($ast) )
+            if $_active_lock_depth > 0;
         $self->_fiber_require_native($ast);
         Carp::croak( "Brocken::fiber_await expects one fiber at " . $self->_loc($ast) )
             unless @$args == 1;
@@ -10844,6 +10877,94 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Brocken::$op expects a typed thread handle at " . $self->_loc($ast) )
             unless defined $src && $src eq 'thread';
         return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(), $ast->line, $ast->col, 1 );
+    }
+
+    # Mutexes use the same source-type discipline as thread handles: a pointer-shaped IR value is not enough, because
+    # an untyped `ptr` or a `shared` cell must not be passed to the synchronization intrinsics. The map below carries
+    # typing across the synthesized release statement a `lock` installs in its hidden `finally`.
+    method _mutex_source_type($ast) {
+        return 'mutex' if $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $ast->name eq 'mutex_create';
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::LoweredValue') ) {
+            return 'mutex' if $_mutex_lowered_handles->{ refaddr( $ast->value ) };
+            return undef;
+        }
+        return $source_types->{ $ast->name } if $ast->isa('Brocken::Katsuro::AST::Expr::Var');
+        return undef;
+    }
+
+    method _mutex_require_handle($ast, $lowered, $op) {
+        my $src = $self->_mutex_source_type($ast);
+        Carp::croak( "Brocken::$op expects a typed mutex handle at " . $self->_loc($ast) )
+            unless defined $src && $src eq 'mutex';
+        return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(), $ast->line, $ast->col, 1 );
+    }
+
+    method _mutex_require_feature($name, $ast) {
+        Carp::croak( "Brocken::$name requires use feature 'brocken_shared_threads' at " . $self->_loc($ast) )
+            unless $features->{'brocken_shared_threads'};
+        return;
+    }
+
+    method _lower_mutex_create($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_mutex_require_feature( 'mutex_create', $ast );
+        $self->_thread_require_native($ast);
+        Carp::croak( "Brocken::mutex_create expects no arguments at " . $self->_loc($ast) ) if $ast->args->@*;
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        return $builder->build_mutex_create( undef, $line, $col );
+    }
+
+    method _lower_mutex_op($ast, $args, $op) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_mutex_require_feature( $op, $ast );
+        $self->_thread_require_native($ast);
+        Carp::croak( "Brocken::$op expects one mutex handle at " . $self->_loc($ast) ) unless @$args == 1;
+        my $handle = $self->_mutex_require_handle( $ast->args->[0], $args->[0], $op );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        return $op eq 'mutex_acquire'
+            ? $builder->build_mutex_acquire( $handle, $line, $col )
+            : $builder->build_mutex_release( $handle, $line, $col );
+    }
+
+    # `lock ($mu) { ... }` becomes an acquire, a hidden try/finally over the original body, and a release in the
+    # finalizer. Routing cleanup through the existing try machinery is what makes `return`, `last`, `next`, and
+    # `throw` release the mutex on every exit. The handle is lowered once and captured as an already-lowered value so
+    # a side-effecting lock expression is never evaluated a second time during cleanup.
+    method lower_lock($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_mutex_require_feature( 'lock', $ast );
+        $self->_thread_require_native($ast);
+        my $handle = $self->lower_expression( $ast->expr );
+        $handle = $self->_mutex_require_handle( $ast->expr, $handle, 'lock' );
+        $_mutex_lowered_handles->{ refaddr($handle) } = 1;
+
+        my $handle_expr = Brocken::Katsuro::AST::Expr::LoweredValue->new(
+            line => $line, col => $col, value => $handle
+        );
+        $self->lower_intrinsic( Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+            line => $line, col => $col, name => 'mutex_acquire', args => [$handle_expr]
+        ) );
+
+        my $release = Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+            line => $line, col => $col, name => 'mutex_release', args => [$handle_expr]
+        );
+        my $finally = Brocken::Katsuro::AST::Stmt::Block->new(
+            line => $line, col => $col, statements => [$release]
+        );
+        my $hidden_try = Brocken::Katsuro::AST::Stmt::TryCatch->new(
+            line         => $line,
+            col          => $col,
+            try_body     => $ast->body,
+            catch_var    => undef,
+            catch_body   => undef,
+            finally_body => $finally
+        );
+
+        my $depth_before = $_active_lock_depth;
+        $_active_lock_depth = $depth_before + 1;
+        $self->lower_statement($hidden_try);
+        $_active_lock_depth = $depth_before;
+        return;
     }
 
     method _lower_thread_create($ast) {
@@ -11415,6 +11536,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $self->_lower_fiber_create($ast) if $name eq 'fiber_create';
         return $self->_lower_isolate_create($ast) if $name eq 'isolate_create';
         return $self->_lower_thread_create($ast)  if $name eq 'thread_create';
+        return $self->_lower_mutex_create($ast)   if $name eq 'mutex_create';
         # Atomic orders are string constants; dispatch before generic argument lowering so they are not interned as
         # rodata pointers before validation.
         return $self->_lower_atomic( $ast, $name )
@@ -11430,6 +11552,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $_list_ctx = $thread_join_result_ctx;
             return $self->_lower_thread_join_result( $ast, \@args );
         }
+        return $self->_lower_mutex_op( $ast, \@args, 'mutex_acquire' ) if $name eq 'mutex_acquire';
+        return $self->_lower_mutex_op( $ast, \@args, 'mutex_release' ) if $name eq 'mutex_release';
         return $self->_lower_fiber_call( $ast, \@args )  if $name eq 'fiber_call';
         return $self->_lower_fiber_yield( $ast, \@args ) if $name eq 'fiber_yield';
         return $self->_lower_fiber_await( $ast, \@args ) if $name eq 'fiber_await';

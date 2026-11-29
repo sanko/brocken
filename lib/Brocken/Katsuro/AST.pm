@@ -51,6 +51,10 @@ class Brocken::Katsuro::AST::Stmt::Assign v0.0.1 : isa(Brocken::Katsuro::AST::No
 class Brocken::Katsuro::AST::Stmt::Block v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $statements : param : reader = [];
 };
+class Brocken::Katsuro::AST::Stmt::Lock v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $expr : param : reader;              # AST expression yielding a typed mutex handle
+    field $body : param : reader;              # AST::Stmt::Block protected by the lock
+};
 class Brocken::Katsuro::AST::Stmt::If v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $cond  : param : reader;
     field $then  : param : reader;                # AST::Stmt::Block

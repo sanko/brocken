@@ -22,6 +22,7 @@ package Brocken::Layout v0.0.1 {
         chan   => 8,
         thread => 8,
         shared => 8,
+        mutex  => 8,
         ptr    => 8
     );
     my %SIZE = (
@@ -41,6 +42,7 @@ package Brocken::Layout v0.0.1 {
         chan   => 8,
         thread => 8,
         shared => 8,
+        mutex  => 8,
         ptr    => 8
     );
 
