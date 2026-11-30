@@ -28,6 +28,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
     field $rendezvous_handle;            # barrier variable name while parsing a `parallel` worker body
     field $guarded_names = [];           # payload names currently visible inside a `guard` block
     field $guard_payload_names = {};     # every payload name introduced by a `guard` in this parse
+    field $cancellation_names = [];      # cancellation token names currently in scope
+    field $handoff_body_depth = 0;       # inside a handoff worker body, where CAP_SHARED_THREADS is cleared
     field $known_names = {};             # lexical names already declared in source order, for shadow checks
 
     # Precedence constants
@@ -362,6 +364,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         $rendezvous_handle  = undef;
         $guarded_names      = [];
         $guard_payload_names = {};
+        $handoff_body_depth  = 0;
         $known_names        = {};
         my @stmts;
         while ( !$self->check('EOF') ) {
@@ -499,6 +502,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $self->parse_channel_scope() if $self->check( 'KEYWORD', 'channel' );
         return $self->parse_parallel()     if $self->check( 'KEYWORD', 'parallel' );
         return $self->parse_rendezvous()   if $self->check( 'KEYWORD', 'rendezvous' );
+        return $self->parse_cancellation_scope() if $self->check( 'KEYWORD', 'cancellation' );
+        return $self->parse_cancel()       if $self->check( 'KEYWORD', 'cancel' );
         return $self->parse_loop_control() if $self->check( 'KEYWORD', 'last' ) || $self->check( 'KEYWORD', 'next' );
 
         if ( $self->check( 'KEYWORD', 'say' ) || $self->check( 'KEYWORD', 'print' ) ) {
@@ -1351,6 +1356,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # finally, so a worker cannot outlive the scope and no raw handle is exposed to the user.
     method parse_handoff() {
         my $token = $self->advance();
+        Carp::croak( "handoff cannot observe a cancellation scope because isolates are share-nothing at "
+            . $self->_loc($token) )
+            if @$cancellation_names;
         $self->consume('(');
 
         my $count_token = $self->peek();
@@ -1390,8 +1398,10 @@ class Brocken::Katsuro::Parser v0.0.1 {
         $self->consume(')');
 
         push $guarded_names->@*, $name;
+        $handoff_body_depth++;
         my $body = eval { $self->parse_block() };
         my $parse_error = $@;
+        $handoff_body_depth--;
         pop $guarded_names->@*;
         die $parse_error if $parse_error;
 
@@ -1628,12 +1638,32 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $id      = $safe_scope_counter++;
         my $bar     = '__bkn_parallel_barrier_' . $id;
         my $worker  = '__bkn_parallel_worker_'  . $id;
+        my $cancel_name = @$cancellation_names ? $cancellation_names->[-1] : undef;
         my $previous = $rendezvous_handle;
         $rendezvous_handle = $bar;
         my $body = $self->parse_block();
         $rendezvous_handle = $previous;
 
-        push $body->statements->@*, $self->_stamp_generated(
+        my @worker_body;
+        if ( defined $cancel_name ) {
+            my $cancel_var = Brocken::Katsuro::AST::Expr::Var->new(
+                $self->_pos_token($token), sigil => '$', name => $cancel_name
+            );
+            push @worker_body, $self->_stamp_generated(
+                Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+                    $self->_pos_token($token), name => '__cancel_scope_enter', args => [$cancel_var]
+                )
+            );
+        }
+        push @worker_body, $body->statements->@*;
+        if ( defined $cancel_name ) {
+            push @worker_body, $self->_stamp_generated(
+                Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+                    $self->_pos_token($token), name => '__cancel_scope_leave', args => []
+                )
+            );
+        }
+        push @worker_body, $self->_stamp_generated(
             Brocken::Katsuro::AST::Stmt::Return->new(
                 $self->_pos_token($token),
                 expr => Brocken::Katsuro::AST::Expr::Const->new(
@@ -1641,13 +1671,18 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 )
             )
         );
+        my @worker_params = ( { type => 'barrier', sigil => '$', name => $bar, default => undef } );
+        push @worker_params, { type => 'Atomic<i64>', sigil => '$', name => $cancel_name, default => undef }
+            if defined $cancel_name;
         push @$generated_decls, $self->_stamp_generated(
             Brocken::Katsuro::AST::Stmt::SubDecl->new(
                 $self->_pos_token($token),
                 name        => $worker,
-                params      => [ { type => 'barrier', sigil => '$', name => $bar, default => undef } ],
+                params      => \@worker_params,
                 return_type => 'i64',
-                body        => $body
+                body        => Brocken::Katsuro::AST::Stmt::Block->new(
+                    $self->_pos_token($token), statements => \@worker_body
+                )
             )
         );
 
@@ -1667,6 +1702,13 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my @joins;
         for my $i ( 0 .. $count - 1 ) {
             my $name = '__bkn_parallel_thread_' . $id . '_' . $i;
+            my @create_args = (
+                Brocken::Katsuro::AST::Expr::Ident->new( $self->_pos_token($token), name => $worker ),
+                $barrier_var
+            );
+            push @create_args, Brocken::Katsuro::AST::Expr::Var->new(
+                $self->_pos_token($token), sigil => '$', name => $cancel_name
+            ) if defined $cancel_name;
             push @statements, $self->_stamp_generated(
                 Brocken::Katsuro::AST::Stmt::VarDecl->new(
                     $self->_pos_token($token),
@@ -1674,10 +1716,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
                     init  => Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
                         $self->_pos_token($token),
                         name => 'thread_create',
-                        args => [
-                            Brocken::Katsuro::AST::Expr::Ident->new( $self->_pos_token($token), name => $worker ),
-                            $barrier_var
-                        ]
+                        args => \@create_args
                     )
                 )
             );
@@ -1731,6 +1770,104 @@ class Brocken::Katsuro::Parser v0.0.1 {
             ) ]
         );
         return $self->_end_statement( $wait, "Expected ';' after rendezvous" );
+    }
+
+    # `cancellation ($token) { ... }` creates one shared atomic token and makes loop back-edges, calls, channel
+    # operations, and thread creation observe it. The token is a typed Atomic<i64> local so it can travel as an ordinary
+    # typed argument into the shared workers generated by `parallel`; isolates are share-nothing and reject nesting.
+    method parse_cancellation_scope() {
+        my $keyword = $self->advance();
+        $self->consume('(');
+        my $name_token = $self->consume( 'VAR', undef, "cancellation expects a scalar token name" );
+        my $sigil = substr( $name_token->{value}, 0, 1 );
+        my $name  = substr( $name_token->{value}, 1 );
+        Carp::croak( "cancellation expects a scalar token name at " . $self->_loc($name_token) )
+            unless $sigil eq '$';
+        Carp::croak( "cancellation cannot run in a handoff isolate because isolates are share-nothing at "
+            . $self->_loc($keyword) )
+            if $handoff_body_depth;
+        Carp::croak( "cancellation token '$name' shadows a guarded state payload at " . $self->_loc($name_token) )
+            if $guard_payload_names->{$name};
+        Carp::croak( "cancellation token '$name' shadows an existing lexical at " . $self->_loc($name_token) )
+            if $known_names->{$name};
+        $self->consume(')');
+        $known_names->{$name} = 1;
+        push $cancellation_names->@*, $name;
+        my $body = $self->parse_block();
+        pop $cancellation_names->@*;
+
+        my $var = Brocken::Katsuro::AST::Expr::Var->new(
+            $self->_pos_token($name_token), sigil => '$', name => $name
+        );
+        my $decl = $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::VarDecl->new(
+                $self->_pos_token($name_token),
+                sigil => '$', name => $name, type => 'Atomic<i64>',
+                init  => $self->_stamp_generated(
+                    Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+                        $self->_pos_token($keyword), name => '__cancel_token_create', args => []
+                    )
+                )
+            )
+        );
+        my $enter = $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::Block->new(
+                $self->_pos_token($keyword),
+                statements => [ $self->_stamp_generated(
+                    Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+                        $self->_pos_token($keyword), name => '__cancel_scope_enter', args => [$var]
+                    )
+                ) ]
+            )
+        );
+        my $leave = $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::Block->new(
+                $self->_pos_token($keyword),
+                statements => [ $self->_stamp_generated(
+                    Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+                        $self->_pos_token($keyword), name => '__cancel_scope_leave', args => []
+                    )
+                ) ]
+            )
+        );
+
+        $features->{'brocken_shared_threads'} = 1;
+        return $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::Block->new(
+                $self->_pos_token($keyword),
+                statements => [ $decl, $enter, $body, $leave ]
+            )
+        );
+    }
+
+    # `cancel()` requests the innermost active token. An explicit `cancel($token)` is accepted only for a name
+    # introduced by an enclosing cancellation scope, so a programmer cannot turn an arbitrary pointer into a token.
+    method parse_cancel() {
+        my $keyword = $self->advance();
+        $self->consume('(');
+        my $name;
+        if ( $self->check(')') ) {
+            Carp::croak( "cancel requires an active cancellation scope at " . $self->_loc($keyword) )
+                unless @$cancellation_names;
+            $name = $cancellation_names->[-1];
+        }
+        else {
+            my $arg = $self->parse_expression(0);
+            Carp::croak( "cancel expects a cancellation token variable at " . $self->_loc($keyword) )
+                unless $arg->isa('Brocken::Katsuro::AST::Expr::Var') && $arg->sigil eq '$';
+            $name = $arg->name;
+            Carp::croak( "cancel token '\$$name' is not an active cancellation scope at " . $self->_loc($keyword) )
+                unless grep { $_ eq $name } $cancellation_names->@*;
+        }
+        $self->consume(')');
+        my $call = Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+            $self->_pos_token($keyword),
+            name => '__cancel_request',
+            args => [ Brocken::Katsuro::AST::Expr::Var->new(
+                $self->_pos_token($keyword), sigil => '$', name => $name
+            ) ]
+        );
+        return $self->_end_statement( $self->_stamp_generated($call), "Expected ';' after cancel" );
     }
 
     # Parse (expr, expr, ...) as a list expression

@@ -28,8 +28,8 @@ control-flow graph of basic blocks.
 
 This is the largest module in the compiler, and the only one that makes the language's runtime promises concrete. A
 stack variable becomes a slot in the isolate's stack frame. A class becomes a struct with a computed size. A string
-literal becomes a label in a read-only data section. A function call becomes a fuel decrement, a capability check, and
-a call.
+literal becomes a label in a read-only data section. A function call becomes a cooperative cancellation check, a fuel
+decrement, a capability check, and a call.
 
 =head1 THE CONTRACT
 
@@ -163,6 +163,14 @@ A denied capability takes the same exit path as exhausted fuel. The capability c
 the bit the operation requires, and branches to the same exit block on failure, so a capability denial and running out
 of fuel are indistinguishable in the control flow and differ only in the error code left behind.
 
+Structured cancellation adds a third cooperative branch to that exit. An active token is a shared C<Atomic<i64>> cell
+published through the same state block as the typed atomics. Loop checks, call sites, channel operations, and thread
+creation acquire every active token; a request writes C<ERR_CANCELLED> (7) into C<[hb+ERR_CODE]> and branches to the
+ordinary function exit, which preserves the code because it only fills in C<ERR_NO_FUEL> when the code is still zero.
+Cancellation never forces a worker to stop: each worker reaches a safepoint and leaves on its own. The compile-time
+token stack is reset per function and follows the generated enter/leave markers, so nested scopes observe every active
+token and a worker's token does not leak back to its parent.
+
 =head1 ISOLATE INTRINSICS
 
 C<Brocken::isolate_create(worker, ...)> and C<Brocken::isolate_join($handle)> are the native source-level surface of the
@@ -230,7 +238,9 @@ typed cells and emit atomic IR carrying the element type; C<fetch_add> is limite
 C<Atomic<u64>>. The legacy C<atomic_*_i64> cell intrinsics still accept plain C<shared> cells or C<Atomic<i64>> cells.
 Every atomic emits the capability check and publishes the shared state block before the operation, and every accepted
 order is serialized by the process mutex on native targets. Wasm rejects both the source calls and hand-built atomic
-IR. No atomic helper is exported from the runtime, so C<Brocken::Runtime::abi_v1> is unchanged.
+IR. No atomic helper is exported from the runtime, so C<Brocken::Runtime::abi_v1> is unchanged. The safe-tier
+cancellation markers reuse this publication path and the same release/acquire orders for C<Atomic<i64>> tokens; they
+add no new IR opcode or exported helper.
 
 =head1 CLASSES
 

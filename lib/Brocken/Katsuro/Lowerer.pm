@@ -99,6 +99,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $_mutex_lowered_handles = {}; # refaddr(IR value) -> 1 for handles captured by a synthesized `lock` cleanup
     field $_rwlock_lowered_handles = {}; # refaddr(IR value) -> 1 for handles captured by a synthesized read/write lock cleanup
     field $_active_lock_handles = [];   # stack of { ast, handle, kind } for active mutex/read/write lock scopes
+    field $_cancel_tokens = [];        # stack of lowered Atomic<i64> tokens for in-progress cancellation scopes
     field $fuel_exit_block;            # set in lower_function, used by call-site fuel checks
     field $_want_override = undef;     # i64 mask forced on a call while lowering a list-consuming position (a `for` iterable or an argument list)
     field $_list_ctx      = 0;         # 1 while lowering an expression that sits in list context (a slice there yields its list, not its last element)
@@ -3235,6 +3236,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $_mutex_lowered_handles = {};
         $_rwlock_lowered_handles = {};
         $_active_lock_handles = [];
+        $_cancel_tokens       = [];
         my $name = $self->_qualify( $ast->name, $ast->package );
         $current_package = $ast->package;
 
@@ -5234,6 +5236,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # Skip fuel check if function lacks %__heap_base (e.g. runtime functions).
         $builder->position_at_end($check);
         $current_block = $check;
+        $self->_emit_cancel_check( $line, $col );
         if ( $symbols->{'__heap_base'} ) {
             my $hb_for_fuel = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col );
             my $fuel_off    = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::FUEL );
@@ -5359,6 +5362,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # Fuel check, exactly as `while`: bail to the exit when the decrement drops to zero.
         $builder->position_at_end($check);
         $current_block = $check;
+        $self->_emit_cancel_check( $line, $col );
         if ( $symbols->{'__heap_base'} ) {
             my $hb_for_fuel = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col );
             my $fuel_off    = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => Brocken::ICB::FUEL );
@@ -5488,6 +5492,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # Fuel check, exactly as `for`: bail to the exit when the decrement reaches zero.
         $builder->position_at_end($check);
         $current_block = $check;
+        $self->_emit_cancel_check( $line, $col );
         if ( $symbols->{'__heap_base'} ) {
             my $zero       = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 );
             my $hb_fuel    = $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col );
@@ -5587,6 +5592,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # Fuel check, exactly as `while`/`for`: bail to the exit when the decrement reaches zero.
         $builder->position_at_end($check);
         $current_block = $check;
+        $self->_emit_cancel_check( $line, $col );
         if ( $symbols->{'__heap_base'} ) {
             my $zero = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 );
             my $hb   = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col );
@@ -10418,6 +10424,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $tuple_slots = $tuple_types ? $self->_build_tuple_return_slots( $tuple_types, $line, $col ) : undef;
         push @args, @$tuple_slots if $tuple_slots;
         $symbols->{ $_->[0] } = $_->[1] for @saved;
+        $self->_emit_cancel_check( $line, $col );
         $self->_emit_fuel_check( $line, $col );
         $self->_emit_cap_check( $Brocken::CAP_FFI // 16, $line, $col ) if $is_foreign;
         my $call = $builder->build_call( $callee, \@args, undef, $line, $col );
@@ -11288,6 +11295,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_thread_require_feature( 'thread_create', $ast );
         $self->_thread_require_native($ast);
+        $self->_emit_cancel_check( $line, $col );
         my $arg_asts = $ast->args;
         Carp::croak( "Brocken::thread_create expects a sub name and up to 5 arguments at " . $self->_loc($ast) )
             unless $arg_asts->@* >= 1 && $arg_asts->@* <= 6;
@@ -11709,6 +11717,101 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_thread_is_alive( $handle, undef, $line, $col );
     }
 
+    # Atomics carry the published shared state block as an explicit operand so native backends can derive the process
+    # mutex without a hidden global. Cancellation uses the same publication path as the typed atomic intrinsics.
+    method _atomic_shared_state($line, $col) {
+        my $init = $functions->{'Brocken::Runtime::thread_shared_state_init'}
+            or Carp::croak( "shared atomics require the shared-heap runtime at $line:$col" );
+        my $hb_sym = $symbols->{'__heap_base'}
+            or Carp::croak( "shared atomics require a heap base at $line:$col" );
+        my $hb = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_sym, undef, $line, $col );
+        return $builder->build_call( $init, [$hb], undef, $line, $col );
+    }
+
+    method _require_cancel_token($ast_arg, $value, $op) {
+        my $cell = $self->_atomic_require_shared_cell( $ast_arg, $value, $op );
+        my $element = $self->_atomic_element_type( $self->_atomic_source_type($ast_arg) );
+        Carp::croak( "$op expects an Atomic<i64> cancellation token at " . $self->_loc($ast_arg) )
+            unless defined $element && $element eq 'i64';
+        return $cell;
+    }
+
+    method _lower_cancel_token_create($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_atomic_require_feature( 'cancel_token_create', $ast );
+        $self->_thread_require_native($ast);
+        Carp::croak( "__cancel_token_create expects no arguments at " . $self->_loc($ast) )
+            if $ast->args->@*;
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        my $cell = $self->_emit_cell_alloc( Brocken::Lindsay::IR::Type::i64(), $line, $col );
+        $builder->build_store( $self->_const_i64(0), $cell, $line, $col );
+        return $cell;
+    }
+
+    method _lower_cancel_scope_enter($ast) {
+        $self->_atomic_require_feature( 'cancel_scope_enter', $ast );
+        $self->_thread_require_native($ast);
+        Carp::croak( "__cancel_scope_enter expects one token at " . $self->_loc($ast) )
+            unless $ast->args->@* == 1;
+        my $arg   = $ast->args->[0];
+        my $value = $self->lower_expression($arg);
+        push $_cancel_tokens->@*, $self->_require_cancel_token( $arg, $value, 'cancel_scope_enter' );
+        return;
+    }
+
+    method _lower_cancel_scope_leave($ast) {
+        Carp::croak( "__cancel_scope_leave expects no arguments at " . $self->_loc($ast) )
+            if $ast->args->@*;
+        Carp::croak( "__cancel_scope_leave has no active cancellation scope at " . $self->_loc($ast) )
+            unless @$_cancel_tokens;
+        pop $_cancel_tokens->@*;
+        return;
+    }
+
+    method _lower_cancel_request($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_atomic_require_feature( 'cancel', $ast );
+        $self->_thread_require_native($ast);
+        Carp::croak( "cancel expects one token at " . $self->_loc($ast) )
+            unless $ast->args->@* == 1;
+        my $arg   = $ast->args->[0];
+        my $value = $self->lower_expression($arg);
+        my $token = $self->_require_cancel_token( $arg, $value, 'cancel' );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        my $state = $self->_atomic_shared_state( $line, $col );
+        $builder->build_atomic_store_i64( $state, $token, $self->_const_i64(1), 'release', $line, $col );
+        return;
+    }
+
+    # A safepoint is a cooperative branch, never a forced kill. Safepoints observe every active token, so requesting an
+    # outer token from a nested scope still stops the inner work. A request writes ERR_CANCELLED and joins the function's
+    # common exit, which already preserves an error code set by the check. Loops, calls, channel operations, and thread
+    # creation call this hook only while a cancellation scope is active.
+    method _emit_cancel_check($line, $col) {
+        return unless @$_cancel_tokens && defined $fuel_exit_block && $symbols->{'__heap_base'};
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        my $state = $self->_atomic_shared_state( $line, $col );
+        my $asked;
+        for my $token ( $_cancel_tokens->@* ) {
+            my $flag  = $builder->build_atomic_load_i64( $state, $token, 'acquire', undef, $line, $col );
+            my $one   = $builder->build_icmp( 'ne', $flag, $self->_const_i64(0), undef, $line, $col );
+            $asked    = defined $asked ? $builder->build_or( $asked, $one, undef, $line, $col ) : $one;
+        }
+        my $cancel_block = $current_func->append_block( $self->unique_block_name('cancel_exit') );
+        my $cont_block   = $current_func->append_block( $self->unique_block_name('cancel_cont') );
+        $builder->build_cond_br( $asked, $cancel_block, $cont_block, $line, $col );
+
+        $builder->position_at_end($cancel_block);
+        my $hb        = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col );
+        my $err_addr  = $builder->build_add( $hb, $self->_const_i64( Brocken::ICB::ERR_CODE ), undef, $line, $col );
+        $builder->build_store( $self->_const_i64( Brocken::ICB::ERR_CANCELLED ), $err_addr, $line, $col );
+        $builder->build_br( $fuel_exit_block, $line, $col );
+
+        $builder->position_at_end($cont_block);
+        $current_block = $cont_block;
+        return;
+    }
+
     method _atomic_require_feature($name, $ast) {
         Carp::croak( "Brocken::$name requires use feature 'brocken_shared_threads' at " . $self->_loc($ast) )
             unless $features->{'brocken_shared_threads'};
@@ -11850,6 +11953,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my @args;
         my ( $line, $col ) = ( $ast->line, $ast->col );
         return $self->lower_builtin( substr( $name, length('builtin::') ), $ast ) if $name =~ /^builtin::/;
+        return $self->_lower_cancel_token_create($ast) if $name eq '__cancel_token_create';
+        return $self->_lower_cancel_scope_enter($ast) if $name eq '__cancel_scope_enter';
+        return $self->_lower_cancel_scope_leave($ast) if $name eq '__cancel_scope_leave';
+        return $self->_lower_cancel_request($ast) if $name eq '__cancel_request';
         return $self->_lower_fiber_create($ast) if $name eq 'fiber_create';
         return $self->_lower_isolate_create($ast) if $name eq 'isolate_create';
         return $self->_lower_thread_create($ast)  if $name eq 'thread_create';
@@ -12148,6 +12255,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $name =~ /^chan_(?:send|recv|close|try_send|try_recv)$/ ) {
             Carp::croak( "The first argument to Brocken::$name must be a chan handle at " . $self->_loc($ast) )
                 unless @args && $args[0]->type && $args[0]->type->kind eq 'ptr';
+        }
+        if ( $name =~ /^chan_(?:create|create_shared|send|recv|close|try_send|try_recv)$/ ) {
+            $self->_emit_cancel_check( $line, $col );
         }
         if ( $name eq 'chan_create' ) {
             return $builder->build_chan_create( $args[0], undef, $line, $col );

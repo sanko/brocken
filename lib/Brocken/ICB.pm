@@ -49,7 +49,7 @@ package Brocken::ICB v0.0.1 {
             { name => 'shared_lock_depth',       type => 'i64' }
         );
         my $layout    = Brocken::Layout::layout_fields(@FIELD_DEFS);
-        my %ERR_CODES = ( OK => 0, OOM => 1, NO_FUEL => 2, SECURITY => 3, DIV_ZERO => 4, THROW => 5, STACK => 6 );
+        my %ERR_CODES = ( OK => 0, OOM => 1, NO_FUEL => 2, SECURITY => 3, DIV_ZERO => 4, THROW => 5, STACK => 6, CANCELLED => 7 );
         my @lines;
         for my $f ( $layout->{fields}->@* ) {
             push @lines, sprintf 'sub Brocken::ICB::%s () { %d }', uc $f->{name}, $f->{offset};
@@ -72,7 +72,7 @@ package Brocken::ICB v0.0.1 {
         PROCESS_ARGV_VALUE PROCESS_ENV_VALUE STATE_TABLE
         UNWIND_IP UNWIND_FP UNWIND_LANDING UNWIND_FRAME_SIZE UNWIND_ACTION UNWIND_EXCEPTION SHARED_HEAP
         SHARED_LOCK_OWNER SHARED_LOCK_DEPTH
-        SIZE ERR_OK ERR_OOM ERR_NO_FUEL ERR_SECURITY ERR_DIV_ZERO ERR_THROW ERR_STACK
+        SIZE ERR_OK ERR_OOM ERR_NO_FUEL ERR_SECURITY ERR_DIV_ZERO ERR_THROW ERR_STACK ERR_CANCELLED
         HEAP_SIZE SHARED_LOCK
         BLOCK_SIZE BLOCK_LIVE_COUNT_OFFSET BLOCK_NEXT_FREE_OFFSET
     ];
