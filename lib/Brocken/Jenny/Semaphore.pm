@@ -1,7 +1,8 @@
 package Brocken::Jenny::Semaphore v0.0.1 {
 
-    # Native lowering for typed semaphore handles. Storage is a process-owned mutex, condition variable, and i64 permit
-    # count. The count is guarded by the mutex and waiters sleep on the condition variable, so the same MIR works on
+    # Native lowering for typed semaphore handles. Storage is a shared-arena mutex, condition variable, and i64 permit
+    # count allocated with bump_alloc. The count is guarded by the mutex and waiters sleep on the condition variable, so
+    # the same MIR works on
     # POSIX and Windows without POSIX semaphore APIs or new PE imports. No runtime helper is exported, so the ABI marker
     # stays at abi_v1 and the same shape works for x86-64, ARM64, and RISC-V64.
 
@@ -192,7 +193,7 @@ package Brocken::Jenny::Semaphore v0.0.1 {
         if ( $opcode eq 'semaphore_create' ) {
             my $dst   = _vreg( $inst->name, $ptr );
             my $count = $ops->[0];
-            Brocken::Jenny::ThreadHeap::alloc( $mbb, $platform, $dst, SEMAPHORE_SIZE(), $tag );
+            Brocken::Jenny::ThreadHeap::alloc_shared( $mbb, $platform, $dst, SEMAPHORE_SIZE(), $tag );
             Brocken::Jenny::ThreadHeap::zero( $mbb, $dst, SEMAPHORE_SIZE(), "$tag.semaphore" );
             return _emit_create( $mbb, $platform, $dst, $count, $tag );
         }

@@ -1,8 +1,9 @@
 package Brocken::Jenny::Condvar v0.0.1 {
 
-    # Native lowering for the process-owned condition-variable handles. Storage is malloc'd and zeroed by create; the
-    # platform's wait/signal calls then operate directly on that handle. No runtime helper is exported, so the runtime
-    # ABI stays at abi_v1 and the same MIR shape works for x86-64, ARM64, and RISC-V64.
+    # Native lowering for the process-owned condition-variable handles. Storage comes from the process shared arena via
+    # bump_alloc and is zeroed by create; the platform's wait/signal calls then operate directly on that handle. No new
+    # runtime helper is exported, so the runtime ABI stays at abi_v1 and the same MIR shape works for x86-64, ARM64,
+    # and RISC-V64.
 
     use v5.42;
     no warnings qw[portable];
@@ -67,7 +68,7 @@ package Brocken::Jenny::Condvar v0.0.1 {
 
         if ( $opcode eq 'condvar_create' ) {
             my $dst = _vreg( $inst->name, $ptr );
-            Brocken::Jenny::ThreadHeap::alloc( $mbb, $platform, $dst, CONDVAR_SIZE(), $tag );
+            Brocken::Jenny::ThreadHeap::alloc_shared( $mbb, $platform, $dst, CONDVAR_SIZE(), $tag );
             Brocken::Jenny::ThreadHeap::zero( $mbb, $dst, CONDVAR_SIZE(), "$tag.condvar" );
             if ( $platform->is_windows ) {
                 _emit_registered_call( $mbb, $platform, $init, [$dst], $tag );

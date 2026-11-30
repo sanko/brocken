@@ -275,7 +275,8 @@ subtest 'all native backends lower semaphore IR to platform primitives' => sub {
         my $lowerer  = $class->new( platform => $platform );
         my @mir      = map { $lowerer->lower($_) } ($func);
         my @comments = map { mir_comments($_) } @mir;
-        ok( grep( { /semaphore_create: malloc/ } @comments ), "$label allocates semaphore storage" );
+        ok( grep( { /semaphore_create: bump_alloc/ } @comments ), "$label allocates semaphore storage from the shared arena" );
+        ok( !grep( { /semaphore_create: malloc/ } @comments ), "$label does not malloc semaphore storage" );
         ok( !grep( { /sem_(?:init|wait|post)|CreateSemaphore/ } @comments ),
             "$label uses no unavailable native semaphore primitive" );
         if ($posix) {

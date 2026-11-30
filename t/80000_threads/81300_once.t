@@ -267,7 +267,8 @@ subtest 'all native backends lower once IR to platform primitives' => sub {
         my $lowerer  = $class->new( platform => $platform );
         my @mir      = map { $lowerer->lower($_) } ($func);
         my @comments = map { mir_comments($_) } @mir;
-        ok( grep( { /once_create: malloc/ } @comments ), "$label allocates once storage" );
+        ok( grep( { /once_create: bump_alloc/ } @comments ), "$label allocates once storage from the shared arena" );
+        ok( !grep( { /once_create: malloc/ } @comments ), "$label does not malloc once storage" );
         ok( !grep( { /pthread_once|sem_(?:init|wait|post)/ } @comments ), "$label uses no unavailable native once primitive" );
         if ($posix) {
             ok( grep( { /once_create pthread_mutex_init arg0/ } @comments ), "$label initializes a mutex" );

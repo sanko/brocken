@@ -271,7 +271,8 @@ subtest 'all native backends lower condvar IR to platform primitives' => sub {
         my $platform = Brocken::Katsuro::Platform::parse($triple);
         my $lowerer  = $class->new( platform => $platform );
         my @comments = map { mir_comments($_) } map { $lowerer->lower($_) } ( $func );
-        ok( grep( { /condvar_create: malloc/ } @comments ), "$label allocates condvar storage" );
+        ok( grep( { /condvar_create: bump_alloc/ } @comments ), "$label allocates condvar storage from the shared arena" );
+        ok( !grep( { /condvar_create: malloc/ } @comments ), "$label does not malloc condvar storage" );
         ok( grep( { /\Q$init\E arg/ } @comments ),         "$label calls $init" );
         ok( grep( { /\Q$wait\E arg/ } @comments ),         "$label calls $wait" );
         ok( grep( { /\Q$signal\E arg/ } @comments ),       "$label calls $signal" );

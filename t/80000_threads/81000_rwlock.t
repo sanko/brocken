@@ -277,7 +277,8 @@ subtest 'all native backends lower rwlock IR to platform primitives' => sub {
         my $platform = Brocken::Katsuro::Platform::parse($triple);
         my $lowerer  = $class->new( platform => $platform );
         my @comments = map { mir_comments($_) } map { $lowerer->lower($_) } ( $func );
-        ok( grep( { /rwlock_create: malloc/ } @comments ), "$label allocates rwlock storage" );
+        ok( grep( { /rwlock_create: bump_alloc/ } @comments ), "$label allocates rwlock storage from the shared arena" );
+        ok( !grep( { /rwlock_create: malloc/ } @comments ), "$label does not malloc rwlock storage" );
         ok( grep( { /rwlock_create\.rwlock\.zero\[0\]/ } @comments ), "$label zeroes rwlock storage" );
         if ($is_windows) {
             ok( !grep( { /pthread_rwlock_init/ } @comments ), "$label relies on SRWLOCK_INIT" );

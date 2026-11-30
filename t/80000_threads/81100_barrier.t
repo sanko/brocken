@@ -145,7 +145,8 @@ subtest 'macOS lowers barriers to a mutex/condvar fallback' => sub {
     my @mir      = map { $lowerer->lower($_) } ($func);
     my @comments = map { mir_comments($_) } @mir;
     ok( !grep( { /pthread_barrier_/ } @comments ), 'macOS does not emit unavailable POSIX barrier calls' );
-    ok( grep( { /barrier_create: malloc/ } @comments ), 'macOS fallback allocates barrier storage' );
+    ok( grep( { /barrier_create: bump_alloc/ } @comments ), 'macOS fallback allocates barrier storage from the shared arena' );
+    ok( !grep( { /barrier_create: malloc/ } @comments ), 'macOS fallback does not malloc barrier storage' );
     ok( grep( { /barrier_create\.barrier\.zero\[0\]/ } @comments ), 'macOS fallback zeroes barrier storage' );
     ok( grep( { /barrier_create\.barrier mutex/ } @comments ), 'macOS fallback builds a mutex address' );
     ok( grep( { /barrier_create\.barrier condvar/ } @comments ), 'macOS fallback builds a condvar address' );
@@ -257,7 +258,8 @@ subtest 'all native backends lower barrier IR to platform primitives' => sub {
         my @mir      = map { $lowerer->lower($_) } ( $func );
         my @comments = map { mir_comments($_) } @mir;
         my @insts    = map { $_->instructions->@* } map { $_->blocks->@* } @mir;
-        ok( grep( { /barrier_create: malloc/ } @comments ), "$label allocates barrier storage" );
+        ok( grep( { /barrier_create: bump_alloc/ } @comments ), "$label allocates barrier storage from the shared arena" );
+        ok( !grep( { /barrier_create: malloc/ } @comments ), "$label does not malloc barrier storage" );
         ok( grep( { /barrier_create\.barrier\.zero\[0\]/ } @comments ), "$label zeroes barrier storage" );
         if ( $kind eq 'windows' ) {
             ok( !grep( { /pthread_barrier_/ } @comments ), "$label does not emit POSIX barrier calls" );

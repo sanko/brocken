@@ -1,7 +1,8 @@
 package Brocken::Jenny::RwLock v0.0.1 {
 
-    # Native lowering for process-owned reader-writer locks. Storage is malloc'd and zeroed by create; POSIX then runs
-    # pthread_rwlock_init, while Windows uses SRWLOCK_INIT (all zeroes) and needs no constructor call. The lock/unlock
+    # Native lowering for process-owned reader-writer locks. Storage comes from the process shared arena via bump_alloc
+    # and is zeroed by create; POSIX then runs pthread_rwlock_init, while Windows uses SRWLOCK_INIT (all zeroes) and
+    # needs no constructor call. The lock/unlock
     # opcodes choose the shared or exclusive primitive directly, so no runtime helper is exported and the ABI stays at
     # abi_v1. The same MIR shape works for x86-64, ARM64, and RISC-V64.
 
@@ -73,7 +74,7 @@ package Brocken::Jenny::RwLock v0.0.1 {
 
         if ( $opcode eq 'rwlock_create' ) {
             my $dst = _vreg( $inst->name, $ptr );
-            Brocken::Jenny::ThreadHeap::alloc( $mbb, $platform, $dst, RWLOCK_SIZE(), $tag );
+            Brocken::Jenny::ThreadHeap::alloc_shared( $mbb, $platform, $dst, RWLOCK_SIZE(), $tag );
             Brocken::Jenny::ThreadHeap::zero( $mbb, $dst, RWLOCK_SIZE(), "$tag.rwlock" );
             _emit_registered_call( $mbb, $platform, 'pthread_rwlock_init', [ $dst, _imm(0) ], $tag )
                 unless $platform->is_windows;

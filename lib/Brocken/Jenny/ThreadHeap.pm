@@ -7,6 +7,10 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
     # argument block, and handle record are malloc'd so a detached worker can never outlive storage owned by the
     # parent frame. Join, detach, and the synthesized worker converge on thread_record_release so exactly one caller
     # frees the record after both the OS handle and the worker body are finished with it.
+    #
+    # Long-lived synchronization handles have a different lifetime. Condvar, rwlock, barrier, once, and semaphore
+    # creates allocate their zeroed platform blocks from the shared arena through bump_alloc, so every worker sees the
+    # same storage without a new runtime helper or export. Mutex handles remain on the existing malloc path.
 
     use v5.42;
     no warnings qw[portable];
@@ -57,6 +61,27 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
         $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), _imm($size) ], "$comment: malloc size" ) );
         $mbb->add_instruction( _mi( 'call_func', [ _func('malloc') ], "$comment: malloc" ) );
         $mbb->add_instruction( _mi( 'mov', [ $dst, _phys( $platform->abi->return_register ) ], $comment ) );
+        return $dst;
+    }
+
+    # Allocate process-lifetime synchronization storage from the caller's shared arena. The hidden ICB arrives as
+    # %__heap_base, exactly as it does for channel calls that allocate in the receiver's heap; bump_alloc takes the
+    # process lock internally when a SHARED_HEAP state block is published and aliases the main ICB otherwise.
+    sub alloc_shared ( $mbb, $platform, $dst, $size, $comment ) {
+        my $ptr  = Brocken::Lindsay::IR::Type::ptr();
+        my @args = $platform->abi->argument_locations( [ 'int', 'int' ] )->@*;
+        $mbb->add_instruction(
+            _mi( 'mov', [ _phys( $args[0] ), _vreg( '%__heap_base', $ptr ) ], "$comment: bump_alloc arg0 heap_base" )
+        );
+        $mbb->add_instruction(
+            _mi( 'mov', [ _phys( $args[1] ), _imm($size) ], "$comment: bump_alloc arg1 size" )
+        );
+        $mbb->add_instruction(
+            _mi( 'call_func', [ _func('Brocken::Runtime::bump_alloc') ], "$comment: bump_alloc" )
+        );
+        $mbb->add_instruction(
+            _mi( 'mov', [ $dst, _phys( $platform->abi->return_register ) ], "$comment: shared arena" )
+        );
         return $dst;
     }
 

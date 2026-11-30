@@ -1,7 +1,8 @@
 package Brocken::Jenny::Once v0.0.1 {
 
-    # Native lowering for typed once objects. A once object is a process-owned mutex, condition variable, and i64 state
-    # word. Initialization is claimed under the mutex; concurrent callers wait on the condition variable until the owner
+    # Native lowering for typed once objects. A once object is a shared-arena mutex, condition variable, and i64 state
+    # word allocated with bump_alloc. Initialization is claimed under the mutex; concurrent callers wait on the condition
+    # variable until the owner
     # publishes completion or failure. No native once API is used, so macOS needs no unavailable primitive, and no
     # runtime helper is exported: the ABI marker stays at abi_v1 and the same MIR shape works on every native backend.
 
@@ -220,7 +221,7 @@ package Brocken::Jenny::Once v0.0.1 {
 
         if ( $opcode eq 'once_create' ) {
             my $dst = _vreg( $inst->name, $ptr );
-            Brocken::Jenny::ThreadHeap::alloc( $mbb, $platform, $dst, ONCE_SIZE(), $tag );
+            Brocken::Jenny::ThreadHeap::alloc_shared( $mbb, $platform, $dst, ONCE_SIZE(), $tag );
             Brocken::Jenny::ThreadHeap::zero( $mbb, $dst, ONCE_SIZE(), "$tag.once" );
             return _emit_create( $mbb, $platform, $dst, $tag );
         }

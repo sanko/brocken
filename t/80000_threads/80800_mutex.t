@@ -258,6 +258,7 @@ subtest 'all native backends lower mutex IR to platform primitives' => sub {
         my $lowerer  = $class->new( platform => $platform );
         my @comments = map { mir_comments($_) } map { $lowerer->lower($_) } ( $func );
         ok( grep( { /mutex_create: malloc/ } @comments ), "$label allocates mutex storage" );
+        ok( !grep( { /mutex_create: bump_alloc/ } @comments ), "$label keeps mutex storage on malloc" );
         if ( defined $init ) {
             ok( grep( { /\Q$init\E arg/ } @comments ), "$label calls $init" );
         }

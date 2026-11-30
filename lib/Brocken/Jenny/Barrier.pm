@@ -2,8 +2,9 @@ package Brocken::Jenny::Barrier v0.0.1 {
 
     # Native lowering for process-owned barriers. Windows and POSIX use their direct barrier APIs. Darwin never shipped
     # pthread_barrier_*, so macOS gets a process-owned mutex/condvar rendezvous with generation counters instead; source
-    # and IR semantics are identical and no unavailable symbol reaches Mach-O. Storage is malloc'd and zeroed by create,
-    # and every synchronization handle stays client-owned. No runtime helper is exported, so the ABI marker stays at
+    # and IR semantics are identical and no unavailable symbol reaches Mach-O. Storage comes from the process shared
+    # arena via bump_alloc and is zeroed by create, and every synchronization handle stays client-owned. No new runtime
+    # helper is exported, so the ABI marker stays at
     # abi_v1 and the same MIR shape works for x86-64 and AArch64.
 
     use v5.42;
@@ -184,11 +185,11 @@ package Brocken::Jenny::Barrier v0.0.1 {
             my $count = $ops->[0];
             my $dst   = _vreg( $inst->name, $ptr );
             if ( $platform->is_macos ) {
-                Brocken::Jenny::ThreadHeap::alloc( $mbb, $platform, $dst, MACOS_BARRIER_SIZE(), $tag );
+                Brocken::Jenny::ThreadHeap::alloc_shared( $mbb, $platform, $dst, MACOS_BARRIER_SIZE(), $tag );
                 Brocken::Jenny::ThreadHeap::zero( $mbb, $dst, MACOS_BARRIER_SIZE(), "$tag.barrier" );
                 return _emit_emulated_create( $mbb, $platform, $dst, $count, $tag );
             }
-            Brocken::Jenny::ThreadHeap::alloc( $mbb, $platform, $dst, BARRIER_SIZE(), $tag );
+            Brocken::Jenny::ThreadHeap::alloc_shared( $mbb, $platform, $dst, BARRIER_SIZE(), $tag );
             Brocken::Jenny::ThreadHeap::zero( $mbb, $dst, BARRIER_SIZE(), "$tag.barrier" );
             if ( $platform->is_windows ) {
                 _emit_registered_call( $mbb, $platform, $init, [ $dst, $count, _imm(0) ], $tag );
