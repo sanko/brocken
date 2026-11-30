@@ -177,8 +177,8 @@ BROCKEN
     like( $text, qr/rwlock_read_unlock ptr /,        'read unlock carries the typed handle' );
     like( $text, qr/rwlock_write_lock ptr /,         'write lock carries the typed handle' );
     like( $text, qr/rwlock_write_unlock ptr /,       'write unlock carries the typed handle' );
-    my $checks = () = $text =~ /and i64 %\d+, 32/g;
-    cmp_ok( $checks, '>=', 8, 'rwlock operations check CAP_SHARED_THREADS' );
+    my $checks = () = $text =~ /and i64 %\d+, 128/g;
+    cmp_ok( $checks, '>=', 8, 'rwlock operations check CAP_SHARED_MEMORY' );
     like( $text, qr/try_body/,  'scoped locks install a hidden try body' );
     like( $text, qr/finally/,   'scoped locks install a hidden finalizer' );
     my $releases = () = $text =~ /rwlock_(?:read|write)_unlock ptr /g;

@@ -147,7 +147,9 @@ C<Brocken::ICB::MEM_LIMIT>, and C<Brocken::ICB::CAPABILITIES> relative to the he
 This is worth stating plainly because the runtime alone does not do it. The runtime's C<init_isolate> zeroes those
 three words, and if a program were built without going through this lowerer it would run with no fuel and no
 capabilities. The lowerer overwrites all three at the top of C<main>, so the C<$Brocken::default_*> values are what a
-compiled program actually gets.
+compiled program actually gets. Policy masks are normalized before lowering: the legacy C<CAP_SHARED_THREADS> bit
+enables the shared domain. On its own it expands to C<CAP_THREAD_CREATE> and C<CAP_SHARED_MEMORY>, while omitting it
+clears both gates; supplying it with one fine-grained bit selects only that gate.
 
 Fuel is a counter, not a flag. Every function that has a heap base decrements C<[hb+FUEL]> at its entry and at every
 call site, and branches to a shared exhaustion block when the result would go at or below zero. That block stores
@@ -163,7 +165,9 @@ that threw first keeps C<ERR_THROW>.
 
 A denied capability takes the same exit path as exhausted fuel. The capability check reads C<[hb+CAPABILITIES]>, tests
 the bit the operation requires, and branches to the same exit block on failure, so a capability denial and running out
-of fuel are indistinguishable in the control flow and differ only in the error code left behind.
+of fuel are indistinguishable in the control flow and differ only in the error code left behind. Thread creation tests
+C<CAP_THREAD_CREATE>; shared handles, synchronization objects, atomics, and cancellation test C<CAP_SHARED_MEMORY>.
+Isolate workers clear all three shared bits before entering their bodies.
 
 Structured cancellation adds a third cooperative branch to that exit. An active token is a shared C<Atomic<i64>> cell
 published through the same state block as the typed atomics. Loop checks, call sites, channel operations, and thread
@@ -208,9 +212,10 @@ deep-copy aggregates into the receiving heap.
 C<Brocken::thread_create(worker, ...)>, C<thread_join($handle)>, C<thread_join_result($handle)>,
 C<thread_detach($handle)>, C<thread_id()>, C<thread_yield()>, C<thread_sleep($duration_ms)>, and
 C<thread_is_alive($handle)> are the native source-level surface of the explicitly gated shared-memory thread domain.
-Every one of them requires C<use feature 'brocken_shared_threads';>, a native target, and C<CAP_SHARED_THREADS>; Wasm
+Every one of them requires C<use feature 'brocken_shared_threads';>, a native target, and C<CAP_THREAD_CREATE>; Wasm
 rejects the source call and hand-built thread IR with the same C<Shared-memory threads are not supported on Wasm
-targets at> diagnostic. The join, checked join, detach, and liveness intrinsics accept only a value whose source type is
+targets at> diagnostic. The operations themselves do not require C<CAP_SHARED_MEMORY>; a policy may allow thread
+creation while withholding shared-memory access. The join, checked join, detach, and liveness intrinsics accept only a value whose source type is
 C<thread>. Sleep accepts any 64-bit-or-narrow integer duration.
 
 Shared cycles are forbidden in v1. A C<shared> local, parameter, thread argument, or atomic cell holds a raw
@@ -244,8 +249,8 @@ like C<shared>, but the lowerer keeps the element spelling as source-type metada
 C<atomic_load>/C<atomic_store>/C<atomic_exchange>/C<atomic_cmpxchg>/C<atomic_fetch_add> intrinsics accept only those
 typed cells and emit atomic IR carrying the element type; C<fetch_add> is limited to C<Atomic<i64>> and
 C<Atomic<u64>>. The legacy C<atomic_*_i64> cell intrinsics still accept plain C<shared> cells or C<Atomic<i64>> cells.
-Every atomic emits the capability check and publishes the shared state block before the operation, and every accepted
-order is serialized by the process mutex on native targets. Wasm rejects both the source calls and hand-built atomic
+Every atomic emits the C<CAP_SHARED_MEMORY> check and publishes the shared state block before the operation, and every
+accepted order is serialized by the process mutex on native targets. Wasm rejects both the source calls and hand-built atomic
 IR. No atomic helper is exported from the runtime, so C<Brocken::Runtime::abi_v1> is unchanged. The safe-tier
 cancellation markers reuse this publication path and the same release/acquire orders for C<Atomic<i64>> tokens; they
 add no new IR opcode or exported helper.

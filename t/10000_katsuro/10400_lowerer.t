@@ -1192,7 +1192,7 @@ BROCKEN
     like( $text, qr/try_body_\d+:/,                    'both scopes install hidden try bodies' );
     like( $text, qr/catch_\d+:/,                       'once installs a hidden catch path' );
     like( $text, qr/finally_\d+:/,                     'both scopes install hidden finalizers' );
-    my $caps = () = $text =~ /and i64 %\d+, 32/g;
-    cmp_ok( $caps, '>=', 5, 'once and every semaphore operation check CAP_SHARED_THREADS' );
+    my $caps = () = $text =~ /and i64 %\d+, 128/g;
+    cmp_ok( $caps, '>=', 5, 'once and every semaphore operation check CAP_SHARED_MEMORY' );
 };
 done_testing;

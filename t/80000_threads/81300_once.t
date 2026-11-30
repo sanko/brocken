@@ -176,7 +176,7 @@ BROCKEN
     like( $text, qr/\bonce_create\b/, 'create has a distinct IR opcode' );
     like( $text, qr/once_enter ptr /, 'enter carries the typed handle' );
     like( $text, qr/once_finish ptr /, 'finish publishes through the typed handle' );
-    like( $text, qr/and i64 %\d+, 32/, 'once operations check CAP_SHARED_THREADS' );
+    like( $text, qr/and i64 %\d+, 128/, 'once operations check CAP_SHARED_MEMORY' );
     like( $text, qr/try_body_\d+:/, 'once installs a hidden try body' );
     like( $text, qr/finally_\d+:/, 'once installs a hidden finalizer' );
     like( $text, qr/__bkn_once_status_0/, 'once claim token is kept in a hidden local' );

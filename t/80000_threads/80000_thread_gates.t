@@ -264,7 +264,7 @@ BROCKEN
     );
 };
 
-subtest 'every thread intrinsic emits a CAP_SHARED_THREADS check' => sub {
+subtest 'every thread intrinsic emits a CAP_THREAD_CREATE check' => sub {
     my $module = Brocken->new->compile(<<'BROCKEN');
 use feature 'brocken_native_types';
 use feature 'brocken_shared_threads';
@@ -291,16 +291,16 @@ BROCKEN
     my $text = $module->as_string;
     my @blocks = grep { /^cap_violation_\d+:/ } split /\n/, $text;
     ok( @blocks >= 8, 'all eight thread intrinsics lower a capability check' );
-    like( $text, qr/and i64 \%\d+, 32/, 'the check masks CAP_SHARED_THREADS (bit 32)' );
+    like( $text, qr/and i64 \%\d+, 64/, 'the check masks CAP_THREAD_CREATE (bit 64)' );
 };
 
-subtest 'missing CAP_SHARED_THREADS blocks thread_create at runtime' => sub {
+subtest 'clearing the shared capability gates blocks thread_create at runtime' => sub {
     my $host = Brocken->new->platform;
 SKIP: {
         skip 'runtime capability check needs a native x86-64 host', 2
             unless $host->is_native && $host->is_x64 && !$host->is_solaris;
 
-        my $brocken = Brocken->new( capabilities => $Brocken::default_capabilities & ~$Brocken::CAP_SHARED_THREADS );
+        my $brocken = Brocken->new( capabilities => $Brocken::default_capabilities & ~$Brocken::CAP_SHARED_CAPABILITIES );
         my $module = eval { $brocken->compile(<<'BROCKEN') };
 use feature 'brocken_native_types';
 use feature 'brocken_shared_threads';
@@ -314,7 +314,7 @@ my ptr $hb = Brocken::heap_base();
 my i64 $err = Brocken::load_i64(Brocken::ptr_add($hb, 72));
 exit($err);
 BROCKEN
-        ok( $module, 'compiles with the shared-thread capability removed' ) or diag($@);
+        ok( $module, 'compiles with the shared capability gates removed' ) or diag($@);
         if ($module) {
             my $funcs = $brocken->codegen->emit_functions( $module->functions );
             my $exe   = temp_path('thread_cap') . $brocken->ext;

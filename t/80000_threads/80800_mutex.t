@@ -166,7 +166,7 @@ BROCKEN
     like( $text, qr/\bmutex_create\b/, 'create has a distinct IR opcode' );
     like( $text, qr/mutex_acquire ptr /, 'acquire carries the typed handle' );
     like( $text, qr/mutex_release ptr /, 'release carries the typed handle' );
-    like( $text, qr/and i64 %\d+, 32/, 'mutex operations check CAP_SHARED_THREADS' );
+    like( $text, qr/and i64 %\d+, 128/, 'mutex operations check CAP_SHARED_MEMORY' );
     like( $text, qr/try_body_\d+:/, 'lock installs a hidden try body' );
     like( $text, qr/finally_\d+:/, 'lock installs a hidden finalizer' );
     my $releases = () = $text =~ /mutex_release ptr /g;

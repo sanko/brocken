@@ -174,8 +174,8 @@ C<< handoff (N, TYPE $name = EXPR) { ... } >> is safe-tier cross-worker state tr
 literal no greater than 64 and defaults to one. EXPR is evaluated once in the parent while a hidden guard holds a
 mutex. The parser creates an ordinary deep-copy channel, sends one copy of the seed per worker, and generates one
 static isolate worker. Each worker receives its copy, binds it to C<$name> as a lexical of its own body, and runs the
-user statements. The mutex stays in the parent because isolates deliberately clear C<CAP_SHARED_THREADS>; the worker
-never sees the channel or mutex handle. A hidden C<try>/C<finally> joins every worker and closes the channel. The
+user statements. The mutex stays in the parent because isolates deliberately clear every shared capability bit; the
+worker never sees the channel or mutex handle. A hidden C<try>/C<finally> joins every worker and closes the channel. The
 payload follows the same lexical rules as C<guard>: reads after the scope, shadowing an outer lexical, and later
 redeclarations are compile errors. Wasm rejects the generated mutex and isolates through the shared-thread guards.
 
@@ -192,7 +192,8 @@ binds C<$token> to it as a lexical of the body, and records the name while the b
 existing lexical or guard payload is a compile error, as is a later redeclaration of the same name. The parser emits
 an enter marker before the user body and a leave marker after it; the lowerer uses those markers to install the token
 at loop checks, calls, channel operations, and thread creation. C<cancellation> inside a C<handoff> body is rejected
-because isolates clear C<CAP_SHARED_THREADS>; C<handoff> inside a cancellation scope is rejected for the same reason.
+because isolates clear every shared capability bit; C<handoff> inside a cancellation scope is rejected for the same
+reason.
 
 C<cancel();> requests the innermost active token and C<< cancel($token); >> requests a named active token. Any other
 argument, or a call outside a cancellation scope, is a compile error. Both spellings lower to the internal

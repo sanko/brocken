@@ -29,7 +29,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     field $guarded_names = [];           # payload names currently visible inside a `guard` block
     field $guard_payload_names = {};     # every payload name introduced by a `guard` in this parse
     field $cancellation_names = [];      # cancellation token names currently in scope
-    field $handoff_body_depth = 0;       # inside a handoff worker body, where CAP_SHARED_THREADS is cleared
+    field $handoff_body_depth = 0;       # inside a handoff worker body, where all shared capability bits are cleared
     field $known_names = {};             # lexical names already declared in source order, for shadow checks
 
     # Precedence constants
@@ -1388,9 +1388,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
 
     # `handoff (N, TYPE $name = EXPR) { ... }` is safe-tier cross-worker state transfer. The initializer is evaluated
     # once in the parent under a hidden guard, copied through an ordinary deep-copy channel into N share-nothing
-    # isolate workers, and bound to `$name` as a lexical owned by each worker. Isolates deliberately drop
-    # CAP_SHARED_THREADS, so the mutex stays with the parent that performs the copies; the worker body receives only
-    # its private value. N is a positive literal and defaults to one. Joins and the channel close live in a hidden
+    # isolate workers, and bound to `$name` as a lexical owned by each worker. Isolates deliberately drop every
+    # shared capability bit, so the mutex stays with the parent that performs the copies; the worker body receives
+    # only its private value. N is a positive literal and defaults to one. Joins and the channel close live in a hidden
     # finally, so a worker cannot outlive the scope and no raw handle is exposed to the user.
     method parse_handoff() {
         my $token = $self->advance();
@@ -1478,7 +1478,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $seed_guard = $self->_build_guard_block( $token, $var_token, $type, $seed, $init, $send_block );
 
         # Each isolate owns the value it receives. The source name is lexical to the worker body; there is no mutex in
-        # the worker because isolates deliberately run without CAP_SHARED_THREADS.
+        # the worker because isolates deliberately run without any shared capability bit.
         my $recv_decl = $self->_stamp_generated(
             Brocken::Katsuro::AST::Stmt::VarDecl->new(
                 $self->_pos_token($token),

@@ -180,8 +180,8 @@ BROCKEN
     like( $text, qr/condvar_wait ptr /, 'wait carries the typed condvar handle' );
     like( $text, qr/condvar_signal ptr /, 'signal carries the typed condvar handle' );
     like( $text, qr/condvar_broadcast ptr /, 'broadcast carries the typed condvar handle' );
-    my $checks = () = $text =~ /and i64 %\d+, 32/g;
-    cmp_ok( $checks, '>=', 4, 'condvar operations check CAP_SHARED_THREADS' );
+    my $checks = () = $text =~ /and i64 %\d+, 128/g;
+    cmp_ok( $checks, '>=', 4, 'condvar operations check CAP_SHARED_MEMORY' );
 };
 
 subtest 'condvar IR builders derive from CondvarOp and render distinctly' => sub {

@@ -172,8 +172,8 @@ BROCKEN
     like( $text, qr/alloca ptr[^\n]*type="barrier"/, 'barrier variable keeps its source type in IR metadata' );
     like( $text, qr/%\d+ = barrier_create i64 3\b/, 'create carries the participant count' );
     like( $text, qr/barrier_wait ptr /,               'wait carries the typed handle' );
-    my $checks = () = $text =~ /and i64 %\d+, 32/g;
-    cmp_ok( $checks, '>=', 2, 'barrier operations check CAP_SHARED_THREADS' );
+    my $checks = () = $text =~ /and i64 %\d+, 128/g;
+    cmp_ok( $checks, '>=', 2, 'barrier operations check CAP_SHARED_MEMORY' );
 };
 
 subtest 'barrier IR builders derive from BarrierOp and render distinctly' => sub {

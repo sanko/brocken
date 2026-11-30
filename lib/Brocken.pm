@@ -25,7 +25,24 @@ class Brocken v0.0.1 {
     our $CAP_NET      = 1 << 2;             # 4   - network access
     our $CAP_SYSTEM   = 1 << 3;             # 8   - system() / process spawn
     our $CAP_FFI      = 1 << 4;             # 16  - syscall / libc / raw FFI
-    our $CAP_SHARED_THREADS = 1 << 5;       # 32  - shared-memory threads and atomics
+    our $CAP_SHARED_THREADS = 1 << 5;       # 32  - legacy shared-domain enable bit
+    our $CAP_THREAD_CREATE  = 1 << 6;       # 64  - create and observe OS threads
+    our $CAP_SHARED_MEMORY  = 1 << 7;       # 128 - shared handles, atomics, and cancellation
+
+    # Composite mask of every shared bit. The lowerer checks the two fine-grained bits; this mask is used to deny or
+    # isolate all shared work at once. CAP_SHARED_THREADS stays at 32 as the shared-domain enable bit: granting it
+    # alone enables every shared gate, while omitting it denies every shared gate. A caller that supplies it together
+    # with one fine-grained bit selects only that gate.
+    our $CAP_SHARED_CAPABILITIES = $CAP_SHARED_THREADS | $CAP_THREAD_CREATE | $CAP_SHARED_MEMORY;    # 224
+
+    sub _normalize_capabilities {
+        my ($caps) = @_;
+        return $caps unless defined $caps;
+        return $caps & ~$CAP_SHARED_CAPABILITIES unless $caps & $CAP_SHARED_THREADS;
+        my $gates = $caps & ( $CAP_THREAD_CREATE | $CAP_SHARED_MEMORY );
+        return $caps | $CAP_SHARED_CAPABILITIES if !$gates;
+        return $caps;
+    }
 
     # The three runtime limits are per instance. Each one falls back to the package variable above, so a class method
     # can move the default for every instance built afterwards without touching the ones that already exist.
@@ -35,7 +52,7 @@ class Brocken v0.0.1 {
         my %opts = @args;
         $Brocken::default_fuel         = $opts{fuel}         if exists $opts{fuel};
         $Brocken::default_mem_limit    = $opts{mem_limit}    if exists $opts{mem_limit};
-        $Brocken::default_capabilities = $opts{capabilities} if exists $opts{capabilities};
+        $Brocken::default_capabilities = _normalize_capabilities( $opts{capabilities} ) if exists $opts{capabilities};
         return;
     }
 
@@ -79,7 +96,9 @@ class Brocken v0.0.1 {
     #
     ADJUST {
         # Normalize once here so every backend sees the same defaults, including callers that construct a codegen
-        # directly with a partial hash.
+        # directly with a partial hash. The capabilities helper normalizes the legacy shared-domain enable bit into
+        # the two gates the lowerer actually emits.
+        $capabilities = _normalize_capabilities($capabilities);
         $output = Brocken::Jenny::Codegen::normalize_output_options($output);
 
         # The platform knows which back end targets it, and which extension the output needs, so there is no dispatch

@@ -218,7 +218,12 @@ The bits in that mask are:
 - `$Brocken::CAP_NET` - network access
 - `$Brocken::CAP_SYSTEM` - `system()` and process spawn
 - `$Brocken::CAP_FFI` - syscall, libc, and raw FFI
-- `$Brocken::CAP_SHARED_THREADS` - shared-memory threads and atomics
+- `$Brocken::CAP_SHARED_THREADS` - legacy shared-domain enable bit (bit 32)
+- `$Brocken::CAP_THREAD_CREATE` - create and observe OS threads
+- `$Brocken::CAP_SHARED_MEMORY` - shared handles, atomics, and cancellation
+
+The legacy `$Brocken::CAP_SHARED_THREADS` bit is the shared-domain enable bit. Granting it alone expands to all three
+shared bits; omitting it denies all three. Supplying it together with just one fine-grained bit selects only that gate.
 
 # METHODS
 

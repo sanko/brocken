@@ -181,7 +181,7 @@ BROCKEN
     like( $text, qr/\bsemaphore_create\b/, 'create has a distinct IR opcode' );
     like( $text, qr/semaphore_wait ptr /, 'wait carries the typed handle' );
     like( $text, qr/semaphore_post ptr /, 'post carries the typed handle' );
-    like( $text, qr/and i64 %\d+, 32/, 'semaphore operations check CAP_SHARED_THREADS' );
+    like( $text, qr/and i64 %\d+, 128/, 'semaphore operations check CAP_SHARED_MEMORY' );
     like( $text, qr/try_body_\d+:/, 'permit installs a hidden try body' );
     like( $text, qr/finally_\d+:/, 'permit installs a hidden finalizer' );
     my $waits = () = $text =~ /semaphore_wait ptr /g;

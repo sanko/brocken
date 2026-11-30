@@ -10920,8 +10920,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         for my $policy (
             [ Brocken::ICB::FUEL(),          $fuel ],
             [ Brocken::ICB::MEMORY_LIMIT(),  $mem_limit ],
-            # A share-nothing isolate never inherits permission to spawn shared-memory threads.
-            [ Brocken::ICB::CAPABILITIES(),  $capabilities & ~$Brocken::CAP_SHARED_THREADS ],
+            # A share-nothing isolate never inherits any shared capability: no threads, no shared handles, no atomics.
+            [ Brocken::ICB::CAPABILITIES(),  $capabilities & ~$Brocken::CAP_SHARED_CAPABILITIES ],
         ) {
             my ( $offset, $value ) = $policy->@*;
             my $addr = $wb->build_add( $params[0], Brocken::Lindsay::IR::Constant->new( type => $i64, value => $offset ) );
@@ -11080,7 +11080,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_mutex_require_feature( 'mutex_create', $ast );
         $self->_thread_require_native($ast);
         Carp::croak( "Brocken::mutex_create expects no arguments at " . $self->_loc($ast) ) if $ast->args->@*;
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $builder->build_mutex_create( undef, $line, $col );
     }
 
@@ -11090,7 +11090,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_thread_require_native($ast);
         Carp::croak( "Brocken::$op expects one mutex handle at " . $self->_loc($ast) ) unless @$args == 1;
         my $handle = $self->_mutex_require_handle( $ast->args->[0], $args->[0], $op );
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $op eq 'mutex_acquire'
             ? $builder->build_mutex_acquire( $handle, $line, $col )
             : $builder->build_mutex_release( $handle, $line, $col );
@@ -11124,7 +11124,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_condvar_require_feature( 'condvar_create', $ast );
         $self->_thread_require_native($ast);
         Carp::croak( "Brocken::condvar_create expects no arguments at " . $self->_loc($ast) ) if $ast->args->@*;
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $builder->build_condvar_create( undef, $line, $col );
     }
 
@@ -11134,7 +11134,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_thread_require_native($ast);
         Carp::croak( "Brocken::$op expects one condvar handle at " . $self->_loc($ast) ) unless @$args == 1;
         my $handle = $self->_condvar_require_handle( $ast->args->[0], $args->[0], $op );
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $op eq 'condvar_signal'
             ? $builder->build_condvar_signal( $handle, $line, $col )
             : $builder->build_condvar_broadcast( $handle, $line, $col );
@@ -11165,7 +11165,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Brocken::condvar_wait mutex must be the active lock handle at " . $self->_loc($ast) )
             unless $matches;
 
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $builder->build_condvar_wait( $condvar, $active->{handle}, $line, $col );
     }
 
@@ -11200,7 +11200,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_rwlock_require_feature( 'rwlock_create', $ast );
         $self->_thread_require_native($ast);
         Carp::croak( "Brocken::rwlock_create expects no arguments at " . $self->_loc($ast) ) if $ast->args->@*;
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $builder->build_rwlock_create( undef, $line, $col );
     }
 
@@ -11210,7 +11210,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_thread_require_native($ast);
         Carp::croak( "Brocken::$op expects one rwlock handle at " . $self->_loc($ast) ) unless @$args == 1;
         my $handle = $self->_rwlock_require_handle( $ast->args->[0], $args->[0], $op );
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $builder->build_rwlock_read_lock( $handle, $line, $col )   if $op eq 'rwlock_read_lock';
         return $builder->build_rwlock_read_unlock( $handle, $line, $col ) if $op eq 'rwlock_read_unlock';
         return $builder->build_rwlock_write_lock( $handle, $line, $col )  if $op eq 'rwlock_write_lock';
@@ -11258,7 +11258,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             unless $ast->args->@* == 1;
         my $count_ast = $ast->args->[0];
         my $count = $self->_barrier_require_count( $count_ast, $self->lower_expression($count_ast), 'barrier_create' );
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $builder->build_barrier_create( $count, undef, $line, $col );
     }
 
@@ -11269,7 +11269,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Brocken::barrier_wait expects one barrier handle at " . $self->_loc($ast) )
             unless @$args == 1;
         my $barrier = $self->_barrier_require_handle( $ast->args->[0], $args->[0], 'barrier_wait' );
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $builder->build_barrier_wait( $barrier, $line, $col );
     }
 
@@ -11450,7 +11450,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_thread_require_feature( 'once_create', $ast );
         $self->_thread_require_native($ast);
         Carp::croak( "Brocken::once_create expects no arguments at " . $self->_loc($ast) ) if $ast->args->@*;
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $builder->build_once_create( undef, $line, $col );
     }
 
@@ -11470,7 +11470,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 unless $status->type && $status->type->kind eq 'int' && $status->type->bits <= 64;
             $status = $self->maybe_convert_type( $status, Brocken::Lindsay::IR::Type::i64(), $line, $col, 1 );
         }
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $builder->build_once_enter( $once, undef, $line, $col ) if $op eq 'once_enter';
         return $builder->build_once_finish( $once, $status, $line, $col );
     }
@@ -11509,7 +11509,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $count_ast = $ast->args->[0];
         my $count = $self->_semaphore_require_count(
             $count_ast, $self->lower_expression($count_ast), 'semaphore_create' );
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $builder->build_semaphore_create( $count, undef, $line, $col );
     }
 
@@ -11520,7 +11520,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Brocken::$op expects one semaphore handle at " . $self->_loc($ast) )
             unless @$args == 1;
         my $sem = $self->_semaphore_require_handle( $ast->args->[0], $args->[0], $op );
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $builder->build_semaphore_wait( $sem, $line, $col ) if $op eq 'semaphore_wait';
         return $builder->build_semaphore_post( $sem, $line, $col );
     }
@@ -11997,7 +11997,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $finish_ret = $wb->build_select( $detached, $zero_i64, $finish_ret, undef, $line, $col );
         $wb->build_ret($finish_ret);
 
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
         my $init = $functions->{'Brocken::Runtime::thread_shared_state_init'}
             or Carp::croak( "thread_create requires the shared-heap runtime at " . $self->_loc($ast) );
         my $hb_sym = $symbols->{'__heap_base'}
@@ -12014,7 +12014,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Brocken::thread_join expects one thread handle at " . $self->_loc($ast) )
             unless @$args == 1;
         my $handle = $self->_thread_require_handle( $ast->args->[0], $args->[0], 'thread_join' );
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
         return $builder->build_thread_join( $handle, undef, $line, $col );
     }
 
@@ -12031,7 +12031,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Brocken::thread_join_result returns a (value, exception) pair and must be used in list context at "
             . $self->_loc($ast) )
             unless $_list_ctx;
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
 
         my $i64_type = Brocken::Lindsay::IR::Type::i64();
         my $ptr_type = Brocken::Lindsay::IR::Type::ptr();
@@ -12059,7 +12059,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Brocken::thread_detach expects one thread handle at " . $self->_loc($ast) )
             unless @$args == 1;
         my $handle = $self->_thread_require_handle( $ast->args->[0], $args->[0], 'thread_detach' );
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
         return $builder->build_thread_detach( $handle, $line, $col );
     }
 
@@ -12068,7 +12068,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_thread_require_feature( 'thread_id', $ast );
         $self->_thread_require_native($ast);
         Carp::croak( "Brocken::thread_id expects no arguments at " . $self->_loc($ast) ) if @$args;
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
         return $builder->build_thread_id( undef, $line, $col );
     }
 
@@ -12077,7 +12077,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_thread_require_feature( 'thread_yield', $ast );
         $self->_thread_require_native($ast);
         Carp::croak( "Brocken::thread_yield expects no arguments at " . $self->_loc($ast) ) if @$args;
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
         return $builder->build_thread_yield( $line, $col );
     }
 
@@ -12088,7 +12088,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Brocken::thread_sleep expects one duration argument at " . $self->_loc($ast) )
             unless @$args == 1;
         my $ms = $self->_atomic_require_value( $ast->args->[0], $args->[0], 'i64', 'thread_sleep' );
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
 
         # A negative duration is a no-op rather than a huge unsigned wait. Derive the POSIX timespec split here so every
         # backend consumes the same canonical operands; Windows uses only the clamped millisecond operand.
@@ -12108,7 +12108,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Brocken::thread_is_alive expects one thread handle at " . $self->_loc($ast) )
             unless @$args == 1;
         my $handle = $self->_thread_require_handle( $ast->args->[0], $args->[0], 'thread_is_alive' );
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
         return $builder->build_thread_is_alive( $handle, undef, $line, $col );
     }
 
@@ -12137,7 +12137,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_thread_require_native($ast);
         Carp::croak( "__cancel_token_create expects no arguments at " . $self->_loc($ast) )
             if $ast->args->@*;
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         my $cell = $self->_emit_cell_alloc( Brocken::Lindsay::IR::Type::i64(), $line, $col );
         $builder->build_store( $self->_const_i64(0), $cell, $line, $col );
         return $cell;
@@ -12172,7 +12172,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $arg   = $ast->args->[0];
         my $value = $self->lower_expression($arg);
         my $token = $self->_require_cancel_token( $arg, $value, 'cancel' );
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         my $state = $self->_atomic_shared_state( $line, $col );
         $builder->build_atomic_store_i64( $state, $token, $self->_const_i64(1), 'release', $line, $col );
         return;
@@ -12184,7 +12184,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # creation call this hook only while a cancellation scope is active.
     method _emit_cancel_check($line, $col) {
         return unless @$_cancel_tokens && defined $fuel_exit_block && $symbols->{'__heap_base'};
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         my $state = $self->_atomic_shared_state( $line, $col );
         my $asked;
         for my $token ( $_cancel_tokens->@* ) {
@@ -12307,7 +12307,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             }
         }
 
-        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
 
         # The atomic IR carries the published shared state block rather than a private ICB: native backends derive the
         # process mutex from it. Publishing here makes atomics usable in the main thread before the first thread_create,

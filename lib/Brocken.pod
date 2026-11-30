@@ -222,9 +222,16 @@ The bits in that mask are:
 
 =item * C<$Brocken::CAP_FFI> - syscall and Affix-declared foreign calls
 
-=item * C<$Brocken::CAP_SHARED_THREADS> - shared-memory threads and atomics
+=item * C<$Brocken::CAP_SHARED_THREADS> - legacy shared-domain enable bit (bit 32)
+
+=item * C<$Brocken::CAP_THREAD_CREATE> - create and observe OS threads
+
+=item * C<$Brocken::CAP_SHARED_MEMORY> - shared handles, atomics, and cancellation
 
 =back
+
+The legacy C<$Brocken::CAP_SHARED_THREADS> bit is the shared-domain enable bit. Granting it alone expands to all three
+shared bits; omitting it denies all three. Supplying it together with just one fine-grained bit selects only that gate.
 
 =head1 METHODS
 

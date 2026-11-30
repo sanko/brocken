@@ -98,8 +98,10 @@ Heap bytes currently in use, compared against C<MEMORY_LIMIT> on every allocatio
 
 =item 104 - C<CAPABILITIES>
 
-The capability bitmask, which the FFI and syscall gates read before acting. See C<$Brocken::CAP_FS_READ> and its
-neighbours in L<Brocken>.
+The capability bitmask, which the FFI, syscall, and shared/thread gates read before acting. See
+C<$Brocken::CAP_FS_READ> and its neighbours in L<Brocken>. The legacy C<$Brocken::CAP_SHARED_THREADS> bit (32) enables
+the shared domain: alone it expands to C<$Brocken::CAP_THREAD_CREATE> (64) and C<$Brocken::CAP_SHARED_MEMORY> (128),
+while omitting it clears both fine-grained gates.
 
 =item 112 - C<GATE_TABLE>
 
