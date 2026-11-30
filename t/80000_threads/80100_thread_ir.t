@@ -181,6 +181,12 @@ subtest 'native source emits the eight thread IR shapes' => sub {
     unlike( $wrapper_text // '', qr/\@Brocken::Runtime::rt_(?:push|pop)_handler/,
         'worker does not allocate handler nodes from the process-shared heap' );
     unlike( $text, qr/isolate_create \@__isolate/, 'shared threads do not reuse an isolate wrapper' );
+
+    my ($entry_text) = $text =~ /(define i64 \@_BROCKEN_ENTRY\(.*?\n\})/s;
+    unlike( $entry_text // '', qr/call .*\@Brocken::Runtime::rt_(?:native_)?throw/,
+        'checked join does not resume the worker unwind on the joining ICB' );
+    unlike( $entry_text // '', qr/call .*\@(?:_Unwind_|RtlUnwindEx)/,
+        'checked join emits no native unwind call in the parent' );
 };
 
 subtest 'thread_sleep clamps and splits its duration before backend lowering' => sub {
@@ -253,6 +259,8 @@ subtest 'every native backend lowers the lifecycle ops to direct calls' => sub {
         ok( grep( { /alive: load release state/ } @comments ), "$triple lowers is_alive to a record-state load" );
         ok( grep( { /alive result/ } @comments ), "$triple materializes the liveness result" );
         ok( grep( { /join: load raw result/ } @comments ), "$triple lowers checked join to a raw result transfer" );
+        ok( grep( { /join: load exception box/ } @comments ), "$triple lowers checked join to an exception-box transfer" );
+        ok( grep( { /release: op=4/ } @comments ), "$triple frees the record without a second exception decref" );
     }
 };
 
