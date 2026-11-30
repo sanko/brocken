@@ -104,6 +104,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $_rwlock_lowered_handles = {}; # refaddr(IR value) -> 1 for handles captured by a synthesized read/write lock cleanup
     field $_once_lowered_handles = {};   # refaddr(IR value) -> 1 for handles captured by a synthesized once cleanup
     field $_semaphore_lowered_handles = {}; # refaddr(IR value) -> 1 for handles captured by a synthesized permit cleanup
+    field $_thread_consumers = {};     # refaddr(handle storage or create result) -> { refaddr(consumer AST) => op }
+    field $_thread_aliases   = {};     # refaddr(handle storage) -> { refaddr(alias storage) => 1 } for typed copies
     field $_active_lock_handles = [];   # stack of { ast, handle, kind, lock_order } for active mutex/read/write lock scopes
     field $_lock_order_edges = {};      # tooling-only nested lock-order graph: key -> { key => 1 }
     field $_lock_order_labels = {};     # stable key -> display label for lock-order diagnostics
@@ -3263,6 +3265,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $_lock_order_edges    = {};
         $_lock_order_labels   = {};
         $_cancel_tokens       = [];
+        $_thread_consumers    = {};
+        $_thread_aliases      = {};
         my $name = $self->_qualify( $ast->name, $ast->package );
         $current_package = $ast->package;
 
@@ -4446,6 +4450,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         $symbols->{ $ast->name } = $alloca;
         $source_types->{ $ast->name } = $ast->type // 'Any';
+        my $thread_key = refaddr($alloca);
+        delete $_thread_consumers->{$thread_key};
+        $self->_thread_clear_alias_group($thread_key);
+        my $init_ast = $ast->init;
+        if ( $init_ast && $init_ast->isa('Brocken::Katsuro::AST::Expr::Var')
+            && ( $source_types->{ $init_ast->name } // '' ) eq 'thread'
+            && $symbols->{ $init_ast->name } ) {
+            $self->_thread_alias_handles( $thread_key, refaddr( $symbols->{ $init_ast->name } ) );
+        }
         $self->_note_regex_descriptor_slot( $ast->name, $ast->postfix ? undef : $ast->init, $alloca );
         for my $a ( $ast->attrs->@* ) {
             Carp::croak( "Unknown variable attribute ':" . $a->{name} . "' at " . $self->_loc($ast) ) unless $a->{name} eq 'weak';
@@ -4804,6 +4817,24 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $rhs_val = $self->lower_expression( $ast->expr );
             $raw_val = $self->_emit_binop_ir( $lhs_val, $rhs_val, $base_op, $line, $col, $ast );
         }
+
+        # A plain assignment installs a new handle in a typed thread slot, so the slot's consumption history starts over.
+        # A self-assignment does not: it would otherwise launder a consumed handle back into an unconsumed one.
+        if ( $ast->op eq '=' && $target->isa('Brocken::Katsuro::AST::Expr::Var') && $target->sigil eq '$'
+            && ( $source_types->{ $target->name } // '' ) eq 'thread' ) {
+            my $key     = refaddr($addr);
+            my $rhs_ast = $ast->expr;
+            my $rhs_key = $rhs_ast->isa('Brocken::Katsuro::AST::Expr::Var')
+                && ( $source_types->{ $rhs_ast->name } // '' ) eq 'thread'
+                && $symbols->{ $rhs_ast->name }
+                ? refaddr( $symbols->{ $rhs_ast->name } )
+                : undef;
+            unless ( defined $rhs_key && $rhs_key == $key ) {
+                delete $_thread_consumers->{$key};
+                $self->_thread_clear_alias_group($key);
+                $self->_thread_alias_handles( $key, $rhs_key ) if defined $rhs_key;
+            }
+        }
         my $val = $self->maybe_convert_type( $raw_val, $stored_type, $line, $col, 1 );
 
         # A native slot handed a value whose static type is unknown (`Any`, a call, an element read) keeps its fast
@@ -5155,6 +5186,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $else_block;
         my $has_else = defined $ast->else || $ast->elsif->@* > 0;
         my $cond     = $self->as_condition( $self->lower_expression( $ast->cond ), $line, $col );
+
+        # Thread-consumption state must not leak from one arm into its sibling. Lower each arm from the same entry
+        # snapshot and union the results at the merge, so a handle consumed on any incoming path stays consumed.
+        my $thread_entry  = $self->_thread_state_snapshot();
+        my $thread_merged = $self->_thread_state_snapshot();
+        my $thread_elsif  = $self->_thread_state_snapshot();
         if ($has_else) {
             $else_block = $func->append_block( $self->unique_block_name('else') );
             $builder->position_at_end($current_block);
@@ -5174,6 +5211,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         unless ( $current_block->terminator ) {
             $builder->build_br( $merge_block, $line, $col );
         }
+        my $thread_then = $self->_thread_state_snapshot();
+        $self->_thread_state_restore($thread_entry);
         if ($has_else) {
             $builder->position_at_end($else_block);
             $current_block = $else_block;
@@ -5188,6 +5227,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     $chain_end = $func->append_block( $self->unique_block_name('else_body') );
                 }
                 $self->lower_elsif_chain( $ast->elsif->[0], $merge_block, \@{ $ast->elsif }, 0, $chain_end );
+                $thread_elsif = $self->_thread_state_snapshot();
+                $self->_thread_state_restore($thread_entry);
                 if ( defined $ast->else ) {
                     $builder->position_at_end($chain_end);
                     $current_block = $chain_end;
@@ -5204,6 +5245,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $builder->build_br( $merge_block, $line, $col );
             }
         }
+        $self->_thread_state_merge( $thread_merged, $thread_then );
+        $self->_thread_state_merge( $thread_merged, $thread_elsif );
+        $self->_thread_state_merge( $thread_merged, $self->_thread_state_snapshot() );
+        $self->_thread_state_restore($thread_merged);
+
         $builder->position_at_end($merge_block);
         $current_block = $merge_block;
     }
@@ -5214,6 +5260,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method lower_elsif_chain( $pair, $merge_block, $all_pairs, $idx, $fallthrough ) {
         my ( $line, $col ) = ( $pair->[0]->line // 0, $pair->[0]->col // 0 );
         my $cond = $self->as_condition( $self->lower_expression( $pair->[0] ), $line, $col );
+
+        # Each elsif link owns its own state path, just like the top-level if arm.
+        my $thread_entry  = $self->_thread_state_snapshot();
+        my $thread_merged = $self->_thread_state_snapshot();
         my $body = $pair->[1];
         my $func = $current_func;
         my $then = $func->append_block( $self->unique_block_name('elsif_then') );
@@ -5235,11 +5285,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         unless ( $current_block->terminator ) {
             $builder->build_br( $merge_block, $line, $col );
         }
+        my $thread_then = $self->_thread_state_snapshot();
+        $self->_thread_state_restore($thread_entry);
         if ( $next_idx < $all_pairs->@* ) {
             $builder->position_at_end($next);
             $current_block = $next;
             $self->lower_elsif_chain( $all_pairs->[$next_idx], $merge_block, $all_pairs, $next_idx, $fallthrough );
         }
+        $self->_thread_state_merge( $thread_merged, $thread_then );
+        $self->_thread_state_merge( $thread_merged, $self->_thread_state_snapshot() );
+        $self->_thread_state_restore($thread_merged);
     }
 
     method lower_while($ast) {
@@ -11042,10 +11097,119 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return undef;
     }
 
-    method _thread_require_handle($ast, $lowered, $op) {
+    # Consumption is a source-level property of a typed handle. A variable's alloca (or captured cell) is the stable
+    # identity across separate uses; a direct `thread_create(...)` result has no storage, so its lowered IR value is the
+    # identity. The set records the consuming source node, not just a boolean, because a synthesized finally body is
+    # lowered on both its cleanup and normal-exit paths and must not reject its own second lowering. Typed copies share
+    # one handle, so aliases are resolved transitively before checking or recording consumption.
+    method _thread_handle_key($ast, $lowered) {
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::Var') && defined $symbols->{ $ast->name } ) {
+            return refaddr( $symbols->{ $ast->name } );
+        }
+        return refaddr($lowered);
+    }
+
+    method _thread_handle_keys($key) {
+        my %keys = ( $key => 1 );
+        my @queue = ($key);
+        while (@queue) {
+            my $current = shift @queue;
+            for my $alias ( keys %{ $_thread_aliases->{$current} // {} } ) {
+                push @queue, $alias unless $keys{$alias}++;
+            }
+        }
+        return keys %keys;
+    }
+
+    method _thread_clear_alias_group($key) {
+        for my $other ( keys %{ $_thread_aliases->{$key} // {} } ) {
+            delete $_thread_aliases->{$other}{$key};
+            delete $_thread_aliases->{$other} unless %{ $_thread_aliases->{$other} };
+        }
+        delete $_thread_aliases->{$key};
+        return;
+    }
+
+    method _thread_alias_handles($target_key, $source_key) {
+        return if !defined $source_key || $source_key == $target_key;
+        $self->_thread_clear_alias_group($target_key);
+        my %group = ( $source_key => 1, $target_key => 1 );
+        for my $member ( $self->_thread_handle_keys($source_key) ) {
+            $group{$member} = 1;
+        }
+        for my $key ( keys %group ) {
+            $_thread_aliases->{$key} = { map { $_ != $key ? ( $_ => 1 ) : () } keys %group };
+        }
+        return;
+    }
+
+    method _thread_state_snapshot() {
+        my %consumers;
+        for my $key ( keys %$_thread_consumers ) {
+            $consumers{$key} = { %{ $_thread_consumers->{$key} } };
+        }
+        my %aliases;
+        for my $key ( keys %$_thread_aliases ) {
+            $aliases{$key} = { %{ $_thread_aliases->{$key} } };
+        }
+        return { consumers => \%consumers, aliases => \%aliases };
+    }
+
+    method _thread_state_restore($snapshot) {
+        $_thread_consumers = {};
+        for my $key ( keys %{ $snapshot->{consumers} } ) {
+            $_thread_consumers->{$key} = { %{ $snapshot->{consumers}{$key} } };
+        }
+        $_thread_aliases = {};
+        for my $key ( keys %{ $snapshot->{aliases} } ) {
+            $_thread_aliases->{$key} = { %{ $snapshot->{aliases}{$key} } };
+        }
+        return;
+    }
+
+    method _thread_state_merge($into, $from) {
+        for my $key ( keys %{ $from->{consumers} } ) {
+            $into->{consumers}{$key} //= {};
+            for my $consumer ( keys %{ $from->{consumers}{$key} } ) {
+                $into->{consumers}{$key}{$consumer} = $from->{consumers}{$key}{$consumer};
+            }
+        }
+        for my $key ( keys %{ $from->{aliases} } ) {
+            $into->{aliases}{$key} //= {};
+            for my $alias ( keys %{ $from->{aliases}{$key} } ) {
+                $into->{aliases}{$key}{$alias} = 1;
+            }
+        }
+        return;
+    }
+
+    method _thread_require_unconsumed($ast, $key, $op) {
+        my $self_consumer = refaddr($ast);
+        for my $handle_key ( $self->_thread_handle_keys($key) ) {
+            for my $consumer ( keys %{ $_thread_consumers->{$handle_key} // {} } ) {
+                next if $consumer == $self_consumer;
+                Carp::croak( "Brocken::$op expects an unconsumed thread handle at " . $self->_loc($ast) );
+            }
+        }
+        return;
+    }
+
+    method _thread_note_consumed($ast, $lowered, $op) {
+        my $key = $self->_thread_handle_key( $ast, $lowered );
+        my $consumer = refaddr($ast);
+        for my $handle_key ( $self->_thread_handle_keys($key) ) {
+            $_thread_consumers->{$handle_key}{$consumer} = $op;
+        }
+        return;
+    }
+
+    method _thread_require_handle($ast, $lowered, $op, $consume = 0) {
         my $src = $self->_thread_source_type($ast);
         Carp::croak( "Brocken::$op expects a typed thread handle at " . $self->_loc($ast) )
             unless defined $src && $src eq 'thread';
+        my $key = $self->_thread_handle_key( $ast, $lowered );
+        $self->_thread_require_unconsumed( $ast, $key, $op );
+        $self->_thread_note_consumed( $ast, $lowered, $op ) if $consume;
         return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(), $ast->line, $ast->col, 1 );
     }
 
@@ -12013,7 +12177,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_thread_require_native($ast);
         Carp::croak( "Brocken::thread_join expects one thread handle at " . $self->_loc($ast) )
             unless @$args == 1;
-        my $handle = $self->_thread_require_handle( $ast->args->[0], $args->[0], 'thread_join' );
+        my $handle = $self->_thread_require_handle( $ast->args->[0], $args->[0], 'thread_join', 1 );
         $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
         return $builder->build_thread_join( $handle, undef, $line, $col );
     }
@@ -12031,6 +12195,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Brocken::thread_join_result returns a (value, exception) pair and must be used in list context at "
             . $self->_loc($ast) )
             unless $_list_ctx;
+        $self->_thread_note_consumed( $ast->args->[0], $args->[0], 'thread_join_result' );
         $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
 
         my $i64_type = Brocken::Lindsay::IR::Type::i64();
@@ -12058,7 +12223,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_thread_require_native($ast);
         Carp::croak( "Brocken::thread_detach expects one thread handle at " . $self->_loc($ast) )
             unless @$args == 1;
-        my $handle = $self->_thread_require_handle( $ast->args->[0], $args->[0], 'thread_detach' );
+        my $handle = $self->_thread_require_handle( $ast->args->[0], $args->[0], 'thread_detach', 1 );
         $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
         return $builder->build_thread_detach( $handle, $line, $col );
     }
