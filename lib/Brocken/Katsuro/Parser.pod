@@ -69,6 +69,7 @@ C<parse_statement> dispatches on the first keyword of the statement:
     throw       -> parse_throw
     try         -> parse_trycatch
     guard       -> parse_guard
+    handoff     -> parse_handoff
     channel     -> parse_channel_scope
     parallel    -> parse_parallel
     rendezvous  -> parse_rendezvous
@@ -144,7 +145,7 @@ C<try> with a body, an optional C<catch> block, and an optional C<finally> block
 so a C<try>/C<finally> with no handler is expressible and a C<try>/C<catch> with no C<finally> is the common case. The
 body is required.
 
-=head2 C<channel>, C<guard>, C<parallel>, and C<rendezvous>
+=head2 C<channel>, C<guard>, C<handoff>, C<parallel>, and C<rendezvous>
 
 C<< channel ($c) { ... } >> is safe-tier scope sugar. It copies a simple scalar channel handle into a hidden local before
 the body runs, then closes that snapshot in a hidden C<try>/C<finally>. A reassignment inside the body or an early exit
@@ -158,6 +159,15 @@ visible only inside that block: reading it after the block, shadowing an outer l
 later is a compile error. The hidden mutex is acquired before the initializer is bound and released on normal exit,
 C<return>, loop exit, and exception unwind. As with C<lock>, C<fiber_yield>, C<fiber_call>, and C<fiber_await> are
 rejected while the payload is locked. Wasm rejects the generated mutex through the shared-thread guard.
+
+C<< handoff (N, TYPE $name = EXPR) { ... } >> is safe-tier cross-worker state transfer; C<N> is a positive integer
+literal no greater than 64 and defaults to one. EXPR is evaluated once in the parent while a hidden guard holds a
+mutex. The parser creates an ordinary deep-copy channel, sends one copy of the seed per worker, and generates one
+static isolate worker. Each worker receives its copy, binds it to C<$name> as a lexical of its own body, and runs the
+user statements. The mutex stays in the parent because isolates deliberately clear C<CAP_SHARED_THREADS>; the worker
+never sees the channel or mutex handle. A hidden C<try>/C<finally> joins every worker and closes the channel. The
+payload follows the same lexical rules as C<guard>: reads after the scope, shadowing an outer lexical, and later
+redeclarations are compile errors. Wasm rejects the generated mutex and isolates through the shared-thread guards.
 
 C<< parallel (N) { ... } >> is the safe collective scope. C<N> must be a positive integer literal no greater than 64.
 The parser generates one static worker sub, one barrier, N worker handles, and a hidden C<try>/C<finally> that joins
