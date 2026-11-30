@@ -438,7 +438,8 @@ consecutive elements per frame. `builtin::backtrace_string()` renders the same f
 `  at SUB (FILE line N, col M)\n` lines, exactly like the runtime's own backtrace printer. Both accept an optional
 frame `SKIP` and a `MAX` capped at 64. Native frame pointers, function symbols, and line tables back these helpers; on
 Wasm the frame helpers degrade to `undef`/empty results. Source-level `warn` and `die` keep their existing messages and
-do not append a location suffix.
+do not append a location suffix. Inside a shared-memory worker, runtime and compiler-emitted diagnostics prefix their
+first line with `[thread ID] `; the main thread, isolates, and single-thread programs keep byte-identical text.
 
 ---
 
@@ -910,7 +911,7 @@ Implementation order: source types and capability constant (done), ICB shared-st
 | `Brocken::chan_send($chan, $value)` / `chan_try_send` | `chan_send` / `chan_try_send` |
 | `Brocken::chan_recv($chan)` / `chan_try_recv` | `chan_recv` / `chan_try_recv`, deep-copying into the receiver heap |
 | `Brocken::chan_close($chan)` | `chan_close` |
-| `Brocken::icb_size()` | Compiled byte size of the ICB structure (312) |
+| `Brocken::icb_size()` | Compiled byte size of the ICB structure (320) |
 | `Brocken::block_size()` | Size of an Immix memory block (32768) |
 
 The `thread_*`, `mutex_*`, `condvar_*`, `rwlock_*`, `barrier_*`, and `atomic_*` intrinsics require `use feature 'brocken_shared_threads';` and `CAP_SHARED_THREADS`. Wasm rejects their source calls and hand-built thread, mutex, condvar, rwlock, barrier, or atomic IR with `Shared-memory threads are not supported on Wasm targets at ...`, before the isolate stubs are emitted. Atomics reuse the published shared state block's process mutex, add no exported runtime helper, and leave `Brocken::Runtime::abi_v1` unchanged. The safe-tier `channel`, `guard`, `handoff`, `parallel`, `rendezvous`, `cancellation`, and `cancel` forms generate internals that satisfy the same gate and capability checks without letting the programmer spell those raw handles; they add no exports and leave the ABI marker unchanged.
@@ -927,6 +928,7 @@ Builds are byte-reproducible. All hash walks in register allocation, code genera
 
 - **DWARF v5:** Emits `.debug_line`, `.debug_info`, `.debug_abbrev`, `.debug_frame`, and accelerated `.debug_names` tables.[^dwarf]
 - **Native Backtraces (`.brk_sym`):** Emits a packed binary symbol table into ELF, PE, and Mach-O files to allow symbol resolution in stripped release binaries without external DWARF files.[^brksym]
+- **Thread Tags:** Shared-memory workers stamp `warn`, uncaught `die`, and stringified/printed backtraces with `[thread ID] ` from a private ICB word. Zero on the main ICB and every isolate leaves existing single-thread diagnostics unchanged. The word and its internal tag helper add no runtime export and leave `Brocken::Runtime::abi_v1` unchanged.
 - **Output Customization:** `Brocken->new(output => { ... })` groups image-shaping flags. `strip_runtime_lines` is enabled by default and removes runtime source locations from `.brk_line`; `.brk_sym` still carries runtime function names for the function-only backtrace fallback. `bkn build/run/check --no-strip-runtime-lines` restores the full table. Opt-in `dce` drops unreferenced `Brocken::Runtime::*` blobs after codegen: roots are every user/synthesized function plus exports, GC dispatch, backtrace anchors and native EH helpers, and edges come from emitted call/address fixups. `bkn build/run/check --dce` enables it; `--no-dce` is the default. User-defined exports are always retained. Opt-in `abi_dce` builds on blob DCE by importing a fixed allowlist of state-explicit runtime helpers from a shared ELF/PE library built with `bkn build-runtime` or `Brocken->build_runtime_library`; `runtime_library` names the imported image and `runtime_exports` may only narrow the allowlist. ELF adds a `DT_NEEDED` entry and PE uses its normal import table. The runtime exports a single published marker (`Brocken::Runtime::abi_v1`, covering the full state-explicit helper set: box/context readers, string scanners, unaligned payload readers, i128 word shifting, and i64 array/hash accessors) and each client imports it, so a stale library fails at load time; bump the marker only for a future real ABI change. Mach-O and Wasm reject this shared-runtime ABI. Helpers that allocate or reclaim through a heap/ICB, touch GC/EH state, resolve image-relative rodata, class or backtrace tables, or call user closures remain client-owned until a shared-heap/thread ABI exists.
 
 ---
@@ -978,10 +980,11 @@ The Isolate Control Block is pinned to a hardware register (`r14` on x86_64, `x2
 | 288 | `shared_heap` | `ptr` | Zero for single-heap ICBs; otherwise the process-shared heap state block |
 | 296 | `shared_lock_owner` | `ptr` | Private ICB view that currently holds the process lock |
 | 304 | `shared_lock_depth` | `i64` | This view's re-entrancy count for nested runtime boundaries |
+| 312 | `thread_id` | `i64` | Zero for the main ICB and isolates; a shared worker's private platform thread id for diagnostics |
 
-**Total ICB Size:** **312 bytes**.
+**Total ICB Size:** **320 bytes**.
 
-A process-shared heap state block reuses this same 312-byte header for allocator metadata. Its offsets 184..247 hold the 64-byte process mutex. Re-entrancy state is not stored there: it lives in the two appended private fields above, so a thread never reads a shared owner word before owning the mutex. Normal ICB fields remain at their original offsets.
+A process-shared heap state block reuses this same 320-byte header for allocator metadata. Its offsets 184..247 hold the 64-byte process mutex. Re-entrancy and thread-id state are not stored there: they live in the three appended private fields above, so a thread never reads a shared owner word before owning the mutex and diagnostics never race on shared allocator metadata. Normal ICB fields remain at their original offsets.
 
 ### 15.2 Sandboxing Flags
 

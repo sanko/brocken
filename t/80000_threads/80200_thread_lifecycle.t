@@ -3,7 +3,9 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use lib 'lib';
 use Brocken;
-use Test2::Tools::Brocken qw[answers];
+use IPC::Open3            ();
+use Symbol                qw[gensym];
+use Test2::Tools::Brocken qw[answers temp_path];
 
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
@@ -13,6 +15,32 @@ sub skip_reason {
     return 'shared-memory threads run only on native x86-64 hosts'
         unless $host->is_native && $host->is_x64 && !$host->is_solaris;
     return undef;
+}
+
+sub link_host ($src) {
+    my $brocken = Brocken->new;
+    my $module  = $brocken->compile($src);
+    my $funcs   = $brocken->codegen->emit_functions( $module->functions );
+    $brocken->linker->set_rodata( $module->rodata ) if $module->rodata && keys %{ $module->rodata };
+    my $file = temp_path('thread_diagnostics') . $brocken->ext;
+    $brocken->linker->write_executable( $file, $funcs, $brocken->platform );
+    return $file;
+}
+
+sub host_run ($src) {
+    my $file = link_host($src);
+    my $err  = gensym;
+    my $pid  = IPC::Open3::open3( my $in, my $out, $err, $file );
+    close $in;
+    my $stdout = do { local $/; <$out> } // '';
+    my $stderr = do { local $/; <$err> } // '';
+    waitpid $pid, 0;
+    my $status = $? >> 8;
+    unlink $file if -e $file;
+    if ( $^O eq 'MSWin32' ) {
+        for ( $stdout, $stderr ) { s/\r\n/\n/g }
+    }
+    return ( $stdout, $stderr, $status );
 }
 
 subtest 'create and join return the worker result' => sub {
@@ -190,6 +218,64 @@ while ($alive == 1 && $spins < 200) {
 my i64 $result = Brocken::thread_join($t);
 exit(($alive == 0 || $alive == 1) && $result == 42 ? 0 : 1);
 BROCKEN
+    }
+};
+
+subtest 'single-thread diagnostics keep their exact text' => sub {
+    my ( undef, $err, $status ) = host_run('warn "plain"; exit(7);');
+    is $err,    "plain\n", 'warn writes the original message';
+    is $status, 7,         'the diagnostic does not change control flow';
+
+    ( undef, undef, $status ) = host_run(
+        'my String $t = builtin::backtrace_string(); '
+        . 'my i64 $p = Brocken::Runtime::str_index($t, "[thread ", 0); '
+        . 'exit($p < 0 ? 0 : 1);'
+    );
+    is $status, 0, 'backtrace_string has no thread tag without a shared worker';
+};
+
+subtest 'shared workers tag stderr diagnostics while the parent stays unchanged' => sub {
+    my $why = skip_reason();
+SKIP: {
+        skip $why, 3 if $why;
+        my ( $out, $err, $status ) = host_run(<<'BROCKEN');
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+sub worker(i64 $value) :returns(i64) {
+    warn "worker";
+    return $value;
+}
+my thread $t = Brocken::thread_create(worker, 7);
+my i64 $result = Brocken::thread_join($t);
+warn "main";
+exit($result == 7 ? 0 : 1);
+BROCKEN
+        is $out, '', 'diagnostics stay off stdout';
+        like $err, qr/\A\[thread \d+\] worker\nmain\n\z/,
+            'the worker warning is tagged and the parent warning is not';
+        is $status, 0, 'joining the tagged worker still returns its result';
+    }
+};
+
+subtest 'shared workers tag stringified backtraces' => sub {
+    my $why = skip_reason();
+SKIP: {
+        skip $why, 2 if $why;
+        my ( undef, $err, $status ) = host_run(<<'BROCKEN');
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+sub worker(i64 $value) :returns(i64) {
+    my String $t = builtin::backtrace_string();
+    my i64 $prefix = Brocken::Runtime::str_index($t, "[thread ", 0);
+    my i64 $header = Brocken::Runtime::str_index($t, "] Stack trace:", 0);
+    return ($prefix == 0 && $header > 0) ? 1 : 0;
+}
+my thread $t = Brocken::thread_create(worker, 0);
+my i64 $result = Brocken::thread_join($t);
+exit($result == 1 ? 0 : 1);
+BROCKEN
+        is $err,    '', 'backtrace_string writes nothing to stderr';
+        is $status, 0, 'the worker backtrace starts with its thread tag';
     }
 };
 

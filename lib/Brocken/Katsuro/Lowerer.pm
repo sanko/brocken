@@ -6910,6 +6910,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $fflush = $self->_ensure_extern( 'fflush', $i64, [$ptr] );
         my $null   = Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 );
         $builder->build_call( $fflush, [$null], undef, $line, $col );
+
+        # The tag helper returns the original message untouched when the ICB has no worker id, so single-thread writes
+        # keep the same pointer, length, and byte order as before. Wasm never takes this native stderr path.
+        my $tag_fn = $functions->{'Brocken::Runtime::_thread_tag'};
+        if ( !$target_is_wasm && $tag_fn && $symbols->{'__heap_base'} ) {
+            my $hb  = $builder->build_load( $ptr, $symbols->{'__heap_base'}, undef, $line, $col );
+            $msg    = $builder->build_call( $tag_fn, [ $hb, $msg ], undef, $line, $col );
+        }
         my $strlen = $self->_ensure_extern( $self->_crt_name('strlen'), $i64, [$ptr] );
         my $len    = $builder->build_call( $strlen, [$msg], undef, $line, $col );
         my $write  = $self->_ensure_extern( $self->_crt_name('write'), $i64, [ $i64, $ptr, $i64 ] );
@@ -11515,6 +11523,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $wb->build_store( Brocken::Lindsay::IR::Constant->new( type => $i64, value => $value ), $addr );
         }
 
+        # Publish this worker's platform id on its private ICB view. The main and isolate ICBs leave THREAD_ID at zero,
+        # so the new diagnostics tag appears only inside shared-memory workers and never alters single-thread output.
+        my $worker_tid = $wb->build_thread_id( undef, $line, $col );
+        my $tid_addr = $wb->build_add(
+            $icb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => Brocken::ICB::THREAD_ID() ),
+            undef, $line, $col
+        );
+        $wb->build_store( $worker_tid, $tid_addr, $line, $col );
+
         # Exception containment happens in the synthesized wrapper, not at join. The worker pushes a catch-capable
         # dispatch node onto its own handler chain so a bare `die` cannot take down the process; the landing publishes
         # the boxed thrown value into the record for an explicit checked join. The node lives on the worker stack:
@@ -12186,6 +12203,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         if ( $name eq 'icb_shared_lock_depth' ) {
             return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::SHARED_LOCK_DEPTH() );
+        }
+        if ( $name eq 'icb_thread_id' ) {
+            return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::THREAD_ID() );
         }
         if ( $name eq 'process_ptr_size' ) {
             return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $target_is_wasm ? 4 : 8 );

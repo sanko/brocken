@@ -15,7 +15,7 @@ Brocken::ICB - Isolate Control Block layout constants
 
 =head1 DESCRIPTION
 
-An isolate's control block is the 312-byte structure at the base of its heap, holding everything the runtime needs to
+An isolate's control block is the 320-byte structure at the base of its heap, holding everything the runtime needs to
 keep running: where the allocator is, how much fuel is left, what went wrong, where exceptions are going, and the scratch
 space the zero-cost unwinder needs while transferring control to a landing pad. This module is the layout of that
 structure, as constants.
@@ -34,7 +34,7 @@ at the point of use.
 
 =head1 THE LAYOUT
 
-All 39 fields are pointers or C<i64>s, both eight bytes on every target, so the block is 312 bytes of fields with no
+All 40 fields are pointers or C<i64>s, both eight bytes on every target, so the block is 320 bytes of fields with no
 internal padding. Offsets fall out of that uniform size.
 
 The heap and collector state comes first, then the interpreter limits, then error and exception state:
@@ -158,7 +158,7 @@ Scratch slot for the in-flight exception wrapper, so landing code can recover it
 Pointer to the process-owned heap state block. Zero for the main ICB and every isolate, which makes allocator accessors
 alias the ICB itself. A shared-memory thread keeps its control words in the ICB and points this field at a shared block.
 
-When C<SHARED_HEAP> is nonzero the state block reuses the 312-byte header for allocator metadata. C<SHARED_LOCK> is 184
+When C<SHARED_HEAP> is nonzero the state block reuses the 320-byte header for allocator metadata. C<SHARED_LOCK> is 184
 (a 64-byte process-owned mutex slot) in that shared block. The re-entrancy words stay on each ICB view instead: checking
 a shared owner word before taking the mutex would itself be a data race.
 
@@ -170,9 +170,14 @@ The ICB view that currently holds the process lock, as observed by this view onl
 
 This view's re-entrancy count for nested allocator, RC, and collector boundaries.
 
-=item 312 - C<SIZE>
+=item 312 - C<THREAD_ID>
 
-The size of the whole block, 312. This is what to reserve for an isolate.
+Zero on the main ICB and every isolate. A shared-memory worker seeds this private word with its platform thread id, which
+prefixes runtime and compiler-emitted diagnostics with C<[thread ID]> without changing single-thread message text.
+
+=item 320 - C<SIZE>
+
+The size of the whole block, 320. This is what to reserve for an isolate.
 
 =back
 

@@ -2255,7 +2255,9 @@ package Brocken::Runtime {
 
     # ==============================================================================
     # Generic Low-Level I/O & Runtime Diagnostics (stderr / FD 2)
-    # Zero-allocation: streams directly to FD 2 without requiring %__heap_base.
+    # rt_write_stderr itself is zero-allocation and needs no %__heap_base. Tagged helpers below take an explicit ICB so
+    # they can read the private THREAD_ID word; when it is zero they hand back the original message and write the exact
+    # bytes the single-thread runtime has always emitted.
     # ==============================================================================
     sub str_len( ptr $s ) : returns(i64) {
         if ( Brocken::ptr_cmp_eq( $s, 0 ) ) { return 0; }
@@ -2279,11 +2281,23 @@ package Brocken::Runtime {
         return $n >= 0;
     }
 
+    # Prefix a diagnostic with the calling worker's platform thread id. The main ICB and every isolate leave THREAD_ID
+    # at zero, so those paths -- like every single-thread program -- receive the original pointer and unchanged text.
+    # Only shared-memory workers seed the field, inside their private ICB view, before the worker body starts.
+    sub _thread_tag( ptr $hb, ptr $msg ) : returns(ptr) {
+        my i64 $tid = Brocken::load_i64( Brocken::ptr_add( $hb, Brocken::icb_thread_id() ) );
+        return $msg if $tid == 0;
+        my ptr $prefix = str_concat( $hb, "[thread ", i64_to_str( $hb, $tid ) );
+        $prefix = str_concat( $hb, $prefix, "] " );
+        return str_concat( $hb, $prefix, $msg );
+    }
+
     # Generic warning output routines. `warn` returns true in Perl -- it does not signal through its return value, so
     # the only job here is to keep the type a plain `bool` rather than the dynamic type an unmodelled trailing call
     # would otherwise infer (which marked the function as handing back an owned box).
-    sub rt_warn( ptr $msg, ptr $file = 0, i64 $line = 0, i64 $col = 0 ) :returns(bool) {
+    sub rt_warn( ptr $hb, ptr $msg, ptr $file = 0, i64 $line = 0, i64 $col = 0 ) :returns(bool) {
          return true if Brocken::ptr_cmp_eq( $msg, 0 );
+        $msg = _thread_tag( $hb, $msg );
         my i64 $len = str_len($msg);
         rt_write_stderr( $msg, $len );
 
@@ -2366,7 +2380,7 @@ package Brocken::Runtime {
         return true;
      }
 
-  sub rt_warn_non_numeric( ptr $val_str, ptr $file = 0, i64 $line = 0, i64 $col = 0 ) :returns(bool) {
+  sub rt_warn_non_numeric( ptr $hb, ptr $val_str, ptr $file = 0, i64 $line = 0, i64 $col = 0 ) :returns(bool) {
          my [i64; 2] @b0;
          @b0[0] = Brocken::shl( 4, 24 );
          @b0[1] = $val_str;
@@ -2382,7 +2396,7 @@ package Brocken::Runtime {
          @list[3] = @b1;
  #
         my ptr $msg = str_sprintf( "Argument \"%s\" isn't %s in conversion", @list );
-        rt_warn( $msg, $file, $line, $col );
+        rt_warn( $hb, $msg, $file, $line, $col );
          ffi_free( $msg ) if Brocken::ptr_cmp_eq( $msg, 0 ) == 0;
          return true;
      }
@@ -5835,13 +5849,14 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
     }
 
     # Print a full stack backtrace to stderr (skipping $skip innermost frames).
-    sub rt_print_backtrace( i64 $skip = 0 ) {
+    sub rt_print_backtrace( ptr $hb, i64 $skip = 0 ) {
         my ptr $sym_tbl  = Brocken::rodata_addr("__brk_sym_table");
         my ptr $line_tbl = Brocken::rodata_addr("__brk_line_table");
         if ( Brocken::ptr_cmp_eq( $sym_tbl, 0 ) ) { return; }
         my i64 $slide = _bt_slide($line_tbl);
 
-        rt_write_stderr( "Stack trace:\n", 13 );
+        my ptr $header = _thread_tag( $hb, "Stack trace:\n" );
+        rt_write_stderr( $header, str_len($header) );
         my ptr $fp    = Brocken::frame_addr();
         my i64 $depth = 0;
 
@@ -6064,7 +6079,7 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
         if ( $max  > 64 ) { $max = 64; }
         my ptr $sym_tbl  = Brocken::rodata_addr("__brk_sym_table");
         my ptr $line_tbl = Brocken::rodata_addr("__brk_line_table");
-        my ptr $out = "Stack trace:\n";
+        my ptr $out = _thread_tag( $hb, "Stack trace:\n" );
         if ( Brocken::ptr_cmp_eq( $sym_tbl, 0 ) || Brocken::ptr_cmp_eq( $line_tbl, 0 ) ) { return $out; }
         my i64 $slide = _bt_slide($line_tbl);
 

@@ -454,13 +454,13 @@ Goal: add explicit, race-free OS threads without importing Perl ithreads' implic
 - [ ] **Cancellation and failure**
   - [x] Cooperative cancellation tokens checked at safepoints (loop back-edges, calls, channel operations, and thread creation) with safe-tier `cancellation`/`cancel` sugar, typed `Atomic<i64>` tokens, `ERR_CANCELLED` (7), and no forced thread kill.
   - [x] Deadlock diagnostics with a deterministic nested lock-order graph in tooling builds, with an opt-in `tooling_build` flag and no release-mode IR or runtime change.
-  - [ ] Include thread IDs in backtraces and diagnostics without changing existing single-thread message text.
+  - [x] Include thread IDs in backtraces and diagnostics without changing existing single-thread message text. Shared workers seed a private `ICB::THREAD_ID`; `warn`, uncaught `die`, stderr backtraces, and `backtrace_string()` prefix `[thread ID] ` only when that word is nonzero. Pinned by layout, function-count, single-thread byte, and threaded stderr/backtrace regression tests.
 
 - [ ] **Backends and platforms**
   - [x] Hosted pthread path for x86_64, ARM64, and RISC-V (with `CreateThread` on Windows); thread records, shared ICB views, and release calls are emitted by each native backend.
   - [ ] Unify the hosted thread path with the freestanding `clone` item in §9.
   - [x] Wasm returns an explicit unsupported diagnostic for all seven `thread_*` intrinsics, at source lowering and again at IR lowering before the isolate stubs.
-  - [ ] Extend the ICB with thread id, shared-arena root, and cancellation flags.
+  - [ ] Extend the ICB with shared-arena root and cancellation flags; the diagnostics slice above now owns the private thread-id word.
 
 - [ ] **Testing and tooling**
   - [x] Add a `t/80000_threads/` band covering the feature gate, typed handles and durations, capability checks, native IR shapes, Wasm source and IR rejection, shared-record lifecycle boundaries, deterministic create/join/detach/id/yield/sleep/is_alive smoke with graceful skips, and the v1 acyclic shared-value diagnostics (`80600_shared_model.t`).

@@ -131,7 +131,7 @@ subtest 'desc not present when omitted' => sub {
 # ICB field list produces expected layout
 subtest 'ICB layout matches committed offsets' => sub {
     require Brocken::ICB;
-    is Brocken::ICB::SIZE(), 312, 'ICB size=312';
+    is Brocken::ICB::SIZE(), 320, 'ICB size=320';
     my @expected = (
         [ 'HEAP_CURSOR',             0 ],
         [ 'CURRENT_FCB',             8 ],
@@ -171,7 +171,8 @@ subtest 'ICB layout matches committed offsets' => sub {
         [ 'UNWIND_EXCEPTION',        280 ],
         [ 'SHARED_HEAP',             288 ],
         [ 'SHARED_LOCK_OWNER',       296 ],
-        [ 'SHARED_LOCK_DEPTH',       304 ]
+        [ 'SHARED_LOCK_DEPTH',       304 ],
+        [ 'THREAD_ID',               312 ]
     );
     for my $e (@expected) {
         my ( $name, $offset ) = @$e;
@@ -195,6 +196,7 @@ subtest 'ICB layout matches committed offsets' => sub {
     is Brocken::ICB::SHARED_LOCK(),       184, 'SHARED_LOCK=184';
     is Brocken::ICB::SHARED_LOCK_OWNER(), 296, 'SHARED_LOCK_OWNER=296';
     is Brocken::ICB::SHARED_LOCK_DEPTH(), 304, 'SHARED_LOCK_DEPTH=304';
+    is Brocken::ICB::THREAD_ID(),         312, 'THREAD_ID=312';
 };
 
 # error on missing name/type
