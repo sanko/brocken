@@ -147,6 +147,14 @@ C<try> with a body, an optional C<catch> block, and an optional C<finally> block
 so a C<try>/C<finally> with no handler is expressible and a C<try>/C<catch> with no C<finally> is the common case. The
 body is required.
 
+=head2 C<once> and C<permit>
+
+C<my once $o = Brocken::once_create();> and C<my semaphore $s = Brocken::semaphore_create($initial);> are feature-gated typed handles. They lower to pointer bits, require C<use feature 'brocken_shared_threads';>, and carry distinct IR families that Wasm rejects.
+
+C<< once ($o) { ... } >> parses a scoped one-time initialization. The lowerer keeps a hidden claim token, failure flag, and saved exception, then wraps the body in hidden C<try>/C<catch>/C<finally> blocks. One thread claims and runs the body; other threads block until it publishes and then skip the body. A throw resets the object so a later caller can retry and rethrows the saved value after cleanup. Success publishes the object, and normal C<return>, C<last>, and C<next> paths also finish the claim. Fiber suspension inside the scope is rejected with C<once initialization is active>.
+
+C<< permit ($s) { ... } >> parses a scoped semaphore acquisition. The lowerer waits for one permit and wraps the body in a hidden C<try>/C<finally> that posts it back on normal exit, C<return>, C<last>, C<next>, and exception unwind. Fiber suspension inside the scope is rejected with C<semaphore permit is active>. Neither scope joins the tooling lock-order graph.
+
 =head2 C<channel>, C<guard>, C<handoff>, C<parallel>, C<rendezvous>, C<cancellation>, and C<cancel>
 
 C<< channel ($c) { ... } >> is safe-tier scope sugar. It copies a simple scalar channel handle into a hidden local before

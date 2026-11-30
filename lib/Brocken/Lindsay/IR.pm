@@ -537,6 +537,57 @@ class Brocken::Lindsay::IR::Instruction::BarrierWait v0.0.1: isa(Brocken::Lindsa
     }
 };
 
+# Typed once objects. A distinct instruction family keeps Wasm rejection total and lets native backends lower the
+# claim/publish protocol to mutex/condvar calls without importing a platform-specific once primitive.
+class Brocken::Lindsay::IR::Instruction::OnceOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method _render_operands() {
+        return join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::OnceCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction::OnceOp) {
+    method render() {
+        return sprintf '  %s = once_create', ( $self->name // '%<anon>' );
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::OnceEnter v0.0.1: isa(Brocken::Lindsay::IR::Instruction::OnceOp) {
+    method render() {
+        return sprintf '  %s = once_enter %s', ( $self->name // '%<anon>' ), $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::OnceFinish v0.0.1: isa(Brocken::Lindsay::IR::Instruction::OnceOp) {
+    method render() {
+        return sprintf '  once_finish %s', $self->_render_operands;
+    }
+};
+
+# Typed semaphores. Create carries the initial permit count; wait and post carry only the process-owned handle.
+class Brocken::Lindsay::IR::Instruction::SemaphoreOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method _render_operands() {
+        return join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::SemaphoreCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction::SemaphoreOp) {
+    method render() {
+        return sprintf '  %s = semaphore_create %s', ( $self->name // '%<anon>' ), $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::SemaphoreWait v0.0.1: isa(Brocken::Lindsay::IR::Instruction::SemaphoreOp) {
+    method render() {
+        return sprintf '  semaphore_wait %s', $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::SemaphorePost v0.0.1: isa(Brocken::Lindsay::IR::Instruction::SemaphoreOp) {
+    method render() {
+        return sprintf '  semaphore_post %s', $self->_render_operands;
+    }
+};
+
 # Shared-memory atomic scalar operations. The order is part of the IR value rather than encoded in the opcode so a
 # backend can lower relaxed/acquire/release/acq_rel/seq_cst independently while snapshots stay readable.
 class Brocken::Lindsay::IR::Instruction::AtomicOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {

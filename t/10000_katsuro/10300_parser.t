@@ -966,4 +966,62 @@ BROCKEN
     my $err = dies { $c->parse("my barrier \$bar;\n") };
     like( $err, qr/Expected variable name after 'my'/, 'barrier is not a type without the shared-thread feature' );
 };
+subtest 'once declarations and scoped initialization parse as feature-gated constructs' => sub {
+    my $c = Brocken->new;
+    my $prog = $c->parse(<<'BROCKEN');
+use feature 'brocken_shared_threads';
+my once $o = Brocken::once_create();
+once ($o) {
+    my i64 $x = 1;
+}
+BROCKEN
+    my ( $decl, $once ) = $prog->statements->@*;
+    isa_ok( $decl, ['Brocken::Katsuro::AST::Stmt::VarDecl'] );
+    is( $decl->type, 'once', 'declaration keeps the once source type' );
+    isa_ok( $decl->init, ['Brocken::Katsuro::AST::Expr::IntrinsicCall'] );
+    is( $decl->init->name, 'once_create', 'initializer names the once intrinsic' );
+    isa_ok( $once, ['Brocken::Katsuro::AST::Stmt::Once'] );
+    isa_ok( $once->expr, ['Brocken::Katsuro::AST::Expr::Var'] );
+    is( $once->expr->name, 'o', 'once expression names the handle' );
+    isa_ok( $once->body, ['Brocken::Katsuro::AST::Stmt::Block'] );
+    is( $once->body->statements->@*, 1, 'initialized block keeps its statements' );
+
+    my $type_err = dies { $c->parse("my once \$o;\n") };
+    like( $type_err, qr/Expected variable name after 'my'/, 'once is not a type without the shared-thread feature' );
+    my $scope_err = dies { $c->parse("once (\$o) { }\n") };
+    like( $scope_err, qr/once requires use feature 'brocken_shared_threads'/, 'once is feature-gated' );
+};
+subtest 'semaphore declarations, intrinsics, and permit scopes parse as feature-gated constructs' => sub {
+    my $c = Brocken->new;
+    my $prog = $c->parse(<<'BROCKEN');
+use feature 'brocken_shared_threads';
+my semaphore $s = Brocken::semaphore_create(1);
+Brocken::semaphore_wait($s);
+Brocken::semaphore_post($s);
+permit ($s) {
+    my i64 $x = 1;
+}
+BROCKEN
+    my ( $decl, $wait, $post, $permit ) = $prog->statements->@*;
+    isa_ok( $decl, ['Brocken::Katsuro::AST::Stmt::VarDecl'] );
+    is( $decl->type, 'semaphore', 'declaration keeps the semaphore source type' );
+    isa_ok( $decl->init, ['Brocken::Katsuro::AST::Expr::IntrinsicCall'] );
+    is( $decl->init->name, 'semaphore_create', 'initializer names the semaphore intrinsic' );
+    is( ref $decl->init->args, 'ARRAY', 'create keeps its count argument list' );
+    is( $decl->init->args->@*, 1, 'create keeps its count argument' );
+    isa_ok( $wait, ['Brocken::Katsuro::AST::Expr::IntrinsicCall'] );
+    is( $wait->name, 'semaphore_wait', 'wait stays an intrinsic call statement' );
+    isa_ok( $post, ['Brocken::Katsuro::AST::Expr::IntrinsicCall'] );
+    is( $post->name, 'semaphore_post', 'post stays an intrinsic call statement' );
+    isa_ok( $permit, ['Brocken::Katsuro::AST::Stmt::Permit'] );
+    isa_ok( $permit->expr, ['Brocken::Katsuro::AST::Expr::Var'] );
+    is( $permit->expr->name, 's', 'permit expression names the semaphore' );
+    isa_ok( $permit->body, ['Brocken::Katsuro::AST::Stmt::Block'] );
+    is( $permit->body->statements->@*, 1, 'permit block keeps its statements' );
+
+    my $type_err = dies { $c->parse("my semaphore \$s;\n") };
+    like( $type_err, qr/Expected variable name after 'my'/, 'semaphore is not a type without the shared-thread feature' );
+    my $scope_err = dies { $c->parse("permit (\$s) { }\n") };
+    like( $scope_err, qr/permit requires use feature 'brocken_shared_threads'/, 'permit is feature-gated' );
+};
 done_testing;

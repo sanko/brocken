@@ -1161,4 +1161,38 @@ BROCKEN
     like( $text, qr/build_i128/, 'nonconstant float-to-u128 rebuilds a wide pair' );
     like( $text, qr/fptosi/,     'the pair is built from truncated float words' );
 };
+subtest 'once and permit lower to distinct intrinsics with hidden cleanup' => sub {
+    my $c   = Brocken->new;
+    my $mod = $c->compile(<<'BROCKEN');
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+my once $o = Brocken::once_create();
+my semaphore $s = Brocken::semaphore_create(1);
+once ($o) {
+    say('initialized');
+}
+permit ($s) {
+    say('permitted');
+}
+BROCKEN
+    my $entry = find_function( $mod, '_BROCKEN_ENTRY' );
+    ok( $entry, 'found the top-level entry function' );
+    my $text = $entry->as_string;
+    like( $text, qr/alloca ptr[^\n]*type="once"/,      'once variable keeps its source type' );
+    like( $text, qr/alloca ptr[^\n]*type="semaphore"/, 'semaphore variable keeps its source type' );
+    like( $text, qr/\bonce_create\b/,                  'once has a distinct create opcode' );
+    like( $text, qr/once_enter ptr /,                  'once enter carries the typed handle' );
+    like( $text, qr/once_finish ptr /,                 'once finish publishes through the typed handle' );
+    like( $text, qr/\bsemaphore_create\b/,             'semaphore has a distinct create opcode' );
+    like( $text, qr/semaphore_wait ptr /,              'semaphore wait carries the typed handle' );
+    like( $text, qr/semaphore_post ptr /,              'semaphore post carries the typed handle' );
+    like( $text, qr/__bkn_once_status_0/,              'once claim token is a hidden local' );
+    like( $text, qr/__bkn_once_failed_0/,              'once failure flag is a hidden local' );
+    like( $text, qr/__bkn_once_error_0/,               'once saved exception is a hidden local' );
+    like( $text, qr/try_body_\d+:/,                    'both scopes install hidden try bodies' );
+    like( $text, qr/catch_\d+:/,                       'once installs a hidden catch path' );
+    like( $text, qr/finally_\d+:/,                     'both scopes install hidden finalizers' );
+    my $caps = () = $text =~ /and i64 %\d+, 32/g;
+    cmp_ok( $caps, '>=', 5, 'once and every semaphore operation check CAP_SHARED_THREADS' );
+};
 done_testing;

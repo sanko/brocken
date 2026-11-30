@@ -12,6 +12,8 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
     use Brocken::Jenny::Condvar;
     use Brocken::Jenny::RwLock;
     use Brocken::Jenny::Barrier;
+    use Brocken::Jenny::Once;
+    use Brocken::Jenny::Semaphore;
     use Brocken::Jenny::FCB qw[fcb_layout];
     use Brocken::ICB;
     field $platform : param;
@@ -5507,6 +5509,14 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::BarrierOp') ) {
                     my @ops = map { $self->_lower_opnd($_) } $inst->operands->@*;
                     Brocken::Jenny::Barrier::emit( $mbb, $platform, $inst, \@ops );
+                }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::OnceOp') ) {
+                    my @ops = map { $self->_lower_opnd($_) } $inst->operands->@*;
+                    Brocken::Jenny::Once::emit( $mbb, $platform, $inst, \@ops );
+                }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::SemaphoreOp') ) {
+                    my @ops = map { $self->_lower_opnd($_) } $inst->operands->@*;
+                    Brocken::Jenny::Semaphore::emit( $mbb, $platform, $inst, \@ops );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Syscall') ) {
                     my @args     = $inst->operands->@*;

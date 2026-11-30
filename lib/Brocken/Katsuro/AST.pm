@@ -56,6 +56,14 @@ class Brocken::Katsuro::AST::Stmt::Lock v0.0.1 : isa(Brocken::Katsuro::AST::Node
     field $expr : param : reader;              # AST expression yielding a typed mutex or rwlock handle
     field $body : param : reader;              # AST::Stmt::Block protected by the lock
 };
+class Brocken::Katsuro::AST::Stmt::Once v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $expr : param : reader;              # AST expression yielding a typed once handle
+    field $body : param : reader;              # AST::Stmt::Block run by the thread that claims initialization
+};
+class Brocken::Katsuro::AST::Stmt::Permit v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
+    field $expr : param : reader;              # AST expression yielding a typed semaphore handle
+    field $body : param : reader;              # AST::Stmt::Block protected by the acquired permit
+};
 class Brocken::Katsuro::AST::Stmt::If v0.0.1 : isa(Brocken::Katsuro::AST::Node) {
     field $cond  : param : reader;
     field $then  : param : reader;                # AST::Stmt::Block

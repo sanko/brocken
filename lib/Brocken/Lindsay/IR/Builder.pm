@@ -911,6 +911,93 @@ class Brocken::Lindsay::IR::Builder v0.0.1 {
         return $insert_block->append_inst($inst);
     }
 
+    # Once objects are process-owned mutex/condvar/state blocks. Enter returns a claim token that the scoped form stores
+    # in a hidden local so finish can publish success or reset the object after an early exit.
+    method build_once_create( $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::OnceCreate->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::ptr(),
+            opcode   => 'once_create',
+            operands => [],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_once_enter( $once, $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::OnceEnter->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::i64(),
+            opcode   => 'once_enter',
+            operands => [$once],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_once_finish( $once, $status, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::OnceFinish->new(
+            name     => $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::void(),
+            opcode   => 'once_finish',
+            operands => [ $once, $status ],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    # Semaphores are process-owned mutex/condvar/count blocks. Create carries a non-negative initial permit count.
+    method build_semaphore_create( $count, $name = undef, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::SemaphoreCreate->new(
+            name     => $name // $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::ptr(),
+            opcode   => 'semaphore_create',
+            operands => [$count],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_semaphore_wait( $semaphore, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::SemaphoreWait->new(
+            name     => $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::void(),
+            opcode   => 'semaphore_wait',
+            operands => [$semaphore],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
+    method build_semaphore_post( $semaphore, $line = 0, $col = 0 ) {
+        my $inst = Brocken::Lindsay::IR::Instruction::SemaphorePost->new(
+            name     => $self->_next_id(),
+            type     => Brocken::Lindsay::IR::Type::void(),
+            opcode   => 'semaphore_post',
+            operands => [$semaphore],
+            parent   => $insert_block,
+            file     => $current_file,
+            line     => $line,
+            col      => $col
+        );
+        return $insert_block->append_inst($inst);
+    }
+
     # The first operand is the process-owned shared state block published by thread_shared_state_init. Native backends
     # derive the process mutex from it; keeping it as an operand keeps the publishing call live through DCE.
     method build_atomic_load_i64( $state, $ptr, $order, $name = undef, $line = 0, $col = 0 ) {

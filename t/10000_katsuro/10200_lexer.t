@@ -177,4 +177,14 @@ subtest 'mutex, condvar, rwlock, barrier, and lock keywords' => sub {
     ok( ( grep { $_ eq 'write_lock' } @keywords ), 'write_lock lexes as a statement keyword' );
 };
 #
+subtest 'once, semaphore, and permit keywords' => sub {
+    my $lexer = Brocken::Katsuro::Lexer->new(
+        source => 'my once $o; my semaphore $s; once ($o) { } permit ($s) { }'
+    );
+    my $tokens = $lexer->lex();
+    my @keywords = map { $_->{value} } grep { $_->{type} eq 'KEYWORD' } @$tokens;
+    ok( ( grep { $_ eq 'once' } @keywords ),      'once lexes as a type and scope keyword' );
+    ok( ( grep { $_ eq 'semaphore' } @keywords ),  'semaphore lexes as a type keyword' );
+    ok( ( grep { $_ eq 'permit' } @keywords ),     'permit lexes as a statement keyword' );
+};
 done_testing;

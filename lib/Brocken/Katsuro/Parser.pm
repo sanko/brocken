@@ -51,7 +51,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         PREC_CALL    => 60,
         PREC_DEREF   => 65
     };
-    my %TYPE_KEYWORDS = map { $_ => 1 } qw[Int String Any Bool chan ptr thread shared mutex condvar rwlock barrier int bool i1 i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64];
+    my %TYPE_KEYWORDS = map { $_ => 1 } qw[Int String Any Bool chan ptr thread shared mutex condvar rwlock barrier once semaphore int bool i1 i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64];
     my %FEATURE_TYPES = (
         i128    => 'brocken_native_types',
         u128    => 'brocken_native_types',
@@ -60,7 +60,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
         mutex   => 'brocken_shared_threads',
         condvar => 'brocken_shared_threads',
         rwlock  => 'brocken_shared_threads',
-        barrier => 'brocken_shared_threads'
+        barrier => 'brocken_shared_threads',
+        once    => 'brocken_shared_threads',
+        semaphore => 'brocken_shared_threads'
     );
     my %ATOMIC_ELEMENT_TYPES = map { $_ => 1 } qw[i64 u64 bool ptr];
 
@@ -497,6 +499,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $self->parse_trycatch()     if $self->check( 'KEYWORD', 'try' );
         return $self->parse_lock()         if $self->check( 'KEYWORD', 'lock' )
             || $self->check( 'KEYWORD', 'read_lock' ) || $self->check( 'KEYWORD', 'write_lock' );
+        return $self->parse_once()         if $self->check( 'KEYWORD', 'once' );
+        return $self->parse_permit()       if $self->check( 'KEYWORD', 'permit' );
         return $self->parse_guard()        if $self->check( 'KEYWORD', 'guard' );
         return $self->parse_handoff()      if $self->check( 'KEYWORD', 'handoff' );
         return $self->parse_channel_scope() if $self->check( 'KEYWORD', 'channel' );
@@ -880,6 +884,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     method _coerce_const_type( $const, $type, $spelling, $token ) {
         if ( $type eq 'Any' || $type eq 'ptr' || $type eq 'chan' || $type eq 'thread' || $type eq 'shared'
             || $type eq 'mutex' || $type eq 'condvar' || $type eq 'rwlock' || $type eq 'barrier'
+            || $type eq 'once' || $type eq 'semaphore'
             || $type =~ /^Atomic<(?:i64|u64|bool|ptr)>$/ ) {
             Carp::croak( "const $spelling cannot hold a raw $type value at " . $self->_loc($token) );
         }
@@ -1260,6 +1265,39 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return Brocken::Katsuro::AST::Stmt::Lock->new(
             $self->_pos_token($lock_token),
             mode => $mode,
+            expr => $expr,
+            body => $body
+        );
+    }
+
+    # `once ($o) { ... }` runs its body only in the thread that claims initialization. The lowerer turns the claim token
+    # into a hidden local, wraps the body in a hidden try/catch/finally, and publishes success or failure to every
+    # waiter. `permit ($sem) { ... }` is the scoped form of wait/post, so a permit is returned on every exit path.
+    method parse_once() {
+        my $token = $self->advance();
+        Carp::croak( "once requires use feature 'brocken_shared_threads' at " . $self->_loc($token) )
+            unless $features->{'brocken_shared_threads'};
+        $self->consume('(');
+        my $expr = $self->parse_expression(0);
+        $self->consume(')');
+        my $body = $self->parse_block();
+        return Brocken::Katsuro::AST::Stmt::Once->new(
+            $self->_pos_token($token),
+            expr => $expr,
+            body => $body
+        );
+    }
+
+    method parse_permit() {
+        my $token = $self->advance();
+        Carp::croak( "permit requires use feature 'brocken_shared_threads' at " . $self->_loc($token) )
+            unless $features->{'brocken_shared_threads'};
+        $self->consume('(');
+        my $expr = $self->parse_expression(0);
+        $self->consume(')');
+        my $body = $self->parse_block();
+        return Brocken::Katsuro::AST::Stmt::Permit->new(
+            $self->_pos_token($token),
             expr => $expr,
             body => $body
         );

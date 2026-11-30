@@ -145,4 +145,30 @@ sub capture (@command) {
     return { stdout => $stdout, exit => $status };
 }
 
+subtest 'once and permit declarations and scopes get canonical spacing' => sub {
+    my $source = <<'BROCKEN';
+use feature 'brocken_shared_threads';
+my once $o=Brocken::once_create();
+my semaphore $s=Brocken::semaphore_create(1);
+once($o){my i64 $x=1;Brocken::once_finish($o,1);}
+permit($s){my i64 $y=2;Brocken::semaphore_post($s);}
+BROCKEN
+    my $expected = <<'BROCKEN';
+use feature 'brocken_shared_threads';
+my once $o = Brocken::once_create();
+my semaphore $s = Brocken::semaphore_create(1);
+once ($o) {
+    my i64 $x = 1;
+    Brocken::once_finish($o, 1);
+}
+permit ($s) {
+    my i64 $y = 2;
+    Brocken::semaphore_post($s);
+}
+BROCKEN
+    my $formatted = format_source($source);
+    is $formatted, $expected, 'once, semaphore, and permit are formatted canonically';
+    is format_source($formatted), $formatted, 'once and permit formatting is idempotent';
+};
+
 done_testing;

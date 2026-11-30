@@ -97,8 +97,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $_local_unwind_handler = 0;  # a cleanup-kind SJLJ handler was pushed for this function's locals
     field $_local_unwind_landing_block; # hidden landing block shared by native EH and SJLJ local cleanup
     field $_active_lock_depth = 0;      # compile-time lock scopes around the statement being lowered
+    field $_once_blocking_depth = 0;    # compile-time once scopes that a claimant is still initializing
+    field $_permit_blocking_depth = 0;  # compile-time permit scopes holding a semaphore permit
+    field $_once_scope_id = 0;          # hidden status local names for synthesized once scopes
     field $_mutex_lowered_handles = {}; # refaddr(IR value) -> 1 for handles captured by a synthesized `lock` cleanup
     field $_rwlock_lowered_handles = {}; # refaddr(IR value) -> 1 for handles captured by a synthesized read/write lock cleanup
+    field $_once_lowered_handles = {};   # refaddr(IR value) -> 1 for handles captured by a synthesized once cleanup
+    field $_semaphore_lowered_handles = {}; # refaddr(IR value) -> 1 for handles captured by a synthesized permit cleanup
     field $_active_lock_handles = [];   # stack of { ast, handle, kind, lock_order } for active mutex/read/write lock scopes
     field $_lock_order_edges = {};      # tooling-only nested lock-order graph: key -> { key => 1 }
     field $_lock_order_labels = {};     # stable key -> display label for lock-order diagnostics
@@ -153,7 +158,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # names here lets the lowerer reject the whole domain on Wasm until native thread primitives land.
     my %ATOMIC_ELEMENT_TYPES = map { $_ => 1 } qw[i64 u64 bool ptr];
     my %SHARED_THREAD_TYPES = map { $_ => 1 } qw[
-        thread shared mutex condvar rwlock barrier Atomic<i64> Atomic<u64> Atomic<bool> Atomic<ptr>
+        thread shared mutex condvar rwlock barrier once semaphore Atomic<i64> Atomic<u64> Atomic<bool> Atomic<ptr>
     ];
 
     # Explicit memory orders for the shared-memory atomic scalar surface. Loads cannot release, stores cannot acquire,
@@ -192,6 +197,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         condvar => Brocken::Lindsay::IR::Type::ptr(),
         rwlock  => Brocken::Lindsay::IR::Type::ptr(),
         barrier => Brocken::Lindsay::IR::Type::ptr(),
+        once    => Brocken::Lindsay::IR::Type::ptr(),
+        semaphore => Brocken::Lindsay::IR::Type::ptr(),
         String  => Brocken::Lindsay::IR::Type::ptr(),
         'Atomic<i64>' => Brocken::Lindsay::IR::Type::ptr(),
         'Atomic<u64>' => Brocken::Lindsay::IR::Type::ptr(),
@@ -227,6 +234,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         condvar => Brocken::Lindsay::IR::Type::ptr(),
         rwlock  => Brocken::Lindsay::IR::Type::ptr(),
         barrier => Brocken::Lindsay::IR::Type::ptr(),
+        once    => Brocken::Lindsay::IR::Type::ptr(),
+        semaphore => Brocken::Lindsay::IR::Type::ptr(),
         ptr     => Brocken::Lindsay::IR::Type::ptr(),
         void   => Brocken::Lindsay::IR::Type::void(),
         'Atomic<i64>' => Brocken::Lindsay::IR::Type::ptr(),
@@ -308,7 +317,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
 
     method _is_shared_source_type($name) {
-        return 1 if defined $name && ( $name eq 'shared' || $name eq 'mutex' || $name eq 'condvar' || $name eq 'rwlock' || $name eq 'barrier' );
+        return 1 if defined $name && ( $name eq 'shared' || $name eq 'mutex' || $name eq 'condvar' || $name eq 'rwlock' || $name eq 'barrier' || $name eq 'once' || $name eq 'semaphore' );
         return defined $self->_atomic_element_type($name) ? 1 : 0;
     }
 
@@ -504,7 +513,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Block') ) {
                 $self->_scan_function_body( $stmt, $assigned, $locals, $returns, $fresh );
             }
-            elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Lock') ) {
+            elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Lock') ||
+                $stmt->isa('Brocken::Katsuro::AST::Stmt::Once') ||
+                $stmt->isa('Brocken::Katsuro::AST::Stmt::Permit') ) {
                 $self->_scan_function_body( $stmt->body, $assigned, $locals, $returns, $fresh );
             }
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::If') ) {
@@ -543,7 +554,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::While') || $stmt->isa('Brocken::Katsuro::AST::Stmt::For') ) {
                 $self->_collect_local_decl_nodes( $stmt->body, $out );
             }
-            elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Lock') ) {
+            elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Lock') ||
+                $stmt->isa('Brocken::Katsuro::AST::Stmt::Once') ||
+                $stmt->isa('Brocken::Katsuro::AST::Stmt::Permit') ) {
                 $self->_collect_local_decl_nodes( $stmt->body, $out );
             }
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::TryCatch') ) {
@@ -858,6 +871,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return 'condvar' if $name eq 'condvar_create';
             return 'rwlock' if $name eq 'rwlock_create';
             return 'barrier' if $name eq 'barrier_create';
+            return 'once' if $name eq 'once_create';
+            return 'semaphore' if $name eq 'semaphore_create';
             return 'ptr' if $name eq 'thread_join_result';   # a tag-7 (value, exception) list pointer
             return $self->_atomic_result_source_type($expr)
                 if $name eq 'atomic_load' || $name eq 'atomic_exchange'
@@ -968,7 +983,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 my %t = %$types;
                 $self->_scan_promotions_block( $stmt, \%t, $promoted );
             }
-            elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Lock') ) {
+            elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Lock') ||
+                $stmt->isa('Brocken::Katsuro::AST::Stmt::Once') ||
+                $stmt->isa('Brocken::Katsuro::AST::Stmt::Permit') ) {
                 my %t = %$types;
                 $self->_scan_promotions_block( $stmt->body, \%t, $promoted );
             }
@@ -1273,7 +1290,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Block') ) {
             $self->_scan_escapes($stmt);
         }
-        elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Lock') ) {
+        elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Lock') ||
+            $stmt->isa('Brocken::Katsuro::AST::Stmt::Once') ||
+            $stmt->isa('Brocken::Katsuro::AST::Stmt::Permit') ) {
             $self->_scan_value_escapes( $stmt->expr );
             $self->_scan_escapes( $stmt->body );
         }
@@ -1430,7 +1449,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             push @kids, $node->catch_body   if defined $node->catch_body;
             push @kids, $node->finally_body if defined $node->finally_body;
         }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Lock') ) {
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Lock') ||
+            $node->isa('Brocken::Katsuro::AST::Stmt::Once') ||
+            $node->isa('Brocken::Katsuro::AST::Stmt::Permit') ) {
             push @kids, $node->expr, $node->body;
         }
         elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::ListVarDecl') ) { push @kids, $node->expr }
@@ -3783,6 +3804,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Die') )         { return $self->lower_die($stmt); }
         if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::TryCatch') )    { return $self->lower_trycatch($stmt); }
         if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Lock') )        { return $self->lower_lock($stmt); }
+        if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Once') )        { return $self->lower_once($stmt); }
+        if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::Permit') )      { return $self->lower_permit($stmt); }
         if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::If') )          { return $self->lower_if($stmt); }
         if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::While') )       { return $self->lower_while($stmt); }
         if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::For') )         { return $self->lower_for($stmt); }
@@ -10669,10 +10692,22 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $handle;
     }
 
+    # A suspended fiber keeps its stack while other fibers run, so v1 forbids suspending inside any scope that owns a
+    # platform synchronization resource. The lock message stays byte-identical for existing callers; once and permit
+    # get their own diagnostics so a failing program names the scope that actually blocks resumption.
+    method _fiber_require_no_blocking($op, $ast) {
+        Carp::croak( "$op cannot suspend while a mutex or rwlock lock is active at " . $self->_loc($ast) )
+            if $_active_lock_depth > 0;
+        Carp::croak( "$op cannot suspend while a once initialization is active at " . $self->_loc($ast) )
+            if $_once_blocking_depth > 0;
+        Carp::croak( "$op cannot suspend while a semaphore permit is active at " . $self->_loc($ast) )
+            if $_permit_blocking_depth > 0;
+        return;
+    }
+
     method _lower_fiber_call($ast, $args) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
-        Carp::croak( "fiber_call cannot suspend while a mutex or rwlock lock is active at " . $self->_loc($ast) )
-            if $_active_lock_depth > 0;
+        $self->_fiber_require_no_blocking( 'fiber_call', $ast );
         $self->_fiber_require_native($ast);
         Carp::croak( "Brocken::fiber_call expects a fiber and a value at " . $self->_loc($ast) )
             unless @$args == 2;
@@ -10685,8 +10720,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     method _lower_fiber_yield($ast, $args) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
-        Carp::croak( "fiber_yield cannot suspend while a mutex or rwlock lock is active at " . $self->_loc($ast) )
-            if $_active_lock_depth > 0;
+        $self->_fiber_require_no_blocking( 'fiber_yield', $ast );
         $self->_fiber_require_native($ast);
         Carp::croak( "Brocken::fiber_yield expects one value at " . $self->_loc($ast) )
             unless @$args == 1;
@@ -10696,8 +10730,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     method _lower_fiber_await($ast, $args) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
-        Carp::croak( "fiber_await cannot suspend while a mutex or rwlock lock is active at " . $self->_loc($ast) )
-            if $_active_lock_depth > 0;
+        $self->_fiber_require_no_blocking( 'fiber_await', $ast );
         $self->_fiber_require_native($ast);
         Carp::croak( "Brocken::fiber_await expects one fiber at " . $self->_loc($ast) )
             unless @$args == 1;
@@ -11372,6 +11405,275 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->lower_statement($hidden_try);
         $_active_lock_depth = $depth_before;
         splice @$_active_lock_handles, $handles_before;
+        return;
+    }
+
+    # Once objects and semaphores follow the same typed-handle discipline as mutexes and barriers: pointer bits alone
+    # are never enough to pass one of these intrinsics. Their scoped forms capture the lowered handle once, exactly as
+    # `lock` does, so a side-effecting expression is never evaluated twice during cleanup.
+    method _once_source_type($ast) {
+        return 'once' if $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $ast->name eq 'once_create';
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::LoweredValue') ) {
+            return 'once' if $_once_lowered_handles->{ refaddr( $ast->value ) };
+            return undef;
+        }
+        return $source_types->{ $ast->name } if $ast->isa('Brocken::Katsuro::AST::Expr::Var');
+        return undef;
+    }
+
+    method _once_require_handle($ast, $lowered, $op) {
+        my $src = $self->_once_source_type($ast);
+        Carp::croak( "Brocken::$op expects a typed once handle at " . $self->_loc($ast) )
+            unless defined $src && $src eq 'once';
+        return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(), $ast->line, $ast->col, 1 );
+    }
+
+    method _semaphore_source_type($ast) {
+        return 'semaphore' if $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $ast->name eq 'semaphore_create';
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::LoweredValue') ) {
+            return 'semaphore' if $_semaphore_lowered_handles->{ refaddr( $ast->value ) };
+            return undef;
+        }
+        return $source_types->{ $ast->name } if $ast->isa('Brocken::Katsuro::AST::Expr::Var');
+        return undef;
+    }
+
+    method _semaphore_require_handle($ast, $lowered, $op) {
+        my $src = $self->_semaphore_source_type($ast);
+        Carp::croak( "Brocken::$op expects a typed semaphore handle at " . $self->_loc($ast) )
+            unless defined $src && $src eq 'semaphore';
+        return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(), $ast->line, $ast->col, 1 );
+    }
+
+    method _lower_once_create($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_thread_require_feature( 'once_create', $ast );
+        $self->_thread_require_native($ast);
+        Carp::croak( "Brocken::once_create expects no arguments at " . $self->_loc($ast) ) if $ast->args->@*;
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        return $builder->build_once_create( undef, $line, $col );
+    }
+
+    method _lower_once_op($ast, $args, $op) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_thread_require_feature( $op, $ast );
+        $self->_thread_require_native($ast);
+        my $expected = $op eq 'once_finish' ? 2 : 1;
+        my $what     = $expected == 1 ? 'one once handle' : '2 arguments';
+        Carp::croak( "Brocken::$op expects $what at " . $self->_loc($ast) )
+            unless @$args == $expected;
+        my $once = $self->_once_require_handle( $ast->args->[0], $args->[0], $op );
+        my $status;
+        if ( $op eq 'once_finish' ) {
+            $status = $args->[1];
+            Carp::croak( "Brocken::once_finish status must be a 64-bit-or-narrow integer at " . $self->_loc($ast) )
+                unless $status->type && $status->type->kind eq 'int' && $status->type->bits <= 64;
+            $status = $self->maybe_convert_type( $status, Brocken::Lindsay::IR::Type::i64(), $line, $col, 1 );
+        }
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        return $builder->build_once_enter( $once, undef, $line, $col ) if $op eq 'once_enter';
+        return $builder->build_once_finish( $once, $status, $line, $col );
+    }
+
+    method _semaphore_require_count($ast, $lowered, $op) {
+        Carp::croak( "Brocken::$op expects a 64-bit-or-narrow integer count at " . $self->_loc($ast) )
+            unless $lowered->type && $lowered->type->kind eq 'int' && $lowered->type->bits <= 64;
+        # The lexer keeps the minus as a unary node, and a small literal stays a runtime `neg` rather than folding to a
+        # negative IR constant. Recognise both shapes so a literal count is checked while a genuinely dynamic count is
+        # left alone (the emitter stores whatever integer it is given).
+        my $constant_count;
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::Const')
+            && $ast->type =~ /\A(?:Int|int|i\d+|u\d+)\z/ ) {
+            $constant_count = 0 + $ast->value;
+        }
+        elsif ( $ast->isa('Brocken::Katsuro::AST::Expr::UnOp')
+            && $ast->op eq '-'
+            && $ast->expr->isa('Brocken::Katsuro::AST::Expr::Const')
+            && $ast->expr->type =~ /\A(?:Int|int|i\d+|u\d+)\z/ ) {
+            $constant_count = -( 0 + $ast->expr->value );
+        }
+        elsif ( $lowered->isa('Brocken::Lindsay::IR::Constant') && defined $lowered->value ) {
+            $constant_count = 0 + $lowered->value;
+        }
+        Carp::croak( "Brocken::$op initial permits cannot be negative at " . $self->_loc($ast) )
+            if defined $constant_count && $constant_count < 0;
+        return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::i64(), $ast->line, $ast->col, 1 );
+    }
+
+    method _lower_semaphore_create($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_thread_require_feature( 'semaphore_create', $ast );
+        $self->_thread_require_native($ast);
+        Carp::croak( "Brocken::semaphore_create expects one count at " . $self->_loc($ast) )
+            unless $ast->args->@* == 1;
+        my $count_ast = $ast->args->[0];
+        my $count = $self->_semaphore_require_count(
+            $count_ast, $self->lower_expression($count_ast), 'semaphore_create' );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        return $builder->build_semaphore_create( $count, undef, $line, $col );
+    }
+
+    method _lower_semaphore_op($ast, $args, $op) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_thread_require_feature( $op, $ast );
+        $self->_thread_require_native($ast);
+        Carp::croak( "Brocken::$op expects one semaphore handle at " . $self->_loc($ast) )
+            unless @$args == 1;
+        my $sem = $self->_semaphore_require_handle( $ast->args->[0], $args->[0], $op );
+        $self->_emit_cap_check( $Brocken::CAP_SHARED_THREADS, $line, $col );
+        return $builder->build_semaphore_wait( $sem, $line, $col ) if $op eq 'semaphore_wait';
+        return $builder->build_semaphore_post( $sem, $line, $col );
+    }
+
+    # `once` claims under the platform mutex, stores the claim token in a hidden local, and runs the body only for the
+    # claimant. A hidden catch records failure and saves the thrown value; a hidden finally publishes success or resets
+    # the object so a later caller may retry, then the wrapper rethrows the saved value. Waiting callers see a zero token
+    # and skip both paths, so no cleanup can publish twice.
+    method lower_once($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_thread_require_feature( 'once', $ast );
+        $self->_thread_require_native($ast);
+
+        my $handle = $self->lower_expression( $ast->expr );
+        $handle = $self->_once_require_handle( $ast->expr, $handle, 'once' );
+        $_once_lowered_handles->{ refaddr($handle) } = 1;
+        my $handle_expr = Brocken::Katsuro::AST::Expr::LoweredValue->new(
+            line => $line, col => $col, value => $handle
+        );
+        my $status = $self->lower_intrinsic( Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+            line => $line, col => $col, name => 'once_enter', args => [$handle_expr]
+        ) );
+        my $id            = $_once_scope_id++;
+        my $status_name   = '__bkn_once_status_' . $id;
+        my $failed_name   = '__bkn_once_failed_' . $id;
+        my $error_name    = '__bkn_once_error_' . $id;
+        my $catch_name    = '__bkn_once_catch_' . $id;
+        my $status_decl = Brocken::Katsuro::AST::Stmt::VarDecl->new(
+            line => $line, col => $col, sigil => '$', name => $status_name,
+            type => 'i64', init => Brocken::Katsuro::AST::Expr::LoweredValue->new(
+                line => $line, col => $col, value => $status
+            )
+        );
+        my $status_var = Brocken::Katsuro::AST::Expr::Var->new(
+            line => $line, col => $col, sigil => '$', name => $status_name
+        );
+        my $failed_decl = Brocken::Katsuro::AST::Stmt::VarDecl->new(
+            line => $line, col => $col, sigil => '$', name => $failed_name,
+            type => 'i64', init => Brocken::Katsuro::AST::Expr::Const->new(
+                line => $line, col => $col, value => 0, type => 'i64'
+            )
+        );
+        my $failed_var = Brocken::Katsuro::AST::Expr::Var->new(
+            line => $line, col => $col, sigil => '$', name => $failed_name
+        );
+        my $error_decl = Brocken::Katsuro::AST::Stmt::VarDecl->new(
+            line => $line, col => $col, sigil => '$', name => $error_name, type => 'Any'
+        );
+        my $error_var = Brocken::Katsuro::AST::Expr::Var->new(
+            line => $line, col => $col, sigil => '$', name => $error_name
+        );
+        my $catch_var = Brocken::Katsuro::AST::Expr::Var->new(
+            line => $line, col => $col, sigil => '$', name => $catch_name
+        );
+        my $catch_body = Brocken::Katsuro::AST::Stmt::Block->new(
+            line => $line, col => $col, statements => [
+                Brocken::Katsuro::AST::Stmt::Assign->new(
+                    line => $line, col => $col, target => $error_var, expr => $catch_var
+                ),
+                Brocken::Katsuro::AST::Stmt::Assign->new(
+                    line => $line, col => $col, target => $status_var,
+                    expr => Brocken::Katsuro::AST::Expr::Const->new(
+                        line => $line, col => $col, value => 3, type => 'i64'
+                    )
+                ),
+                Brocken::Katsuro::AST::Stmt::Assign->new(
+                    line => $line, col => $col, target => $failed_var,
+                    expr => Brocken::Katsuro::AST::Expr::Const->new(
+                        line => $line, col => $col, value => 1, type => 'i64'
+                    )
+                )
+            ]
+        );
+        my $finally_body = Brocken::Katsuro::AST::Stmt::Block->new(
+            line => $line, col => $col, statements => [
+                Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+                    line => $line, col => $col, name => 'once_finish',
+                    args => [ $handle_expr, $status_var ]
+                )
+            ]
+        );
+        my $hidden_try = Brocken::Katsuro::AST::Stmt::TryCatch->new(
+            line => $line, col => $col,
+            try_body     => $ast->body,
+            catch_var    => $catch_name,
+            catch_body   => $catch_body,
+            finally_body => $finally_body
+        );
+        my $wrapper = Brocken::Katsuro::AST::Stmt::Block->new(
+            line => $line, col => $col, statements => [
+                $status_decl,
+                $failed_decl,
+                $error_decl,
+                Brocken::Katsuro::AST::Stmt::If->new(
+                    line => $line, col => $col, cond => $status_var,
+                    then => Brocken::Katsuro::AST::Stmt::Block->new(
+                        line => $line, col => $col, statements => [ $hidden_try ]
+                    )
+                ),
+                Brocken::Katsuro::AST::Stmt::If->new(
+                    line => $line, col => $col, cond => $failed_var,
+                    then => Brocken::Katsuro::AST::Stmt::Block->new(
+                        line => $line, col => $col, statements => [
+                            Brocken::Katsuro::AST::Stmt::Throw->new(
+                                line => $line, col => $col, expr => $error_var
+                            )
+                        ]
+                    )
+                )
+            ]
+        );
+
+        my $depth_before = $_once_blocking_depth;
+        $_once_blocking_depth = $depth_before + 1;
+        $self->lower_statement($wrapper);
+        $_once_blocking_depth = $depth_before;
+        return;
+    }
+
+    # A permit scope waits for one semaphore permit, then posts it back from a hidden finalizer. This mirrors `lock`
+    # cleanup, including non-local exits; unlike locks, permits are deliberately outside the tooling lock-order graph.
+    method lower_permit($ast) {
+        my ( $line, $col ) = ( $ast->line, $ast->col );
+        $self->_thread_require_feature( 'permit', $ast );
+        $self->_thread_require_native($ast);
+
+        my $handle = $self->lower_expression( $ast->expr );
+        $handle = $self->_semaphore_require_handle( $ast->expr, $handle, 'permit' );
+        $_semaphore_lowered_handles->{ refaddr($handle) } = 1;
+        my $handle_expr = Brocken::Katsuro::AST::Expr::LoweredValue->new(
+            line => $line, col => $col, value => $handle
+        );
+        $self->lower_intrinsic( Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+            line => $line, col => $col, name => 'semaphore_wait', args => [$handle_expr]
+        ) );
+        my $post = Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+            line => $line, col => $col, name => 'semaphore_post', args => [$handle_expr]
+        );
+        my $hidden_try = Brocken::Katsuro::AST::Stmt::TryCatch->new(
+            line         => $line,
+            col          => $col,
+            try_body     => $ast->body,
+            catch_var    => undef,
+            catch_body   => undef,
+            finally_body => Brocken::Katsuro::AST::Stmt::Block->new(
+                line => $line, col => $col, statements => [$post]
+            )
+        );
+
+        my $depth_before = $_permit_blocking_depth;
+        $_permit_blocking_depth = $depth_before + 1;
+        $self->lower_statement($hidden_try);
+        $_permit_blocking_depth = $depth_before;
         return;
     }
 
@@ -12057,6 +12359,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $self->_lower_condvar_create($ast) if $name eq 'condvar_create';
         return $self->_lower_rwlock_create($ast)  if $name eq 'rwlock_create';
         return $self->_lower_barrier_create($ast) if $name eq 'barrier_create';
+        return $self->_lower_once_create($ast)    if $name eq 'once_create';
+        return $self->_lower_semaphore_create($ast) if $name eq 'semaphore_create';
         # Atomic orders are string constants; dispatch before generic argument lowering so they are not interned as
         # rodata pointers before validation.
         return $self->_lower_atomic( $ast, $name )
@@ -12082,6 +12386,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $self->_lower_rwlock_op( $ast, \@args, 'rwlock_write_lock' )   if $name eq 'rwlock_write_lock';
         return $self->_lower_rwlock_op( $ast, \@args, 'rwlock_write_unlock' ) if $name eq 'rwlock_write_unlock';
         return $self->_lower_barrier_wait( $ast, \@args )                     if $name eq 'barrier_wait';
+        return $self->_lower_once_op( $ast, \@args, 'once_enter' )  if $name eq 'once_enter';
+        return $self->_lower_once_op( $ast, \@args, 'once_finish' ) if $name eq 'once_finish';
+        return $self->_lower_semaphore_op( $ast, \@args, 'semaphore_wait' ) if $name eq 'semaphore_wait';
+        return $self->_lower_semaphore_op( $ast, \@args, 'semaphore_post' ) if $name eq 'semaphore_post';
         return $self->_lower_fiber_call( $ast, \@args )  if $name eq 'fiber_call';
         return $self->_lower_fiber_yield( $ast, \@args ) if $name eq 'fiber_yield';
         return $self->_lower_fiber_await( $ast, \@args ) if $name eq 'fiber_await';
