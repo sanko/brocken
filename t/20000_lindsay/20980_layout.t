@@ -180,11 +180,11 @@ subtest 'ICB layout matches committed offsets' => sub {
         my $val = &{"Brocken::ICB::$name"}();
         is $val, $offset, "ICB $name = $offset";
     }
-    is Brocken::ICB::ERR_OK(),       0, 'ERR_OK=0';
-    is Brocken::ICB::ERR_OOM(),      1, 'ERR_OOM=1';
-    is Brocken::ICB::ERR_NO_FUEL(),  2, 'ERR_NO_FUEL=2';
-    is Brocken::ICB::ERR_SECURITY(), 3, 'ERR_SECURITY=3';
-    is Brocken::ICB::ERR_THROW(),    5, 'ERR_THROW=5';
+    is Brocken::ICB::ERR_OK(),        0, 'ERR_OK=0';
+    is Brocken::ICB::ERR_OOM(),       1, 'ERR_OOM=1';
+    is Brocken::ICB::ERR_NO_FUEL(),   2, 'ERR_NO_FUEL=2';
+    is Brocken::ICB::ERR_SECURITY(),  3, 'ERR_SECURITY=3';
+    is Brocken::ICB::ERR_THROW(),     5, 'ERR_THROW=5';
     is Brocken::ICB::ERR_CANCELLED(), 7, 'ERR_CANCELLED=7';
 
     # The runtime's block geometry resolves to these through the Brocken::* intrinsics in the lowerer.

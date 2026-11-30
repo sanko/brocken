@@ -26,5 +26,4 @@ if (Brocken::Runtime::load_unaligned_i64($raw) != 3978425819141910832) { exit 9;
 exit 0;
 BROCKEN
 };
-
 done_testing;

@@ -5,7 +5,7 @@ no warnings qw[experimental::class];
 class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
     use Brocken::Katsuro::Platform;
     use Brocken::ICB ();
-    use Fcntl qw[O_WRONLY O_CREAT O_EXCL O_TRUNC O_RDWR];
+    use Fcntl        qw[O_WRONLY O_CREAT O_EXCL O_TRUNC O_RDWR];
     field $_extern_got_offsets : reader = {};
 
     # Structurally compliant segment layout grouping all read-only sections in the RX segment, and keeping only writable
@@ -26,9 +26,8 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 $layout->add_section( '.gcc_except_table', length( $dd->{'.gcc_except_table'} ), 2 );
             }
         }
-
-        $layout->add_section( '.init', 16,         5 ) if $os eq 'dragonflybsd';
-        $layout->add_section( '.fini', 16,         5 ) if $os eq 'dragonflybsd';
+        $layout->add_section( '.init', 16, 5 ) if $os eq 'dragonflybsd';
+        $layout->add_section( '.fini', 16, 5 ) if $os eq 'dragonflybsd';
         my $rodata_size = length( join( '', map { $self->rodata->{$_} } sort keys $self->rodata->%* ) );
         $layout->add_section( '.rodata', $rodata_size || 1, 2 );
         my $brk_sym_size = $self->brk_sym_size();
@@ -50,8 +49,8 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         $layout->add_section( '.got',     512,        6 );    # RW
 
         # Non-alloc symbol and string tables for static linking/debugging (nm)
-        $layout->add_section( '.symtab',       4096, 0 );
-        $layout->add_section( '.strtab',       4096, 0 );
+        $layout->add_section( '.symtab', 4096, 0 );
+        $layout->add_section( '.strtab', 4096, 0 );
         #
         # Dynamic debug section sizing: compute actual size from debug_data, with a 256-byte margin to accommodate minor
         # payload growth (alignment padding, etc.).
@@ -74,8 +73,10 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
     # with a placeholder base so _setup_layout can reserve enough space, then again once the real section addresses
     # are known so the pcrel FDE fields and the header's pcrel/datarel pointers are correct.
     method _generate_unwind_sections(
-        $code_data, $func_offsets, $platform, $entry_stub_len, $text_base, $eh_frame_base, $eh_frame_hdr_base = 0,
-        $gcc_except_table_base = 0 ) {
+        $code_data, $func_offsets, $platform, $entry_stub_len, $text_base, $eh_frame_base,
+        $eh_frame_hdr_base = 0,
+        $gcc_except_table_base = 0
+    ) {
         # Only the x86-64 codegen currently emits the frame descriptors this builder consumes. Other targets would fall
         # through to DWARF's legacy guessed CFI, which is worse than omitting the table during the metadata phase.
         return unless $platform->is_x64;
@@ -89,14 +90,15 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 name   => $fd->{name},
                 start  => $entry_stub_len + ( $func_offsets->{ $fd->{name} } // 0 ),
                 end    => $entry_stub_len + ( $func_offsets->{ $fd->{name} } // 0 ) + $len,
-                unwind => $fd->{unwind} // {},
+                unwind => $fd->{unwind} // {}
                 };
         }
         return unless @ranges;
-
         require Brocken::Jenny::Linker::DWARF;
-        my $personality_addr = exists $func_offsets->{'Brocken::Runtime::__eh_personality'}
-            ? $text_base + $entry_stub_len + $func_offsets->{'Brocken::Runtime::__eh_personality'} : 0;
+        my $personality_addr
+            = exists $func_offsets->{'Brocken::Runtime::__eh_personality'} ?
+            $text_base + $entry_stub_len + $func_offsets->{'Brocken::Runtime::__eh_personality'} :
+            0;
         my $dwarf = Brocken::Jenny::Linker::DWARF->new(
             source_locs           => [],
             func_ranges           => \@ranges,
@@ -107,15 +109,12 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             personality_addr      => $personality_addr,
             platform              => $platform,
             arch                  => $platform->arch,
-            debug                 => 0,
+            debug                 => 0
         );
-        my ( $lsda, $lsda_offsets ) = $dwarf->build_gcc_except_table;
-        my ( $eh_frame, $fde_offsets ) = $dwarf->build_eh_frame($lsda_offsets);
+        my ( $lsda,     $lsda_offsets ) = $dwarf->build_gcc_except_table;
+        my ( $eh_frame, $fde_offsets )  = $dwarf->build_eh_frame($lsda_offsets);
         return unless length $eh_frame;
-        my %sections = (
-            '.eh_frame'     => $eh_frame,
-            '.eh_frame_hdr' => $dwarf->build_eh_frame_hdr($fde_offsets),
-        );
+        my %sections = ( '.eh_frame' => $eh_frame, '.eh_frame_hdr' => $dwarf->build_eh_frame_hdr($fde_offsets) );
         $sections{'.gcc_except_table'} = $lsda if length $lsda;
         return \%sections;
     }
@@ -126,16 +125,16 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             my $add_imm = \&Brocken::Jenny::Codegen::ARM64::Inst::add_imm;
             my $ldr_64  = \&Brocken::Jenny::Codegen::ARM64::Inst::ldr_64;
             my $str_64  = \&Brocken::Jenny::Codegen::ARM64::Inst::str_64;
-            my $save_sp = $add_imm->( 19, 31, 0 );                     # mov x19, sp
+            my $save_sp = $add_imm->( 19, 31, 0 );                                         # mov x19, sp
             my $sub     = 0xD1000000 | ( 1 << 22 ) | ( 0x100 << 10 ) | ( 31 << 5 ) | 31;
-            my $add     = $add_imm->( 3, 31, 0 );                      # mov x3, sp -- ICB base
-            my $argc    = $ldr_64->( 1, 19, 0 );                       # ldr x1, [x19]
-            my $argv    = $add_imm->( 2, 19, 8 );                      # add x2, x19, #8
-            my $st_argc = $str_64->( 1, 3, Brocken::ICB::PROCESS_ARGC() );
-            my $st_argv = $str_64->( 2, 3, Brocken::ICB::PROCESS_ARGV() );
+            my $add     = $add_imm->( 3, 31, 0 );                                          # mov x3, sp -- ICB base
+            my $argc    = $ldr_64->( 1, 19, 0 );                                           # ldr x1, [x19]
+            my $argv    = $add_imm->( 2, 19, 8 );                                          # add x2, x19, #8
+            my $st_argc = $str_64->( 1,  3, Brocken::ICB::PROCESS_ARGC() );
+            my $st_argv = $str_64->( 2,  3, Brocken::ICB::PROCESS_ARGV() );
             my $st_envc = $str_64->( 31, 3, Brocken::ICB::PROCESS_ENVC() );
             my $st_envp = $str_64->( 31, 3, Brocken::ICB::PROCESS_ENVP() );
-            my $heap    = $add_imm->( 0, 3, 0 );                       # mov x0, x3
+            my $heap    = $add_imm->( 0, 3, 0 );                                           # mov x0, x3
 
             # The instructions after the call are unchanged, so the branch displacement from the call to the entry is
             # still the original 20 bytes past the entry offset. The ADRP page, however, is now at byte 44.
@@ -144,8 +143,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             my $ldr     = Brocken::Jenny::Codegen::ARM64::Inst::ldr_64( 8, 8, $got_exit & 0xFFF );
             my $blr     = Brocken::Jenny::Codegen::ARM64::Inst::blr(8);
             my $brk     = Brocken::Jenny::Codegen::ARM64::Inst::brk(0);
-            return pack 'V15', $save_sp, $sub, $add, $argc, $argv, $st_argc, $st_argv, $st_envc, $st_envp, $heap,
-                $bl_main, $adrp, $ldr, $blr, $brk;
+            return pack 'V15', $save_sp, $sub, $add, $argc, $argv, $st_argc, $st_argv, $st_envc, $st_envp, $heap, $bl_main, $adrp, $ldr, $blr, $brk;
         }
         if ( $platform->is_riscv64 ) {
             my $auipc_pc = $text_rva + 48;
@@ -153,33 +151,32 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             my $hi20     = ( $diff + 0x800 ) >> 12;
             my $lo12     = $diff & 0xFFF;
             my $sd       = sub ( $rs2, $rs1, $imm ) {
-                return ( ( ( $imm >> 5 ) & 0x7F ) << 25 ) | ( $rs2 << 20 ) | ( $rs1 << 15 ) | ( 3 << 12 ) |
-                    ( ( $imm & 0x1F ) << 7 ) | 0x23;
+                return ( ( ( $imm >> 5 ) & 0x7F ) << 25 ) | ( $rs2 << 20 ) | ( $rs1 << 15 ) | ( 3 << 12 ) | ( ( $imm & 0x1F ) << 7 ) | 0x23;
             };
-            my $save_sp = ( 2 << 15 ) | ( 8 << 7 ) | 0x13;                    # mv s0, sp
+            my $save_sp = ( 2 << 15 ) | ( 8 << 7 ) | 0x13;                                               # mv s0, sp
             my $lui     = ( 256 << 12 ) | ( 5 << 7 ) | 0x37;
             my $sub     = 0x40510133;
-            my $heap    = ( 2 << 15 ) | ( 13 << 7 ) | 0x13;                   # addi a3, sp, 0
-            my $argc    = ( 8 << 15 ) | ( 3 << 12 ) | ( 5 << 7 ) | 0x03;      # ld t0, 0(s0)
-            my $argv    = ( 8 << 20 ) | ( 8 << 15 ) | ( 6 << 7 ) | 0x13;      # addi t1, s0, 8
+            my $heap    = ( 2 << 15 ) | ( 13 << 7 ) | 0x13;                                              # addi a3, sp, 0
+            my $argc    = ( 8 << 15 ) | ( 3 << 12 ) | ( 5 << 7 ) | 0x03;                                 # ld t0, 0(s0)
+            my $argv    = ( 8 << 20 ) | ( 8 << 15 ) | ( 6 << 7 ) | 0x13;                                 # addi t1, s0, 8
             my $st_argc = $sd->( 5, 13, Brocken::ICB::PROCESS_ARGC() );
             my $st_argv = $sd->( 6, 13, Brocken::ICB::PROCESS_ARGV() );
             my $st_envc = $sd->( 0, 13, Brocken::ICB::PROCESS_ENVC() );
             my $st_envp = $sd->( 0, 13, Brocken::ICB::PROCESS_ENVP() );
-            my $mv      = ( 13 << 15 ) | ( 10 << 7 ) | 0x13;                  # mv a0, a3
+            my $mv      = ( 13 << 15 ) | ( 10 << 7 ) | 0x13;                                             # mv a0, a3
             my $auipc   = ( ( $hi20 & 0xFFFFF ) << 12 ) | ( 5 << 7 ) | 0x17;
             my $ld      = ( ( $lo12 & 0xFFF ) << 20 ) | ( 5 << 15 ) | ( 3 << 12 ) | ( 5 << 7 ) | 0x03;
             my $jalr    = ( 0 << 20 ) | ( 5 << 15 ) | ( 0 << 12 ) | ( 0 << 7 ) | 0x67;
 
             # Four words still follow the call, so the original 20-byte displacement remains correct.
-            my $jal_ofs  = 20 + ( $func_offsets->{_BROCKEN_ENTRY} // 0 );
-            my $half     = $jal_ofs >> 1;
+            my $jal_ofs = 20 + ( $func_offsets->{_BROCKEN_ENTRY} // 0 );
+            my $half    = $jal_ofs >> 1;
             my $jal_imm
                 = ( ( $half >> 19 ) & 1 ) << 31 | ( ( $half & 0x3FF ) << 21 ) | ( ( $half >> 10 ) & 1 ) << 20 | ( ( $half >> 11 ) & 0xFF ) << 12;
             my $jal  = $jal_imm | ( 1 << 7 ) | 0x6F;
             my $ebrk = 0x00100073;
-            return pack 'V16', $save_sp, $lui, $sub, $heap, $argc, $argv, $st_argc, $st_argv, $st_envc, $st_envp, $mv,
-                $jal, $auipc, $ld, $jalr, $ebrk;
+            return pack 'V16', $save_sp, $lui, $sub, $heap, $argc, $argv, $st_argc, $st_argv, $st_envc, $st_envp, $mv, $jal, $auipc, $ld, $jalr,
+                $ebrk;
         }
         my $HEAP_SIZE = 1048576;
         my $stub      = pack 'C3 C4 C3 V C3',    #
@@ -208,10 +205,10 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         # The kernel puts argc at [r12] and argv[0] at [r12+8]. Store just those two values: the runtime derives envp
         # from argv's NULL terminator, so no instruction here has to do 64-bit arithmetic on argc. `envc=0` selects the
         # runtime's NULL-terminated scan.
-        $stub .= pack 'C4', 0x49, 0x8B, 0x04, 0x24;                             # mov rax, [r12]
-        $stub .= pack 'C5', 0x49, 0x8D, 0x54, 0x24, 0x08;                       # lea rdx, [r12+8]
-        $stub .= pack 'C3 V', 0x48, 0x89, 0x87, Brocken::ICB::PROCESS_ARGC();  # mov [rdi+argc], rax
-        $stub .= pack 'C3 V', 0x48, 0x89, 0x97, Brocken::ICB::PROCESS_ARGV();  # mov [rdi+argv], rdx
+        $stub .= pack 'C4',     0x49, 0x8B, 0x04, 0x24;                            # mov rax, [r12]
+        $stub .= pack 'C5',     0x49, 0x8D, 0x54, 0x24, 0x08;                      # lea rdx, [r12+8]
+        $stub .= pack 'C3 V',   0x48, 0x89, 0x87, Brocken::ICB::PROCESS_ARGC();    # mov [rdi+argc], rax
+        $stub .= pack 'C3 V',   0x48, 0x89, 0x97, Brocken::ICB::PROCESS_ARGV();    # mov [rdi+argv], rdx
         $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVC(), 0;
         $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVP(), 0;
 
@@ -460,7 +457,6 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             @debug_data{ keys $unwind_sections->%* } = values $unwind_sections->%*;
             $self->set_debug_data( \%debug_data );
         }
-
         if ( !defined $self->layout ) {
             my $extra_data = $platform->is_bsd ? 32 : ( $platform->is_haiku ? 8 : 0 );
             $self->pre_layout( length($code_bytes) + $entry_stub_len, $extra_data, $platform, $self->debug_level );
@@ -497,7 +493,9 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             my $lsda_sec = $l->get('.gcc_except_table');
             my $real     = $self->_generate_unwind_sections(
                 $code_data, \%func_offsets, $platform, $entry_stub_len,
-                $base + $text_rva, $base + $eh_sec->{rva}, $base + $hdr_sec->{rva},
+                $base + $text_rva,
+                $base + $eh_sec->{rva},
+                $base + $hdr_sec->{rva},
                 $lsda_sec ? $base + $lsda_sec->{rva} : 0
             );
             if ($real) {
@@ -506,7 +504,6 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 $self->set_debug_data( \%debug_data );
             }
         }
-
         if ( $self->type eq 'exe' ) {
             my $got_exit = $self->import_rva('exit');
             my ( $got_init_tls, $got_rtld_call_init );
@@ -883,10 +880,9 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         }
         my @exports = @{ $self->exported_funcs // [] };
         my @imports = (
-            'dlopen',              'dlsym',              'pthread_create',       'pthread_join',
-            'pthread_detach',      'pthread_self',
-            $platform->exit_name,  'pthread_mutex_lock', 'pthread_mutex_unlock', 'pthread_cond_wait',
-            'pthread_cond_signal', 'pthread_cond_broadcast'
+            'dlopen',               'dlsym',             'pthread_create',      'pthread_join',
+            'pthread_detach',       'pthread_self',      $platform->exit_name,  'pthread_mutex_lock',
+            'pthread_mutex_unlock', 'pthread_cond_wait', 'pthread_cond_signal', 'pthread_cond_broadcast'
         );
         push @imports, 'sched_setaffinity' if $platform->needs_sched_setaffinity;
         push @imports, '_init_tls', '_rtld_call_init' if $platform->is_dragonflybsd;
@@ -894,7 +890,6 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         # mmap/munmap are deliberately not in the fixed set above: only isolate code calls them, so they travel through
         # the dynamic-extern merge below. Declaring them unconditionally made every ELF link resolve an import its
         # fixups never referenced, which broke the linker unit tests that build images without isolate ops.
-
         # Merge dynamically discovered extern functions into @imports
         for my $name ( sort keys %$_extern_got_offsets ) {
             next if grep { $_ eq $name } @imports;
@@ -1002,7 +997,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         # Native EH links libgcc even for programs with no landing pads: the runtime helpers that call _Unwind_* are
         # emitted with every native-EH image, so an otherwise valid program without .gcc_except_table still needs the
         # unwind library at load time.
-        if ( length( $self->debug_data->{'.gcc_except_table'} // '' ) || grep { /^_Unwind_/ } @imports ) {
+        if ( length( $self->debug_data->{'.gcc_except_table'} // '' ) || grep {/^_Unwind_/} @imports ) {
             push @libs, 'libgcc_s.so.1' unless grep { $_ eq 'libgcc_s.so.1' } @libs;
         }
         my $dynstr = "\0";
@@ -1365,13 +1360,15 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         # unwind pcrel fields must be baked against the final section addresses, so regenerate them once more now; their
         # byte lengths are base-independent and layout no longer changes after this point.
         if ($unwind_sections) {
-            my $final_text  = $self->layout->get('.text');
-            my $final_eh    = $self->layout->get('.eh_frame');
-            my $final_hdr   = $self->layout->get('.eh_frame_hdr');
-            my $final_lsda  = $self->layout->get('.gcc_except_table');
+            my $final_text   = $self->layout->get('.text');
+            my $final_eh     = $self->layout->get('.eh_frame');
+            my $final_hdr    = $self->layout->get('.eh_frame_hdr');
+            my $final_lsda   = $self->layout->get('.gcc_except_table');
             my $final_unwind = $self->_generate_unwind_sections(
                 $code_data, \%func_offsets, $platform, $entry_stub_len,
-                $base + $final_text->{rva}, $base + $final_eh->{rva}, $base + $final_hdr->{rva},
+                $base + $final_text->{rva},
+                $base + $final_eh->{rva},
+                $base + $final_hdr->{rva},
                 $final_lsda ? $base + $final_lsda->{rva} : 0
             );
             if ($final_unwind) {

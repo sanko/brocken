@@ -22,7 +22,7 @@ sub answers ( $source, $want, $label ) {
 # cleanup region; the marker must be popped too.
 subtest 'a return from a try body pops the handler or marker before returning' => sub {
     my $brocken = Brocken->new;
-    my $mod = $brocken->compile(<<'BROCKEN');
+    my $mod     = $brocken->compile(<<'BROCKEN');
 sub f() :returns(i64) {
     try {
         return 7;
@@ -35,8 +35,8 @@ exit f();
 BROCKEN
     my ($f) = grep { $_->name eq 'f' } $mod->functions->@*;
     ok( $f, 'found function f' );
-    my $ir  = $f->as_string;
-    my $eh  = Brocken::Jenny::Codegen::_native_eh_kind( $brocken->platform );
+    my $ir = $f->as_string;
+    my $eh = Brocken::Jenny::Codegen::_native_eh_kind( $brocken->platform );
     if ($eh) {
         like( $ir, qr/call ptr \@Brocken::Runtime::rt_push_handler\(ptr %\d+\)/, 'native EH pushes a dispatch marker' );
     }

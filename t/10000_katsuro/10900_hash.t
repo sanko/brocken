@@ -174,9 +174,9 @@ subtest 'hash element access parses as Expr::HashIndex' => sub {
     isa_ok( $ret->expr, ['Brocken::Katsuro::AST::Expr::HashIndex'] );
 };
 subtest 'the $ sigil parses a hash element over the %-sigilled hash' => sub {
-    my $c    = Brocken->new;
-    my $prog = $c->parse('sub foo() :returns(i64) { my %h; $h{"a"} = 1; return $h{"a"}; }');
-    my $body = $prog->statements->[0]->body->statements;
+    my $c     = Brocken->new;
+    my $prog  = $c->parse('sub foo() :returns(i64) { my %h; $h{"a"} = 1; return $h{"a"}; }');
+    my $body  = $prog->statements->[0]->body->statements;
     my $store = $body->[1];
     isa_ok( $store,               ['Brocken::Katsuro::AST::Stmt::Assign'] );
     isa_ok( $store->target,       ['Brocken::Katsuro::AST::Expr::HashIndex'] );
@@ -192,16 +192,16 @@ subtest '$h{key}++ parses as an Expr::IncDec over the hash element' => sub {
 
     # `$h{"a"}++;` is a postfix IncDec whose operand is the hash element.
     my $post = $body->[1];
-    isa_ok( $post,               ['Brocken::Katsuro::AST::Expr::IncDec'] );
-    is( $post->op,               '++', 'postfix operator' );
-    is( $post->prefix,           0,    'postfix form' );
-    isa_ok( $post->operand,      ['Brocken::Katsuro::AST::Expr::HashIndex'] );
+    isa_ok( $post, ['Brocken::Katsuro::AST::Expr::IncDec'] );
+    is( $post->op,     '++', 'postfix operator' );
+    is( $post->prefix, 0,    'postfix form' );
+    isa_ok( $post->operand, ['Brocken::Katsuro::AST::Expr::HashIndex'] );
     is( $post->operand->hash->sigil, '%', 'the element is looked up on the %h slot' );
 
     # `++$h{"a"};` is the prefix form over the same element.
     my $pre = $body->[2];
-    isa_ok( $pre,          ['Brocken::Katsuro::AST::Expr::IncDec'] );
-    is( $pre->prefix,      1, 'prefix form' );
+    isa_ok( $pre, ['Brocken::Katsuro::AST::Expr::IncDec'] );
+    is( $pre->prefix, 1, 'prefix form' );
     isa_ok( $pre->operand, ['Brocken::Katsuro::AST::Expr::HashIndex'] );
 };
 subtest 'exists %h{key} parses as Expr::Exists over an Expr::HashIndex' => sub {

@@ -20,8 +20,7 @@ subtest 'set_default_policy globals match' => sub {
 };
 subtest 'legacy shared capability expands to the fine-grained gates' => sub {
     Brocken->set_default_policy( fuel => 1000000, mem_limit => 0, capabilities => $Brocken::CAP_SHARED_THREADS );
-    is( $Brocken::default_capabilities, $Brocken::CAP_SHARED_CAPABILITIES,
-        'the class default expands bit 32 to all shared bits' );
+    is( $Brocken::default_capabilities, $Brocken::CAP_SHARED_CAPABILITIES, 'the class default expands bit 32 to all shared bits' );
     my $c   = Brocken->new();
     my $mod = $c->compile(<<'BROCKEN');
 exit 0;
@@ -54,9 +53,9 @@ subtest 'policy flows to IR constants' => sub {
 exit 0;
 BROCKEN
     my $text = $mod->as_string();
-    like( $text, qr/store\s+i64\s+777/,  'fuel constant in IR' );
+    like( $text, qr/store\s+i64\s+777/,            'fuel constant in IR' );
     like( $text, qr/set_memory_limit\([^\n]*8888/, 'mem_limit constant reaches the shared-state setter in IR' );
-    like( $text, qr/store\s+i64\s+21/,   'capabilities constant in IR (0x55 loses the shared-domain gate)' );
+    like( $text, qr/store\s+i64\s+21/,             'capabilities constant in IR (0x55 loses the shared-domain gate)' );
     Brocken->set_default_policy( fuel => 1000000, mem_limit => 0, capabilities => ~0 );
 };
 done_testing;

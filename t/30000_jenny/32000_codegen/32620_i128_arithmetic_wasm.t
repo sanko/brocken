@@ -322,7 +322,7 @@ my i128 $n = 64;
 my i128 $r = $a << $n;
 exit (($r >> 64) & 255);
 BROCKEN
-            targets => [ [ 'wasm32-unknown-wasi', $platform ] ],
+            targets  => [ [ 'wasm32-unknown-wasi', $platform ] ],
             basename => 'i128_shift_helper'
         );
         answers(
@@ -333,7 +333,7 @@ my i128 $n = 128;
 my i128 $r = $a << $n;
 exit ($r & 255);
 BROCKEN
-            targets => [ [ 'wasm32-unknown-wasi', $platform ] ],
+            targets  => [ [ 'wasm32-unknown-wasi', $platform ] ],
             basename => 'i128_shift_out_of_range'
         );
     };

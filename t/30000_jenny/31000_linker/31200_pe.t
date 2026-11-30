@@ -9,19 +9,19 @@ no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 use Brocken::Jenny::Linker::PE;
 #
-
 sub _pe_unwind_info ($path) {
     sysopen my $fh, $path, 0 or return;
     binmode $fh;
     local $/;
     my $raw = <$fh>;
     close $fh;
-    my $pe       = unpack 'V', substr( $raw, 0x3C, 4 );
+    my $pe       = unpack 'V', substr( $raw, 0x3C,     4 );
     my $nsect    = unpack 'v', substr( $raw, $pe + 6,  2 );
     my $size_opt = unpack 'v', substr( $raw, $pe + 20, 2 );
     my $opt      = $pe + 24;
-    my $dirs     = $opt + 112;                      # PE32+ data directories
+    my $dirs     = $opt + 112;    # PE32+ data directories
     my %sections;
+
     for my $i ( 0 .. $nsect - 1 ) {
         my $off  = $opt + $size_opt + $i * 40;
         my $name = substr( $raw, $off, 8 );
@@ -30,7 +30,7 @@ sub _pe_unwind_info ($path) {
             size => unpack( 'V', substr( $raw, $off + 8,  4 ) ),
             rva  => unpack( 'V', substr( $raw, $off + 12, 4 ) ),
             raw  => unpack( 'V', substr( $raw, $off + 16, 4 ) ),
-            ptr  => unpack( 'V', substr( $raw, $off + 20, 4 ) ),
+            ptr  => unpack( 'V', substr( $raw, $off + 20, 4 ) )
         };
     }
     return {
@@ -42,7 +42,7 @@ sub _pe_unwind_info ($path) {
         xdata_ptr => $sections{'.xdata'}{ptr},
         xdata_rva => $sections{'.xdata'}{rva},
         xdata_len => $sections{'.xdata'}{size},
-        raw       => $raw,
+        raw       => $raw
     };
 }
 
@@ -63,20 +63,20 @@ sub _pe_cstr ( $raw, $ptr ) {
 
 # Return { dll name => [ imported symbol names ] } from the PE import directory.
 sub _pe_imports ($info) {
-    my $raw = $info->{raw};
+    my $raw        = $info->{raw};
     my $import_rva = unpack 'V', substr( $raw, $info->{dirs} + 8, 4 );
     return {} unless $import_rva;
     my $dir_ptr = _pe_rva_to_ptr( $info, $import_rva );
     return {} unless defined $dir_ptr;
     my %imports;
-    for ( my $off = 0; ; $off += 20 ) {
+    for ( my $off = 0;; $off += 20 ) {
         my ( $ilt_rva, $stamp, $forwarder, $name_rva, $first ) = unpack 'V5', substr( $raw, $dir_ptr + $off, 20 );
         last unless $ilt_rva || $name_rva || $first;
-        my $dll  = _pe_cstr( $raw, _pe_rva_to_ptr( $info, $name_rva ) );
-        my $ilt  = _pe_rva_to_ptr( $info, $ilt_rva );
+        my $dll = _pe_cstr( $raw, _pe_rva_to_ptr( $info, $name_rva ) );
+        my $ilt = _pe_rva_to_ptr( $info, $ilt_rva );
         my @names;
         if ( defined $ilt ) {
-            for ( my $j = 0; ; $j += 8 ) {
+            for ( my $j = 0;; $j += 8 ) {
                 my $entry_rva = unpack 'Q<', substr( $raw, $ilt + $j, 8 );
                 last unless $entry_rva;
                 my $hint_name = _pe_rva_to_ptr( $info, $entry_rva );
@@ -105,10 +105,9 @@ sub _pe_unwind_record ( $info, $record_rva ) {
         handler_rva => $handler_rva,
         data_ptr    => $data_ptr,
         data_rva    => $record_rva + $cursor + 4,
-        magic       => unpack( 'V', substr( $raw, $data_ptr, 4 ) ),
+        magic       => unpack( 'V', substr( $raw, $data_ptr, 4 ) )
     };
 }
-
 subtest executable => sub {
     my $brocken   = Brocken->new();
     my $platform  = $brocken->platform;
@@ -169,61 +168,49 @@ SKIP: {
     }
     unlink $output_file;
 };
-
 subtest 'x64 unwind tables are emitted from codegen frame descriptors' => sub {
-    my $platform = Brocken::Katsuro::Platform::parse('x86_64-pc-windows-gnu');
-    my $linker   = Brocken::Jenny::Linker::PE->new();
-    my $brocken  = Brocken->new;
-    my $output   = $brocken->tmpdir . '/unwind_meta_test.exe';
-
+    my $platform  = Brocken::Katsuro::Platform::parse('x86_64-pc-windows-gnu');
+    my $linker    = Brocken::Jenny::Linker::PE->new();
+    my $brocken   = Brocken->new;
+    my $output    = $brocken->tmpdir . '/unwind_meta_test.exe';
     my $code_data = [
-        {
-        name   => 'work',
-        bytes  => pack( 'C*', 0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0x5D, 0xC3 ),
-        unwind => {
-            frame => {
-                frame_size => 32,
-                prolog_end => 8,
-                alloc_end  => 8,
-                saved_regs => [
-                    { reg => 'rbp', cfa_offset => -16, at => 1 },
-                    { reg => 'rbx', cfa_offset => -24, stack_offset => 0, at => 8 },
-                ],
-            },
-        },
-        },
+        {   name   => 'work',
+            bytes  => pack( 'C*', 0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0x5D, 0xC3 ),
+            unwind => {
+                frame => {
+                    frame_size => 32,
+                    prolog_end => 8,
+                    alloc_end  => 8,
+                    saved_regs => [ { reg => 'rbp', cfa_offset => -16, at => 1 }, { reg => 'rbx', cfa_offset => -24, stack_offset => 0, at => 8 } ]
+                }
+            }
+        }
     ];
     $linker->write_executable( $output, $code_data, $platform );
     my $info = _pe_unwind_info($output);
     ok $info, 'x64 PE with unwind metadata was written';
-
     is $info->{pdata_rva}, $info->{sections}{'.pdata'}{rva}, 'exception directory points at .pdata';
-    is $info->{pdata_len}, 24, 'one RUNTIME_FUNCTION for the entry stub and one for work';
+    is $info->{pdata_len}, 24,                               'one RUNTIME_FUNCTION for the entry stub and one for work';
     cmp_ok $info->{xdata_len}, '>', 0, '.xdata contains UNWIND_INFO records';
-
     my @entries = map { [ unpack 'V3', substr( $info->{raw}, $info->{pdata_ptr} + $_ * 12, 12 ) ] } 0 .. 1;
-    is $entries[0][0], 0x1000, 'entry stub is the first unwind range';
-    is $entries[1][0], $entries[0][1], 'work function follows the entry stub range';
-    is $entries[1][1] - $entries[1][0], 10, 'work RUNTIME_FUNCTION covers the emitted blob';
-
+    is $entries[0][0],                  0x1000,         'entry stub is the first unwind range';
+    is $entries[1][0],                  $entries[0][1], 'work function follows the entry stub range';
+    is $entries[1][1] - $entries[1][0], 10,             'work RUNTIME_FUNCTION covers the emitted blob';
     my $entry_rec = substr( $info->{raw}, $info->{xdata_ptr} + ( $entries[0][2] - $info->{xdata_rva} ), 16 );
     my ( $version, $prolog, $codes, $frame_byte ) = unpack 'C4', $entry_rec;
-    is $version & 0x07, 1, 'entry UNWIND_INFO version is 1';
-    is $version & 0xE0, 0, 'no handler flags in phase-one metadata';
-    is $prolog, 14, 'entry prolog includes both stack allocations';
-    is $codes,  4,  'entry has one large and one small allocation code';
-    is $frame_byte, 0, 'RSP-relative unwind codes';
-
+    is $version & 0x07, 1,  'entry UNWIND_INFO version is 1';
+    is $version & 0xE0, 0,  'no handler flags in phase-one metadata';
+    is $prolog,         14, 'entry prolog includes both stack allocations';
+    is $codes,          4,  'entry has one large and one small allocation code';
+    is $frame_byte,     0,  'RSP-relative unwind codes';
     my $work_rec = substr( $info->{raw}, $info->{xdata_ptr} + ( $entries[1][2] - $info->{xdata_rva} ), 16 );
     ( $version, $prolog, $codes, $frame_byte ) = unpack 'C4', $work_rec;
     is $version & 0x07, 1, 'work UNWIND_INFO version is 1';
-    is $prolog, 8, 'work prolog ends after the fixed allocation';
-    is $codes,  4, 'work has push, save, and allocation codes';
-    is $frame_byte, 0, 'work uses RSP-relative save offsets';
-
+    is $prolog,         8, 'work prolog ends after the fixed allocation';
+    is $codes,          4, 'work has push, save, and allocation codes';
+    is $frame_byte,     0, 'work uses RSP-relative save offsets';
     my @work_codes = unpack 'C8', substr( $work_rec, 4, 8 );
     is \@work_codes, [ 8, 0x32, 8, 0x34, 0, 0, 1, 0x50 ], 'work unwind code encodes the 32-byte frame, rbx save, and rbp push';
-
     unlink $output;
 };
 subtest 'x64 PE native SEH metadata and kernel32 imports' => sub {
@@ -257,8 +244,8 @@ BROCKEN
     my $info = _pe_unwind_info($output);
     ok $info, 'PE executable with native SEH metadata was written';
     cmp_ok $info->{pdata_len}, '>=', 24, 'at least two RUNTIME_FUNCTION entries';
-
     my @records;
+
     for my $i ( 0 .. $info->{pdata_len} / 12 - 1 ) {
         my ( $rva, $end, $record_rva ) = unpack 'V3', substr( $info->{raw}, $info->{pdata_ptr} + $i * 12, 12 );
         my $record = _pe_unwind_record( $info, $record_rva );
@@ -268,7 +255,6 @@ BROCKEN
     cmp_ok scalar(@records), '>=', 2, 'entry stub and protected function carry EHANDLER|UHANDLER flags';
     is scalar( grep { $_->{handler_rva} && $_->{handler_rva} >= 0x1000 } @records ), scalar(@records),
         'every flagged record names the in-image language handler';
-
     my ($scope) = grep { $_->{magic} == 0x424B5348 } @records;    # "BKSH"
     ok $scope, 'a protected function points at BKSH language-handler data';
     if ($scope) {
@@ -279,26 +265,24 @@ BROCKEN
         for my $i ( 0 .. $count - 1 ) {
             my @site = unpack 'V8', substr( $raw, $scope->{data_ptr} + 8 + $i * 32, 32 );
             my ( $start, $end, $landing, $action, $frame_size, $cs_base, $cs_shift, $cs_mask ) = @site;
-            cmp_ok $start, '>=', 0x1000, 'site start is an image RVA';
-            cmp_ok $end, '>', $start, 'site range is non-empty';
+            cmp_ok $start,   '>=', 0x1000, 'site start is an image RVA';
+            cmp_ok $end,     '>',  $start, 'site range is non-empty';
             cmp_ok $landing, '>=', 0x1000, 'landing pad is an image RVA';
             ok( ( $action & 3 ) != 0, 'site has a catch or cleanup action' );
             cmp_ok $frame_size, '>', 0, 'site records the frame size for landing-context restore';
-            $actions{$action & 3}++;
+            $actions{ $action & 3 }++;
         }
         ok $actions{1}, 'at least one catch action site';
         ok $actions{2}, 'at least one cleanup action site';
     }
-
-    my ($top) = grep { $_->{magic} == 0x424B5452 } @records;      # "BKTR"
+    my ($top) = grep { $_->{magic} == 0x424B5452 } @records;    # "BKTR"
     ok $top, 'the entry stub carries the BKTR last-resort record';
     if ($top) {
         my ( $magic, $landing, $entry_frame ) = unpack 'V3', substr( $info->{raw}, $top->{data_ptr}, 12 );
         is $magic, 0x424B5452, 'BKTR magic survives in .xdata';
-        cmp_ok $landing, '>=', 0x1000, 'BKTR landing is an image RVA';
-        cmp_ok $entry_frame, '>', 0, 'BKTR records the entry frame size';
+        cmp_ok $landing,     '>=', 0x1000, 'BKTR landing is an image RVA';
+        cmp_ok $entry_frame, '>',  0,      'BKTR records the entry frame size';
     }
-
     my $imports = _pe_imports($info);
     ok $imports->{'kernel32.dll'}, 'kernel32.dll is imported';
     if ( my $k32 = $imports->{'kernel32.dll'} ) {

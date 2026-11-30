@@ -5,7 +5,7 @@ use blib;
 use Brocken;
 use Brocken::Lindsay;
 no warnings qw[experimental::class experimental::builtin portable];
-use feature qw[class];
+use feature               qw[class];
 use IPC::Open3            ();
 use Symbol                qw[gensym];
 use Test2::Tools::Brocken qw[answers executable_targets run_exec temp_path];
@@ -44,15 +44,17 @@ sub host_run ($source) {
     $brocken->linker->set_rodata( $module->rodata ) if $module->rodata && keys %{ $module->rodata };
     my $file = temp_path('caller_backtrace') . $brocken->ext;
     $brocken->linker->write_executable( $file, $funcs, $brocken->platform );
-
     my $err = gensym;
     my $pid = IPC::Open3::open3( my $in, my $out, $err, $file );
     close $in;
-    my $stdout = do { local $/; <$out> } // '';
-    my $stderr = do { local $/; <$err> } // '';
+    my $stdout = do { local $/; <$out> }
+        // '';
+    my $stderr = do { local $/; <$err> }
+        // '';
     waitpid $pid, 0;
     my $status = $? >> 8;
     unlink $file if -e $file;
+
     if ( $^O eq 'MSWin32' ) {
         for ( $stdout, $stderr ) {s/\r\n/\n/g}
     }
@@ -63,53 +65,41 @@ sub host_run ($source) {
 # hand-built Lindsay fiber/driver functions. A fresh fiber receives the ICB in its first argument slot, which is the
 # hidden %__heap_base the compiled probe expects; the driver initializes that heap before the first transfer.
 sub fiber_probe ( $source, $want, $label, $transfers = 1 ) {
-    my $brocken = Brocken->new;
-    my $module  = $brocken->compile($source);
-    my %by_name = map { $_->name => $_ } $module->functions->@*;
-    my $init    = $by_name{'Brocken::Runtime::_init'} or die "missing runtime initializer\n";
-    my $probe   = $by_name{'probe'}                   or die "missing probe sub\n";
-
-    my $i64 = Brocken::Lindsay::IR::Type::i64();
-    my $ptr = Brocken::Lindsay::IR::Type::ptr();
-
+    my $brocken  = Brocken->new;
+    my $module   = $brocken->compile($source);
+    my %by_name  = map { $_->name => $_ } $module->functions->@*;
+    my $init     = $by_name{'Brocken::Runtime::_init'} or die "missing runtime initializer\n";
+    my $probe    = $by_name{'probe'}                   or die "missing probe sub\n";
+    my $i64      = Brocken::Lindsay::IR::Type::i64();
+    my $ptr      = Brocken::Lindsay::IR::Type::ptr();
     my $fiber_fn = Brocken::Lindsay::IR::Function->new(
         name        => 'fiber_probe',
         return_type => $i64,
-        params      => [ Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__heap_base' ) ],
+        params      => [ Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__heap_base' ) ]
     );
     my $fb = Brocken::Lindsay::IR::Builder->new();
     $fb->position_at_end( $fiber_fn->append_block('entry') );
     my @results;
+
     for my $i ( 1 .. $transfers ) {
-        push @results, $fb->build_call(
-            $probe,
-            [ $fiber_fn->params->[0], Brocken::Lindsay::IR::Constant->new( type => $i64, value => 2 ) ],
-            "%probe.res$i"
-        );
+        push @results,
+            $fb->build_call( $probe, [ $fiber_fn->params->[0], Brocken::Lindsay::IR::Constant->new( type => $i64, value => 2 ) ], "%probe.res$i" );
         $fb->build_fiber_yield( $results[-1], "%probe.yv$i" );
     }
     $fb->build_ret( $results[-1] );
-
     my $driver = Brocken::Lindsay::IR::Function->new(
         name        => '_BROCKEN_ENTRY',
         return_type => $i64,
-        params      => [ Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__heap_base' ) ],
+        params      => [ Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__heap_base' ) ]
     );
     my $db = Brocken::Lindsay::IR::Builder->new();
     $db->position_at_end( $driver->append_block('entry') );
-    $db->build_call(
-        $init,
-        [ $driver->params->[0], Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1048576 ) ],
-        undef
-    );
+    $db->build_call( $init, [ $driver->params->[0], Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1048576 ) ], undef );
     my $fcb = $db->build_fiber_create( $fiber_fn, [], '%fcb' );
     my @received;
+
     for my $i ( 1 .. $transfers ) {
-        push @received, $db->build_fiber_transfer(
-            $fcb,
-            Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ),
-            "%recv$i"
-        );
+        push @received, $db->build_fiber_transfer( $fcb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ), "%recv$i" );
     }
     my $combined = $received[0];
     for my $i ( 2 .. $transfers ) {
@@ -120,7 +110,6 @@ sub fiber_probe ( $source, $want, $label, $transfers = 1 ) {
         );
     }
     $db->build_ret($combined);
-
     my @funcs = ( ( grep { $_->name ne '_BROCKEN_ENTRY' } $module->functions->@* ), $fiber_fn, $driver );
     my $blobs = $brocken->codegen->emit_functions( \@funcs );
     $brocken->linker->set_rodata( $module->rodata ) if $module->rodata && keys %{ $module->rodata };
@@ -130,7 +119,6 @@ sub fiber_probe ( $source, $want, $label, $transfers = 1 ) {
     unlink $file if -e $file;
     return;
 }
-
 subtest 'bare caller uses Perl frame numbering' => sub {
     chk( <<'BROCKEN', 1, 'scalar caller(0) is the caller package' );
 package A {
@@ -145,7 +133,6 @@ package B {
 }
 exit B::go();
 BROCKEN
-
     chk( <<'BROCKEN', 1, 'scalar caller(1) is the next caller package' );
 package A {
     sub one() :returns(i64) {
@@ -162,11 +149,8 @@ package C {
 }
 exit C::three();
 BROCKEN
-
-    chk( 'my String $p = caller(); if (defined($p)) { exit 0; } exit 1;',
-        1, 'top-level scalar caller is undef rather than a package name' );
-
-    chk( <<'BROCKEN', 1, 'scalar caller beyond the stack depth is undef' );
+    chk( 'my String $p = caller(); if (defined($p)) { exit 0; } exit 1;', 1, 'top-level scalar caller is undef rather than a package name' );
+    chk( <<'BROCKEN',                                                     1, 'scalar caller beyond the stack depth is undef' );
 package A {
     sub deep() :returns(i64) {
         my String $pkg = caller(99);
@@ -177,7 +161,6 @@ package A {
 exit A::deep();
 BROCKEN
 };
-
 subtest 'list caller exposes the Perl fields' => sub {
     chk( <<'BROCKEN', 1, 'caller(0) list fields match package, file, line and subroutine' );
 package A {
@@ -192,7 +175,6 @@ package B {
 }
 exit B::go();
 BROCKEN
-
     chk( <<'BROCKEN', 1, 'all eleven caller fields can be bound positionally' );
 package A {
     sub fields() :returns(i64) {
@@ -210,7 +192,6 @@ package B {
 }
 exit B::go();
 BROCKEN
-
     chk( <<'BROCKEN', 1, 'list caller beyond the stack depth is empty' );
 package A {
     sub deep() :returns(i64) {
@@ -227,7 +208,6 @@ package A {
 exit A::deep();
 BROCKEN
 };
-
 subtest 'programmatic and stringified backtraces' => sub {
     chk( <<'BROCKEN', 1, 'backtrace() is a flat five-field-per-frame list' );
 package A {
@@ -241,7 +221,6 @@ package A {
 }
 exit A::trace();
 BROCKEN
-
     chk( <<'BROCKEN', 1, 'backtrace_string() uses the Stack trace format' );
 package A {
     sub trace() :returns(i64) {
@@ -255,7 +234,6 @@ package A {
 exit A::trace();
 BROCKEN
 };
-
 subtest 'recursive frames stay ordered' => sub {
     chk( <<'BROCKEN', 1, 'caller(0) names every recursive frame and caller(1) reaches the outer frame' );
 sub rec(i64 $n) :returns(i64) {
@@ -275,7 +253,6 @@ sub rec(i64 $n) :returns(i64) {
 sub start() :returns(i64) { return rec(3); }
 exit start();
 BROCKEN
-
     chk( <<'BROCKEN', 1, 'backtrace skip and max select the named frames' );
 sub leaf() :returns(i64) {
     my (String $s0, Any $p0, Any $f0, Any $l0, Any $c0,
@@ -292,7 +269,6 @@ sub leaf() :returns(i64) {
 sub middle() :returns(i64) { return leaf(); }
 exit middle();
 BROCKEN
-
     chk( <<'BROCKEN', 1, 'backtrace_string lists one line per recursive call' );
 sub leaf(i64 $n) :returns(i64) {
     if ($n > 0) { return leaf($n - 1); }
@@ -312,7 +288,6 @@ sub start() :returns(i64) { return leaf(3); }
 exit start();
 BROCKEN
 };
-
 subtest 'closures keep their frame on the chain' => sub {
     chk( <<'BROCKEN', 1, 'caller(0) sees the hidden closure and its caller package' );
 package A {
@@ -332,7 +307,6 @@ package A {
 }
 exit A::go();
 BROCKEN
-
     chk( <<'BROCKEN', 1, 'backtrace_string names the hidden closure frame' );
 package A {
     sub make(i64 $seed) {
@@ -350,9 +324,8 @@ package A {
 exit A::go();
 BROCKEN
 };
-
 subtest 'caller and backtrace survive fiber switches' => sub {
-    SKIP: {
+SKIP: {
         skip 'fiber frame tests only run on native hosts', 2 unless Brocken->new->platform->is_native;
         my $source = <<'BROCKEN';
 sub probe() :returns(i64) {
@@ -368,12 +341,10 @@ sub probe() :returns(i64) {
     return 0;
 }
 BROCKEN
-
         fiber_probe( $source, 0, 'a freshly scheduled fiber exposes the probe and wrapper frames', 1 );
-        fiber_probe( $source, 0, 'a resumed fiber exposes the same frames after a yield', 2 );
+        fiber_probe( $source, 0, 'a resumed fiber exposes the same frames after a yield',          2 );
     }
 };
-
 subtest 'out-of-range frames are empty on every target' => sub {
     chk_all( <<'BROCKEN', 0, 'native and Wasm targets agree on out-of-range frames' );
 sub probe() :returns(i64) {
@@ -393,9 +364,8 @@ sub probe() :returns(i64) {
 exit probe();
 BROCKEN
 };
-
 subtest 'Wasm frame helpers degrade to empty results' => sub {
-    SKIP: {
+SKIP: {
         skip 'Wasm runner is unavailable', 4 unless @wasm_targets;
         chk_wasm( <<'BROCKEN', 0, 'scalar caller is undef without native frame pointers' );
 package A {
@@ -403,7 +373,6 @@ package A {
 }
 exit A::who();
 BROCKEN
-
         chk_wasm( <<'BROCKEN', 0, 'list caller fields are all undef' );
 package A {
     sub who() :returns(i64) {
@@ -417,7 +386,6 @@ package A {
 }
 exit A::who();
 BROCKEN
-
         chk_wasm( <<'BROCKEN', 0, 'backtrace fields are all undef' );
 package A {
     sub trace() :returns(i64) {
@@ -432,7 +400,6 @@ package A {
 }
 exit A::trace();
 BROCKEN
-
         chk_wasm( <<'BROCKEN', 0, 'backtrace_string keeps the header but adds no frames' );
 package A {
     sub trace() :returns(i64) {
@@ -446,27 +413,27 @@ exit A::trace();
 BROCKEN
     }
 };
-
 subtest 'caller and backtrace argument errors' => sub {
-    compile_error( 'my i64 $x = caller;', qr/caller requires parentheses/,
-        'bare caller without parentheses is rejected' );
+    compile_error( 'my i64 $x = caller;', qr/caller requires parentheses/, 'bare caller without parentheses is rejected' );
     compile_error( 'my i64 $x = builtin::caller(0, 1);', qr/builtin::caller expects at most one argument/,
         'caller takes at most one frame argument' );
-    compile_error( 'my i64 $x = builtin::backtrace(0, 1, 2);', qr/builtin::backtrace expects at most two arguments/,
-        'backtrace takes at most skip and max' );
-    compile_error( 'my String $x = builtin::backtrace_string(0, 1, 2);',
+    compile_error(
+        'my i64 $x = builtin::backtrace(0, 1, 2);',
+        qr/builtin::backtrace expects at most two arguments/,
+        'backtrace takes at most skip and max'
+    );
+    compile_error(
+        'my String $x = builtin::backtrace_string(0, 1, 2);',
         qr/builtin::backtrace_string expects at most two arguments/,
-        'backtrace_string takes at most skip and max' );
+        'backtrace_string takes at most skip and max'
+    );
 };
-
 subtest 'diagnostics keep their original wording' => sub {
     my ( undef, $err, $status ) = host_run('warn "hello"; exit(7);');
     is $err,    "hello\n", 'warn still writes only its message and newline';
     is $status, 7,         'warn still continues execution';
-
     ( undef, $err, $status ) = host_run('die "BOOM"; exit(0);');
     is $err,    "BOOM\n", 'die still writes only its message and newline';
     is $status, 255,      'die still ends with Perl\'s status';
 };
-
 done_testing;

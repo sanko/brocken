@@ -25,8 +25,8 @@ SKIP: {
             return_type => $i32,
             params      => [
                 Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__heap_base' ),
-                Brocken::Lindsay::IR::Value->new( type => $i64, name => '%n' ),
-            ],
+                Brocken::Lindsay::IR::Value->new( type => $i64, name => '%n' )
+            ]
         );
         my $b = Brocken::Lindsay::IR::Builder->new();
         $b->position_at_end( $f->append_block('entry') );
@@ -53,7 +53,7 @@ SKIP: {
         my $worker = Brocken::Lindsay::IR::Function->new(
             name        => 'worker_fn',
             return_type => $i32,
-            params      => [ Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__heap_base' ) ],
+            params      => [ Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__heap_base' ) ]
         );
         my $wb = Brocken::Lindsay::IR::Builder->new();
         $wb->position_at_end( $worker->append_block('entry') );
@@ -97,7 +97,7 @@ SKIP: {
         my $worker = Brocken::Lindsay::IR::Function->new(
             name        => 'worker_fn',
             return_type => $i32,
-            params      => [ Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__heap_base' ) ],
+            params      => [ Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__heap_base' ) ]
         );
         my $wb = Brocken::Lindsay::IR::Builder->new();
         $wb->position_at_end( $worker->append_block('entry') );
@@ -108,16 +108,16 @@ SKIP: {
         my $ehp     = $wb->build_add( $worker->params->[0],
             Brocken::Lindsay::IR::Constant->new( type => $i64, value => Brocken::ICB::EXCEPTION_HANDLER_STACK ), '%ehp' );
         my $old = $wb->build_load( $i64, $ehp, '%old' );
-        $wb->build_store( $old, $handler );                         # handler[0] = prev head
+        $wb->build_store( $old, $handler );                                                           # handler[0] = prev head
         my $jbs = $wb->build_add( $handler, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 8 ), '%jbs' );
-        $wb->build_store( $jbuf,    $jbs );                         # handler[8] = jmp_buf
+        $wb->build_store( $jbuf, $jbs );                                                              # handler[8] = jmp_buf
         my $hcs = $wb->build_add( $handler, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 16 ), '%hcs' );
-        $wb->build_store( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ), $hcs ); # handler[16] = has_catch
-        $wb->build_store( $handler, $ehp );                         # push handler
+        $wb->build_store( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ), $hcs );    # handler[16] = has_catch
+        $wb->build_store( $handler,                                                        $ehp );    # push handler
         my $setjmp = Brocken::Lindsay::IR::Function->new(
             name        => 'setjmp',
             return_type => $i64,
-            params      => [ Brocken::Lindsay::IR::Value->new( type => $ptr ) ],
+            params      => [ Brocken::Lindsay::IR::Value->new( type => $ptr ) ]
         );
         my $sj    = $wb->build_call( $setjmp, [$jbuf], '%sj' );
         my $is_ex = $wb->build_icmp( 'ne', $sj, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ), '%isx' );

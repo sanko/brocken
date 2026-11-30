@@ -9,7 +9,7 @@ class Brocken::Lindsay::IR::Builder v0.0.1 {
     #
     method position_at_end($block) { $insert_block = $block }
     method _next_id()              { '%' . $id_counter++ }
-    method id_counter()            { $id_counter }
+    method id_counter()            {$id_counter}
     method set_id_counter($n)      { $id_counter = $n }
 
     # `$result_type` overrides the result width, which a narrowing `and` needs: the mask keeps the operand's own type
@@ -434,7 +434,7 @@ class Brocken::Lindsay::IR::Builder v0.0.1 {
 
     method build_incref( $val, $line = 0, $col = 0, $heap_base = undef ) {
         my @operands = defined $heap_base ? ( $val, $heap_base ) : ($val);
-        my $inst = Brocken::Lindsay::IR::Instruction::Incref->new(
+        my $inst     = Brocken::Lindsay::IR::Instruction::Incref->new(
             name     => undef,
             type     => Brocken::Lindsay::IR::Type::void(),
             opcode   => 'incref',
@@ -1094,80 +1094,80 @@ class Brocken::Lindsay::IR::Builder v0.0.1 {
     # value's type), while the cell remains a plain pointer operand and the first operand remains the shared state block.
     method build_atomic_load( $state, $ptr, $value_type, $order, $name = undef, $line = 0, $col = 0 ) {
         my $inst = Brocken::Lindsay::IR::Instruction::AtomicLoad->new(
-            name     => $name // $self->_next_id(),
-            type     => $value_type,
-            opcode   => 'atomic_load',
-            operands => [ $state, $ptr ],
-            order    => $order,
+            name         => $name // $self->_next_id(),
+            type         => $value_type,
+            opcode       => 'atomic_load',
+            operands     => [ $state, $ptr ],
+            order        => $order,
             element_type => $value_type,
-            parent   => $insert_block,
-            file     => $current_file,
-            line     => $line,
-            col      => $col
+            parent       => $insert_block,
+            file         => $current_file,
+            line         => $line,
+            col          => $col
         );
         return $insert_block->append_inst($inst);
     }
 
     method build_atomic_store( $state, $ptr, $value, $value_type, $order, $line = 0, $col = 0 ) {
         my $inst = Brocken::Lindsay::IR::Instruction::AtomicStore->new(
-            name     => $self->_next_id(),
-            type     => Brocken::Lindsay::IR::Type::void(),
-            opcode   => 'atomic_store',
-            operands => [ $state, $ptr, $value ],
-            order    => $order,
+            name         => $self->_next_id(),
+            type         => Brocken::Lindsay::IR::Type::void(),
+            opcode       => 'atomic_store',
+            operands     => [ $state, $ptr, $value ],
+            order        => $order,
             element_type => $value_type,
-            parent   => $insert_block,
-            file     => $current_file,
-            line     => $line,
-            col      => $col
+            parent       => $insert_block,
+            file         => $current_file,
+            line         => $line,
+            col          => $col
         );
         return $insert_block->append_inst($inst);
     }
 
     method build_atomic_exchange( $state, $ptr, $value, $value_type, $order, $name = undef, $line = 0, $col = 0 ) {
         my $inst = Brocken::Lindsay::IR::Instruction::AtomicExchange->new(
-            name     => $name // $self->_next_id(),
-            type     => $value_type,
-            opcode   => 'atomic_exchange',
-            operands => [ $state, $ptr, $value ],
-            order    => $order,
+            name         => $name // $self->_next_id(),
+            type         => $value_type,
+            opcode       => 'atomic_exchange',
+            operands     => [ $state, $ptr, $value ],
+            order        => $order,
             element_type => $value_type,
-            parent   => $insert_block,
-            file     => $current_file,
-            line     => $line,
-            col      => $col
+            parent       => $insert_block,
+            file         => $current_file,
+            line         => $line,
+            col          => $col
         );
         return $insert_block->append_inst($inst);
     }
 
     method build_atomic_cmpxchg( $state, $ptr, $expected, $desired, $value_type, $order, $name = undef, $line = 0, $col = 0 ) {
         my $inst = Brocken::Lindsay::IR::Instruction::AtomicCmpxchg->new(
-            name     => $name // $self->_next_id(),
-            type     => $value_type,
-            opcode   => 'atomic_cmpxchg',
-            operands => [ $state, $ptr, $expected, $desired ],
-            order    => $order,
+            name         => $name // $self->_next_id(),
+            type         => $value_type,
+            opcode       => 'atomic_cmpxchg',
+            operands     => [ $state, $ptr, $expected, $desired ],
+            order        => $order,
             element_type => $value_type,
-            parent   => $insert_block,
-            file     => $current_file,
-            line     => $line,
-            col      => $col
+            parent       => $insert_block,
+            file         => $current_file,
+            line         => $line,
+            col          => $col
         );
         return $insert_block->append_inst($inst);
     }
 
     method build_atomic_fetch_add( $state, $ptr, $value, $value_type, $order, $name = undef, $line = 0, $col = 0 ) {
         my $inst = Brocken::Lindsay::IR::Instruction::AtomicFetchAdd->new(
-            name     => $name // $self->_next_id(),
-            type     => $value_type,
-            opcode   => 'atomic_fetch_add',
-            operands => [ $state, $ptr, $value ],
-            order    => $order,
+            name         => $name // $self->_next_id(),
+            type         => $value_type,
+            opcode       => 'atomic_fetch_add',
+            operands     => [ $state, $ptr, $value ],
+            order        => $order,
             element_type => $value_type,
-            parent   => $insert_block,
-            file     => $current_file,
-            line     => $line,
-            col      => $col
+            parent       => $insert_block,
+            file         => $current_file,
+            line         => $line,
+            col          => $col
         );
         return $insert_block->append_inst($inst);
     }

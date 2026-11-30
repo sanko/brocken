@@ -42,7 +42,6 @@ if (($x <=> $y) == 1) { $r = $r + 100; }
 exit $r;
 BROCKEN
 };
-
 subtest 'sort orders an i64 array through $a and $b' => sub {
     answers( <<'BROCKEN', 123, 'ascending with $a <=> $b' );
 my [i64] @a;
@@ -84,7 +83,6 @@ if (@b[4] == 3) { $r = $r + 16; }
 exit $r;
 BROCKEN
 };
-
 subtest 'the sort block closes over an outer variable' => sub {
     answers( <<'BROCKEN', 7, 'the captured key drives the comparison' );
 my [i64] @a;
@@ -101,7 +99,6 @@ if (@b[2] == 1) { $r = $r + 4; }
 exit $r;
 BROCKEN
 };
-
 subtest 'the implicit loop variable is $_' => sub {
     answers( <<'BROCKEN', 6, 'a flat list' );
 my i64 $sum = 0;
@@ -129,7 +126,6 @@ foreach (@a) {
 exit $sum;
 BROCKEN
 };
-
 subtest '$@ carries the last failing try payload' => sub {
     answers( <<'BROCKEN', 3, 'set after a failure and cleared by a later success' );
 try { throw 5; } catch ($e) { }
@@ -149,7 +145,6 @@ if ($@ eq "") { exit 1; }
 exit 0;
 BROCKEN
 };
-
 subtest '$$ and $! read process state' => sub {
     answers( <<'BROCKEN', 0, 'the process id is positive' );
 my i64 $pid = $$;
@@ -168,7 +163,6 @@ if ($ERRNO == $!) { exit 7; }
 exit 0;
 BROCKEN
 };
-
 subtest '@ARGV reads the process arguments' => sub {
     answers( <<'BROCKEN', 15, 'count and indexed arguments', targets => \@process_targets, runner => 'node', args => [qw[alpha beta gamma]] );
 my i64 $r = 0;
@@ -179,9 +173,9 @@ if ($ARGV[2] eq "gamma") { $r = $r + 8; }
 exit $r;
 BROCKEN
 };
-
 subtest '%ENV reads the process environment' => sub {
-    answers( <<'BROCKEN', 7, 'present and absent keys', targets => \@process_targets, runner => 'node', env => { BROCKEN_TEST_ENV => 'value', BROCKEN_TEST_OTHER => 'second' } );
+    answers(
+        <<'BROCKEN', 7, 'present and absent keys', targets => \@process_targets, runner => 'node', env => { BROCKEN_TEST_ENV => 'value', BROCKEN_TEST_OTHER => 'second' } );
 my i64 $r = 0;
 if ($ENV{"BROCKEN_TEST_ENV"} eq "value") { $r = $r + 1; }
 if ($ENV{"BROCKEN_TEST_OTHER"} eq "second") { $r = $r + 2; }
@@ -189,8 +183,8 @@ if ($ENV{"BROCKEN_TEST_ABSENT"} eq "") { $r = $r + 4; }
 exit $r;
 BROCKEN
 };
-
 subtest 'unsupported special variables are a clear compile error' => sub {
+
     # `@_` is now supported, but only inside a variadic sub (`sub f { ... }`). Anywhere else it has no binding, so the
     # lowerer reports the unknown array rather than letting a read of it silently become `undef`.
     my $ok = eval { Brocken->new->compile('sub f() { return 1; } my i64 $x = @_[0]; exit $x;'); 1 };
@@ -203,34 +197,29 @@ subtest 'unsupported special variables are a clear compile error' => sub {
     ok( !$ok, 'a reserved punctuation special is rejected' );
     like( $@, qr/reserved but not implemented.*subscript separator/, 'and names what it stands for' );
 };
-
 subtest 'the registry covers every lexer-emitted special spelling' => sub {
     use Brocken::Katsuro::Special;
 
     # ASCII punctuation, excluding word characters and whitespace, is exactly the `$[^\w\s]` family the lexer emits.
-    my @punctuation = map { chr } 33 .. 47, 58 .. 64, 91 .. 96, 123 .. 126;
+    my @punctuation = map {chr} 33 .. 47, 58 .. 64, 91 .. 96, 123 .. 126;
     for my $punct (@punctuation) {
         my $spelling = '$' . $punct;
-        my $entry = Brocken::Katsuro::Special::special_status($spelling);
-        ok( $entry, "$spelling is reserved" );
+        my $entry    = Brocken::Katsuro::Special::special_status($spelling);
+        ok( $entry,                   "$spelling is reserved" );
         ok( defined $entry->{status}, "$spelling has a lowering status" ) if $entry;
     }
-
     for my $letter ( 'A' .. 'Z' ) {
         my $spelling = "\$^$letter";
         ok( Brocken::Katsuro::Special::special_status($spelling), "$spelling is reserved" );
     }
-
     for my $digits ( 0 .. 9, 10, 99 ) {
         my $spelling = "\$$digits";
         ok( Brocken::Katsuro::Special::special_status($spelling), "$spelling is reserved" );
     }
-
     my @supported = ( qw[$@ $! $$ @ARGV %ENV], '$1', '$9', '$&', q{$'}, q{$`}, '$+' );
     for my $spelling (@supported) {
         my $entry = Brocken::Katsuro::Special::special_status($spelling);
         ok( $entry && $entry->{status} ne 'unsupported', "$spelling remains supported" );
     }
 };
-
 done_testing;

@@ -8,6 +8,7 @@ class Brocken::Katsuro::Platform::Linux v0.0.1 : isa(Brocken::Katsuro::Platform)
     method libc_name() {
         return 'libc.so.6';
     }
+
     method libm_name() {
         return 'libm.so.6';
     }

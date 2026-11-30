@@ -11,23 +11,17 @@ package Brocken::Jenny::IsolateHeap v0.0.1 {
     # Keeping the ICB at the front of the mapping means the pointer passed to the runtime as %__heap_base *is* the
     # allocation base. block_of() derives the arena as shared_heap(heap_base) + icb_size(); the mapping arrives zeroed so
     # SHARED_HEAP stays zero and isolates keep their private arena. Shared-memory threads will seed that field instead.
-
     use v5.42;
     no warnings qw[portable];
     use Brocken::ICB;
     use Brocken::Jenny::MIR;
-
     use constant REGION_SIZE => Brocken::ICB::SIZE() + Brocken::ICB::HEAP_SIZE();
 
     sub _mi ( $opcode, $operands, $comment ) {
-        return Brocken::Jenny::MIR::MachineInstruction->new(
-            opcode   => $opcode,
-            operands => $operands,
-            comment  => $comment
-        );
+        return Brocken::Jenny::MIR::MachineInstruction->new( opcode => $opcode, operands => $operands, comment => $comment );
     }
 
-    sub _imm ( $value ) {
+    sub _imm ($value) {
         return Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $value, type => Brocken::Lindsay::IR::Type::i64() );
     }
 
@@ -60,21 +54,20 @@ package Brocken::Jenny::IsolateHeap v0.0.1 {
     sub emit_create ( $mbb, $platform, $icb, $tag ) {
         my $ptr = Brocken::Lindsay::IR::Type::ptr();
         my $i64 = Brocken::Lindsay::IR::Type::i64();
-
         if ( $platform->is_windows ) {
 
             # VirtualAlloc(NULL, size, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE)
-            my @args = $platform->abi->argument_locations( [ ( 'int' ) x 4 ] )->@*;
+            my @args = $platform->abi->argument_locations( [ ('int') x 4 ] )->@*;
             my @vals = ( _imm(0), _imm( REGION_SIZE() ), _imm(0x3000), _imm(0x04) );
-            $mbb->add_instruction( _mi( 'mov', [ _phys( $args[$_] ), $vals[$_] ], "VirtualAlloc arg$_" ) ) for 0 .. 3;
-            $mbb->add_instruction( _mi( 'call_func', [ _func('VirtualAlloc') ], 'VirtualAlloc isolate region' ) );
+            $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[$_] ), $vals[$_] ], "VirtualAlloc arg$_" ) ) for 0 .. 3;
+            $mbb->add_instruction( _mi( 'call_func', [ _func('VirtualAlloc') ],         'VirtualAlloc isolate region' ) );
         }
         else {
             # mmap(NULL, size, PROT_READ|PROT_WRITE, flags, -1, 0)
-            my @args = $platform->abi->argument_locations( [ ( 'int' ) x 6 ] )->@*;
+            my @args = $platform->abi->argument_locations( [ ('int') x 6 ] )->@*;
             my @vals = ( _imm(0), _imm( REGION_SIZE() ), _imm(3), _imm( _mmap_flags($platform) ), _imm(-1), _imm(0) );
-            $mbb->add_instruction( _mi( 'mov', [ _phys( $args[$_] ), $vals[$_] ], "mmap arg$_" ) ) for 0 .. 5;
-            $mbb->add_instruction( _mi( 'call_func', [ _func('mmap') ], 'mmap isolate region' ) );
+            $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[$_] ), $vals[$_] ], "mmap arg$_" ) ) for 0 .. 5;
+            $mbb->add_instruction( _mi( 'call_func', [ _func('mmap') ],                 'mmap isolate region' ) );
         }
         $mbb->add_instruction( _mi( 'mov', [ $icb, _phys( $platform->abi->return_register ) ], 'isolate ICB = region base' ) );
 
@@ -82,27 +75,25 @@ package Brocken::Jenny::IsolateHeap v0.0.1 {
         # three-operand add would silently drop the immediate and seed the allocator with the ICB base itself, letting
         # the first allocation overwrite SHARED_HEAP.
         my $arena = _vreg( "$tag.arena", $ptr );
-        $mbb->add_instruction( _mi( 'mov', [ $arena, $icb ], 'isolate arena = ICB' ) );
+        $mbb->add_instruction( _mi( 'mov', [ $arena, $icb ],                         'isolate arena = ICB' ) );
         $mbb->add_instruction( _mi( 'add', [ $arena, _imm( Brocken::ICB::SIZE() ) ], 'isolate arena += icb_size' ) );
         my $los = _vreg( "$tag.los", $ptr );
-        $mbb->add_instruction( _mi( 'mov', [ $los, $icb ], 'isolate LOS base' ) );
+        $mbb->add_instruction( _mi( 'mov', [ $los, $icb ],                              'isolate LOS base' ) );
         $mbb->add_instruction( _mi( 'add', [ $los, _imm( Brocken::ICB::HEAP_SIZE() ) ], 'isolate LOS += heap_size' ) );
         my $line0 = _vreg( "$tag.line0", $ptr );
-        $mbb->add_instruction( _mi( 'mov', [ $line0, $arena ], 'isolate line 0 base' ) );
+        $mbb->add_instruction( _mi( 'mov', [ $line0, $arena ],   'isolate line 0 base' ) );
         $mbb->add_instruction( _mi( 'add', [ $line0, _imm(32) ], 'isolate line 0 += 32' ) );
         my $limit = _vreg( "$tag.imit", $ptr );
-        $mbb->add_instruction( _mi( 'mov', [ $limit, $arena ], 'isolate immix limit base' ) );
+        $mbb->add_instruction( _mi( 'mov', [ $limit, $arena ],    'isolate immix limit base' ) );
         $mbb->add_instruction( _mi( 'add', [ $limit, _imm(256) ], 'isolate immix limit += 256' ) );
-
-        $mbb->add_instruction( _mi( 'store_imm', [ _mem( $icb, Brocken::ICB::ARENA_SIZE(), $i64 ), _imm( Brocken::ICB::HEAP_SIZE() ) ],
-            'ICB.arena_size' ) );
-        $mbb->add_instruction( _mi( 'store', [ _mem( $icb, Brocken::ICB::LOS_HEAD(), $ptr ), $los ], 'ICB.los_head' ) );
-        $mbb->add_instruction( _mi( 'store', [ _mem( $icb, Brocken::ICB::HEAP_CURSOR(), $ptr ), $line0 ], 'ICB.heap_cursor' ) );
-        $mbb->add_instruction( _mi( 'store', [ _mem( $icb, Brocken::ICB::IMMIX_CURSOR(), $ptr ), $line0 ], 'ICB.immix_cursor' ) );
-        $mbb->add_instruction( _mi( 'store', [ _mem( $icb, Brocken::ICB::CURRENT_BLOCK(), $ptr ), $arena ], 'ICB.current_block' ) );
-        $mbb->add_instruction( _mi( 'store', [ _mem( $icb, Brocken::ICB::IMMIX_LIMIT(), $ptr ), $limit ], 'ICB.immix_limit' ) );
-        $mbb->add_instruction( _mi( 'store_imm', [ _mem( $arena, 0, $i64 ), _imm(1) ], 'isolate block 0: mark line 0' ) );
-
+        $mbb->add_instruction(
+            _mi( 'store_imm', [ _mem( $icb, Brocken::ICB::ARENA_SIZE(), $i64 ), _imm( Brocken::ICB::HEAP_SIZE() ) ], 'ICB.arena_size' ) );
+        $mbb->add_instruction( _mi( 'store',     [ _mem( $icb,   Brocken::ICB::LOS_HEAD(),      $ptr ), $los ],    'ICB.los_head' ) );
+        $mbb->add_instruction( _mi( 'store',     [ _mem( $icb,   Brocken::ICB::HEAP_CURSOR(),   $ptr ), $line0 ],  'ICB.heap_cursor' ) );
+        $mbb->add_instruction( _mi( 'store',     [ _mem( $icb,   Brocken::ICB::IMMIX_CURSOR(),  $ptr ), $line0 ],  'ICB.immix_cursor' ) );
+        $mbb->add_instruction( _mi( 'store',     [ _mem( $icb,   Brocken::ICB::CURRENT_BLOCK(), $ptr ), $arena ],  'ICB.current_block' ) );
+        $mbb->add_instruction( _mi( 'store',     [ _mem( $icb,   Brocken::ICB::IMMIX_LIMIT(),   $ptr ), $limit ],  'ICB.immix_limit' ) );
+        $mbb->add_instruction( _mi( 'store_imm', [ _mem( $arena, 0,                             $i64 ), _imm(1) ], 'isolate block 0: mark line 0' ) );
         return $icb;
     }
 
@@ -111,15 +102,15 @@ package Brocken::Jenny::IsolateHeap v0.0.1 {
     sub emit_reclaim ( $mbb, $platform, $icb, $tag ) {
         if ( $platform->is_windows ) {
             my @args = $platform->abi->argument_locations( [ 'int', 'int', 'int' ] )->@*;
-            $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), $icb ], 'VirtualFree arg1: base' ) );
-            $mbb->add_instruction( _mi( 'mov', [ _phys( $args[1] ), _imm(0) ], 'VirtualFree arg2: 0' ) );
-            $mbb->add_instruction( _mi( 'mov', [ _phys( $args[2] ), _imm(0x8000) ], 'VirtualFree arg3: MEM_RELEASE' ) );
+            $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[0] ), $icb ],         'VirtualFree arg1: base' ) );
+            $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[1] ), _imm(0) ],      'VirtualFree arg2: 0' ) );
+            $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[2] ), _imm(0x8000) ], 'VirtualFree arg3: MEM_RELEASE' ) );
             $mbb->add_instruction( _mi( 'call_func', [ _func('VirtualFree') ], "$tag: VirtualFree isolate region" ) );
         }
         else {
             my @args = $platform->abi->argument_locations( [ 'int', 'int' ] )->@*;
-            $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), $icb ], 'munmap arg1: base' ) );
-            $mbb->add_instruction( _mi( 'mov', [ _phys( $args[1] ), _imm( REGION_SIZE() ) ], 'munmap arg2: size' ) );
+            $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[0] ), $icb ],                  'munmap arg1: base' ) );
+            $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[1] ), _imm( REGION_SIZE() ) ], 'munmap arg2: size' ) );
             $mbb->add_instruction( _mi( 'call_func', [ _func('munmap') ], "$tag: munmap isolate region" ) );
         }
         return 1;

@@ -4,17 +4,14 @@ use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as
 use lib 'lib';
 use Brocken;
 use Test2::Tools::Brocken qw[answers];
-
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 
 sub skip_reason {
     my $host = Brocken->new->platform;
-    return 'shared-memory atomics run only on native x86-64 hosts'
-        unless $host->is_native && $host->is_x64 && !$host->is_solaris;
+    return 'shared-memory atomics run only on native x86-64 hosts' unless $host->is_native && $host->is_x64 && !$host->is_solaris;
     return undef;
 }
-
 subtest 'main-thread store, load, exchange, cmpxchg, fetch_add and fence' => sub {
     my $why = skip_reason();
 SKIP: {
@@ -34,12 +31,12 @@ exit( ( $exchanged == 2 && $cas1 == 9 && $cas2 == 11 && $added == 11 && $final =
 BROCKEN
     }
 };
-
 subtest 'ptr_add offsets remain typed shared cells' => sub {
     my $why = skip_reason();
 SKIP: {
         skip $why, 1 if $why;
-        answers( <<'BROCKEN', 0, 'a shared cell at an offset serializes correctly', basename => 'atomic_offset_lifecycle', targets => [ [ 'host', undef ] ] );
+        answers(
+            <<'BROCKEN', 0, 'a shared cell at an offset serializes correctly', basename => 'atomic_offset_lifecycle', targets => [ [ 'host', undef ] ] );
 use feature 'brocken_native_types';
 use feature 'brocken_shared_threads';
 my shared $base = Brocken::Runtime::ffi_malloc(32);
@@ -52,12 +49,12 @@ exit( ( $v == 4 && $loaded == 7 ) ? 0 : 1 );
 BROCKEN
     }
 };
-
 subtest 'workers share one atomic counter through read-modify-write' => sub {
     my $why = skip_reason();
 SKIP: {
         skip $why, 1 if $why;
-        answers( <<'BROCKEN', 0, 'two workers increment the same shared counter', basename => 'atomic_thread_fetch_add', targets => [ [ 'host', undef ] ] );
+        answers(
+            <<'BROCKEN', 0, 'two workers increment the same shared counter', basename => 'atomic_thread_fetch_add', targets => [ [ 'host', undef ] ] );
 use feature 'brocken_native_types';
 use feature 'brocken_shared_threads';
 sub worker(shared $counter) :returns(i64) {
@@ -76,12 +73,12 @@ exit( ( $a + $b == 1 && $final == 2 ) ? 0 : 1 );
 BROCKEN
     }
 };
-
 subtest 'workers observe stored values and publish their own' => sub {
     my $why = skip_reason();
 SKIP: {
         skip $why, 1 if $why;
-        answers( <<'BROCKEN', 0, 'worker load and worker store stay ordered', basename => 'atomic_thread_store_load', targets => [ [ 'host', undef ] ] );
+        answers(
+            <<'BROCKEN', 0, 'worker load and worker store stay ordered', basename => 'atomic_thread_store_load', targets => [ [ 'host', undef ] ] );
 use feature 'brocken_native_types';
 use feature 'brocken_shared_threads';
 sub worker(shared $cell) :returns(i64) {
@@ -98,7 +95,6 @@ exit( ( $seen == 9 && $final == 10 ) ? 0 : 1 );
 BROCKEN
     }
 };
-
 subtest 'inline worker bodies capture a typed shared handle explicitly' => sub {
     my $why = skip_reason();
 SKIP: {
@@ -118,5 +114,4 @@ exit( ( $old == 0 && $final == 1 ) ? 0 : 1 );
 BROCKEN
     }
 };
-
 done_testing;

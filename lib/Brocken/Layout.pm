@@ -6,21 +6,21 @@ package Brocken::Layout v0.0.1 {
     # System V AMD64 ABI alignment rules.
     # All targets in Brocken are 64-bit; ptr = 8 bytes.
     my %ALIGNMENT = (
-        i1   => 1,
-        i8   => 1,
-        i16  => 2,
-        i32  => 4,
-        i64  => 8,
-        i128 => 16,
-        u8   => 1,
-        u16  => 2,
-        u32  => 4,
-        u64  => 8,
-        u128 => 16,
-        f32  => 4,
-        f64  => 8,
-        chan   => 8,
-        thread => 8,
+        i1      => 1,
+        i8      => 1,
+        i16     => 2,
+        i32     => 4,
+        i64     => 8,
+        i128    => 16,
+        u8      => 1,
+        u16     => 2,
+        u32     => 4,
+        u64     => 8,
+        u128    => 16,
+        f32     => 4,
+        f64     => 8,
+        chan    => 8,
+        thread  => 8,
         shared  => 8,
         mutex   => 8,
         condvar => 8,
@@ -29,21 +29,21 @@ package Brocken::Layout v0.0.1 {
         ptr     => 8
     );
     my %SIZE = (
-        i1   => 1,
-        i8   => 1,
-        i16  => 2,
-        i32  => 4,
-        i64  => 8,
-        i128 => 16,
-        u8   => 1,
-        u16  => 2,
-        u32  => 4,
-        u64  => 8,
-        u128 => 16,
-        f32  => 4,
-        f64  => 8,
-        chan   => 8,
-        thread => 8,
+        i1      => 1,
+        i8      => 1,
+        i16     => 2,
+        i32     => 4,
+        i64     => 8,
+        i128    => 16,
+        u8      => 1,
+        u16     => 2,
+        u32     => 4,
+        u64     => 8,
+        u128    => 16,
+        f32     => 4,
+        f64     => 8,
+        chan    => 8,
+        thread  => 8,
         shared  => 8,
         mutex   => 8,
         condvar => 8,
@@ -91,7 +91,7 @@ package Brocken::Layout v0.0.1 {
             my $size  = $f->{size}      // type_size($type);
             my $align = $f->{alignment} // type_alignment($type);
             $offset = align( $offset, $align );
-            my %out = ( name => $name, type => $type, offset => $offset, size => $size, alignment => $align, );
+            my %out = ( name => $name, type => $type, offset => $offset, size => $size, alignment => $align );
 
             # Preserve extra keys
             $out{desc}  = $f->{desc}  if exists $f->{desc};
@@ -104,7 +104,7 @@ package Brocken::Layout v0.0.1 {
 
         # Tail padding: round total size up to struct alignment
         $offset = align( $offset, $max_align );
-        return { fields => \@result, size => $offset, alignment => $max_align, };
+        return { fields => \@result, size => $offset, alignment => $max_align };
     }
 };
 #

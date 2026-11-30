@@ -56,10 +56,11 @@ with the classes left off it will compile a class program to a back end that ask
 =head1 RUNTIME SNAPSHOTS
 
 C<core_snapshot($module)> captures the front-end state after lowering the runtime alone: the symbol tables, class
-metadata, rodata, naming counters and the shared IR functions. C<restore_core_snapshot($snapshot)> seeds a fresh lowerer
--- constructed with a fresh module -- with that state, so a later C<lower_program> only has to walk the user's AST. The
-class-dispatch thunks are excluded because their bodies depend on the user's classes; every C<lower_program> regenerates
-them. C<set_uses_process_state($bool)> records a process-backed use discovered after a snapshot was restored.
+metadata, rodata, naming counters and the shared IR functions. C<restore_core_snapshot($snapshot)> seeds a fresh
+lowerer -- constructed with a fresh module -- with that state, so a later C<lower_program> only has to walk the user's
+AST. The class-dispatch thunks are excluded because their bodies depend on the user's classes; every C<lower_program>
+regenerates them. C<set_uses_process_state($bool)> records a process-backed use discovered after a snapshot was
+restored.
 
 =head1 FIELDS
 
@@ -179,21 +180,21 @@ token and a worker's token does not leak back to its parent.
 
 Tooling builds (C<tooling_build>) also collect a per-function lock-order graph while lowering scoped C<lock>,
 C<read_lock>, C<write_lock>, and generated guard acquisitions. Each nested acquisition adds an edge from every active
-lock to the new lock; cycle detection walks those edges in sorted key order, so the first reported cycle is stable for a
-given source. The diagnostic closes with C<line N, col N> at the acquisition that closed the cycle and never changes
+lock to the new lock; cycle detection walks those edges in sorted key order, so the first reported cycle is stable for
+a given source. The diagnostic closes with C<line N, col N> at the acquisition that closed the cycle and never changes
 the emitted IR, runtime exports, or ABI. Release builds keep the graph disabled.
 
 =head1 ISOLATE INTRINSICS
 
-C<Brocken::isolate_create(worker, ...)> and C<Brocken::isolate_join($handle)> are the native source-level surface of the
-share-nothing isolate machinery. The worker is a statically named sub, spelled as a bare name or a string literal, or
-an inline C<sub { ... }> body with explicit scalar captures. It takes at most five 64-bit-or-narrow integer or typed
+C<Brocken::isolate_create(worker, ...)> and C<Brocken::isolate_join($handle)> are the native source-level surface of
+the share-nothing isolate machinery. The worker is a statically named sub, spelled as a bare name or a string literal,
+or an inline C<sub { ... }> body with explicit scalar captures. It takes at most five 64-bit-or-narrow integer or typed
 C<chan> arguments and returns an i64-compatible integer. The lowerer emits a small wrapper that accepts the isolate ICB
-in the hidden C<%__heap_base> slot, passes scalar context as C<%__want>, seeds the private ICB's fuel, memory limit, and
-capability words, then forwards the wrapper's own arguments. Forwarding the wrapper parameters rather than the parent
-block's lowered values is what lets a variable-backed channel handle arrive intact. C<isolate_join> waits for the thread,
-reclaims the arena, and yields the worker's single raw result word; on Windows that word is a 32-bit thread exit code.
-Wasm rejects both intrinsics with an explicit diagnostic.
+in the hidden C<%__heap_base> slot, passes scalar context as C<%__want>, seeds the private ICB's fuel, memory limit,
+and capability words, then forwards the wrapper's own arguments. Forwarding the wrapper parameters rather than the
+parent block's lowered values is what lets a variable-backed channel handle arrive intact. C<isolate_join> waits for
+the thread, reclaims the arena, and yields the worker's single raw result word; on Windows that word is a 32-bit thread
+exit code. Wasm rejects both intrinsics with an explicit diagnostic.
 
 An inline worker body has no parameter list and no closure environment. Every scalar lexical it reads must also appear
 as a trailing argument, in the same order; each argument must name a free lexical and carry a narrow integer or typed
@@ -215,8 +216,8 @@ C<thread_is_alive($handle)> are the native source-level surface of the explicitl
 Every one of them requires C<use feature 'brocken_shared_threads';>, a native target, and C<CAP_THREAD_CREATE>; Wasm
 rejects the source call and hand-built thread IR with the same C<Shared-memory threads are not supported on Wasm
 targets at> diagnostic. The operations themselves do not require C<CAP_SHARED_MEMORY>; a policy may allow thread
-creation while withholding shared-memory access. The join, checked join, detach, and liveness intrinsics accept only a value whose source type is
-C<thread>. Sleep accepts any 64-bit-or-narrow integer duration.
+creation while withholding shared-memory access. The join, checked join, detach, and liveness intrinsics accept only a
+value whose source type is C<thread>. Sleep accepts any 64-bit-or-narrow integer duration.
 
 Shared cycles are forbidden in v1. A C<shared> local, parameter, thread argument, or atomic cell holds a raw
 process-owned handle or an immediate scalar cell; a managed C<Any> box, class instance, array, hash, reference, or
@@ -234,23 +235,23 @@ join: the synthesized worker wrapper publishes the raw result at record offset 5
 box at offset 64 after running the native cleanup helper and popping the handler. The caller must destructure the
 intrinsic in list context, for example C<my ($value, $exception) = Brocken::thread_join_result($t)>; scalar use is a
 compile error. The join boxes the raw result on the joining ICB, so the worker never allocates after its body returns;
-the exception slot is null on a clean exit and its box is transferred to the caller. A checked join never sets C<$@>
-or rethrows across the thread boundary. Backend joins copy the result word and exception reference into caller slots
-and use the consumed-join release op so the record is freed without decrefing the transferred exception; ordinary join
-and detach paths still decref any unconsumed exception box.
+the exception slot is null on a clean exit and its box is transferred to the caller. A checked join never sets C<$@> or
+rethrows across the thread boundary. Backend joins copy the result word and exception reference into caller slots and
+use the consumed-join release op so the record is freed without decrefing the transferred exception; ordinary join and
+detach paths still decref any unconsumed exception box.
 
 C<thread_is_alive> loads the record's release word at offset 48. Join-owned (0) and detach-requested (1) states are
-alive; worker-finished (2) and released (3) states are not. This is an unsynchronized read of one aligned word, and
-the typed-handle contract still applies: C<join>, C<join_result>, and C<detach> consume the handle, so querying it
+alive; worker-finished (2) and released (3) states are not. This is an unsynchronized read of one aligned word, and the
+typed-handle contract still applies: C<join>, C<join_result>, and C<detach> consume the handle, so querying it
 afterward is invalid. All eight intrinsics emit the same capability check before their side effect.
 
 C<Atomic<T>> is a feature-gated source type for C<i64>, C<u64>, C<bool>, and C<ptr> cells. It lowers to pointer bits
 like C<shared>, but the lowerer keeps the element spelling as source-type metadata. The generic
 C<atomic_load>/C<atomic_store>/C<atomic_exchange>/C<atomic_cmpxchg>/C<atomic_fetch_add> intrinsics accept only those
-typed cells and emit atomic IR carrying the element type; C<fetch_add> is limited to C<Atomic<i64>> and
-C<Atomic<u64>>. The legacy C<atomic_*_i64> cell intrinsics still accept plain C<shared> cells or C<Atomic<i64>> cells.
-Every atomic emits the C<CAP_SHARED_MEMORY> check and publishes the shared state block before the operation, and every
-accepted order is serialized by the process mutex on native targets. Wasm rejects both the source calls and hand-built atomic
+typed cells and emit atomic IR carrying the element type; C<fetch_add> is limited to C<Atomic<i64>> and C<Atomic<u64>>.
+The legacy C<atomic_*_i64> cell intrinsics still accept plain C<shared> cells or C<Atomic<i64>> cells. Every atomic
+emits the C<CAP_SHARED_MEMORY> check and publishes the shared state block before the operation, and every accepted
+order is serialized by the process mutex on native targets. Wasm rejects both the source calls and hand-built atomic
 IR. No atomic helper is exported from the runtime, so C<Brocken::Runtime::abi_v1> is unchanged. The safe-tier
 cancellation markers reuse this publication path and the same release/acquire orders for C<Atomic<i64>> tokens; they
 add no new IR opcode or exported helper.

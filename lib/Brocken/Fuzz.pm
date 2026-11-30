@@ -13,7 +13,7 @@ class Brocken::Fuzz v0.0.1 {
     my @PROFILE_NAME = qw[general eh wide];
 
     sub encode_case_id ( $seed, $case_num, $max_ops, $max_vars, $profile = 'general' ) {
-        my $id = $PROFILE_ID{$profile} // die "Unknown fuzz profile '$profile'";
+        my $id     = $PROFILE_ID{$profile} // die "Unknown fuzz profile '$profile'";
         my $packed = pack 'V V C C', $seed, $case_num, $max_ops, $max_vars;
         $packed .= pack 'C', $id if $id;
         return unpack 'H*', $packed;
@@ -48,25 +48,27 @@ class Brocken::Fuzz v0.0.1 {
     # exactly: without the expected side, the reducer could change the oracle's own expectation while keeping the same
     # observed value and return a "reproducer" that no longer exercises the original disagreement. The status is never
     # erased, so a compile failure cannot be silently accepted as an exec failure.
-    sub _failure_signature ($result, $source = undef) {
+    sub _failure_signature ( $result, $source = undef ) {
         my $status = $result->{status} // 'unknown';
         my $reason = $result->{reason} // '';
-
         $reason =~ s/\s+/ /g;
+
         # Compiler/runtime locations carry line numbers and machine-specific paths; neither is part of the bug.
         $reason =~ s/ at \S+ line \d+(?:, col \d+)?\.?//g;
+
         # Quoted payloads vary with generated literals and string constants.
         $reason =~ s/"(?:\\.|[^"\\])*"/"S"/g;
         $reason =~ s/'(?:\\.|[^'\\])*'/'S'/g;
+
         # Generated variable names encode the random case, not the failure class.
         $reason =~ s/\$\w+/\$V/g;
         $reason =~ s/\@\w+/\@A/g;
         $reason =~ s/%\w+/%H/g;
+
         # Constants are deliberately collapsed last so normalized line numbers above do not interfere.
         $reason =~ s/0[xX][0-9A-Fa-f]+/N/g;
         $reason =~ s/-?\b\d+(?:\.\d+)?\b/N/g;
         $reason =~ s/\A\s+|\s+\z//g;
-
         my $signature = "$status|$reason";
         for my $field (qw[expected exp_stdout exp_stderr got got_stdout got_stderr]) {
             next unless defined $result->{$field};
@@ -102,7 +104,6 @@ class Brocken::Fuzz v0.0.1 {
         my @chunks;
         my $buffer = '';
         my $depth  = 0;
-
         for my $line (@lines) {
             ( my $code = $line ) =~ s/'(?:\\.|[^'\\])*'//g;
             $code =~ s/"(?:\\.|[^"\\])*"//g;
@@ -126,16 +127,16 @@ class Brocken::Fuzz v0.0.1 {
     sub _assignment_variants ($source) {
         my @lines = $source =~ /[^\n]*\n|[^\n]+\z/g;
         my @candidates;
+
         # Match a plain assignment whose left side ends in a scalar/array/hash lvalue. The lookarounds reject `==`,
         # `+=`, `<=`, and similar operators without needing to know the full declaration grammar.
         my $pattern = qr/\A(.*[\$\@\%]\w+(?:\[[^\]]*\]|\{[^}]*\})?\s*)(?<![<>=!+*\/%&|^])=(?!=)\s*([^;]*)(;.*\z)/s;
-
         for my $i ( 0 .. $#lines ) {
             next unless $lines[$i] =~ $pattern;
             my ( $head, $rhs, $tail ) = ( $1, $2, $3 );
             next if $rhs =~ /\A\s*\z/;
-            my @copy     = @lines;
-            $copy[$i]    = $head . '= 0' . $tail;
+            my @copy = @lines;
+            $copy[$i] = $head . '= 0' . $tail;
             push @candidates, join '', @copy;
             last if @candidates >= 100;
         }
@@ -148,7 +149,6 @@ class Brocken::Fuzz v0.0.1 {
     sub _literal_variants ($source) {
         my @lines = $source =~ /[^\n]*\n|[^\n]+\z/g;
         my @candidates;
-
         for my $i ( 0 .. $#lines ) {
             my @matches;
             while ( $lines[$i] =~ /(?<![\w\$])(-?\d+(?:\.\d+)?)(?![\w])/g ) {
@@ -158,7 +158,6 @@ class Brocken::Fuzz v0.0.1 {
                 push @matches, [ $-[1], $+[1] - $-[1], 'str', substr( $1, 0, 1 ) ];
             }
             @matches = sort { $a->[0] <=> $b->[0] } @matches;
-
             for my $m (@matches) {
                 my @replacements = $m->[2] eq 'num' ? ( '0', '1' ) : ( $m->[3] eq '"' ? '""' : "''" );
                 for my $replacement (@replacements) {
@@ -220,19 +219,18 @@ class Brocken::Fuzz v0.0.1 {
         $ext = $b->ext;
         srand($seed);
     }
-    method seed() { return $seed }
+    method seed()    { return $seed }
     method profile() { return $profile }
 
     # All generator randomness goes through here so a generation pass can be replayed from a saved draw count.
-    method _rand($max = undef) {
+    method _rand( $max = undef ) {
         ++$rand_calls;
         return defined $max ? rand($max) : rand();
     }
-
     method _rand_call_count() { return $rand_calls }
 
-    method _restore_rand_state( $calls ) {
-        srand( $seed );
+    method _restore_rand_state($calls) {
+        srand($seed);
         $rand_calls = 0;
         $self->_rand() for 1 .. $calls;
         die "rand replay landed on $rand_calls draws, expected $calls" if $rand_calls != $calls;
@@ -344,8 +342,7 @@ class Brocken::Fuzz v0.0.1 {
         my $tests      = 0;
         my $rounds     = 0;
         my %seen       = ( $source => 1 );
-
-        my $try = sub ($candidate) {
+        my $try        = sub ($candidate) {
             return 0 if $candidate eq $current;
             return 0 if $seen{$candidate}++;
             return 0 if $tests >= $max_tests;
@@ -354,13 +351,11 @@ class Brocken::Fuzz v0.0.1 {
             $current = $candidate;
             return 1;
         };
-
         while ( $rounds < $max_rounds ) {
             $rounds++;
             my $changed = 0;
-
-            CHUNK: while (1) {
-                my @chunks = _source_chunks($current);
+        CHUNK: while (1) {
+                my @chunks  = _source_chunks($current);
                 my $deleted = 0;
                 for my $i ( 0 .. $#chunks ) {
                     my @remaining = @chunks;
@@ -373,18 +368,14 @@ class Brocken::Fuzz v0.0.1 {
                 last CHUNK unless $deleted;
                 $changed = 1;
             }
-
             for my $candidate ( _assignment_variants($current) ) {
                 if ( $try->($candidate) ) { $changed = 1; last }
             }
-
             for my $candidate ( _literal_variants($current) ) {
                 if ( $try->($candidate) ) { $changed = 1; last }
             }
-
             last unless $changed;
         }
-
         return { source => $current, tests => $tests, rounds => $rounds };
     }
 
@@ -392,9 +383,9 @@ class Brocken::Fuzz v0.0.1 {
     # are reused for every candidate, so only the source changes. A candidate is accepted only when it still fails and
     # its failure signature matches the baseline; passing cases and different failure classes are rejected.
     method minimize ( $program, %opts ) {
-        my $source = $program->{source} // die "minimize() requires a source program\n";
+        my $source   = $program->{source} // die "minimize() requires a source program\n";
         my %original = %$program;
-        my $baseline = $self->test_program(\%original);
+        my $baseline = $self->test_program( \%original );
 
         # A passing program is already minimal for our purposes. Returning a no-op result keeps the CLI contract from
         # docs/fuzzing.md (passing case exits 0) without forcing callers to catch an exception.
@@ -406,31 +397,25 @@ class Brocken::Fuzz v0.0.1 {
                 tests     => 0,
                 rounds    => 0,
                 baseline  => $baseline,
-                result    => $baseline,
+                result    => $baseline
             };
         }
-
         my $anchor    = _source_anchor($source);
         my $signature = $opts{signature} // _failure_signature( $baseline, $source );
         my $last      = $baseline;
         my $accept    = sub ($candidate_source) {
+
             # A candidate must keep the same observable statements. Without this, a wrong-exit-code case whose observed
             # code is 0 reduces to an empty program, which exits 0 for an unrelated reason.
             return 0 unless _source_anchor($candidate_source) eq $anchor;
             my %candidate = ( %original, source => $candidate_source );
-            my $result    = $self->test_program(\%candidate);
+            my $result    = $self->test_program( \%candidate );
             return 0 if $result->{status} eq 'pass';
             return 0 unless _failure_signature( $result, $candidate_source ) eq $signature;
             $last = $result;
             return 1;
         };
-
-        my $reduced = $self->_minimize_source(
-            $source, $accept,
-            max_tests  => $opts{max_tests}  // 500,
-            max_rounds => $opts{max_rounds} // 20,
-        );
-
+        my $reduced = $self->_minimize_source( $source, $accept, max_tests => $opts{max_tests} // 500, max_rounds => $opts{max_rounds} // 20 );
         return {
             source    => $reduced->{source},
             case_id   => $program->{case_id},
@@ -438,7 +423,7 @@ class Brocken::Fuzz v0.0.1 {
             tests     => $reduced->{tests},
             rounds    => $reduced->{rounds},
             baseline  => $baseline,
-            result    => $last,
+            result    => $last
         };
     }
 
@@ -459,17 +444,15 @@ class Brocken::Fuzz v0.0.1 {
     method generate_program( $max_ops = 15, $max_vars = 5 ) {
         $force_promote = {};
         my $start_draws = $rand_calls;
-        my $candidate = $self->_generate_program_once( $max_ops, $max_vars );
+        my $candidate   = $self->_generate_program_once( $max_ops, $max_vars );
         return $candidate if $profile ne 'general';
-
         my $after_first = $rand_calls;
         my %state;
         for ( 1 .. 6 ) {
             my $promoted = $self->_detect_promotions( $candidate->{source} );
-            my $same = keys(%$promoted) == keys(%state) && !grep { !$promoted->{$_} } sort keys %state;
+            my $same     = keys(%$promoted) == keys(%state) && !grep { !$promoted->{$_} } sort keys %state;
             last if $same;
-
-            %state        = %$promoted;
+            %state         = %$promoted;
             $force_promote = \%state;
             $self->_restore_rand_state($start_draws);
             $candidate = $self->_generate_program_once( $max_ops, $max_vars );
@@ -481,7 +464,7 @@ class Brocken::Fuzz v0.0.1 {
 
     # Parse the generated source and ask the lowerer's own promotion scan which declared `bool` slots will be boxed for
     # the whole function. Parsing cannot shift the seeded stream, so this is safe between the two generation passes.
-    method _detect_promotions( $source ) {
+    method _detect_promotions($source) {
         require Brocken::Katsuro::Lowerer;
         my $ast = eval { $self->brocken->parse( $source, '(fuzz-promotions)' ) };
         return {} if $@ || !$ast;
@@ -493,11 +476,11 @@ class Brocken::Fuzz v0.0.1 {
     }
 
     method _generate_program_once( $max_ops = 15, $max_vars = 5 ) {
-        $expect_crash = 0;
-        $div_zero_hit = 0;
+        $expect_crash   = 0;
+        $div_zero_hit   = 0;
         %bool_raw_store = ();
         return $self->generate_wide_stringify_program( $max_ops, $max_vars ) if $profile eq 'wide';
-        return $self->generate_eh_program( $max_ops, $max_vars )              if $profile eq 'eh';
+        return $self->generate_eh_program( $max_ops, $max_vars )             if $profile eq 'eh';
         my $vars      = {};
         my $var_types = {};
         my @stmts;
@@ -550,8 +533,8 @@ class Brocken::Fuzz v0.0.1 {
             push @var_names, $name;
             my ( $bits, $signed ) = $self->_rand_type();
             my $init_val = $self->_rand_typed_val( $bits, $signed );
-            my $keyword = $self->_type_keyword( $bits, $signed );
-            my $fmt     = $self->_fmt_val( $init_val, $bits, $signed );
+            my $keyword  = $self->_type_keyword( $bits, $signed );
+            my $fmt      = $self->_fmt_val( $init_val, $bits, $signed );
             push @stmts, "my $keyword \$$name = $fmt;";
 
             # The source still declares `bool`; the compiler widens that slot for the entire function. Model the same
@@ -569,10 +552,10 @@ class Brocken::Fuzz v0.0.1 {
         # Dedicated managed-container values. These are deliberately kept out of @var_names/@var_types: the numeric
         # generators only know about machine-width slots, while boxed values are exercised through say and literal
         # reassignment so the oracle stays exact.
-        my $boxed       = {};
+        my $boxed = {};
         my @boxed_names;
-        my @str_pool    = qw[hello world foo bar baz test ok hi yo];
-        my $n_boxed     = $self->_rand_int(2);                 # 0-2 boxed values
+        my @str_pool = qw[hello world foo bar baz test ok hi yo];
+        my $n_boxed  = $self->_rand_int(2);                         # 0-2 boxed values
         for my $bi ( 1 .. $n_boxed ) {
             my $name = 'b' . $bi;
             if ( $self->_rand_int(1) ) {
@@ -618,8 +601,10 @@ class Brocken::Fuzz v0.0.1 {
         my $n_ops           = $self->_rand_int($max_ops) + 1;
         my $expected_stdout = '';
         for my $oi ( 1 .. $n_ops ) {
-            my $stmt = $self->_random_stmt( $vars, $var_types, \@var_names, $oi == $n_ops, \@subs_meta, $arrays, \@arr_names, $instances,
-                \@instance_names, $boxed, \@boxed_names );
+            my $stmt = $self->_random_stmt(
+                $vars,       $var_types, \@var_names,      $oi == $n_ops, \@subs_meta, $arrays,
+                \@arr_names, $instances, \@instance_names, $boxed,        \@boxed_names
+            );
             push @stmts, $stmt->{code} if $stmt->{code};
             $expected_stdout .= $stmt->{expected_output} if $stmt->{expected_output};
 
@@ -655,8 +640,7 @@ class Brocken::Fuzz v0.0.1 {
         my $header   = $uses_big ? q{use feature 'brocken_native_types';} . "\n" : '';
         my $sub_code = join "\n\n", map { $_->{code} } @subs_meta;
         my $source   = $header . ( $sub_code ? "$sub_code\n\n" : '' ) . join "\n", @stmts;
-        my $expected = $div_zero_hit ? 0 : $expect_crash ? 255 :
-            $self->_exit_low_byte( $vars->{$result_var}, $var_types->{$result_var} );
+        my $expected = $div_zero_hit ? 0 : $expect_crash ? 255 : $self->_exit_low_byte( $vars->{$result_var}, $var_types->{$result_var} );
         my $prog     = { source => $source, expected => $expected, vars => $vars, subs => \@subs_meta };
         $prog->{expected_stdout} = $expected_stdout if length $expected_stdout;
         return $prog;
@@ -672,13 +656,12 @@ class Brocken::Fuzz v0.0.1 {
             my $v = $self->_rand_int(200);
             return { source => "exit $v;", expected => $v };
         }
-
         my $variant = $self->_rand_int(7);
         if ( $variant == 0 ) {
-            my $a  = 10 + $self->_rand_int(40);
-            my $b  = $self->_rand_int(40);
-            my $c  = 1 + $self->_rand_int(50);
-            my $d  = 1 + $self->_rand_int(20);
+            my $a   = 10 + $self->_rand_int(40);
+            my $b   = $self->_rand_int(40);
+            my $c   = 1 + $self->_rand_int(50);
+            my $d   = 1 + $self->_rand_int(20);
             my $src = <<"BROCKEN";
 my i64 \$r = $a;
 try {
@@ -694,13 +677,13 @@ BROCKEN
             return { source => $src, expected => $expected };
         }
         if ( $variant == 1 ) {
-            my $a = 5 + $self->_rand_int(30);
-            my $b = $self->_rand_int(30);
-            my $c = 1 + $self->_rand_int(30);
-            my $d = 1 + $self->_rand_int(20);
-            my $e = 1 + $self->_rand_int(20);
-            my $f = 40 + $self->_rand_int(40);
-            my $g = 1 + $self->_rand_int(20);
+            my $a   = 5 + $self->_rand_int(30);
+            my $b   = $self->_rand_int(30);
+            my $c   = 1 + $self->_rand_int(30);
+            my $d   = 1 + $self->_rand_int(20);
+            my $e   = 1 + $self->_rand_int(20);
+            my $f   = 40 + $self->_rand_int(40);
+            my $g   = 1 + $self->_rand_int(20);
             my $src = <<"BROCKEN";
 my i64 \$r = $a;
 try {
@@ -725,8 +708,8 @@ BROCKEN
             return { source => $src, expected => $expected };
         }
         if ( $variant == 2 ) {
-            my $a = 1 + $self->_rand_int(60);
-            my $b = 1 + $self->_rand_int(30);
+            my $a   = 1 + $self->_rand_int(60);
+            my $b   = 1 + $self->_rand_int(30);
             my $src = <<"BROCKEN";
 sub boom(i64 \$n) :returns(i64) {
     throw \$n;
@@ -762,7 +745,7 @@ BROCKEN
             return { source => $src, expected => $hit };
         }
         if ( $variant == 4 ) {
-            my $k   = 1 + $self->_rand_int($limit - 1);
+            my $k   = 1 + $self->_rand_int( $limit - 1 );
             my $b   = 1 + $self->_rand_int(30);
             my $src = <<"BROCKEN";
 my i64 \$r = 0;
@@ -810,8 +793,8 @@ BROCKEN
         if ( $variant == 6 ) {
 
             # A non-local `last` out of a try now runs its `finally`, so the finalizer's value is what exits the loop.
-            my $a = 1 + $self->_rand_int(40);
-            my $b = 1 + $self->_rand_int(40);
+            my $a   = 1 + $self->_rand_int(40);
+            my $b   = 1 + $self->_rand_int(40);
             my $src = <<"BROCKEN";
 my i64 \$r = 0;
 my i64 \$i = 0;
@@ -831,7 +814,7 @@ BROCKEN
         }
         my @messages = qw[boom bang oops];
         my $msg      = $messages[ $self->_rand_int(2) ];
-        my $src  = qq{die "$msg";\nexit 0;\n};
+        my $src      = qq{die "$msg";\nexit 0;\n};
         return { source => $src, expected => 255, expected_stderr => "$msg\n" };
     }
 
@@ -843,28 +826,15 @@ BROCKEN
     # the oracle's %.1f at full width, so only their exact integer conversions are asserted.
     method generate_wide_stringify_program( $max_ops = 15, $max_vars = 5 ) {
         my $limit = 1 + $self->_rand_int( $max_ops > 8 ? 8 : $max_ops );
-
         my @values;
         my $typed_i = $self->_clamp_i128( $self->_rand_wide_literal(), 1 );
-        push @values, {
-            name  => 'wi',
-            decl  => 'my i128 $wi = ' . "$typed_i" . ';',
-            text  => "$typed_i",
-        };
+        push @values, { name => 'wi', decl => 'my i128 $wi = ' . "$typed_i" . ';', text => "$typed_i" };
         my $typed_u = $self->_clamp_i128( $self->_rand_wide_literal(), 0 );
-        push @values, {
-            name  => 'wu',
-            decl  => 'my u128 $wu = ' . "$typed_u" . ';',
-            text  => "$typed_u",
-        };
+        push @values, { name => 'wu', decl => 'my u128 $wu = ' . "$typed_u" . ';', text => "$typed_u" };
         for my $i ( 1 .. 2 ) {
             my $wide = $self->_rand_wide_literal(1);
             my $name = "wb$i";
-            push @values, {
-                name => $name,
-                decl => "my \$$name = $wide;",
-                text => "$wide",
-            };
+            push @values, { name => $name, decl => "my \$$name = $wide;", text => "$wide" };
         }
 
         # Each f64 case contributes a runtime source and i128/u128 conversions whose text is the exact fptosi result.
@@ -875,41 +845,24 @@ BROCKEN
             my $case  = $f64_cases[$i];
             my $fname = 'wf' . ( $i + 1 );
             push @values, { name => $fname, decl => 'my f64 $' . $fname . ' = ' . $case->{lit} . ';' };
-
             my $iname = 'wi' . ( $i + 3 );
             my $uname = 'wu' . ( $i + 3 );
-            push @values, {
-                name => $iname,
-                decl => 'my i128 $' . $iname . ' = $' . $fname . ';',
-                text => $case->{i128},
-            };
-            push @values, {
-                name => $uname,
-                decl => 'my u128 $' . $uname . ' = $' . $fname . ';',
-                text => $case->{u128},
-            };
+            push @values, { name => $iname, decl => 'my i128 $' . $iname . ' = $' . $fname . ';', text => $case->{i128} };
+            push @values, { name => $uname, decl => 'my u128 $' . $uname . ' = $' . $fname . ';', text => $case->{u128} };
             next unless $case->{literal};
             my $ciname = 'cwi' . ( $i + 1 );
             my $cuname = 'cwu' . ( $i + 1 );
-            push @values, {
-                name => $ciname,
-                decl => 'my i128 $' . $ciname . ' = ' . $case->{lit} . ';',
-                text => $case->{i128},
-            };
-            push @values, {
-                name => $cuname,
-                decl => 'my u128 $' . $cuname . ' = ' . $case->{lit} . ';',
-                text => $case->{u128},
-            };
+            push @values, { name => $ciname, decl => 'my i128 $' . $ciname . ' = ' . $case->{lit} . ';', text => $case->{i128} };
+            push @values, { name => $cuname, decl => 'my u128 $' . $cuname . ' = ' . $case->{lit} . ';', text => $case->{u128} };
         }
 
         # Only values with oracle text are said; the f64 sources are conversion inputs, never printed directly.
-        my @sayable = grep { defined $_->{text} } @values;
-        my @stmts   = map { $_->{decl} } @values;
+        my @sayable         = grep { defined $_->{text} } @values;
+        my @stmts           = map  { $_->{decl} } @values;
         my $expected_stdout = '';
         for ( 1 .. $limit ) {
             my $pattern = $self->_rand_int(3);
-            my $v       = $self->_rand_int( $#sayable );
+            my $v       = $self->_rand_int($#sayable);
             my $name    = $sayable[$v]{name};
             my $text    = $sayable[$v]{text};
             if ( $pattern == 0 ) {
@@ -925,25 +878,23 @@ BROCKEN
                 $expected_stdout .= $text . "s\n";
             }
             else {
-                my $b = ( $v + 1 + $self->_rand_int( $#sayable ) ) % scalar(@sayable);
+                my $b = ( $v + 1 + $self->_rand_int($#sayable) ) % scalar(@sayable);
                 push @stmts, 'say($' . $name . ' . $' . $sayable[$b]{name} . ");";
                 $expected_stdout .= $text . $sayable[$b]{text} . "\n";
             }
         }
         push @stmts, 'exit 0;';
-
         my $source = "use feature 'brocken_native_types';\n" . join( "\n", @stmts ) . "\n";
-        return {
-            source          => $source,
-            expected        => 0,
-            expected_stdout => $expected_stdout,
-        };
+        return { source => $source, expected => 0, expected_stdout => $expected_stdout };
     }
 
     # Generate a single random statement (optionally including function calls,
     # array ops, and class field ops).
     method _random_stmt(
-        $vars, $var_types, $var_names, $is_last,
+        $vars,
+        $var_types,
+        $var_names,
+        $is_last,
         $subs_meta      = [],
         $arrays         = {},
         $arr_names      = [],
@@ -973,15 +924,15 @@ BROCKEN
         push @choices, 6  if $n_f64_vars >= 2;
         push @choices, 7  if $n_f64_vars >= 1 && $n_int_vars >= 1;
         push @choices, 8  if $n_f64_vars >= 1 && $n_int_vars >= 1;
-        push @choices, 9  if $n_vars >= 2 && !$is_last;
-        push @choices, 10 if $n_vars >= 2 && !$is_last;
-        push @choices, 11 if $n_vars >= 2 && !$is_last;
+        push @choices, 9  if $n_vars >= 2     && !$is_last;
+        push @choices, 10 if $n_vars >= 2     && !$is_last;
+        push @choices, 11 if $n_vars >= 2     && !$is_last;
         push @choices, 12 if $n_subs >= 1;
         push @choices, 13 if $n_vars >= 3;
         push @choices, 14 if $n_vars >= 2;
         push @choices, 15 if $n_vars >= 2 && !$is_last;
         push @choices, 16 if $n_arrs >= 1;
-        push @choices, 17 if $n_arrs >= 1 && $n_vars >= 1;
+        push @choices, 17 if $n_arrs >= 1  && $n_vars >= 1;
         push @choices, 18 if $n_insts >= 1 && $n_vars >= 1;
         push @choices, 19 if $n_insts >= 1 && $n_vars >= 1;
         push @choices, 20;
@@ -1166,18 +1117,18 @@ BROCKEN
     method _gen_if_else( $vars, $var_types, $var_names ) {
         my @int_names = grep { $var_types->{$_}{signed} ne 'f' } $var_names->@*;
         return { code => undef } if @int_names < 2;
-        my $lhs        = $int_names[ $self->_rand_int($#int_names) ];
-        my $rhs        = $int_names[ $self->_rand_int($#int_names) ];
-        my $cmp        = $self->_rand_cmpop();
-        my $lv         = $vars->{$lhs} // 0;
-        my $rv         = $vars->{$rhs} // 0;
-        my $cond       = $self->_eval_cmp_typed( $cmp, $lv, $rv, $var_types->{$lhs}, $var_types->{$rhs} );
-        my $var        = $var_names->[ $self->_rand_int( $#{$var_names} ) ];
-        my $then_l = $int_names[ $self->_rand_int($#int_names) ];
-        my $then_r = $int_names[ $self->_rand_int($#int_names) ];
-        my $else_l = $int_names[ $self->_rand_int($#int_names) ];
-        my $else_r = $int_names[ $self->_rand_int($#int_names) ];
-        my $then_rv    = $vars->{$then_r} // 0;
+        my $lhs     = $int_names[ $self->_rand_int($#int_names) ];
+        my $rhs     = $int_names[ $self->_rand_int($#int_names) ];
+        my $cmp     = $self->_rand_cmpop();
+        my $lv      = $vars->{$lhs} // 0;
+        my $rv      = $vars->{$rhs} // 0;
+        my $cond    = $self->_eval_cmp_typed( $cmp, $lv, $rv, $var_types->{$lhs}, $var_types->{$rhs} );
+        my $var     = $var_names->[ $self->_rand_int( $#{$var_names} ) ];
+        my $then_l  = $int_names[ $self->_rand_int($#int_names) ];
+        my $then_r  = $int_names[ $self->_rand_int($#int_names) ];
+        my $else_l  = $int_names[ $self->_rand_int($#int_names) ];
+        my $else_r  = $int_names[ $self->_rand_int($#int_names) ];
+        my $then_rv = $vars->{$then_r} // 0;
         my $then_op;
 
         for my $try ( 0 .. 9 ) {
@@ -1284,7 +1235,7 @@ BROCKEN
         # they are not part of the program's execution, so they must not leave `div_zero_hit` set for a division that
         # the real loop may never perform.
         my $saved_div_zero = $div_zero_hit;
-        my $n_body = $self->_rand_int(3) + 1;
+        my $n_body         = $self->_rand_int(3) + 1;
         my @body_items;
         for my $bi ( 1 .. $n_body ) {
             my $item = $self->_gen_loop_body_item( $vars, $var_types, $var_names );
@@ -1336,6 +1287,7 @@ BROCKEN
         my $rv_end = $vars->{$cond_rhs} // 0;
         if ( $n_sim > 0 && $self->_eval_cmp_typed( $cmp, $lv_end, $rv_end, $var_types->{$cond_lhs}, $var_types->{$cond_rhs} ) ) {
             @$vars{@saved_vars_keys} = @saved_vars{@saved_vars_keys};
+
             # A rejected loop emits no code. Its simulated divide-by-zero must not survive into `expected` either.
             $div_zero_hit = $saved_div_zero;
             return { code => undef };
@@ -1375,13 +1327,12 @@ BROCKEN
         if ( $kind == 0 && @int_names >= 2 ) {
 
             # Binop: $dst = $lhs op $rhs
-            my $dst      = $var_names->[ $self->_rand_int( $#{$var_names} ) ];
-            my $lhs      = $int_names[ $self->_rand_int($#int_names) ];
-            my $rhs      = $int_names[ $self->_rand_int($#int_names) ];
-            my $lv = $vars->{$lhs};
-            my $rv = $vars->{$rhs};
+            my $dst = $var_names->[ $self->_rand_int( $#{$var_names} ) ];
+            my $lhs = $int_names[ $self->_rand_int($#int_names) ];
+            my $rhs = $int_names[ $self->_rand_int($#int_names) ];
+            my $lv  = $vars->{$lhs};
+            my $rv  = $vars->{$rhs};
             my $op;
-
             for my $try ( 0 .. 9 ) {
                 $op = $self->_rand_binop();
                 last unless ( $op eq '/' || $op eq '%' ) && ( !defined $rv || $rv == 0 );
@@ -1488,18 +1439,17 @@ BROCKEN
     method _gen_ternary_assign( $vars, $var_types, $var_names ) {
         my @int_names = grep { $var_types->{$_}{signed} ne 'f' } $var_names->@*;
         return { code => undef } if @int_names < 3;
-        my $dst    = $var_names->[ $self->_rand_int( $#{$var_names} ) ];
-        my $lhs    = $int_names[ $self->_rand_int($#int_names) ];
-        my $rhs    = $int_names[ $self->_rand_int($#int_names) ];
-        my $cmp    = $self->_rand_cmpop();
-        my $lv     = $vars->{$lhs} // 0;
-        my $rv     = $vars->{$rhs} // 0;
-        my $cond   = $self->_eval_cmp_typed( $cmp, $lv, $rv, $var_types->{$lhs}, $var_types->{$rhs} );
-        my $t_val  = $int_names[ $self->_rand_int($#int_names) ];
-        my $f_val  = $int_names[ $self->_rand_int($#int_names) ];
-        my $result = $cond ? ( $vars->{$t_val} // 0 ) : ( $vars->{$f_val} // 0 );
-        my $both_bool = scalar( grep { ( $var_types->{$_}{bits} // 0 ) == 1 && $var_types->{$_}{signed} ne 'f' }
-            ( $t_val, $f_val ) ) == 2;
+        my $dst       = $var_names->[ $self->_rand_int( $#{$var_names} ) ];
+        my $lhs       = $int_names[ $self->_rand_int($#int_names) ];
+        my $rhs       = $int_names[ $self->_rand_int($#int_names) ];
+        my $cmp       = $self->_rand_cmpop();
+        my $lv        = $vars->{$lhs} // 0;
+        my $rv        = $vars->{$rhs} // 0;
+        my $cond      = $self->_eval_cmp_typed( $cmp, $lv, $rv, $var_types->{$lhs}, $var_types->{$rhs} );
+        my $t_val     = $int_names[ $self->_rand_int($#int_names) ];
+        my $f_val     = $int_names[ $self->_rand_int($#int_names) ];
+        my $result    = $cond ? ( $vars->{$t_val} // 0 ) : ( $vars->{$f_val} // 0 );
+        my $both_bool = scalar( grep { ( $var_types->{$_}{bits} // 0 ) == 1 && $var_types->{$_}{signed} ne 'f' } ( $t_val, $f_val ) ) == 2;
         $self->_store_var( $vars, $var_types, $dst, $result, !$both_bool );
         return { code => "\$$dst = \$$lhs $cmp \$$rhs ? \$$t_val : \$$f_val;" };
     }
@@ -1657,26 +1607,20 @@ BROCKEN
     # for a managed box is needed.
     method _gen_boxed_stmt( $boxed, $boxed_names ) {
         return { code => undef } unless $boxed_names->@*;
-        my $name  = $boxed_names->[ $self->_rand_int($#$boxed_names) ];
-        my $meta  = $boxed->{$name};
-        my $kind  = $meta->{kind};
-        my @pool  = qw[hello world foo bar baz test ok hi yo];
-        my $value = $meta->{value};
-
+        my $name    = $boxed_names->[ $self->_rand_int($#$boxed_names) ];
+        my $meta    = $boxed->{$name};
+        my $kind    = $meta->{kind};
+        my @pool    = qw[hello world foo bar baz test ok hi yo];
+        my $value   = $meta->{value};
         my $pattern = $self->_rand_int(3);
         if ( $pattern == 0 ) {
             return { code => "say(\$$name);", expected_output => "$value\n" };
         }
         if ( $pattern == 1 ) {
-            my $new = $kind eq 'int'
-                ? $self->_rand_i64_val()
-                : $pool[ $self->_rand_int($#pool) ];
-            my $lit = $kind eq 'int' ? "$new" : "\"$new\"";
+            my $new = $kind eq 'int' ? $self->_rand_i64_val() : $pool[ $self->_rand_int($#pool) ];
+            my $lit = $kind eq 'int' ? "$new"                 : "\"$new\"";
             $meta->{value} = $new;
-            return {
-                code            => "\$$name = $lit;\nsay(\$$name);",
-                expected_output => "$new\n",
-            };
+            return { code => "\$$name = $lit;\nsay(\$$name);", expected_output => "$new\n" };
         }
         return { code => "say(\"boxed:\" . \$$name);", expected_output => "boxed:$value\n" };
     }
@@ -1691,8 +1635,7 @@ BROCKEN
 
         # The runtime renders f64 through C `sprintf("%.1f")`, while Perl's plain stringification of the oracle's
         # float marker would show every significant digit (`1.0` is fine, `0.33333333333333331` is not).
-        return sprintf( '%.1f', 0.0 + $val )
-            if !ref($val) && "$val" =~ /(?:\.|e[+-]?\d+|nan|inf)/i;
+        return sprintf( '%.1f', 0.0 + $val ) if !ref($val) && "$val" =~ /(?:\.|e[+-]?\d+|nan|inf)/i;
         return "$val";
     }
 
@@ -1790,6 +1733,7 @@ BROCKEN
         my $dst = $int_vars[ $self->_rand_int($#int_vars) ];
         my $sv  = $vars->{$src};
         if ( defined $sv ) {
+
             # Let `_clamp_to_type` pick the conversion from the destination width: a 128-bit slot now gets the full
             # truncated value instead of the 64-bit fptosi result the compiler used to write into its low word.
             $self->_store_var( $vars, $var_types, $dst, $sv, 1 );
@@ -1814,12 +1758,14 @@ BROCKEN
 
         if ( defined $lv && defined $rv ) {
             if ( $op eq '/' && $rv == 0 ) { $op = '+' }
+
             # `_emit_binop_ir` promotes the integer operand to f64 for arithmetic ops, whichever side it is on, so the
             # result is computed in floating point and only converted when it reaches the destination slot.
-            my $l = ref($lv) && $lv->isa('Math::BigInt') ? $lv->numify : 0.0 + $lv;
-            my $r = ref($rv) && $rv->isa('Math::BigInt') ? $rv->numify : 0.0 + $rv;
+            my $l      = ref($lv) && $lv->isa('Math::BigInt') ? $lv->numify : 0.0 + $lv;
+            my $r      = ref($rv) && $rv->isa('Math::BigInt') ? $rv->numify : 0.0 + $rv;
             my $result = $self->_eval_f64_binop( $op, $l, $r );
             if ( defined $result ) {
+
                 # An integral-looking NV such as -3.236e18 stringifies without a dot or exponent. Keep the float marker
                 # so an integer destination takes fptosi/saturation rather than wrapping the decimal digits as an i128.
                 $self->_store_var( $vars, $var_types, $dst, $self->_f64_scalar($result), 1 );
@@ -1908,7 +1854,7 @@ BROCKEN
             $signed = 1;
         }
         elsif ( !$signed && $bits < 128 ) {
-            $bits   *= 2;
+            $bits *= 2;
             $signed = 1;
         }
         my $converted = $self->_clamp_to_type( $value, $bits, $signed );
@@ -1928,23 +1874,26 @@ BROCKEN
         my $lwide = ( $lt->{kind} // '' ) ne 'Any' && $lbits >= 128 && $lsig ne 'f';
         my $rwide = ( $rt->{kind} // '' ) ne 'Any' && $rbits >= 128 && $rsig ne 'f';
         my $boxed = ( ( $lt->{kind} // '' ) eq 'Any' || ( $rt->{kind} // '' ) eq 'Any' ) ? 1 : 0;
+
         # `_emit_binop_ir` normally unboxes an `Any` to f64 for `+ - * /`, but a native 128-bit operand overrides that:
         # the box is unboxed to the wide integer's width so the low payload bits survive. Without the same exception the
         # oracle numified a huge i128, hit fptosi's i64 indefinite value, and predicted a zero low word that the compiler
         # never produced (case 02293501010000001405).
         $boxed = 0 if $lwide || $rwide;
         if ( ( $lsig eq 'f' || $rsig eq 'f' || $boxed ) && scalar( grep { $op eq $_ } qw[+ - * /] ) ) {
+
             # A float operand keeps arithmetic in f64. The lowerer does the same for a boxed operand: `_emit_binop_ir`
             # unboxes an `Any` to f64 for `+ - * /` (integer-only ops stay in i64), so `1 / $boxed_int` is 1.0 and not
             # an integer quotient. Keep the float marker on the result so a boxed destination still prints "1.0".
-            my $l = ref($lv) && $lv->isa('Math::BigInt') ? $lv->numify : 0.0 + $lv;
-            my $r = ref($rv) && $rv->isa('Math::BigInt') ? $rv->numify : 0.0 + $rv;
+            my $l      = ref($lv) && $lv->isa('Math::BigInt') ? $lv->numify : 0.0 + $lv;
+            my $r      = ref($rv) && $rv->isa('Math::BigInt') ? $rv->numify : 0.0 + $rv;
             my $result = $self->_eval_f64_binop( $op, $l, $r );
             return defined $result ? $self->_f64_scalar($result) : undef;
         }
         if ( $lsig eq 'f' ) { $lv = $self->_fptosi_i64($lv); $lbits = 64; $lsig = 1 }
         if ( $rsig eq 'f' ) { $rv = $self->_fptosi_i64($rv); $rbits = 64; $rsig = 1 }
         if ( $lbits == 1 && $rbits == 1 && $op =~ /^(?:\+|-|\*|\/|%)$/ ) {
+
             # The backend executes i1 arithmetic in a byte register: `true + true` is 2, not the one-bit wrap 0, and
             # `false - true` is the byte 0xff. Keep that raw byte here; the final store applies the destination's
             # zero/sign extension.
@@ -1952,6 +1901,7 @@ BROCKEN
             $lsig  = $rsig  = 0;
         }
         if ( $op eq '<<' || $op eq '>>' ) {
+
             # The compiler passes every shift count as a signed i64, whatever the RHS variable's declared width. Mirror
             # that truncation here so an out-of-i64 RHS cannot make the oracle disagree about whether a count is in range.
             my $shift = ref($rv) && $rv->isa('Math::BigInt') ? $rv->copy : Math::BigInt->new($rv);
@@ -1965,7 +1915,7 @@ BROCKEN
             elsif ( $op eq '<<' ) {
                 $res = ( $raw << $count ) % $mod;
             }
-            elsif ( $lsig ) {
+            elsif ($lsig) {
                 $res = $self->_raw_signed( $raw, $lbits ) >> $count;
             }
             else {
@@ -2002,7 +1952,7 @@ BROCKEN
 
             # bdiv floors for negatives; nudge to truncate toward zero.
             my ( $q, $rem ) = $a->copy->bdiv($b);
-            $q += 1   if $q < 0 && !$rem->is_zero;
+            $q += 1 if $q < 0 && !$rem->is_zero;
             $res = $op eq '/' ? $q : $a - $q * $b;
         }
         else {
@@ -2101,14 +2051,14 @@ BROCKEN
     # Keep a float distinguishable from an integer inside the oracle. A plain NV that happens to be integral stringifies
     # as decimal digits, which made a later f64 -> i8 store take the integer path and skip fptosi. Returning a string
     # with a decimal marker (or an exponent) keeps that information without changing the numeric value.
-    method _f64_scalar( $val ) {
+    method _f64_scalar($val) {
         my $n = ref($val) && $val->isa('Math::BigInt') ? $val->numify : 0.0 + $val;
         my $s = sprintf( '%.17g', $n );
         return $s if $s =~ /(?:\.|e|nan|inf)/i;
         return $s . '.0';
     }
 
-    method _f64_num( $val ) {
+    method _f64_num($val) {
         return 0.0 + $self->_f64_scalar($val);
     }
 
@@ -2117,8 +2067,7 @@ BROCKEN
     # produced 255 by operating on its digits, which was never the value the program exits with.
     method _exit_low_byte( $value, $type ) {
         require Math::BigInt;
-        my $n = ( $type && $type->{signed} eq 'f' ) ? $self->_fptosi_i64($value) :
-            $self->_clamp_to_type( $value, 64, 1 );
+        my $n = ( $type && $type->{signed} eq 'f' ) ? $self->_fptosi_i64($value) : $self->_clamp_to_type( $value, 64, 1 );
         $n = Math::BigInt->new("$n") unless ref($n) && $n->isa('Math::BigInt');
         my $mod  = Math::BigInt->new(256);
         my $byte = $n->copy->bmod($mod);
@@ -2133,15 +2082,16 @@ BROCKEN
     # Signed types additionally apply two's-complement wrapping. f64 values force float conversion (0.0 + $val) to match
     # sitofp semantics when int results are stored to f64 destinations by _gen_binop_assign etc.
     method _clamp_to_type( $val, $bits, $signed ) {
-        return $val & 1                                                  if $bits == 1;
+        return $val & 1 if $bits == 1;
         if ( $signed eq 'f' ) {
+
             # Round through the NV the backend actually stores, then preserve the float marker for later stores.
             return $self->_f64_scalar($val);
         }
         if ( !ref($val) && "$val" =~ /(?:\.|e[+-]?\d+|nan|inf)/i ) {
             $val = $bits >= 128 ? $self->_fptosi_i128( $val, $signed ) : $self->_fptosi_i64($val);
         }
-        return $self->_clamp_i128( $val, $signed )                       if $bits >= 128;
+        return $self->_clamp_i128( $val, $signed ) if $bits >= 128;
         if ( $bits >= 64 ) {
             require Math::BigInt;
             my $m  = Math::BigInt->new(1) << $bits;
@@ -2165,17 +2115,17 @@ BROCKEN
     # so it keeps the native slot and the assigned value is truncated to the low bit. `$promote` therefore comes from
     # the generated expression's static type, never from the runtime value.
     method _store_var( $vars, $var_types, $name, $value, $promote = 0 ) {
-        my $t       = $var_types->{$name};
-        my $key     = "$var_types";
+        my $t        = $var_types->{$name};
+        my $key      = "$var_types";
         my $restored = 0;
         if ( $t && ( $t->{bits} // 0 ) == 1 && $t->{signed} ne 'f' ) {
             $bool_raw_store{$key}{$name} = $value;
-            if ( $promote ) {
+            if ($promote) {
                 my $raw = $bool_raw_store{$key}{$name};
                 $var_types->{$name} = { bits => 64, signed => 1, kind => 'Any', promoted => 1 };
-                $t = $var_types->{$name};
-                $vars->{$name} = $self->_boxed_scalar( $raw, $t );
-                $restored = 1;
+                $t                  = $var_types->{$name};
+                $vars->{$name}      = $self->_boxed_scalar( $raw, $t );
+                $restored           = 1;
             }
         }
         $vars->{$name} = $self->_boxed_scalar( $value, $t ) unless $restored;
@@ -2186,19 +2136,18 @@ BROCKEN
     method _boxed_scalar( $value, $type ) {
         my $bits   = $type->{bits}   // 64;
         my $signed = $type->{signed} // 1;
-        return $self->_f64_scalar($value)
-            if ( $type->{kind} // '' ) eq 'Any' && !ref($value) && "$value" =~ /(?:\.|e[+-]?\d+|nan|inf)/i;
+        return $self->_f64_scalar($value) if ( $type->{kind} // '' ) eq 'Any' && !ref($value) && "$value" =~ /(?:\.|e[+-]?\d+|nan|inf)/i;
         return $self->_clamp_to_type( $value // 0, $bits, $signed );
     }
 
     # x86-64 `cvttsd2si` returns the i64 indefinite value for NaN and for anything outside the signed 64-bit range.
     # The lowerer now converts through full i64 before masking narrower destinations, so the oracle must do the same
     # instead of taking the float's decimal low bits (`9.86e37` was being truncated to a zero divisor).
-    method _fptosi_i64( $val ) {
+    method _fptosi_i64($val) {
         require Math::BigInt;
         my $n = ref($val) && $val->isa('Math::BigInt') ? $val->numify : 0.0 + $val;
-        return Math::BigInt->new('-9223372036854775808')
-            if $n != $n || $n >= 9223372036854775808.0 || $n < -9223372036854775808.0;
+        return Math::BigInt->new('-9223372036854775808') if $n != $n || $n >= 9223372036854775808.0 || $n < -9223372036854775808.0;
+
         # `fptosi`/`cvttsd2si` truncates toward zero, but `sprintf('%.0f', $n)` rounds to nearest: 82.0 / -53 became
         # -2 in the oracle while the compiler correctly produced -1. `int()` on the forced NV does the truncation;
         # `%.0f` only renders it in decimal notation so Math::BigInt parses large integral doubles reliably.
@@ -2217,18 +2166,18 @@ BROCKEN
         my $exp = ( $raw >> 52 ) & 0x7ff;
         my $max = ( Math::BigInt->new(1) << 128 ) - 1;
         my $min = Math::BigInt->new(0);
+
         if ($signed) {
             $max >>= 1;
             $min = -( Math::BigInt->new(1) << 127 );
         }
         return $neg ? $min : $max if $exp == 0x7ff;
         return Math::BigInt->new(0) if $exp == 0;
-
         my $m     = Math::BigInt->new( ( $raw & ( ( 1 << 52 ) - 1 ) ) | ( 1 << 52 ) );
         my $shift = $exp - 1023 - 52;
-        if ( $shift > 0 ) { $m->blsft($shift) }
-        else              { $m->brsft( -$shift ) }
-        $m->bneg if $neg;
+        if   ( $shift > 0 ) { $m->blsft($shift) }
+        else                { $m->brsft( -$shift ) }
+        $m->bneg    if $neg;
         return $min if $m < $min;
         return $max if $m > $max;
         return $m;
@@ -2287,25 +2236,19 @@ BROCKEN
     # Generate a wide decimal literal as a Math::BigInt. Half the draws come from explicit boundaries that straddle
     # the i64/i128/u128 limits; the other half are full 16-byte random values. When $want_box is true the result is
     # forced outside the i64 range so an untyped declaration is promoted to a tag-6 box rather than truncated.
-    method _rand_wide_literal($want_box = 0) {
+    method _rand_wide_literal( $want_box = 0 ) {
         require Math::BigInt;
-        my $two63   = Math::BigInt->new(1)->blsft(63);
-        my $i64_max = $two63->copy->bdec;
-        my $i64_min = $two63->copy->bneg;
+        my $two63      = Math::BigInt->new(1)->blsft(63);
+        my $i64_max    = $two63->copy->bdec;
+        my $i64_min    = $two63->copy->bneg;
         my @boundaries = (
-            $two63->copy,
-            $two63->copy->binc,
-            Math::BigInt->new('18446744073709551617'),
-            Math::BigInt->new('170141183460469231731687303715884105727'),
-            Math::BigInt->new('170141183460469231731687303715884105728'),
-            Math::BigInt->new('340282366920938463463374607431768211455'),
-            $two63->copy->bneg->bdec,
-            Math::BigInt->new('-18446744073709551617'),
-            Math::BigInt->new('-170141183460469231731687303715884105728'),
+            $two63->copy,                                                 $two63->copy->binc,
+            Math::BigInt->new('18446744073709551617'),                    Math::BigInt->new('170141183460469231731687303715884105727'),
+            Math::BigInt->new('170141183460469231731687303715884105728'), Math::BigInt->new('340282366920938463463374607431768211455'),
+            $two63->copy->bneg->bdec,                                     Math::BigInt->new('-18446744073709551617'),
+            Math::BigInt->new('-170141183460469231731687303715884105728')
         );
-        my $value = $self->_rand_int(1)
-            ? $boundaries[ $self->_rand_int($#boundaries) ]->copy
-            : $self->_rand_i128_val();
+        my $value = $self->_rand_int(1) ? $boundaries[ $self->_rand_int($#boundaries) ]->copy : $self->_rand_i128_val();
         if ( $want_box && $value >= $i64_min && $value <= $i64_max ) {
             $value = Math::BigInt->new('18446744073709551617');
         }
@@ -2316,42 +2259,35 @@ BROCKEN
     # plain decimals that can also be folded directly into a wide destination. Builtin calls are runtime-only sources.
     method _rand_wide_f64_cases( $n = 2 ) {
         my @pool = (
-            { lit => '18446744073709551616.0',                    num => 18446744073709551616.0,                    literal => 1 },
-            { lit => '-18446744073709551616.0',                   num => -18446744073709551616.0,                   literal => 1 },
-            { lit => '9223372036854775808.0',                     num => 9223372036854775808.0,                     literal => 1 },
-            { lit => '27670116110564327424.0',                    num => 27670116110564327424.0,                    literal => 1 },
-            { lit => '-27670116110564327424.0',                   num => -27670116110564327424.0,                   literal => 1 },
-            { lit => '340282366920938463463374607431768211456.0', num => 3.4028236692093846e38,                    literal => 1 },
-            { lit => '-340282366920938463463374607431768211456.0', num => -3.4028236692093846e38,                   literal => 1 },
-            { lit => '0.9',  num => 0.9,  literal => 1 },
-            { lit => '-0.9', num => -0.9, literal => 1 },
-            { lit => 'builtin::nan()',   num => 'nan',  literal => 0 },
-            { lit => 'builtin::inf()',   num => 'inf',  literal => 0 },
-            { lit => 'builtin::inf(-1)', num => '-inf', literal => 0 },
+            { lit => '18446744073709551616.0',                     num =>  18446744073709551616.0, literal => 1 },
+            { lit => '-18446744073709551616.0',                    num => -18446744073709551616.0, literal => 1 },
+            { lit => '9223372036854775808.0',                      num =>  9223372036854775808.0,  literal => 1 },
+            { lit => '27670116110564327424.0',                     num =>  27670116110564327424.0, literal => 1 },
+            { lit => '-27670116110564327424.0',                    num => -27670116110564327424.0, literal => 1 },
+            { lit => '340282366920938463463374607431768211456.0',  num =>  3.4028236692093846e38,  literal => 1 },
+            { lit => '-340282366920938463463374607431768211456.0', num => -3.4028236692093846e38,  literal => 1 },
+            { lit => '0.9',                                        num =>  0.9,                    literal => 1 },
+            { lit => '-0.9',                                       num => -0.9,                    literal => 1 },
+            { lit => 'builtin::nan()',                             num => 'nan',                   literal => 0 },
+            { lit => 'builtin::inf()',                             num => 'inf',                   literal => 0 },
+            { lit => 'builtin::inf(-1)',                           num => '-inf',                  literal => 0 }
         );
         my @picked;
         for ( 1 .. $n ) {
-            my $c          = $pool[ $self->_rand_int($#pool) ];
-            my ( $i, $u )  = $self->_wide_f64_conversion_text( $c->{num} );
-            push @picked, {
-                lit     => $c->{lit},
-                literal => $c->{literal},
-                i128    => $i,
-                u128    => $u,
-            };
+            my $c = $pool[ $self->_rand_int($#pool) ];
+            my ( $i, $u ) = $self->_wide_f64_conversion_text( $c->{num} );
+            push @picked, { lit => $c->{lit}, literal => $c->{literal}, i128 => $i, u128 => $u };
         }
         return @picked;
     }
 
     # Exact decimal text for the compiler's float-to-128 rule. NaN becomes zero, infinities saturate, and finite values
     # use the same IEEE-field extraction as the compiler's 2**64 split (including truncation toward zero).
-    method _wide_f64_conversion_text( $num ) {
-        return ( '0', '0' ) if !ref($num) && $num eq 'nan';
-        return ( '170141183460469231731687303715884105727', '340282366920938463463374607431768211455' )
-            if !ref($num) && $num eq 'inf';
-        return ( '-170141183460469231731687303715884105728', '0' )
-            if !ref($num) && $num eq '-inf';
-        return ( '' . $self->_fptosi_i128( $num, 1 ), '' . $self->_fptosi_i128( $num, 0 ) );
+    method _wide_f64_conversion_text($num) {
+        return ( '0',                                        '0' )                                       if !ref($num) && $num eq 'nan';
+        return ( '170141183460469231731687303715884105727',  '340282366920938463463374607431768211455' ) if !ref($num) && $num eq 'inf';
+        return ( '-170141183460469231731687303715884105728', '0' )                                       if !ref($num) && $num eq '-inf';
+        return ( '' . $self->_fptosi_i128( $num, 1 ),        '' . $self->_fptosi_i128( $num, 0 ) );
     }
 
     # Generate a random f64-compatible value (non-negative integer stored as Perl float; avoids negative-literal parse
@@ -2546,7 +2482,7 @@ BROCKEN
             };
         }
         if ($want_stdout) {
-            my $got = $exec_result->{stdout} // '';
+            my $got = $exec_result->{stdout}      // '';
             my $exp = $program->{expected_stdout} // '';
             if ( $got ne $exp ) {
                 return {
@@ -2559,7 +2495,7 @@ BROCKEN
             }
         }
         if ($want_stderr) {
-            my $got = $exec_result->{stderr} // '';
+            my $got = $exec_result->{stderr}      // '';
             my $exp = $program->{expected_stderr} // '';
             if ( $got ne $exp ) {
                 return {
@@ -2746,7 +2682,7 @@ BROCKEN
         my $callee_div_zero = 0;
         for my $item ( $sub_meta->{body_items}->@* ) {
             $item->{apply}->();
-            if ( $div_zero_hit ) {
+            if ($div_zero_hit) {
                 $callee_div_zero = 1;
                 last;
             }
@@ -2786,7 +2722,7 @@ BROCKEN
     # Minimize a case id. Regeneration repeats the exact same seeded draw sequence as run_case_id(), but stops before
     # testing so minimize() can own the baseline test and every candidate test. The returned hash has the same shape as
     # minimize(), with case_id filled in from the caller.
-    sub minimize_case_id ($case_id, %opts) {
+    sub minimize_case_id ( $case_id, %opts ) {
         my ( $seed, $case_num, $max_ops, $max_vars, $profile ) = decode_case_id($case_id);
         my $fuzz = Brocken::Fuzz->new( seed => $seed, profile => $profile );
         srand($seed);
@@ -2833,13 +2769,13 @@ Runs C<test_program> on C<$program>, then repeatedly rewrites only its C<source>
 other key in C<$program> (including C<expected>, stdout/stderr expectations, and command-line arguments) is passed
 through unchanged.
 
-C<%opts> accepts C<max_tests> (default 500) and C<max_rounds> (default 20). An explicit C<signature> may be supplied
-to override the computed baseline signature.
+C<%opts> accepts C<max_tests> (default 500) and C<max_rounds> (default 20). An explicit C<signature> may be supplied to
+override the computed baseline signature.
 
 If the baseline passes, no reduction is attempted: the returned hash has C<tests =E<gt> 0>, C<rounds =E<gt> 0>, and
 C<result> equal to C<baseline>. If the baseline fails, each candidate is compiled and run. A candidate is kept only
-when it still fails, has the same failure signature, and keeps the same sequence of observable statements
-(C<exit>, C<return>, C<say>, C<print>, C<die>, C<warn>, C<throw>).
+when it still fails, has the same failure signature, and keeps the same sequence of observable statements (C<exit>,
+C<return>, C<say>, C<print>, C<die>, C<warn>, C<throw>).
 
 The returned hash contains C<source>, C<case_id> (when supplied), C<signature>, C<tests>, C<rounds>, C<baseline>, and
 C<result>.
@@ -2852,11 +2788,10 @@ passed through. The returned hash is the same shape as C<minimize>, with C<case_
 =head2 Failure signatures
 
 A signature is C<status|normalized reason>, followed by exact C<expected>, C<exp_stdout>, C<exp_stderr>, C<got>,
-C<got_stdout>, and C<got_stderr> fields when present, followed by C<anchor=E<lt>observable statementsE<gt>> when a source
-is supplied. The normalized reason erases
-constants, quoted strings, generated variable names, and source locations, but never erases the status. This prevents
-a reducer from drifting from a wrong exit code into a compile failure, or into an unrelated program that merely
-happens to return the same observed value.
+C<got_stdout>, and C<got_stderr> fields when present, followed by C<anchor=E<lt>observable statementsE<gt>> when a
+source is supplied. The normalized reason erases constants, quoted strings, generated variable names, and source
+locations, but never erases the status. This prevents a reducer from drifting from a wrong exit code into a compile
+failure, or into an unrelated program that merely happens to return the same observed value.
 
 The internal helper C<_failure_signature( $result, $source = undef )> implements this rule. Passing C<$source> adds the
 source anchor.

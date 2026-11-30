@@ -70,9 +70,9 @@ cross compile is asked for.
 
 =head2 The runtime is compiled in
 
-F<lib/Brocken/Runtime/core.brocken> is not an optional library. C<compile> reads it, parses it, and merges its statements ahead
-of the caller's before anything is lowered, so every program carries the allocator, the collector, the fiber machinery,
-and the exception support with it.
+F<lib/Brocken/Runtime/core.brocken> is not an optional library. C<compile> reads it, parses it, and merges its
+statements ahead of the caller's before anything is lowered, so every program carries the allocator, the collector, the
+fiber machinery, and the exception support with it.
 
 That is why a program does not have to ask for memory. C<new> on a class, C<alloca>, an array, and a list all allocate
 out of the same Immix heap, and the collector is what reclaims them. The heap base is the first argument to the entry
@@ -98,7 +98,9 @@ C<set_default_policy> method on L<Brocken> for everything compiled afterwards.
 All of this is subject to change. I am building from the back end first, so...
 
 Types are named and explicit. Integers are signed or unsigned, at the widths C<i8>, C<i16>, C<i32>, C<i64>, C<u8>,
-C<u16>, C<u32>, and C<u64>, and floats are C<f32> or C<f64>. There is also C<Bool>, C<ptr>, and C<chan> (a typed channel handle that lowers to the same 64-bit pointer representation). C<thread> and C<shared> are pointer-shaped handles for the gated shared-memory thread model and require C<use feature 'brocken_shared_threads';>:
+C<u16>, C<u32>, and C<u64>, and floats are C<f32> or C<f64>. There is also C<Bool>, C<ptr>, and C<chan> (a typed
+channel handle that lowers to the same 64-bit pointer representation). C<thread> and C<shared> are pointer-shaped
+handles for the gated shared-memory thread model and require C<use feature 'brocken_shared_threads';>:
 
     my i64 $count = 7;
     my f64 $ratio = 1.5;
@@ -292,19 +294,19 @@ runs on the final blob list and follows symbolic call/address fixups, so special
 runtime calls are handled. User functions, exported user names, synthesized trampolines, GC dispatch, backtrace anchors
 and native exception handlers are always retained; only unreferenced C<Brocken::Runtime::*> blobs are removed.
 
-C<abi_dce> is also disabled by default. It narrows blob DCE further by moving a state-explicit allowlist of pointer/integer
-helpers into a shared runtime library and rewriting call fixups to import them. The published v1 allowlist covers the
-array accessors C<array_get_i64>, C<array_len>, C<array_pop_i64>, C<array_set_i64> and C<array_shift_i64>; the hash
-accessors C<hash_bucket>, C<hash_capacity>, C<hash_find>, C<hash_get>, C<hash_has> and C<hash_len>; the box/context
-readers C<box_tag>, C<is_truthy>, C<unbox_f64>, C<unbox_i128_hi>, C<unbox_i64>, C<unbox_ptr> and the three C<want_is_*>
-helpers; the string scanners C<str_cmp>, C<str_eq>, C<str_hash>, C<str_index>, C<str_is_incrementable>,
-C<str_is_numeric>, C<str_is_space>, C<str_len>, C<str_rindex>, C<str_rindex_end> and C<str_to_i64>; plus
-C<load_unaligned_i64> and C<shift_i128_words>. C<runtime_library> names that library; the default is
-C<libbrocken_runtime.so> on ELF and C<brocken_runtime.dll> on PE. C<runtime_exports> may only narrow the built-in
+C<abi_dce> is also disabled by default. It narrows blob DCE further by moving a state-explicit allowlist of
+pointer/integer helpers into a shared runtime library and rewriting call fixups to import them. The published v1
+allowlist covers the array accessors C<array_get_i64>, C<array_len>, C<array_pop_i64>, C<array_set_i64> and
+C<array_shift_i64>; the hash accessors C<hash_bucket>, C<hash_capacity>, C<hash_find>, C<hash_get>, C<hash_has> and
+C<hash_len>; the box/context readers C<box_tag>, C<is_truthy>, C<unbox_f64>, C<unbox_i128_hi>, C<unbox_i64>,
+C<unbox_ptr> and the three C<want_is_*> helpers; the string scanners C<str_cmp>, C<str_eq>, C<str_hash>, C<str_index>,
+C<str_is_incrementable>, C<str_is_numeric>, C<str_is_space>, C<str_len>, C<str_rindex>, C<str_rindex_end> and
+C<str_to_i64>; plus C<load_unaligned_i64> and C<shift_i128_words>. C<runtime_library> names that library; the default
+is C<libbrocken_runtime.so> on ELF and C<brocken_runtime.dll> on PE. C<runtime_exports> may only narrow the built-in
 allowlist, never widen it: heap/ICB ownership, exception handling, GC dispatch, backtraces, fibers, channels, isolates,
 image-relative rodata, and closure-taking helpers must stay in the client image. Mach-O and Wasm reject C<abi_dce>
-because this ABI has no import path for them yet. Build the matching library with C<build_runtime_library> or
-C<bkn build-runtime>. The C<bkn> command exposes these flags as C<--strip-runtime-lines>/C<--no-strip-runtime-lines>,
+because this ABI has no import path for them yet. Build the matching library with C<build_runtime_library> or C<bkn
+build-runtime>. The C<bkn> command exposes these flags as C<--strip-runtime-lines>/C<--no-strip-runtime-lines>,
 C<--dce>/C<--no-dce>, C<--abi-dce>/C<--no-abi-dce>, and C<--runtime-library>.
 
 Every shared runtime exports a versioned marker named by C<Brocken::Jenny::Codegen::runtime_abi_marker> (currently
@@ -423,7 +425,8 @@ platform for its back end rather than carrying a table of its own, so the WebAss
 L<Brocken::Jenny::Codegen::Wasm>, L<Brocken::Jenny::Linker::Wasm>, and L<Brocken::Jenny::Lowerer::Wasm> -- are now
 reachable: a wasm32 triple parses into a L<Brocken::Katsuro::Platform::Wasm> and returns a compiler. The generated
 module is valid bytecode, and C<wasmtime> validates it and runs it as a WASI command. An architecture with no code
-generator is still refused with C<Unsupported platform>. The isolate and fiber source APIs are native-only; Wasm rejects them explicitly.
+generator is still refused with C<Unsupported platform>. The isolate and fiber source APIs are native-only; Wasm
+rejects them explicitly.
 
 The default fuel budget is what keeps a runaway loop from hanging a test run, and it is a wall, not a debugging tool: a
 program that legitimately needs more has to be compiled with a larger C<fuel>.

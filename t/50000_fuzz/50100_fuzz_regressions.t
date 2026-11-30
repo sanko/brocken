@@ -17,8 +17,7 @@ sub test_prog ( $name, $source, $expected ) {
 
 sub test_stdout ( $name, $source, $want ) {
     my $fuzz   = Brocken::Fuzz->new();
-    my $result = $fuzz->test_program(
-        { source => $source, expected => 0, capture_stdout => 1, expected_stdout => $want } );
+    my $result = $fuzz->test_program( { source => $source, expected => 0, capture_stdout => 1, expected_stdout => $want } );
     is $result->{status}, 'pass', $name or diag "FAIL: $result->{reason}\nSource:\n$source";
 }
 
@@ -480,8 +479,8 @@ subtest 'clamp_to_type i1 bool range' => sub {
 #   Fix: return 0.0 + $val for f64 destinations to force float promotion.
 subtest 'clamp_to_type f64 forces float conversion' => sub {
     my $f = Brocken::Fuzz->new( seed => 1 );
-    is 0.0 + $f->_clamp_to_type(  13,  64, 'f' ),  13.0,  'f64 clamp: int 13 stays 13.0';
-    is 0.0 + $f->_clamp_to_type(  0,   64, 'f' ),  0.0,   'f64 clamp: int 0 stays 0.0';
+    is 0.0 + $f->_clamp_to_type( 13,   64, 'f' ),  13.0,  'f64 clamp: int 13 stays 13.0';
+    is 0.0 + $f->_clamp_to_type( 0,    64, 'f' ),  0.0,   'f64 clamp: int 0 stays 0.0';
     is 0.0 + $f->_clamp_to_type( -123, 64, 'f' ), -123.0, 'f64 clamp: int -123 stays';
     like $f->_clamp_to_type( 13, 64, 'f' ), qr/[.e]/, 'f64 clamp keeps a float marker for later stores';
     test_prog( 'u64 OR to f64, returned via fptosi', <<'PROG', 13 );
@@ -948,7 +947,7 @@ PROG
 # Bug: unary minus on a narrow unsigned slot produced an unsigned-typed neg, so `-u8(71)` wrapped to 185 before the
 # widening store into i16. The neg now runs in the next wider signed type.
 subtest 'narrow unsigned negation keeps its sign' => sub {
-    test_stdout( 'u8 negated into i16', 'my u8 $a = 71; my i16 $b = -$a; say($b); exit 0;', "-71\n" );
+    test_stdout( 'u8 negated into i16',  'my u8 $a = 71; my i16 $b = -$a; say($b); exit 0;',     "-71\n" );
     test_stdout( 'u16 negated into i32', 'my u16 $a = 60000; my i32 $b = -$a; say($b); exit 0;', "-60000\n" );
 };
 
@@ -987,15 +986,11 @@ subtest 'binop-assign generator can emit an immediate RHS' => sub {
 # only as generated cases so the metadata spine has fixed coverage while SJLJ is still the active dispatcher.
 subtest 'exception-path fuzz regressions' => sub {
     my $fuzz = Brocken::Fuzz->new( seed => 1, profile => 'eh' );
-    skip 'EH profiles require a native, non-Wasm host', 13
-        unless $fuzz->host->is_native && !$fuzz->host->is_wasm;
-
+    skip 'EH profiles require a native, non-Wasm host', 13 unless $fuzz->host->is_native && !$fuzz->host->is_wasm;
     my $test_eh = sub ( $name, $source, $expected, %opts ) {
         my $result = $fuzz->test_program( { source => $source, expected => $expected, %opts } );
-        ok $result->{status} eq 'pass', $name
-            or diag "FAIL: $result->{reason}\nSource:\n$source";
+        ok $result->{status} eq 'pass', $name or diag "FAIL: $result->{reason}\nSource:\n$source";
     };
-
     $test_eh->( 'nested try/catch with finally', <<'PROG', 14 );
 my i64 $r = 5;
 try {
@@ -1044,7 +1039,6 @@ sub f() :returns(i64) {
 }
 exit f();
 PROG
-
     $test_eh->( 'return inside catch terminates through outer finalizers', <<'PROG', 2 );
 sub f() :returns(i64) {
     try {
@@ -1057,7 +1051,6 @@ sub f() :returns(i64) {
 }
 exit f();
 PROG
-
     $test_eh->( 'throw from a callee reaches the caller handler', <<'PROG', 13 );
 sub boom(i64 $n) :returns(i64) {
     throw $n;
@@ -1072,7 +1065,6 @@ catch ($e) {
 }
 exit $r;
 PROG
-
     $test_eh->( 'string die payload is comparable in catch', <<'PROG', 42 );
 my i64 $r = 0;
 try {
@@ -1083,7 +1075,6 @@ catch ($e) {
 }
 exit $r;
 PROG
-
     $test_eh->( 'next pops the inner handler and a later throw reaches outer catch', <<'PROG', 8 );
 my i64 $r = 0;
 my i64 $i = 0;
@@ -1122,12 +1113,10 @@ while ($i < 2) {
 }
 exit $r + $i;
 PROG
-
     $test_eh->( 'uncaught die reports its message on stderr', <<'PROG', 255, expected_stderr => "EH_UNWIND\n" );
 die "EH_UNWIND";
 exit 0;
 PROG
-
     my $general_id = Brocken::Fuzz::encode_case_id( 1, 2, 20, 5 );
     my $eh_id      = Brocken::Fuzz::encode_case_id( 1, 2, 20, 5, 'eh' );
     is length($general_id), 20, 'general case id keeps the original 10-byte layout';
@@ -1135,24 +1124,16 @@ PROG
     my ( undef, undef, undef, undef, $profile ) = Brocken::Fuzz::decode_case_id($eh_id);
     is $profile, 'eh', 'profile survives a case-id round trip';
     my $replay = Brocken::Fuzz::run_case_id($eh_id);
-    is $replay->{status}, 'pass', 'versioned case id replays its generated EH program'
-        or diag "FAIL: $replay->{reason}\nSource:\n$replay->{source}";
+    is $replay->{status}, 'pass', 'versioned case id replays its generated EH program' or diag "FAIL: $replay->{reason}\nSource:\n$replay->{source}";
 };
-
 subtest 'fuzz case minimizer' => sub {
-    my $fuzz = Brocken::Fuzz->new( seed => 11 );
-
-    my $sig_one = Brocken::Fuzz::_failure_signature(
-        { status => 'fail', reason => 'Expected 3 (masked 3), got 234', got => 234 } );
-    my $sig_two = Brocken::Fuzz::_failure_signature(
-        { status => 'fail', reason => 'Expected 9 (masked 9), got 234', got => 234 } );
+    my $fuzz    = Brocken::Fuzz->new( seed => 11 );
+    my $sig_one = Brocken::Fuzz::_failure_signature( { status => 'fail', reason => 'Expected 3 (masked 3), got 234', got => 234 } );
+    my $sig_two = Brocken::Fuzz::_failure_signature( { status => 'fail', reason => 'Expected 9 (masked 9), got 234', got => 234 } );
     is $sig_one, $sig_two, 'failure signature ignores changing constants';
-    isnt $sig_one,
-        Brocken::Fuzz::_failure_signature( { status => 'fail', reason => 'Expected 9 (masked 9), got 17', got => 17 } ),
+    isnt $sig_one, Brocken::Fuzz::_failure_signature( { status => 'fail', reason => 'Expected 9 (masked 9), got 17', got => 17 } ),
         'failure signature keeps the observed result';
-    isnt $sig_one,
-        Brocken::Fuzz::_failure_signature(
-            { status => 'compile_fail', reason => 'Expected 3 (masked 3), got 234', got => 234 } ),
+    isnt $sig_one, Brocken::Fuzz::_failure_signature( { status => 'compile_fail', reason => 'Expected 3 (masked 3), got 234', got => 234 } ),
         'failure signature keeps the status';
 
     # The generic engine is tested with a predicate so reduction is independent of the host compiler.
@@ -1162,225 +1143,226 @@ my i64 $a = 12345;
 my i64 $b = 67890;
 exit $a + $b + 999;
 SRC
-    my $kept = $fuzz->_minimize_source(
-        $source,
-        sub ($candidate) { $candidate =~ /\bexit\b/ && $candidate =~ /\$b/ }
-    );
-    like $kept->{source}, qr/\bexit\b/, 'reducer kept the required exit';
-    like $kept->{source}, qr/\$b/,      'reducer kept the required variable';
+    my $kept = $fuzz->_minimize_source( $source, sub ($candidate) { $candidate =~ /\bexit\b/ && $candidate =~ /\$b/ } );
+    like $kept->{source},   qr/\bexit\b/,    'reducer kept the required exit';
+    like $kept->{source},   qr/\$b/,         'reducer kept the required variable';
     unlike $kept->{source}, qr/12345|67890/, 'reducer simplified numeric literals';
     cmp_ok $kept->{tests}, '>', 0, 'reducer ran acceptance tests';
 
     # End-to-end: redundant constants can shrink as long as the observed wrong exit code stays the same.
-    my $result = $fuzz->minimize( {
-        source   => "my i64 \$x = 0 + 1000000 - 1000000;\nexit \$x + 999;\n",
-        expected => 3,
-        case_id  => 'minimizer-test',
-    } );
-    is $result->{baseline}{status}, 'fail', 'integration baseline fails';
-    is $result->{result}{status},   'fail', 'minimized source still fails';
+    my $result
+        = $fuzz->minimize( { source => "my i64 \$x = 0 + 1000000 - 1000000;\nexit \$x + 999;\n", expected => 3, case_id => 'minimizer-test' } );
+    is $result->{baseline}{status}, 'fail',                   'integration baseline fails';
+    is $result->{result}{status},   'fail',                   'minimized source still fails';
     is $result->{result}{got},      $result->{baseline}{got}, 'observed exit code is unchanged';
-    is $result->{signature}, Brocken::Fuzz::_failure_signature( $result->{baseline}, $result->{baseline}{source} ),
-        'signature preserved';
+    is $result->{signature},        Brocken::Fuzz::_failure_signature( $result->{baseline}, $result->{baseline}{source} ), 'signature preserved';
     like $result->{signature}, qr/anchor=exit/, 'signature records the observable exit';
     cmp_ok length( $result->{source} ), '<', length( $result->{baseline}{source} ), 'minimized source is shorter';
     like $result->{source}, qr/\bexit\b/, 'minimized source still reaches exit';
 
     # A passing baseline is a documented no-op rather than an exception.
-    my $pass = $fuzz->minimize( {
-        source   => "my i64 \$x = 1;\nexit \$x;\n",
-        expected => 1,
-    } );
-    is $pass->{baseline}{status}, 'pass', 'passing baseline is reported';
-    is $pass->{result}{status},   'pass', 'passing result is returned unchanged';
-    is $pass->{tests},   0, 'passing baseline runs no candidate tests';
-    is $pass->{rounds},  0, 'passing baseline runs no reduction rounds';
-    is $pass->{source}, "my i64 \$x = 1;\nexit \$x;\n", 'passing baseline source is unchanged';
+    my $pass = $fuzz->minimize( { source => "my i64 \$x = 1;\nexit \$x;\n", expected => 1 } );
+    is $pass->{baseline}{status}, 'pass',                         'passing baseline is reported';
+    is $pass->{result}{status},   'pass',                         'passing result is returned unchanged';
+    is $pass->{tests},            0,                              'passing baseline runs no candidate tests';
+    is $pass->{rounds},           0,                              'passing baseline runs no reduction rounds';
+    is $pass->{source},           "my i64 \$x = 1;\nexit \$x;\n", 'passing baseline source is unchanged';
 
     # A generated program may carry an expected-output key whose value was never filled in. That is an absent
     # expectation, not an undefined string to compare against. It must not turn a passing baseline into a compile or
     # runtime error, and minimisation of a stdout failure must not collapse the program to empty source.
-    my $undef_out = $fuzz->test_program(
-        { source => "exit 0;\n", expected => 0, capture_stdout => 1, expected_stdout => undef } );
+    my $undef_out = $fuzz->test_program( { source => "exit 0;\n", expected => 0, capture_stdout => 1, expected_stdout => undef } );
     is $undef_out->{status}, 'pass', 'undef expected_stdout is treated as empty output';
-    my $undef_err = $fuzz->test_program(
-        { source => "exit 0;\n", expected => 0, capture_stderr => 1, expected_stderr => undef } );
+    my $undef_err = $fuzz->test_program( { source => "exit 0;\n", expected => 0, capture_stderr => 1, expected_stderr => undef } );
     is $undef_err->{status}, 'pass', 'undef expected_stderr is treated as empty output';
-
-    my $out_min = $fuzz->minimize( {
-        source          => "say \"x\";\nexit 0;\n",
-        expected        => 0,
-        expected_stdout => "y\n",
-        case_id         => 'stdout-minimizer-test',
-    } );
+    my $out_min
+        = $fuzz->minimize( { source => "say \"x\";\nexit 0;\n", expected => 0, expected_stdout => "y\n", case_id => 'stdout-minimizer-test' } );
     is $out_min->{baseline}{status}, 'fail', 'stdout mismatch fails the baseline';
-    isnt $out_min->{source}, '', 'stdout minimizer keeps a non-empty source';
+    isnt $out_min->{source},         '',     'stdout minimizer keeps a non-empty source';
     like $out_min->{source}, qr/\bsay\b/, 'stdout minimizer keeps the observable say';
 };
-
 subtest '128-bit stringification regressions' => sub {
     my $gate = "use feature 'brocken_native_types';\n";
 
     # Typed values go through _stringify's full-width helpers. Both signednesses and the boundary values must survive.
-    test_stdout( 'typed u128 max', $gate . 'my u128 $x = 340282366920938463463374607431768211455; say($x); exit 0;',
-        "340282366920938463463374607431768211455\n" );
-    test_stdout( 'typed i128 min', $gate . 'my i128 $x = -170141183460469231731687303715884105728; say($x); exit 0;',
-        "-170141183460469231731687303715884105728\n" );
-    test_stdout( 'typed i128 max', $gate . 'my i128 $x = 170141183460469231731687303715884105727; say($x); exit 0;',
-        "170141183460469231731687303715884105727\n" );
+    test_stdout(
+        'typed u128 max',
+        $gate . 'my u128 $x = 340282366920938463463374607431768211455; say($x); exit 0;',
+        "340282366920938463463374607431768211455\n"
+    );
+    test_stdout(
+        'typed i128 min',
+        $gate . 'my i128 $x = -170141183460469231731687303715884105728; say($x); exit 0;',
+        "-170141183460469231731687303715884105728\n"
+    );
+    test_stdout(
+        'typed i128 max',
+        $gate . 'my i128 $x = 170141183460469231731687303715884105727; say($x); exit 0;',
+        "170141183460469231731687303715884105727\n"
+    );
 
     # An untyped scalar holding a wide literal used to keep only the low word: a box was 16 bytes with one payload
     # word, and the dynamic stringify path read that word as an i64. The box now carries both halves and tag 6 records
     # signedness, so `say`, concatenation, and the full unsigned range print the whole value.
-    test_stdout( 'dynamic 2**64+1', $gate . 'my $x = 18446744073709551617; say($x); exit 0;',
-        "18446744073709551617\n" );
-    test_stdout( 'dynamic 2**127', $gate . 'my $x = 170141183460469231731687303715884105728; say($x); exit 0;',
-        "170141183460469231731687303715884105728\n" );
-    test_stdout( 'dynamic u128 max', $gate . 'my $x = 340282366920938463463374607431768211455; say($x); exit 0;',
-        "340282366920938463463374607431768211455\n" );
-    test_stdout( 'dynamic negative', $gate . 'my $x = -1000000000000000000000000; say($x); exit 0;',
-        "-1000000000000000000000000\n" );
-    test_stdout( 'dynamic concatenation', $gate . 'my $x = 18446744073709551617; say("v=" . $x); exit 0;',
-        "v=18446744073709551617\n" );
+    test_stdout( 'dynamic 2**64+1', $gate . 'my $x = 18446744073709551617; say($x); exit 0;', "18446744073709551617\n" );
+    test_stdout(
+        'dynamic 2**127',
+        $gate . 'my $x = 170141183460469231731687303715884105728; say($x); exit 0;',
+        "170141183460469231731687303715884105728\n"
+    );
+    test_stdout(
+        'dynamic u128 max',
+        $gate . 'my $x = 340282366920938463463374607431768211455; say($x); exit 0;',
+        "340282366920938463463374607431768211455\n"
+    );
+    test_stdout( 'dynamic negative',      $gate . 'my $x = -1000000000000000000000000; say($x); exit 0;',  "-1000000000000000000000000\n" );
+    test_stdout( 'dynamic concatenation', $gate . 'my $x = 18446744073709551617; say("v=" . $x); exit 0;', "v=18446744073709551617\n" );
 
     # Wide arithmetic and bit operations must produce full-width strings too.
-    test_stdout( 'typed multiplication', $gate . 'my i128 $a = 1000000000000; my i128 $b = 1000000000000; say($a * $b); exit 0;',
-        "1000000000000000000000000\n" );
-    test_stdout( 'typed left shift', $gate . 'my i128 $a = 1; say($a << 100); exit 0;',
-        "1267650600228229401496703205376\n" );
-    test_stdout( 'i128 min high and low words',
+    test_stdout(
+        'typed multiplication',
+        $gate . 'my i128 $a = 1000000000000; my i128 $b = 1000000000000; say($a * $b); exit 0;',
+        "1000000000000000000000000\n"
+    );
+    test_stdout( 'typed left shift', $gate . 'my i128 $a = 1; say($a << 100); exit 0;', "1267650600228229401496703205376\n" );
+    test_stdout(
+        'i128 min high and low words',
         $gate . 'my i128 $x = -170141183460469231731687303715884105728; say($x >> 64); say($x & 18446744073709551615); exit 0;',
-        "-9223372036854775808\n0\n" );
-    test_stdout( 'i128 ordering',
+        "-9223372036854775808\n0\n"
+    );
+    test_stdout(
+        'i128 ordering',
         $gate . 'my i128 $a = -170141183460469231731687303715884105728; my i128 $b = 170141183460469231731687303715884105727; say($a < $b); exit 0;',
-        "1\n" );
+        "1\n"
+    );
 };
-
 subtest 'wide integer to f64 uses both words' => sub {
     my $native = "use feature 'brocken_native_types';\n";
 
     # `sitofp` sees only one register for a wide SSA value. The lowerer has to convert the low and high words separately,
     # and the runtime has to do the same for a tag-6 box, or values above 2**64 become their low word.
-    test_stdout( 'typed i128 above 2**64 to f64',
+    test_stdout(
+        'typed i128 above 2**64 to f64',
         $native . 'my i128 $v = 18446744073709551621; my f64 $f = $v; say($f); exit 0;',
-        "18446744073709552000.0\n" );
-    test_stdout( 'typed negative i128 below -2**64 to f64',
+        "18446744073709552000.0\n"
+    );
+    test_stdout(
+        'typed negative i128 below -2**64 to f64',
         $native . 'my i128 $v = -18446744073709551621; my f64 $f = $v; say($f); exit 0;',
-        "-18446744073709552000.0\n" );
-    test_stdout( 'typed u128 max to f64',
+        "-18446744073709552000.0\n"
+    );
+    test_stdout(
+        'typed u128 max to f64',
         $native . 'my u128 $v = 340282366920938463463374607431768211455; my f64 $f = $v; say($f); exit 0;',
-        "340282366920938460000000000000000000000.0\n" );
-    test_stdout( 'boxed wide value to f64',
-        $native . 'my $v = 18446744073709551621; my f64 $f = $v; say($f); exit 0;',
-        "18446744073709552000.0\n" );
+        "340282366920938460000000000000000000000.0\n"
+    );
+    test_stdout( 'boxed wide value to f64', $native . 'my $v = 18446744073709551621; my f64 $f = $v; say($f); exit 0;', "18446744073709552000.0\n" );
 
     # The direct formula cancels to 0.0 for hi=-1: -19 is stored as hi=-1, lo=2**64-19, and both terms round to
     # +/-2**64. Rewrite negative pairs as (hi + 1) * 2**64 + (lo - 2**64) so the terms are both non-positive.
-    test_stdout( 'typed small negative i128 to f64',
-        $native . 'my i128 $v = -19; my f64 $f = $v; say($f); exit 0;', "-19.0\n" );
-    test_stdout( 'boxed small negative i128 to f64',
-        $native . 'my $v = -19; my i128 $w = $v; my f64 $f = $w; say($f); exit 0;', "-19.0\n" );
-    test_stdout( 'u64 negation promotes to signed i128 before f64 conversion',
-        'my u64 $v = 19; my f64 $f = -$v; say($f); exit 0;', "-19.0\n" );
+    test_stdout( 'typed small negative i128 to f64', $native . 'my i128 $v = -19; my f64 $f = $v; say($f); exit 0;',                "-19.0\n" );
+    test_stdout( 'boxed small negative i128 to f64', $native . 'my $v = -19; my i128 $w = $v; my f64 $f = $w; say($f); exit 0;',    "-19.0\n" );
+    test_stdout( 'u64 negation promotes to signed i128 before f64 conversion', 'my u64 $v = 19; my f64 $f = -$v; say($f); exit 0;', "-19.0\n" );
 };
-
 subtest 'dynamic wide unbox keeps both words' => sub {
     my $native = "use feature 'brocken_native_types'; ";
-    test_stdout( 'boxed value above 2**64 into i128',
-        $native . 'my $x = 18446744073709551617; my i128 $y = $x; say($y); exit 0;', "18446744073709551617\n" );
-    test_stdout( 'boxed u128 max into u128',
+    test_stdout(
+        'boxed value above 2**64 into i128',
+        $native . 'my $x = 18446744073709551617; my i128 $y = $x; say($y); exit 0;',
+        "18446744073709551617\n"
+    );
+    test_stdout(
+        'boxed u128 max into u128',
         $native . 'my $x = 340282366920938463463374607431768211455; my u128 $y = $x; say($y); exit 0;',
-        "340282366920938463463374607431768211455\n" );
-    test_stdout( 'boxed negative wide value into i128',
-        $native . 'my $x = -18446744073709551617; my i128 $y = $x; say($y); exit 0;', "-18446744073709551617\n" );
+        "340282366920938463463374607431768211455\n"
+    );
+    test_stdout(
+        'boxed negative wide value into i128',
+        $native . 'my $x = -18446744073709551617; my i128 $y = $x; say($y); exit 0;',
+        "-18446744073709551617\n"
+    );
 };
-
 subtest 'variable wide shifts normalize the count' => sub {
     my $gate = "use feature 'brocken_native_types';\n";
-    test_stdout( 'variable shl crosses the word boundary',
+    test_stdout(
+        'variable shl crosses the word boundary',
         $gate . 'my i128 $a = 1; my i64 $n = 100; say($a << $n); exit 0;',
-        "1267650600228229401496703205376\n" );
-    test_stdout( 'variable shl by 64 keeps the low word',
-        $gate . 'my i128 $a = 1; my i64 $n = 64; say($a << $n); exit 0;',
+        "1267650600228229401496703205376\n"
+    );
+    test_stdout( 'variable shl by 64 keeps the low word', $gate . 'my i128 $a = 1; my i64 $n = 64; say($a << $n); exit 0;',
         "18446744073709551616\n" );
-    test_stdout( 'variable shl by 65',
-        $gate . 'my i128 $a = 1; my i64 $n = 65; say($a << $n); exit 0;',
-        "36893488147419103232\n" );
-    test_stdout( 'variable shl at width is zero',
-        $gate . 'my i128 $a = 1; my i64 $n = 128; say($a << $n); exit 0;', "0\n" );
-    test_stdout( 'variable shl with negative count is zero',
-        $gate . 'my i128 $a = 1; my i64 $n = -1; say($a << $n); exit 0;', "0\n" );
-    test_stdout( 'variable ashr by 64',
+    test_stdout( 'variable shl by 65',            $gate . 'my i128 $a = 1; my i64 $n = 65; say($a << $n); exit 0;',  "36893488147419103232\n" );
+    test_stdout( 'variable shl at width is zero', $gate . 'my i128 $a = 1; my i64 $n = 128; say($a << $n); exit 0;', "0\n" );
+    test_stdout( 'variable shl with negative count is zero', $gate . 'my i128 $a = 1; my i64 $n = -1; say($a << $n); exit 0;', "0\n" );
+    test_stdout(
+        'variable ashr by 64',
         $gate . 'my i128 $a = -170141183460469231731687303715884105728; my i64 $n = 64; say($a >> $n); exit 0;',
-        "-9223372036854775808\n" );
-    test_stdout( 'variable ashr at width sign-fills',
-        $gate . 'my i128 $a = -8; my i64 $n = 128; say($a >> $n); exit 0;', "-1\n" );
+        "-9223372036854775808\n"
+    );
+    test_stdout( 'variable ashr at width sign-fills', $gate . 'my i128 $a = -8; my i64 $n = 128; say($a >> $n); exit 0;', "-1\n" );
     test_stdout( 'variable lshr at width is zero',
-        $gate . 'my u128 $a = 340282366920938463463374607431768211455; my i64 $n = 128; say($a >> $n); exit 0;',
-        "0\n" );
-    test_stdout( 'wide shift count is truncated to i64',
+        $gate . 'my u128 $a = 340282366920938463463374607431768211455; my i64 $n = 128; say($a >> $n); exit 0;', "0\n" );
+    test_stdout(
+        'wide shift count is truncated to i64',
         $gate . 'my i128 $a = 1; my i128 $n = 18446744073709551680; say($a << $n); exit 0;',
-        "18446744073709551616\n" );
+        "18446744073709551616\n"
+    );
 
     # Narrow counts use the same rule; the backend's masked shift is computed but the guard selects the fill instead.
-    test_stdout( 'i64 shl at width is zero',
-        $gate . 'my i64 $a = -8; my i64 $n = 64; my i64 $r = ($a << $n); say($r); exit 0;', "0\n" );
-    test_stdout( 'i64 ashr at width sign-fills',
-        $gate . 'my i64 $a = -8; my i64 $n = 64; my i64 $r = ($a >> $n); say($r); exit 0;', "-1\n" );
+    test_stdout( 'i64 shl at width is zero',     $gate . 'my i64 $a = -8; my i64 $n = 64; my i64 $r = ($a << $n); say($r); exit 0;', "0\n" );
+    test_stdout( 'i64 ashr at width sign-fills', $gate . 'my i64 $a = -8; my i64 $n = 64; my i64 $r = ($a >> $n); say($r); exit 0;', "-1\n" );
     test_stdout( 'i64 ashr with negative count sign-fills',
         $gate . 'my i64 $a = -8; my i64 $n = -1; my i64 $r = ($a >> $n); say($r); exit 0;', "-1\n" );
     test_stdout( 'u64 lshr at width is zero',
         $gate . 'my u64 $a = 18446744073709551615; my i64 $n = 64; my i64 $r = ($a >> $n); say($r); exit 0;', "0\n" );
-    test_stdout( 'i32 ashr at width sign-fills',
-        $gate . 'my i32 $a = -8; my i64 $n = 32; my i64 $r = ($a >> $n); say($r); exit 0;', "-1\n" );
-    test_stdout( 'u32 lshr at width is zero',
-        $gate . 'my u32 $a = 4294967295; my i64 $n = 32; my i64 $r = ($a >> $n); say($r); exit 0;', "0\n" );
+    test_stdout( 'i32 ashr at width sign-fills', $gate . 'my i32 $a = -8; my i64 $n = 32; my i64 $r = ($a >> $n); say($r); exit 0;',         "-1\n" );
+    test_stdout( 'u32 lshr at width is zero',    $gate . 'my u32 $a = 4294967295; my i64 $n = 32; my i64 $r = ($a >> $n); say($r); exit 0;', "0\n" );
 };
-
 subtest 'dynamic wide negation regressions' => sub {
+
     # `-` on a box used to call unbox_f64, which rounded a tag-6 value above 2**53. The runtime now dispatches on the
     # box tag and negates both payload words, retagging the result as a signed i128 box.
-    test_stdout( 'dynamic neg 2**64+1', 'my $x = 18446744073709551617; my $r = -$x; say($r); exit 0;',
-        "-18446744073709551617\n" );
-    test_stdout( 'dynamic double neg', 'my $x = 18446744073709551617; my $r = -(-$x); say($r); exit 0;',
-        "18446744073709551617\n" );
-    test_stdout( 'dynamic neg i128 min wraps', 'my $x = -170141183460469231731687303715884105728; my $r = -$x; say($r); exit 0;',
-        "-170141183460469231731687303715884105728\n" );
-    test_stdout( 'dynamic neg u128 high bit keeps unsignedness',
+    test_stdout( 'dynamic neg 2**64+1', 'my $x = 18446744073709551617; my $r = -$x; say($r); exit 0;',    "-18446744073709551617\n" );
+    test_stdout( 'dynamic double neg',  'my $x = 18446744073709551617; my $r = -(-$x); say($r); exit 0;', "18446744073709551617\n" );
+    test_stdout(
+        'dynamic neg i128 min wraps',
+        'my $x = -170141183460469231731687303715884105728; my $r = -$x; say($r); exit 0;',
+        "-170141183460469231731687303715884105728\n"
+    );
+    test_stdout(
+        'dynamic neg u128 high bit keeps unsignedness',
         'my $x = 170141183460469231731687303715884105728; my $r = -$x; say($r); exit 0;',
-        "170141183460469231731687303715884105728\n" );
+        "170141183460469231731687303715884105728\n"
+    );
     test_stdout( 'dynamic neg zero', 'my $x = 0; my $r = -$x; say($r); exit 0;', "0\n" );
 };
-
 subtest 'fuzz oracle conversion regressions' => sub {
+
     # `int()` on a scalar that still carries its original IV kept the decimal integer instead of the rounded value of
     # the double the backend converts, so the expected low 32 bits disagreed with cvttsd2si.
-    test_stdout( 'f64 to i32 uses the exact double value',
-        'my f64 $f = 5330121539357227945.0; my i32 $v = $f; say($v); exit 0;', "-1022641152\n" );
+    test_stdout( 'f64 to i32 uses the exact double value', 'my f64 $f = 5330121539357227945.0; my i32 $v = $f; say($v); exit 0;', "-1022641152\n" );
 
     # Integer binops compute raw bit patterns; storing one in an f64 must use the type's signed interpretation.
-    test_stdout( 'signed binop stored to f64 is not reinterpreted as unsigned',
-        'my i32 $a = 42; my i64 $b = -34; my f64 $c = $a | $b; say($c); exit 0;', "-2.0\n" );
+    test_stdout(
+        'signed binop stored to f64 is not reinterpreted as unsigned',
+        'my i32 $a = 42; my i64 $b = -34; my f64 $c = $a | $b; say($c); exit 0;',
+        "-2.0\n"
+    );
 
     # `fptosi` truncates toward zero. The oracle used to round to nearest, so 82.0 / -53 became -2 instead of -1.
-    test_prog( 'f64 to i64 truncates toward zero',
-        'my f64 $a = 82.0; my i64 $b = -53; my i64 $c = $a / $b; exit -$c;', 1 );
+    test_prog( 'f64 to i64 truncates toward zero', 'my f64 $a = 82.0; my i64 $b = -53; my i64 $c = $a / $b; exit -$c;', 1 );
 
     # A native one-bit false stringifies as the empty string, matching Perl, while a true value is "1".
-    test_stdout( 'false bool stringifies as empty in concatenation',
-        'my bool $b = false; say("x" . $b . "y"); exit 0;', "xy\n" );
-    test_stdout( 'false i1 stringifies as empty in concatenation',
-        'my i1 $b = 0; say("x" . $b . "y"); exit 0;', "xy\n" );
+    test_stdout( 'false bool stringifies as empty in concatenation', 'my bool $b = false; say("x" . $b . "y"); exit 0;', "xy\n" );
+    test_stdout( 'false i1 stringifies as empty in concatenation',   'my i1 $b = 0; say("x" . $b . "y"); exit 0;',       "xy\n" );
 
     # A bool promoted to Any must keep a later f64 assignment, not truncate it back to the low bit.
     test_prog( 'promoted bool keeps a full f64 assignment',
-        'my bool $v4 = false; my i32 $v1 = -457364571; my f64 $v2 = 0.0; $v4 = -$v1; $v2 = -$v1; $v4 = $v2; exit $v4;',
-        91 );
+        'my bool $v4 = false; my i32 $v1 = -457364571; my f64 $v2 = 0.0; $v4 = -$v1; $v2 = -$v1; $v4 = $v2; exit $v4;', 91 );
 
     # Array and field reads have no static type. `_scan_promotions` leaves a declared bool native and the backend keeps
     # only the low bit, so the oracle must do the same rather than promote from the runtime value.
-    test_prog( 'bool assigned an array read keeps the low bit',
-        'my [i64; 1] @a; @a[0] = 40; my bool $b = false; $b = @a[0]; exit $b;', 0 );
+    test_prog( 'bool assigned an array read keeps the low bit', 'my [i64; 1] @a; @a[0] = 40; my bool $b = false; $b = @a[0]; exit $b;', 0 );
     test_prog( 'bool assigned a field read keeps the low bit',
         'class C { field i64 $f :param :reader; } my ptr $o = C->new(f => 193); my bool $b = false; $b = $o->f(); exit $b;', 1 );
 
@@ -1394,22 +1376,27 @@ subtest 'fuzz oracle conversion regressions' => sub {
 subtest 'short-circuit preserves wide operand values' => sub {
     test_prog( 'u64 || i32 assigned to f64 keeps the unsigned value',
         'my u64 $v = 18446744073709551583; my i32 $w = 170; my f64 $r = $v || $w; my i64 $i = $r; exit $i;', 0 );
-    test_stdout( 'i128 || i32 assigned to f64 keeps the wide value',
+    test_stdout(
+        'i128 || i32 assigned to f64 keeps the wide value',
         'use feature \'brocken_native_types\'; my i128 $v = 18446744073709551621; my i32 $w = 7; my f64 $r = $v || $w; say($r); exit 0;',
-        "18446744073709552000.0\n" );
-    test_stdout( 'u128 || i32 assigned to f64 keeps the wide value',
+        "18446744073709552000.0\n"
+    );
+    test_stdout(
+        'u128 || i32 assigned to f64 keeps the wide value',
         'use feature \'brocken_native_types\'; my u128 $v = 340282366920938463463374607431768211455; my i32 $w = 0; my f64 $r = $v || $w; say($r); exit 0;',
-        "340282366920938460000000000000000000000.0\n" );
+        "340282366920938460000000000000000000000.0\n"
+    );
 };
 
 # Bug: ternary arms were unified by converting one arm to the other's type. A bool/i8 pair collapsed to i1, so an i8
 # value of 37 printed as 1; a u64/i32 pair narrowed the unsigned value before an f64 assignment.
 subtest 'ternary preserves the widest arm value' => sub {
-    test_stdout( 'bool and i8 arms keep the i8 value',
-        'my i8 $a = 37; my bool $b = true; my i64 $x = 95 > 1 ? $a : $b; say($x); exit 0;', "37\n" );
-    test_stdout( 'u64 and i32 arms keep the unsigned value',
+    test_stdout( 'bool and i8 arms keep the i8 value', 'my i8 $a = 37; my bool $b = true; my i64 $x = 95 > 1 ? $a : $b; say($x); exit 0;', "37\n" );
+    test_stdout(
+        'u64 and i32 arms keep the unsigned value',
         'my u64 $v = 18446744073709551583; my i32 $w = 170; my f64 $r = 1 ? $v : $w; say($r); exit 0;',
-        "18446744073709552000.0\n" );
+        "18446744073709552000.0\n"
+    );
 };
 
 # Bug: the lowerer promotes a declared bool for the whole function, but the oracle used to discover that only at the
@@ -1424,11 +1411,14 @@ subtest 'bool promotion is whole-function' => sub {
 # therefore had a live interval that ended before the read. On the short-circuit/if/ternary shape below, a later
 # temporary reused its register and the implicit-return epilogue dereferenced that temporary (case 02293501a2...).
 subtest 'post-label uses stay live through the whole block' => sub {
-    test_prog( 'short-circuit if plus ternary keeps the heap base live',
-        "use feature 'brocken_native_types';\n"
-        . 'my i8 $v2 = -21; my i32 $v3 = 30; my i64 $v4 = 86; '
-        . 'if ($v4 != $v3 && $v4 > $v3) { } '
-        . '$v2 = $v2 < $v2 ? $v3 : $v3;', 0 );
+    test_prog(
+        'short-circuit if plus ternary keeps the heap base live',
+        "use feature 'brocken_native_types';\n" .
+            'my i8 $v2 = -21; my i32 $v3 = 30; my i64 $v4 = 86; ' .
+            'if ($v4 != $v3 && $v4 > $v3) { } ' .
+            '$v2 = $v2 < $v2 ? $v3 : $v3;',
+        0
+    );
 };
 
 # Mixed wide division and remainder follow the wider operand's signedness (left operand on a tie). The backends key
@@ -1436,55 +1426,57 @@ subtest 'post-label uses stay live through the whole block' => sub {
 # source level in both operand orders, including a narrow operand meeting a 128-bit one.
 subtest 'mixed 128-bit div/rem signedness' => sub {
     my $gate = "use feature 'brocken_native_types';\n";
-    test_stdout( 'i128 / u128 stays signed',
-        $gate . 'my i128 $a = -5; my u128 $b = 3; say($a / $b); say($a % $b); exit 0;', "-1\n-2\n" );
-    test_stdout( 'u128 / i128 stays unsigned',
-        $gate . 'my u128 $a = 5; my i128 $b = -3; say($a / $b); say($a % $b); exit 0;', "0\n5\n" );
-    test_stdout( 'i64 / u128 uses the wider unsigned type',
+    test_stdout( 'i128 / u128 stays signed',   $gate . 'my i128 $a = -5; my u128 $b = 3; say($a / $b); say($a % $b); exit 0;', "-1\n-2\n" );
+    test_stdout( 'u128 / i128 stays unsigned', $gate . 'my u128 $a = 5; my i128 $b = -3; say($a / $b); say($a % $b); exit 0;', "0\n5\n" );
+    test_stdout(
+        'i64 / u128 uses the wider unsigned type',
         $gate . 'my i64 $a = -5; my u128 $b = 3; say($a / $b); say($a % $b); exit 0;',
-        "113427455640312821154458202477256070483\n2\n" );
-    test_stdout( 'u64 / i128 uses the wider signed type',
-        $gate . 'my u64 $a = 5; my i128 $b = -3; say($a / $b); say($a % $b); exit 0;', "-1\n2\n" );
+        "113427455640312821154458202477256070483\n2\n"
+    );
+    test_stdout( 'u64 / i128 uses the wider signed type', $gate . 'my u64 $a = 5; my i128 $b = -3; say($a / $b); say($a % $b); exit 0;', "-1\n2\n" );
 };
 
 # A 128-bit destination used to get the i64 fptosi result with an uninitialized high word, so 2**64 printed as 2**63.
 # The conversion now splits at 2**64 and rebuilds both words, saturating outside the destination's range.
 subtest 'float to 128 uses both words' => sub {
     my $gate = "use feature 'brocken_native_types';\n";
-    test_stdout( 'f64 2**64 to u128',
-        $gate . 'my f64 $f = 18446744073709551616.0; my u128 $v = $f; say($v); exit 0;',
-        "18446744073709551616\n" );
-    test_stdout( 'f64 -2**64 to i128',
-        $gate . 'my f64 $f = -18446744073709551616.0; my i128 $v = $f; say($v); exit 0;',
-        "-18446744073709551616\n" );
-    test_stdout( 'f64 above 2**64 with a high low-word bit',
+    test_stdout( 'f64 2**64 to u128',  $gate . 'my f64 $f = 18446744073709551616.0; my u128 $v = $f; say($v); exit 0;',  "18446744073709551616\n" );
+    test_stdout( 'f64 -2**64 to i128', $gate . 'my f64 $f = -18446744073709551616.0; my i128 $v = $f; say($v); exit 0;', "-18446744073709551616\n" );
+    test_stdout(
+        'f64 above 2**64 with a high low-word bit',
         $gate . 'my f64 $f = 27670116110564327424.0; my u128 $v = $f; say($v); exit 0;',
-        "27670116110564327424\n" );
-    test_stdout( 'negative f64 above 2**64 with a high low-word bit',
+        "27670116110564327424\n"
+    );
+    test_stdout(
+        'negative f64 above 2**64 with a high low-word bit',
         $gate . 'my f64 $f = -27670116110564327424.0; my i128 $v = $f; say($v); exit 0;',
-        "-27670116110564327424\n" );
-    test_stdout( 'f64 2**64 to i128 and u128 from the same value',
+        "-27670116110564327424\n"
+    );
+    test_stdout(
+        'f64 2**64 to i128 and u128 from the same value',
         $gate . 'my f64 $f = 9223372036854775808.0; my i128 $i = $f; my u128 $u = $f; say($i); say($u); exit 0;',
-        "9223372036854775808\n9223372036854775808\n" );
-    test_stdout( 'f64 saturation to u128 max',
+        "9223372036854775808\n9223372036854775808\n"
+    );
+    test_stdout(
+        'f64 saturation to u128 max',
         $gate . 'my f64 $f = 340282366920938463463374607431768211456.0; my u128 $v = $f; say($v); exit 0;',
-        "340282366920938463463374607431768211455\n" );
-    test_stdout( 'f64 saturation to i128 min',
+        "340282366920938463463374607431768211455\n"
+    );
+    test_stdout(
+        'f64 saturation to i128 min',
         $gate . 'my f64 $f = -340282366920938463463374607431768211456.0; my i128 $v = $f; say($v); exit 0;',
-        "-170141183460469231731687303715884105728\n" );
-    test_stdout( 'f32 2**64 to u128',
-        $gate . 'my f32 $f = 18446744073709551616.0; my u128 $v = $f; say($v); exit 0;',
-        "18446744073709551616\n" );
-    test_stdout( 'f64 literal constant folds into u128',
-        $gate . 'my u128 $v = 18446744073709551616.0; say($v); exit 0;', "18446744073709551616\n" );
-    test_stdout( 'negative fractional f64 truncates toward zero into i128',
-        $gate . 'my f64 $f = -0.9; my i128 $v = $f; say($v); exit 0;', "0\n" );
+        "-170141183460469231731687303715884105728\n"
+    );
+    test_stdout( 'f32 2**64 to u128', $gate . 'my f32 $f = 18446744073709551616.0; my u128 $v = $f; say($v); exit 0;',    "18446744073709551616\n" );
+    test_stdout( 'f64 literal constant folds into u128', $gate . 'my u128 $v = 18446744073709551616.0; say($v); exit 0;', "18446744073709551616\n" );
+    test_stdout( 'negative fractional f64 truncates toward zero into i128', $gate . 'my f64 $f = -0.9; my i128 $v = $f; say($v); exit 0;', "0\n" );
     test_stdout( 'NaN becomes zero in wide slots',
-        $gate . 'my f64 $f = builtin::nan(); my i128 $i = $f; my u128 $u = $f; say($i); say($u); exit 0;',
-        "0\n0\n" );
-    test_stdout( 'infinities saturate wide slots',
+        $gate . 'my f64 $f = builtin::nan(); my i128 $i = $f; my u128 $u = $f; say($i); say($u); exit 0;', "0\n0\n" );
+    test_stdout(
+        'infinities saturate wide slots',
         $gate . 'my f64 $p = builtin::inf(); my f64 $n = builtin::inf(-1); my u128 $u = $p; my i128 $i = $n; say($u); say($i); exit 0;',
-        "340282366920938463463374607431768211455\n-170141183460469231731687303715884105728\n" );
+        "340282366920938463463374607431768211455\n-170141183460469231731687303715884105728\n"
+    );
 };
 
 # Arithmetic with a boxed operand stays in f64 (integer-only operators stay in i64), and the runtime renders f64 with
@@ -1524,8 +1516,7 @@ $v4 = $v2;
 exit $v4;
 PROG
     my $replay = Brocken::Fuzz::run_case_id('02293501010000001405');
-    is $replay->{status}, 'pass', 'generated wide-plus-boxed case replays cleanly'
-        or diag "FAIL: $replay->{reason}\nSource:\n$replay->{source}";
+    is $replay->{status}, 'pass', 'generated wide-plus-boxed case replays cleanly' or diag "FAIL: $replay->{reason}\nSource:\n$replay->{source}";
 };
 
 # A declared `bool` parameter is promoted to a boxed `Any` for the whole function when a later assignment hands it a
@@ -1540,10 +1531,8 @@ sub fold(bool $p1) :returns(i16) {
     return $p1;
 }
 PROG
-    test_prog( 'wide integer assignment survives the call',
-        $fold . "exit fold(false);\n", 92 );
-    test_stdout( 'promoted parameter prints the assigned integer',
-        $fold . "say(fold(false));\nexit 0;\n", "92\n" );
+    test_prog( 'wide integer assignment survives the call', $fold . "exit fold(false);\n", 92 );
+    test_stdout( 'promoted parameter prints the assigned integer', $fold . "say(fold(false));\nexit 0;\n", "92\n" );
 };
 
 # The same whole-function promotion has to cover method parameters. The method prologue used to allocate every explicit
@@ -1560,12 +1549,10 @@ class C {
 my ptr $c = C->new();
 PROG
     test_prog( 'wide integer assignment survives the method call', $fold . "exit \$c->fold(false);\n", 92 );
-    test_stdout( 'promoted method parameter prints the assigned integer',
-        $fold . "say(\$c->fold(false));\nexit 0;\n", "92\n" );
+    test_stdout( 'promoted method parameter prints the assigned integer', $fold . "say(\$c->fold(false));\nexit 0;\n", "92\n" );
     my $inferred = $fold;
     $inferred =~ s/:returns\(i64\)//;
-    test_stdout( 'inferred return type sees the promoted method parameter',
-        $inferred . "say(\$c->fold(false));\nexit 0;\n", "92\n" );
+    test_stdout( 'inferred return type sees the promoted method parameter', $inferred . "say(\$c->fold(false));\nexit 0;\n", "92\n" );
 };
 
 # A division by zero in a callee sets err_code and returns zero from that call; only a top-level division by zero
@@ -1580,10 +1567,8 @@ sub callee() :returns(i64) {
     return $v;
 }
 PROG
-    test_prog( 'caller keeps its own exit value',
-        $callee . "my u8 \$v1 = 12;\nmy i64 \$v2 = callee();\nexit \$v1;\n", 12 );
-    test_stdout( 'caller continues after the call',
-        $callee . "say('after');\nexit 0;\n", "after\n" );
+    test_prog( 'caller keeps its own exit value', $callee . "my u8 \$v1 = 12;\nmy i64 \$v2 = callee();\nexit \$v1;\n", 12 );
+    test_stdout( 'caller continues after the call', $callee . "say('after');\nexit 0;\n", "after\n" );
     test_prog( 'callee stops at the fault and returns zero', <<'PROG', 0 );
 sub aborts() :returns(i64) {
     my i64 $zero = 0;
@@ -1620,16 +1605,14 @@ subtest 'generator replay is independent of Perl hash order' => sub {
     };
     my @sources;
     for my $hash_seed ( 1, 2 ) {
-        local %ENV            = %ENV;
-        $ENV{PERL_HASH_SEED}  = $hash_seed;
+        local %ENV = %ENV;
+        $ENV{PERL_HASH_SEED}    = $hash_seed;
         $ENV{PERL_PERTURB_KEYS} = '0';
-        open my $fh, '-|', $^X, '-Iblib/lib', '-Ilib', '-e', $dump_case
-            or die "cannot start generator child: $!";
+        open my $fh, '-|', $^X, '-Iblib/lib', '-Ilib', '-e', $dump_case or die "cannot start generator child: $!";
         local $/;
         push @sources, <$fh>;
         close $fh or die "generator child failed for hash seed $hash_seed";
     }
     is $sources[0], $sources[1], 'same case ID generates the same source under different hash seeds';
 };
-
 done_testing;

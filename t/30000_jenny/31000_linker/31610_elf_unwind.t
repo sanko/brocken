@@ -18,14 +18,15 @@ sub _raw_file ($path) {
 }
 
 sub _elf_info ($raw) {
-    my $phoff      = unpack 'Q<', substr( $raw, 0x20, 8 );
-    my $shoff      = unpack 'Q<', substr( $raw, 0x28, 8 );
-    my $phentsize  = unpack 'v',  substr( $raw, 0x36, 2 );
-    my $phnum      = unpack 'v',  substr( $raw, 0x38, 2 );
-    my $shentsize  = unpack 'v',  substr( $raw, 0x3A, 2 );
-    my $shnum      = unpack 'v',  substr( $raw, 0x3C, 2 );
-    my $shstrndx   = unpack 'v',  substr( $raw, 0x3E, 2 );
+    my $phoff     = unpack 'Q<', substr( $raw, 0x20, 8 );
+    my $shoff     = unpack 'Q<', substr( $raw, 0x28, 8 );
+    my $phentsize = unpack 'v',  substr( $raw, 0x36, 2 );
+    my $phnum     = unpack 'v',  substr( $raw, 0x38, 2 );
+    my $shentsize = unpack 'v',  substr( $raw, 0x3A, 2 );
+    my $shnum     = unpack 'v',  substr( $raw, 0x3C, 2 );
+    my $shstrndx  = unpack 'v',  substr( $raw, 0x3E, 2 );
     my @shdrs;
+
     for my $i ( 0 .. $shnum - 1 ) {
         my $off = $shoff + $i * $shentsize;
         my ( $name_off, $type, $flags, $addr, $offset, $size ) = unpack 'V2 Q<4', substr( $raw, $off, 40 );
@@ -33,7 +34,7 @@ sub _elf_info ($raw) {
     }
     my $strtab = $shdrs[$shstrndx]{offset};
     my %sections;
-    for my $sh ( @shdrs ) {
+    for my $sh (@shdrs) {
         my $name = substr( $raw, $strtab + $sh->{name_off}, 64 );
         $name =~ s/\0.*//;
         $sh->{name} = $name;
@@ -43,12 +44,22 @@ sub _elf_info ($raw) {
     for my $i ( 0 .. $phnum - 1 ) {
         my $off = $phoff + $i * $phentsize;
         my ( $type, $flags, $offset, $vaddr, $paddr, $filesz, $memsz, $align ) = unpack 'V2 Q<6', substr( $raw, $off, 56 );
-        push @phdrs, { type => $type, flags => $flags, offset => $offset, vaddr => $vaddr, paddr => $paddr, filesz => $filesz, memsz => $memsz, align => $align };
+        push @phdrs,
+            {
+            type   => $type,
+            flags  => $flags,
+            offset => $offset,
+            vaddr  => $vaddr,
+            paddr  => $paddr,
+            filesz => $filesz,
+            memsz  => $memsz,
+            align  => $align
+            };
     }
     return { sections => \%sections, phdrs => \@phdrs };
 }
 
-sub _needed_libs ($raw, $elf) {
+sub _needed_libs ( $raw, $elf ) {
     my $dyn = $elf->{sections}{'.dynamic'} or return;
     my $str = $elf->{sections}{'.dynstr'}  or return;
     my @libs;
@@ -63,11 +74,9 @@ sub _needed_libs ($raw, $elf) {
     }
     return @libs;
 }
-
 my $host = Brocken->new->platform;
 SKIP: {
     skip 'production .eh_frame is wired to the x86_64 frame descriptors', 3 unless $host->is_native && $host->is_x64;
-
     subtest 'normal ELF links emit mapped .eh_frame and PT_GNU_EH_FRAME' => sub {
         my $source = <<'BROCKEN';
 sub f(i64 $n) :returns(i64) {
@@ -89,29 +98,26 @@ BROCKEN
         my $linker   = Brocken::Jenny::Linker::ELF64->new;
         my $output   = $brocken->tmpdir . '/eh_frame_elf';
         $linker->write_executable( $output, $funcs, $platform );
-
         my $raw = _raw_file($output);
         ok defined $raw && length($raw) > 0, 'ELF with unwind metadata was written';
         my $elf = _elf_info($raw);
         my $eh  = $elf->{sections}{'.eh_frame'};
         my $hdr = $elf->{sections}{'.eh_frame_hdr'};
-        ok $eh, '.eh_frame section is present at debug level 0';
+        ok $eh,  '.eh_frame section is present at debug level 0';
         ok $hdr, '.eh_frame_hdr section is present at debug level 0';
         cmp_ok $eh->{size}, '>', 16, '.eh_frame has a CIE and at least one FDE';
-        is $eh->{flags} & 2, 2, '.eh_frame is SHF_ALLOC';
+        is $eh->{flags} & 2,  2, '.eh_frame is SHF_ALLOC';
         is $hdr->{flags} & 2, 2, '.eh_frame_hdr is SHF_ALLOC';
         cmp_ok $eh->{addr}, '>', 0, '.eh_frame has a virtual address';
-
         my ($eh_phdr) = grep { $_->{type} == 0x6474e550 } $elf->{phdrs}->@*;
         ok $eh_phdr, 'PT_GNU_EH_FRAME program header is present';
         is $eh_phdr->{offset}, $hdr->{offset}, 'PT_GNU_EH_FRAME points at .eh_frame_hdr';
-        is $eh_phdr->{vaddr}, $hdr->{addr}, 'PT_GNU_EH_FRAME virtual address matches the section';
-        is $eh_phdr->{filesz}, $hdr->{size}, 'PT_GNU_EH_FRAME covers the whole header table';
+        is $eh_phdr->{vaddr},  $hdr->{addr},   'PT_GNU_EH_FRAME virtual address matches the section';
+        is $eh_phdr->{filesz}, $hdr->{size},   'PT_GNU_EH_FRAME covers the whole header table';
         my ($rx) = grep { $_->{type} == 1 && $_->{flags} == 5 } $elf->{phdrs}->@*;
         ok $rx, 'executable PT_LOAD segment is present';
         ok $rx && $eh_phdr->{offset} >= $rx->{offset} && $eh_phdr->{offset} + $eh_phdr->{filesz} <= $rx->{offset} + $rx->{filesz},
             'unwind header is inside the mapped RX segment';
-
         my $off = $hdr->{offset};
         my @enc = unpack 'C4', substr( $raw, $off, 4 );
         is \@enc, [ 1, 0x1B, 0x03, 0x3B ], 'header uses pcrel/datarel sdata4 pointers and a udata4 count';
@@ -122,38 +128,35 @@ BROCKEN
         my @table = map { [ unpack 'l<2', substr( $raw, $off + 12 + $_ * 8, 8 ) ] } 0 .. $count - 1;
         my @locs  = map { $table[$_][0] + $hdr->{addr} } 0 .. $#table;
         my @fdes  = map { $table[$_][1] + $hdr->{addr} } 0 .. $#table;
-        cmp_ok $fdes[0], '>=', $eh->{addr}, 'first FDE address lies inside .eh_frame';
-        cmp_ok $fdes[0], '<', $eh->{addr} + $eh->{size}, 'first FDE address stays inside .eh_frame';
-
-        my $eh_off   = $eh->{offset};
-        my $eh_base  = $eh->{addr};
-        my $cie_len  = unpack 'L<', substr( $raw, $eh_off, 4 );
-        my $fde_off  = $cie_len + 4;
-        is ord( substr( $raw, $eh_off + 8, 1 ) ), 1, 'CIE version is 1';
-        is substr( $raw, $eh_off + 9, 4 ), 'zPLR', 'native CIE declares the personality and LSDA augmentations';
-        is ord( substr( $raw, $eh_off + 17, 1 ) ), 7, 'CIE augmentation data is seven bytes';
-        is ord( substr( $raw, $eh_off + 18, 1 ) ), 0x1B, 'personality pointer uses pcrel|sdata4 encoding';
-        is ord( substr( $raw, $eh_off + 23, 1 ) ), 0x1B, 'LSDA pointer uses pcrel|sdata4 encoding';
-        is ord( substr( $raw, $eh_off + 24, 1 ) ), 0x1B, 'FDE initial location uses pcrel|sdata4 encoding';
-
-        my $cie_ptr  = unpack 'L<', substr( $raw, $eh_off + $fde_off + 4, 4 );
+        cmp_ok $fdes[0], '>=', $eh->{addr},               'first FDE address lies inside .eh_frame';
+        cmp_ok $fdes[0], '<',  $eh->{addr} + $eh->{size}, 'first FDE address stays inside .eh_frame';
+        my $eh_off  = $eh->{offset};
+        my $eh_base = $eh->{addr};
+        my $cie_len = unpack 'L<', substr( $raw, $eh_off, 4 );
+        my $fde_off = $cie_len + 4;
+        is ord( substr( $raw, $eh_off + 8, 1 ) ),  1,      'CIE version is 1';
+        is substr( $raw, $eh_off + 9, 4 ),         'zPLR', 'native CIE declares the personality and LSDA augmentations';
+        is ord( substr( $raw, $eh_off + 17, 1 ) ), 7,      'CIE augmentation data is seven bytes';
+        is ord( substr( $raw, $eh_off + 18, 1 ) ), 0x1B,   'personality pointer uses pcrel|sdata4 encoding';
+        is ord( substr( $raw, $eh_off + 23, 1 ) ), 0x1B,   'LSDA pointer uses pcrel|sdata4 encoding';
+        is ord( substr( $raw, $eh_off + 24, 1 ) ), 0x1B,   'FDE initial location uses pcrel|sdata4 encoding';
+        my $cie_ptr = unpack 'L<', substr( $raw, $eh_off + $fde_off + 4, 4 );
         is $cie_ptr, $fde_off + 4, 'FDE CIE pointer is the distance from its field back to the CIE';
         my $pcrel = unpack 'l<', substr( $raw, $eh_off + $fde_off + 8, 4 );
-        is $pcrel, $locs[0] - ( $eh_base + $fde_off + 8 ), 'FDE initial location is pcrel to its own field';
-        is $fdes[0], $eh_base + $fde_off, 'header FDE address points at the FDE length field';
+        is $pcrel,   $locs[0] - ( $eh_base + $fde_off + 8 ),     'FDE initial location is pcrel to its own field';
+        is $fdes[0], $eh_base + $fde_off,                        'header FDE address points at the FDE length field';
         is ord( substr( $raw, $eh_off + $fde_off + 16, 1 ) ), 4, 'FDE carries a 4-byte LSDA augmentation after the range';
-
         my $lsda = $elf->{sections}{'.gcc_except_table'};
         ok $lsda, 'private .gcc_except_table is present';
         is unpack( 'V', substr( $raw, $lsda->{offset}, 4 ) ), 0x424B4C53, 'LSDA starts with the Brocken magic';
-
         my @lsda_addrs;
         my $walk = $eh_off + $fde_off;
+
         while ( $walk + 8 <= $eh_off + $eh->{size} ) {
             my $len = unpack 'L<', substr( $raw, $walk, 4 );
             last if $len == 0;
-            my $body     = $walk + 4;
-            my $aug_len  = ord substr( $raw, $body + 12, 1 );
+            my $body    = $walk + 4;
+            my $aug_len = ord substr( $raw, $body + 12, 1 );
             last unless $aug_len == 4;
             my $field    = $body + 13;
             my $lsda_rel = unpack 'l<', substr( $raw, $field, 4 );
@@ -161,15 +164,13 @@ BROCKEN
             $walk = $body + $len;
         }
         ok @lsda_addrs, 'every FDE in the walk has an LSDA pointer';
-        cmp_ok scalar( grep { $_ } @lsda_addrs ), '>', 0, 'at least one FDE points at a handler table';
-        for my $addr ( grep { $_ } @lsda_addrs ) {
-            cmp_ok $addr, '>=', $lsda->{addr}, 'LSDA pointer lies at or after .gcc_except_table';
-            cmp_ok $addr, '<', $lsda->{addr} + $lsda->{size}, 'LSDA pointer stays inside .gcc_except_table';
+        cmp_ok scalar( grep {$_} @lsda_addrs ), '>', 0, 'at least one FDE points at a handler table';
+        for my $addr ( grep {$_} @lsda_addrs ) {
+            cmp_ok $addr, '>=', $lsda->{addr},                 'LSDA pointer lies at or after .gcc_except_table';
+            cmp_ok $addr, '<',  $lsda->{addr} + $lsda->{size}, 'LSDA pointer stays inside .gcc_except_table';
         }
-
         unlink $output;
     };
-
     subtest 'native EH helpers link libgcc without a landing-pad table' => sub {
         my $platform = Brocken::Katsuro::Platform::parse('x86_64-pc-linux-gnu');
         my $brocken  = Brocken->new( platform => $platform );
@@ -178,18 +179,15 @@ BROCKEN
         my $linker   = Brocken::Jenny::Linker::ELF64->new;
         my $output   = $brocken->tmpdir . '/no_landing_pad_elf';
         $linker->write_executable( $output, $funcs, $platform );
-
         my $raw = _raw_file($output);
         ok defined $raw && length($raw) > 0, 'ELF without try/catch was written';
         my $elf = _elf_info($raw);
         ok !$elf->{sections}{'.gcc_except_table'}, 'no .gcc_except_table when there are no landing pads';
         my @needed = _needed_libs( $raw, $elf );
-        ok scalar(@needed) > 0, 'ELF has DT_NEEDED entries';
+        ok scalar(@needed) > 0,                    'ELF has DT_NEEDED entries';
         ok grep { $_ eq 'libgcc_s.so.1' } @needed, 'native EH helpers pull in libgcc_s.so.1';
-
         unlink $output;
     };
-
     subtest 'rodata fixups resolve past .eh_frame into .rodata' => sub {
         my $platform = Brocken::Katsuro::Platform::parse('x86_64-pc-linux-gnu');
         my $brocken  = Brocken->new( platform => $platform );
@@ -203,14 +201,13 @@ BROCKEN
         $linker->set_rodata( $module->rodata );
         my $output = $brocken->tmpdir . '/rodata_fixup_elf';
         $linker->write_executable( $output, $funcs, $platform );
-
         my $raw = _raw_file($output);
         ok defined $raw && length($raw) > 0, 'ELF with rodata fixups was written';
         my $elf    = _elf_info($raw);
         my $text   = $elf->{sections}{'.text'};
         my $rodata = $elf->{sections}{'.rodata'};
         ok $elf->{sections}{'.eh_frame'}, '.eh_frame sits between .text and .rodata';
-        ok $rodata, '.rodata section is present' or return;
+        ok $rodata,                       '.rodata section is present' or return;
 
         # The linker patches each 4-byte RIP-relative displacement in its own copy of the text. Recompute the final
         # target from the emitted fixup offsets so this catches a rodata RVA that skips the mapped unwind sections.
@@ -227,11 +224,8 @@ BROCKEN
             $func_base += length( $fd->{bytes} );
         }
         cmp_ok scalar(@targets), '>', 0, 'at least one string rodata fixup was linked';
-        my $inside = grep {
-            $_ >= $rodata->{addr} && $_ < $rodata->{addr} + $rodata->{size}
-        } @targets;
+        my $inside = grep { $_ >= $rodata->{addr} && $_ < $rodata->{addr} + $rodata->{size} } @targets;
         is $inside, scalar @targets, 'every string rodata fixup lands inside .rodata';
-
         unlink $output;
     };
 }

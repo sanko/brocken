@@ -63,10 +63,10 @@ rather than a transformation. A caller that needs the rewrite has to wait for it
 Expect breakage. This pass does not lower anything yet, and it is not wired into the compiler.
 
 The pieces it will need are not all in place. C<FiberYield> exists as an IR instruction, the ICB has a C<FIBER_HEAD>
-offset to hang a fiber list from, and F<lib/Brocken/Runtime/core.brocken> carries fiber and exception-handling state, but there
-is no way to spell a fiber switch in Brocken source, no allocator support for saving a fiber's register state, and no
-back end that can emit a context switch. The isolated-thread and fiber runtime is the work that comes before this pass
-does anything.
+offset to hang a fiber list from, and F<lib/Brocken/Runtime/core.brocken> carries fiber and exception-handling state,
+but there is no way to spell a fiber switch in Brocken source, no allocator support for saving a fiber's register
+state, and no back end that can emit a context switch. The isolated-thread and fiber runtime is the work that comes
+before this pass does anything.
 
 C<has_yield> is kept because F<t/30000_jenny/34000_fiber/34010_fiber_lowering.t> tests it against C<needs_lowering>,
 which is enough of a contract to keep the interface from drifting while the implementation is still ahead of this.

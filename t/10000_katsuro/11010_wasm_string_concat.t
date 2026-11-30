@@ -31,7 +31,6 @@ BROCKEN
         }
     }
     is scalar @foreign_calls, 0, 'the entry makes no call to the folded CRT externs';
-
     my $funcs = $brocken->codegen->emit_functions( $module->functions );
     my $file  = temp_path('wasm_affix_fold') . '.wasm';
     my $ok    = eval {
@@ -39,13 +38,12 @@ BROCKEN
         1;
     };
     ok( $ok, 'a module with folded CRT declarations links' ) or diag($@);
-    SKIP: {
+SKIP: {
         skip 'no Wasm runner is available', 1 unless wasm_runner();
         is( wasm_validates($file), 0, 'folded module validates' ) if $ok;
     }
     unlink $file if -e $file;
 };
-
 subtest 'Dynamic concat lowers to a single str_concat runtime call, no libc' => sub {
     my $platform = wasm_platform();
     my $brocken  = Brocken->new( platform => $platform );
@@ -53,6 +51,7 @@ subtest 'Dynamic concat lowers to a single str_concat runtime call, no libc' => 
 my String $s = 42 . " hello";
 exit 0;
 BROCKEN
+
     # Runtime helpers own the typed libc declarations (malloc/free and the unwind hooks), so inspect the user entry
     # body itself: concat must not add a direct libc call of its own.
     my ($entry) = grep { $_->name eq '_BROCKEN_ENTRY' } $module->functions->@*;

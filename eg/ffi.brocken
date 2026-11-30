@@ -1,10 +1,8 @@
 # Affix-style declarations bind typed Brocken signatures to real foreign symbols.
 # The first declaration derives the C symbol from the sub name; the second renames it.
-sub abs(i64 $value) :returns(i64) :affix(libc());
-sub absolute(i64 $value) :returns(i64) :affix(libc(), 'abs');
-
+sub abs( i64 $value )      : returns(i64) : affix(libc());
+sub absolute( i64 $value ) : returns(i64) : affix(libc(), 'abs');
 #
 say 'libc: abs(-142) == ' . abs(-142);
-
 #
 exit 0;

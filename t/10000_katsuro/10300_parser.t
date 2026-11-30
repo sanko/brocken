@@ -125,7 +125,7 @@ unless (1) { my i64 $a; } elsif (2) { my i64 $b; } else { my i64 $c; }
 BROCKEN
     is( $prog->statements->@*, 1, 'one statement' );
     my $s = $prog->statements->[0];
-    isa_ok( $s, ['Brocken::Katsuro::AST::Stmt::If'] );
+    isa_ok( $s,       ['Brocken::Katsuro::AST::Stmt::If'] );
     isa_ok( $s->cond, ['Brocken::Katsuro::AST::Expr::UnOp'] );
     is( $s->cond->op, '!', 'condition is inverted' );
     isa_ok( $s->cond->expr, ['Brocken::Katsuro::AST::Expr::Const'] );
@@ -139,7 +139,7 @@ subtest 'Prefix until negates its condition' => sub {
     my $prog = $c->parse('until (false) { my i64 $x; }');
     is( $prog->statements->@*, 1, 'one statement' );
     my $s = $prog->statements->[0];
-    isa_ok( $s, ['Brocken::Katsuro::AST::Stmt::While'] );
+    isa_ok( $s,       ['Brocken::Katsuro::AST::Stmt::While'] );
     isa_ok( $s->cond, ['Brocken::Katsuro::AST::Expr::UnOp'] );
     is( $s->cond->op, '!', 'condition is inverted' );
     isa_ok( $s->cond->expr, ['Brocken::Katsuro::AST::Expr::Const'] );
@@ -228,28 +228,23 @@ subtest 'Return annotation :returns(Type)' => sub {
     like( $@, qr/Unknown sub\/method attribute ':nope'/, 'unknown attribute rejected' );
 };
 subtest 'Foreign binding attribute :affix' => sub {
-    my $c = Brocken->new;
+    my $c    = Brocken->new;
     my $prog = $c->parse(<<'BROCKEN');
 sub abs(i64 $value) :returns(i64) :affix(libc());
 sub absolute(i64 $value) :returns(i64) :affix(libc(), 'abs');
 sub square(f64 $value) :returns(f64) :affix(libm(), "pow");
 BROCKEN
-
     my ( $abs, $alias, $math ) = $prog->statements->@*;
-    is( $abs->attrs->@*, 1, 'one attribute on the implicit-symbol binding' );
-    is( $abs->attrs->[0]{name}, 'affix' );
+    is( $abs->attrs->@*,           1, 'one attribute on the implicit-symbol binding' );
+    is( $abs->attrs->[0]{name},    'affix' );
     is( $abs->attrs->[0]{library}, 'libc', 'libc helper recorded' );
     ok( !defined $abs->attrs->[0]{arg}, 'symbol defaults to the sub name' );
-
     is( $alias->attrs->[0]{library}, 'libc' );
-    is( $alias->attrs->[0]{arg}, 'abs', 'renamed symbol recorded' );
-
-    is( $math->attrs->[0]{library}, 'libm', 'libm helper recorded' );
-    is( $math->attrs->[0]{arg}, 'pow', 'string symbol recorded' );
-
+    is( $alias->attrs->[0]{arg},     'abs',  'renamed symbol recorded' );
+    is( $math->attrs->[0]{library},  'libm', 'libm helper recorded' );
+    is( $math->attrs->[0]{arg},      'pow',  'string symbol recorded' );
     eval { $c->parse("sub bad() :returns(i64) :affix(libc(), 'x', 'y');") };
     like( $@, qr/Too many arguments in '\:affix\(\.\.\.\)'/, 'extra affix arguments rejected' );
-
     eval { $c->parse("sub bad() :returns(i64) :affix(42);") };
     like( $@, qr/library helper or string literal/, 'numeric libraries are rejected' );
 };
@@ -701,11 +696,9 @@ BROCKEN
     is( $prog->statements->@*, 2, 'only the real statements remain' );
     isa_ok( $prog->statements->[0], ['Brocken::Katsuro::AST::Stmt::VarDecl'] );
     isa_ok( $prog->statements->[1], ['Brocken::Katsuro::AST::Stmt::Exit'] );
-
     my $ok = eval { $c->parse("use POSIX;\nmy i64 \$x = 1;"); 1 };
     ok( !$ok, 'unsupported use form is rejected' );
     like( $@, qr/Unsupported use form/, 'diagnostic names the unsupported form' );
-
     $ok = eval { $c->parse("no magic;\nmy i64 \$x = 1;"); 1 };
     ok( !$ok, 'unsupported no form is rejected' );
     like( $@, qr/Unsupported no form/, 'diagnostic names the unsupported form' );
@@ -854,16 +847,15 @@ BROCKEN
     is( $prog->statements->@*, 2, 'one role and one class' );
     my $role = $prog->statements->[0];
     isa_ok( $role, ['Brocken::Katsuro::AST::Stmt::RoleDecl'] );
-    is( $role->name,          'Printable' );
-    is( $role->fields->@*,    1, 'one role field' );
-    is( $role->methods->@*,   1, 'one role method' );
-    is( $role->requires->@*,  2, 'two requirements' );
-    is( $role->requires->[0]->name,        'describe' );
+    is( $role->name,                'Printable' );
+    is( $role->fields->@*,          1, 'one role field' );
+    is( $role->methods->@*,         1, 'one role method' );
+    is( $role->requires->@*,        2, 'two requirements' );
+    is( $role->requires->[0]->name, 'describe' );
     ok( $role->requires->[0]->has_signature, 'a return annotation is a signature' );
-    is( $role->requires->[1]->params->@*,  1, 'the second requirement has a parameter' );
+    is( $role->requires->[1]->params->@*,        1, 'the second requirement has a parameter' );
     is( $role->requires->[1]->params->[0]{type}, 'Any' );
-    is( $role->requires->[1]->return_type, 'i64' );
-
+    is( $role->requires->[1]->return_type,       'i64' );
     my $class = $prog->statements->[1];
     isa_ok( $class, ['Brocken::Katsuro::AST::Stmt::ClassDecl'] );
     is( $class->adjoins->@*, 1, 'one adjoin in the class body' );
@@ -881,13 +873,13 @@ class User {
 BROCKEN
     my ( $forward, $outer, $class ) = $prog->statements->@*;
     isa_ok( $forward, ['Brocken::Katsuro::AST::Stmt::RoleDecl'] );
-    is( $forward->fields->@*, 0, 'a forward role carries no members' );
-    is( $outer->adjoins->@*, 1, 'a role may adjoin another role' );
+    is( $forward->fields->@*,       0, 'a forward role carries no members' );
+    is( $outer->adjoins->@*,        1, 'a role may adjoin another role' );
     is( $outer->adjoins->[0]->name, 'Base' );
     is( $class->adjoins->[0]->name, 'Outer' );
 };
 subtest 'lock statement parses its expression and protected block' => sub {
-    my $c = Brocken->new;
+    my $c    = Brocken->new;
     my $prog = $c->parse(<<'BROCKEN');
 use feature 'brocken_shared_threads';
 my mutex $mu = Brocken::mutex_create();
@@ -896,17 +888,16 @@ lock ($mu) {
 }
 BROCKEN
     my $lock = $prog->statements->[1];
-    isa_ok( $lock, ['Brocken::Katsuro::AST::Stmt::Lock'] );
+    isa_ok( $lock,       ['Brocken::Katsuro::AST::Stmt::Lock'] );
     isa_ok( $lock->expr, ['Brocken::Katsuro::AST::Expr::Var'] );
     is( $lock->expr->name, 'mu', 'lock expression names the mutex' );
     isa_ok( $lock->body, ['Brocken::Katsuro::AST::Stmt::Block'] );
     is( $lock->body->statements->@*, 1, 'protected block keeps its statements' );
-
     my $err = dies { $c->parse("lock (\$mu) { }\n") };
     like( $err, qr/lock requires use feature 'brocken_shared_threads'/, 'lock is feature-gated' );
 };
 subtest 'condvar declarations parse as a feature-gated type' => sub {
-    my $c = Brocken->new;
+    my $c    = Brocken->new;
     my $prog = $c->parse(<<'BROCKEN');
 use feature 'brocken_shared_threads';
 my condvar $cv = Brocken::condvar_create();
@@ -916,12 +907,11 @@ BROCKEN
     is( $decl->type, 'condvar', 'declaration keeps the condvar source type' );
     isa_ok( $decl->init, ['Brocken::Katsuro::AST::Expr::IntrinsicCall'] );
     is( $decl->init->name, 'condvar_create', 'initializer names the condvar intrinsic' );
-
     my $err = dies { $c->parse("my condvar \$cv;\n") };
     like( $err, qr/Expected variable name after 'my'/, 'condvar is not a type without the shared-thread feature' );
 };
 subtest 'rwlock declarations and scoped read/write locks parse' => sub {
-    my $c = Brocken->new;
+    my $c    = Brocken->new;
     my $prog = $c->parse(<<'BROCKEN');
 use feature 'brocken_shared_threads';
 my rwlock $rw = Brocken::rwlock_create();
@@ -936,11 +926,11 @@ BROCKEN
     isa_ok( $decl, ['Brocken::Katsuro::AST::Stmt::VarDecl'] );
     is( $decl->type, 'rwlock', 'declaration keeps the rwlock source type' );
     isa_ok( $read, ['Brocken::Katsuro::AST::Stmt::Lock'] );
-    is( $read->mode, 'read', 'read_lock carries the read mode' );
-    is( $read->expr->name, 'rw', 'read_lock expression names the rwlock' );
+    is( $read->mode,       'read', 'read_lock carries the read mode' );
+    is( $read->expr->name, 'rw',   'read_lock expression names the rwlock' );
     isa_ok( $write, ['Brocken::Katsuro::AST::Stmt::Lock'] );
-    is( $write->mode, 'write', 'write_lock carries the write mode' );
-    is( $write->body->statements->@*, 1, 'protected block keeps its statements' );
+    is( $write->mode,                 'write', 'write_lock carries the write mode' );
+    is( $write->body->statements->@*, 1,       'protected block keeps its statements' );
 
     for my $keyword (qw[read_lock write_lock]) {
         my $err = dies { $c->parse("$keyword (\$rw) { }\n") };
@@ -948,7 +938,7 @@ BROCKEN
     }
 };
 subtest 'barrier declarations parse as a feature-gated type' => sub {
-    my $c = Brocken->new;
+    my $c    = Brocken->new;
     my $prog = $c->parse(<<'BROCKEN');
 use feature 'brocken_shared_threads';
 my barrier $bar = Brocken::barrier_create(3);
@@ -958,16 +948,15 @@ BROCKEN
     isa_ok( $decl, ['Brocken::Katsuro::AST::Stmt::VarDecl'] );
     is( $decl->type, 'barrier', 'declaration keeps the barrier source type' );
     isa_ok( $decl->init, ['Brocken::Katsuro::AST::Expr::IntrinsicCall'] );
-    is( $decl->init->name, 'barrier_create', 'initializer names the barrier intrinsic' );
-    is( $decl->init->args->@*, 1, 'create keeps its count argument' );
+    is( $decl->init->name,     'barrier_create', 'initializer names the barrier intrinsic' );
+    is( $decl->init->args->@*, 1,                'create keeps its count argument' );
     isa_ok( $wait, ['Brocken::Katsuro::AST::Expr::IntrinsicCall'] );
     is( $wait->name, 'barrier_wait', 'wait stays an intrinsic call statement' );
-
     my $err = dies { $c->parse("my barrier \$bar;\n") };
     like( $err, qr/Expected variable name after 'my'/, 'barrier is not a type without the shared-thread feature' );
 };
 subtest 'once declarations and scoped initialization parse as feature-gated constructs' => sub {
-    my $c = Brocken->new;
+    my $c    = Brocken->new;
     my $prog = $c->parse(<<'BROCKEN');
 use feature 'brocken_shared_threads';
 my once $o = Brocken::once_create();
@@ -980,19 +969,18 @@ BROCKEN
     is( $decl->type, 'once', 'declaration keeps the once source type' );
     isa_ok( $decl->init, ['Brocken::Katsuro::AST::Expr::IntrinsicCall'] );
     is( $decl->init->name, 'once_create', 'initializer names the once intrinsic' );
-    isa_ok( $once, ['Brocken::Katsuro::AST::Stmt::Once'] );
+    isa_ok( $once,       ['Brocken::Katsuro::AST::Stmt::Once'] );
     isa_ok( $once->expr, ['Brocken::Katsuro::AST::Expr::Var'] );
     is( $once->expr->name, 'o', 'once expression names the handle' );
     isa_ok( $once->body, ['Brocken::Katsuro::AST::Stmt::Block'] );
     is( $once->body->statements->@*, 1, 'initialized block keeps its statements' );
-
     my $type_err = dies { $c->parse("my once \$o;\n") };
     like( $type_err, qr/Expected variable name after 'my'/, 'once is not a type without the shared-thread feature' );
     my $scope_err = dies { $c->parse("once (\$o) { }\n") };
     like( $scope_err, qr/once requires use feature 'brocken_shared_threads'/, 'once is feature-gated' );
 };
 subtest 'semaphore declarations, intrinsics, and permit scopes parse as feature-gated constructs' => sub {
-    my $c = Brocken->new;
+    my $c    = Brocken->new;
     my $prog = $c->parse(<<'BROCKEN');
 use feature 'brocken_shared_threads';
 my semaphore $s = Brocken::semaphore_create(1);
@@ -1006,19 +994,18 @@ BROCKEN
     isa_ok( $decl, ['Brocken::Katsuro::AST::Stmt::VarDecl'] );
     is( $decl->type, 'semaphore', 'declaration keeps the semaphore source type' );
     isa_ok( $decl->init, ['Brocken::Katsuro::AST::Expr::IntrinsicCall'] );
-    is( $decl->init->name, 'semaphore_create', 'initializer names the semaphore intrinsic' );
-    is( ref $decl->init->args, 'ARRAY', 'create keeps its count argument list' );
-    is( $decl->init->args->@*, 1, 'create keeps its count argument' );
+    is( $decl->init->name,     'semaphore_create', 'initializer names the semaphore intrinsic' );
+    is( ref $decl->init->args, 'ARRAY',            'create keeps its count argument list' );
+    is( $decl->init->args->@*, 1,                  'create keeps its count argument' );
     isa_ok( $wait, ['Brocken::Katsuro::AST::Expr::IntrinsicCall'] );
     is( $wait->name, 'semaphore_wait', 'wait stays an intrinsic call statement' );
     isa_ok( $post, ['Brocken::Katsuro::AST::Expr::IntrinsicCall'] );
     is( $post->name, 'semaphore_post', 'post stays an intrinsic call statement' );
-    isa_ok( $permit, ['Brocken::Katsuro::AST::Stmt::Permit'] );
+    isa_ok( $permit,       ['Brocken::Katsuro::AST::Stmt::Permit'] );
     isa_ok( $permit->expr, ['Brocken::Katsuro::AST::Expr::Var'] );
     is( $permit->expr->name, 's', 'permit expression names the semaphore' );
     isa_ok( $permit->body, ['Brocken::Katsuro::AST::Stmt::Block'] );
     is( $permit->body->statements->@*, 1, 'permit block keeps its statements' );
-
     my $type_err = dies { $c->parse("my semaphore \$s;\n") };
     like( $type_err, qr/Expected variable name after 'my'/, 'semaphore is not a type without the shared-thread feature' );
     my $scope_err = dies { $c->parse("permit (\$s) { }\n") };

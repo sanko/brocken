@@ -60,12 +60,9 @@ subtest 'unary ! follows the same truthiness' => sub {
 
     # A failed match or substitution stores a boxed false i1, so `!$x` must read as true. This is the same
     # is_truthy path as the boxes above; it pins the result shape independently of the regex tests.
-    run_case( 'my String $s = "abc"; my $x = ($s =~ m/z/); if (!$x) { exit 1; } exit 0;',
-        1, 'a false match result negates to true' );
-    run_case( 'my String $s = "abc"; my $x = $s =~ s/z/Y/; if (!$x) { exit 1; } exit 0;',
-        1, 'a failed substitution result negates to true' );
-    run_case( 'my String $s = "abc"; my $x = $s =~ s/a/Y/; if (!$x) { exit 1; } exit 0;',
-        0, 'a successful substitution result negates to false' );
+    run_case( 'my String $s = "abc"; my $x = ($s =~ m/z/); if (!$x) { exit 1; } exit 0;', 1, 'a false match result negates to true' );
+    run_case( 'my String $s = "abc"; my $x = $s =~ s/z/Y/; if (!$x) { exit 1; } exit 0;', 1, 'a failed substitution result negates to true' );
+    run_case( 'my String $s = "abc"; my $x = $s =~ s/a/Y/; if (!$x) { exit 1; } exit 0;', 0, 'a successful substitution result negates to false' );
 };
 
 # A boxed condition drives a while loop, and a false box never enters the body.

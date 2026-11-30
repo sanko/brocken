@@ -287,7 +287,7 @@ class Brocken::Katsuro::Platform v0.0.1 {
 
     # The libc accessor that returns a pointer to the calling thread's `errno`. `$!` reads through it; platforms whose
     # libc names it differently override this (Windows reads the last error through GetLastError instead).
-    method errno_location_name()     {'__errno_location'}
+    method errno_location_name() {'__errno_location'}
     #
     method is_arm64()   { $self->arch eq 'aarch64' }
     method is_riscv64() { $self->arch eq 'riscv64' }

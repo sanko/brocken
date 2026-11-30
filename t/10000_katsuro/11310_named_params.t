@@ -23,32 +23,26 @@ sub compile_error {
     ok( !$ok, $label );
     like( $@, $pattern, '... with the expected diagnostic' ) if !$ok;
 }
-
 subtest 'a named parameter is filled by a fat-comma pair' => sub {
-    answers( 'sub f(i64 $a, :i64 $b = 5) :returns(i64) { return $a * 10 + $b; } exit f(1, b => 2);', 12,
-        'the pair lands in the named slot' );
-    answers( 'sub f(i64 $a, :i64 $b = 5) :returns(i64) { return $a * 10 + $b; } exit f(1);', 15,
-        'an omitted named parameter takes its default' );
-    answers( 'sub f(i64 $a, :i64 $b = 5) :returns(i64) { return $a * 10 + $b; } exit f(1, 2);', 12,
-        'a named parameter may also be supplied positionally' );
+    answers( 'sub f(i64 $a, :i64 $b = 5) :returns(i64) { return $a * 10 + $b; } exit f(1, b => 2);', 12, 'the pair lands in the named slot' );
+    answers( 'sub f(i64 $a, :i64 $b = 5) :returns(i64) { return $a * 10 + $b; } exit f(1);', 15, 'an omitted named parameter takes its default' );
+    answers( 'sub f(i64 $a, :i64 $b = 5) :returns(i64) { return $a * 10 + $b; } exit f(1, 2);',
+        12, 'a named parameter may also be supplied positionally' );
     answers( 'sub f(i64 $a, :i64 $b = 5, :i64 $c = 7) :returns(i64) { return $a * 100 + $b * 10 + $c; } exit f(1, c => 2);',
         152, 'a later named parameter can be filled while an earlier one defaults' );
 };
-
 subtest 'named pairs may appear in any order' => sub {
-    answers( 'sub f(:i64 $x = 1, :i64 $y = 2) :returns(i64) { return $x * 10 + $y; } exit f(y => 7, x => 4);', 47,
-        'the pairs bind by name, not by position' );
+    answers( 'sub f(:i64 $x = 1, :i64 $y = 2) :returns(i64) { return $x * 10 + $y; } exit f(y => 7, x => 4);',
+        47, 'the pairs bind by name, not by position' );
     answers( 'sub f(:i64 $x = 1, :i64 $y = 2, :i64 $z = 3) :returns(i64) { return $x * 100 + $y * 10 + $z; } exit f(z => 4, y => 5);',
         154, 'unfilled named parameters keep their defaults' );
 };
-
 subtest 'a default may reference an earlier parameter' => sub {
-    answers( 'sub f(i64 $a, :i64 $b = $a + 1) :returns(i64) { return $a * 10 + $b; } exit f(3);', 34,
-        'the default reads the earlier positional argument' );
-    answers( 'sub f(i64 $a, :i64 $b = $a + 1) :returns(i64) { return $a * 10 + $b; } exit f(3, b => 9);', 39,
-        'an explicit pair overrides the referencing default' );
+    answers( 'sub f(i64 $a, :i64 $b = $a + 1) :returns(i64) { return $a * 10 + $b; } exit f(3);',
+        34, 'the default reads the earlier positional argument' );
+    answers( 'sub f(i64 $a, :i64 $b = $a + 1) :returns(i64) { return $a * 10 + $b; } exit f(3, b => 9);',
+        39, 'an explicit pair overrides the referencing default' );
 };
-
 subtest 'named parameters work on methods too' => sub {
     answers( <<'BROCKEN', 15, 'a method fills a named parameter from a pair' );
 class P {
@@ -72,7 +66,6 @@ sub m() :returns(i64) { my $p = P->new(); return $p->get(5); }
 exit m();
 BROCKEN
 };
-
 subtest 'a string-typed named parameter' => sub {
     answers( <<'BROCKEN', 1, 'the pair supplies the string' );
 sub greet(:String $who = "x") :returns(i64) { if ($who eq "y") { return 1; } return 0; }
@@ -83,12 +76,9 @@ sub greet(:String $who = "x") :returns(i64) { if ($who eq "y") { return 1; } ret
 exit greet();
 BROCKEN
 };
-
 subtest 'a callee without named parameters keeps the trailing hash as one argument' => sub {
-    answers( 'sub f(i64 $a) :returns(i64) { return $a; } exit f(9);', 9,
-        'a plain fixed-arity call is unchanged' );
+    answers( 'sub f(i64 $a) :returns(i64) { return $a; } exit f(9);', 9, 'a plain fixed-arity call is unchanged' );
 };
-
 subtest 'errors: unknown and duplicate names' => sub {
     compile_error(
         'sub f(i64 $a, :i64 $b = 1) :returns(i64) { return $a; } sub m() :returns(i64) { return f(1, c => 2); } exit m();',
@@ -101,7 +91,6 @@ subtest 'errors: unknown and duplicate names' => sub {
         'naming a parameter already supplied positionally is rejected'
     );
 };
-
 subtest 'errors: missing and excess arguments' => sub {
     compile_error(
         'sub f(i64 $a, :i64 $b) :returns(i64) { return $a; } sub m() :returns(i64) { return f(1); } exit m();',
@@ -114,7 +103,6 @@ subtest 'errors: missing and excess arguments' => sub {
         'an excess positional argument is rejected'
     );
 };
-
 subtest 'errors: signature and call-site placement' => sub {
     compile_error(
         'sub f(:i64 $a, i64 $b) :returns(i64) { return $a; } exit 0;',
@@ -127,5 +115,4 @@ subtest 'errors: signature and call-site placement' => sub {
         'a named parameter in an anonymous sub is rejected'
     );
 };
-
 done_testing;

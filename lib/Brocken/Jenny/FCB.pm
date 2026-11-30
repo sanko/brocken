@@ -30,11 +30,11 @@ our @EXPORT_OK = qw[arch_layout fcb_layout];
 my %SAVED = (
     aarch64 => [ ( map {"x$_"} 19 .. 28 ), 'x29', 'x30', 'sp' ],
     riscv64 => [qw[s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 ra sp]],
-    x86_64  => [qw[rbx rbp r12 r13 r14 r15]],
+    x86_64  => [qw[rbx rbp r12 r13 r14 r15]]
 );
 
 # The fiber register, whose slot in the region holds the FCB self-pointer.
-my %FIBER_REG = ( aarch64 => 'x28', riscv64 => 's11', x86_64 => 'r12', );
+my %FIBER_REG = ( aarch64 => 'x28', riscv64 => 's11', x86_64 => 'r12' );
 
 # Backends that hand a fiber transfer/yield value to the resumed fiber through its FCB. x86-64 keeps
 # the value in the return register (rax), which never collides with its first argument register, so it
@@ -56,7 +56,7 @@ sub arch_layout ($arch) {
     };
     my $self_idx = $slot_of->($fiber);
     die "fiber register '$fiber' is not in the $arch FCB spill list" unless defined $self_idx;
-    my %off    = ( saved => [ $saved->@* ], self => $self_idx * 8, regs => { map { $saved->[$_] => $_ * 8 } 0 .. $#$saved }, );
+    my %off    = ( saved => [ $saved->@* ], self => $self_idx * 8, regs => { map { $saved->[$_] => $_ * 8 } 0 .. $#$saved } );
     my $cursor = 8 * scalar $saved->@*;
 
     # The stack pointer keeps its place in the region when the backend spills it there; otherwise it

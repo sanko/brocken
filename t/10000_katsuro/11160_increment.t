@@ -41,30 +41,17 @@ subtest 'Any wide boxes step at full 128-bit width' => sub {
 
     # Wasm's linker still has no `sprintf` import, and dynamic stringification builds an eager `%f` arm; these cases
     # therefore pin the allocator/boxing behavior on native targets. Wasm tag-6 layout is covered by the channel test.
-    native_case(
-        'my Any $x = 18446744073709551617; $x++; exit ("$x" eq "18446744073709551618") ? 1 : 0;',
-        1, 'tag-6 increment keeps the high word'
-    );
+    native_case( 'my Any $x = 18446744073709551617; $x++; exit ("$x" eq "18446744073709551618") ? 1 : 0;', 1, 'tag-6 increment keeps the high word' );
     native_case(
         'my Any $x = 18446744073709551617; my Any $y = $x++; exit ("$y" eq "18446744073709551617" && "$x" eq "18446744073709551618") ? 1 : 0;',
-        1, 'tag-6 postfix increment returns the pre-value and steps the slot'
-    );
-    native_case(
-        'my Any $x = 18446744073709551615; $x++; exit ("$x" eq "18446744073709551616") ? 1 : 0;',
-        1, 'tag-6 increment crosses the 64-bit boundary'
-    );
-    native_case(
-        'my Any $x = 340282366920938463463374607431768211455; $x++; exit ("$x" eq "0") ? 1 : 0;',
-        1, 'u128 increment wraps at its maximum'
-    );
-    native_case(
-        'my Any $x = -18446744073709551617; $x++; exit ("$x" eq "-18446744073709551616") ? 1 : 0;',
-        1, 'signed tag-6 increment keeps the high word'
-    );
-    native_case(
-        'my Any $x = -170141183460469231731687303715884105728; $x--; exit ("$x" eq "170141183460469231731687303715884105727") ? 1 : 0;',
-        1, 'i128 decrement wraps at its minimum'
-    );
+        1, 'tag-6 postfix increment returns the pre-value and steps the slot' );
+    native_case( 'my Any $x = 18446744073709551615; $x++; exit ("$x" eq "18446744073709551616") ? 1 : 0;',
+        1, 'tag-6 increment crosses the 64-bit boundary' );
+    native_case( 'my Any $x = 340282366920938463463374607431768211455; $x++; exit ("$x" eq "0") ? 1 : 0;', 1, 'u128 increment wraps at its maximum' );
+    native_case( 'my Any $x = -18446744073709551617; $x++; exit ("$x" eq "-18446744073709551616") ? 1 : 0;',
+        1, 'signed tag-6 increment keeps the high word' );
+    native_case( 'my Any $x = -170141183460469231731687303715884105728; $x--; exit ("$x" eq "170141183460469231731687303715884105727") ? 1 : 0;',
+        1, 'i128 decrement wraps at its minimum' );
 };
 subtest 'magical ASCII increment for incrementable strings' => sub {
 
@@ -156,18 +143,21 @@ subtest 'field and array-element targets' => sub {
     answers( 'my [Any; 1] @a; @a[0] = 5; my Any $y = @a[0]++; exit $y + @a[0];', 11, 'postfix on an Any element yields the pre-value' );
 };
 subtest 'hash-element targets' => sub {
-    answers( 'my %h; $h{"n"} = 5; $h{"n"}++; exit $h{"n"};',                       6,  'a hash element steps in place' );
-    answers( 'my %h; $h{"n"} = 5; ++$h{"n"}; exit $h{"n"};',                       6,  'a prefix hash element steps in place' );
-    answers( 'my %h; $h{"n"} = 5; my i64 $y = $h{"n"}++; exit $y + $h{"n"};',      11, 'postfix on a hash element yields the pre-value' );
-    answers( 'my %h; $h{"n"} = 5; my i64 $y = ++$h{"n"}; exit $y + $h{"n"};',      12, 'prefix on a hash element yields the post-value' );
-    answers( 'my %h; $h{"n"} = 5; $h{"n"}--; --$h{"n"}; exit $h{"n"};',            3,  'decrement of a hash element' );
-    answers( 'my %h; my i64 $y = $h{"absent"}++; exit $y + $h{"absent"};',         1,  'a missing key starts from undef' );
-    answers( 'my %h; my i64 $y = $h{"absent"}--; exit $y + 256 + $h{"absent"};',   255, 'a missing key decrements to -1' );
-    answers( 'my %h; %h{"a"} = 5; $h{"a"}++; exit %h{"a"};',                       6,  'a step through $h{k} is visible through %h{k}' );
-    answers( 'my %h; $h{"s"} = "az"; $h{"s"}++;' .
+    answers( 'my %h; $h{"n"} = 5; $h{"n"}++; exit $h{"n"};',                     6,   'a hash element steps in place' );
+    answers( 'my %h; $h{"n"} = 5; ++$h{"n"}; exit $h{"n"};',                     6,   'a prefix hash element steps in place' );
+    answers( 'my %h; $h{"n"} = 5; my i64 $y = $h{"n"}++; exit $y + $h{"n"};',    11,  'postfix on a hash element yields the pre-value' );
+    answers( 'my %h; $h{"n"} = 5; my i64 $y = ++$h{"n"}; exit $y + $h{"n"};',    12,  'prefix on a hash element yields the post-value' );
+    answers( 'my %h; $h{"n"} = 5; $h{"n"}--; --$h{"n"}; exit $h{"n"};',          3,   'decrement of a hash element' );
+    answers( 'my %h; my i64 $y = $h{"absent"}++; exit $y + $h{"absent"};',       1,   'a missing key starts from undef' );
+    answers( 'my %h; my i64 $y = $h{"absent"}--; exit $y + 256 + $h{"absent"};', 255, 'a missing key decrements to -1' );
+    answers( 'my %h; %h{"a"} = 5; $h{"a"}++; exit %h{"a"};',                     6,   'a step through $h{k} is visible through %h{k}' );
+    answers(
+        'my %h; $h{"s"} = "az"; $h{"s"}++;' .
             ' my ptr $p = Brocken::Runtime::unbox_ptr($h{"s"});' .
             ' exit (Brocken::load_i8($p) == 98 && Brocken::load_i8(Brocken::ptr_add($p,1)) == 97) ? 1 : 0;',
-        1, 'a String value takes the magical increment' );
+        1,
+        'a String value takes the magical increment'
+    );
 };
 subtest 'a borrowed Any parameter is stepped without releasing the caller value' => sub {
     answers( 'sub step(Any $x) :returns(i64) { $x++; return $x; }' . ' my Any $v = 10; my i64 $r = step($v); exit $r + $v;',

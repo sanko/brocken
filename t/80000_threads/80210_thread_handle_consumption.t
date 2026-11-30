@@ -3,7 +3,6 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use lib 'lib';
 use Brocken;
-
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 
@@ -28,7 +27,6 @@ sub compile_ok ( $label, $src ) {
     ok( $module, "$label compiles" ) or diag($@);
     return $module;
 }
-
 my @rejections = (
     [ 'double thread_join', program(<<'BROCKEN'), qr/Brocken::thread_join expects an unconsumed thread handle/ ],
 my thread $t = Brocken::thread_create(worker, 1);
@@ -99,7 +97,7 @@ my i64 $first = Brocken::thread_join($t);
 my i64 $alive = Brocken::thread_is_alive($u);
 exit 0;
 BROCKEN
-    [ 'use after a mutually exclusive consumption', program(<<'BROCKEN'), qr/Brocken::thread_is_alive expects an unconsumed thread handle/ ],
+    [ 'use after a mutually exclusive consumption', program(<<'BROCKEN'), qr/Brocken::thread_is_alive expects an unconsumed thread handle/ ]
 my thread $t = Brocken::thread_create(worker, 1);
 my i64 $flag = 1;
 if ($flag == 1) {
@@ -112,17 +110,14 @@ my i64 $alive = Brocken::thread_is_alive($t);
 exit 0;
 BROCKEN
 );
-
 subtest 'a typed thread handle is consumed exactly once' => sub {
     for my $case (@rejections) {
-        expect_compile_error( @$case );
+        expect_compile_error(@$case);
     }
 };
-
 subtest 'non-consuming observation and fresh handles remain legal' => sub {
     compile_ok(
-        'repeated is_alive before one join',
-        program(<<'BROCKEN')
+        'repeated is_alive before one join', program(<<'BROCKEN')
 my thread $t = Brocken::thread_create(worker, 41);
 my i64 $alive = Brocken::thread_is_alive($t);
 while ($alive == 1) {
@@ -133,10 +128,8 @@ my i64 $result = Brocken::thread_join($t);
 exit($result == 41 ? 0 : 1);
 BROCKEN
     );
-
     compile_ok(
-        'reassignment installs a fresh handle',
-        program(<<'BROCKEN')
+        'reassignment installs a fresh handle', program(<<'BROCKEN')
 my thread $t = Brocken::thread_create(worker, 1);
 my i64 $first = Brocken::thread_join($t);
 $t = Brocken::thread_create(worker, 2);
@@ -144,10 +137,8 @@ my i64 $second = Brocken::thread_join($t);
 exit(($first == 1 && $second == 2) ? 0 : 1);
 BROCKEN
     );
-
     compile_ok(
-        'fresh assignment clears a typed copy',
-        program(<<'BROCKEN')
+        'fresh assignment clears a typed copy', program(<<'BROCKEN')
 my thread $t = Brocken::thread_create(worker, 1);
 my thread $u = $t;
 $u = Brocken::thread_create(worker, 2);
@@ -156,10 +147,8 @@ my i64 $first = Brocken::thread_join($t);
 exit(($first == 1 && $second == 2) ? 0 : 1);
 BROCKEN
     );
-
     compile_ok(
-        'mutually exclusive branches consume one handle each',
-        program(<<'BROCKEN')
+        'mutually exclusive branches consume one handle each', program(<<'BROCKEN')
 my thread $t = Brocken::thread_create(worker, 1);
 my i64 $flag = 1;
 if ($flag == 1) {
@@ -171,10 +160,8 @@ else {
 exit 0;
 BROCKEN
     );
-
     compile_ok(
-        'elsif arms and else consume one handle each',
-        program(<<'BROCKEN')
+        'elsif arms and else consume one handle each', program(<<'BROCKEN')
 my thread $t = Brocken::thread_create(worker, 1);
 my i64 $flag = 1;
 if ($flag == 1) {
@@ -189,10 +176,8 @@ else {
 exit 0;
 BROCKEN
     );
-
     compile_ok(
-        'a finally join survives both lowering paths',
-        program(<<'BROCKEN')
+        'a finally join survives both lowering paths', program(<<'BROCKEN')
 my thread $t = Brocken::thread_create(worker, 1);
 try {
     my i64 $unchanged = 0;
@@ -204,29 +189,25 @@ exit 0;
 BROCKEN
     );
 };
-
 subtest 'generated parallel joins keep their structured finalizer' => sub {
     my $module = compile_ok(
-        'parallel workers are joined in a hidden finally',
-        <<'BROCKEN'
+        'parallel workers are joined in a hidden finally', <<'BROCKEN'
 parallel (2) {
     rendezvous();
 }
 exit 0;
 BROCKEN
     ) or return;
-    my $text = $module->as_string;
+    my $text  = $module->as_string;
     my $joins = () = $text =~ /thread_join ptr /g;
     cmp_ok( $joins, '>=', 2, 'both generated handles are joined' );
     like( $text, qr/finally_\d+:.*?thread_join ptr /s, 'generated joins stay in the hidden finally' );
 };
-
 subtest 'compile-time consumption keeps the runtime ABI unchanged' => sub {
     require Brocken::Jenny::Codegen;
     is( Brocken::Jenny::Codegen::runtime_abi_marker(), 'Brocken::Runtime::abi_v1', 'ABI marker stays at v1' );
     my $exports = Brocken::Jenny::Codegen::default_runtime_exports();
-    ok( !grep( { /thread|shared_heap|atomic|mutex|condvar|rwlock|barrier|once|semaphore/ } @$exports ),
+    ok( !grep( {/thread|shared_heap|atomic|mutex|condvar|rwlock|barrier|once|semaphore/} @$exports ),
         'no consumption helper is exported from the runtime' );
 };
-
 done_testing;

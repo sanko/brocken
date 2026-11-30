@@ -13,7 +13,6 @@ my @native_targets = grep { $_->[0] ne 'wasm32-unknown-wasi' } executable_target
 sub answers( $source, $want, $label ) {
     Test2::Tools::Brocken::answers( $source, $want, $label, targets => [@native_targets] );
 }
-
 subtest 'map transforms every element' => sub {
     answers( <<'BROCKEN', 246, 'doubles each element into a fresh array' );
 my [i64] @a;
@@ -34,7 +33,6 @@ my [i64] @b;
 exit @b[0] * 10 + @b[1];
 BROCKEN
 };
-
 subtest 'grep keeps the elements the block accepts' => sub {
     answers( <<'BROCKEN', 135, 'keeps the odd elements in order' );
 my [i64] @a;
@@ -57,7 +55,6 @@ push @b, 7;
 exit @b[0];
 BROCKEN
 };
-
 subtest 'map and grep compose' => sub {
     answers( <<'BROCKEN', 46, 'grep over the result of map' );
 my [i64] @a;
@@ -69,5 +66,4 @@ my [i64] @b;
 exit @b[0] * 10 + @b[1];
 BROCKEN
 };
-
 done_testing;

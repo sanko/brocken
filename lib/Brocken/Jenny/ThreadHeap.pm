@@ -11,15 +11,13 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
     # Long-lived synchronization handles have a different lifetime. Condvar, rwlock, barrier, once, and semaphore
     # creates allocate their zeroed platform blocks from the shared arena through bump_alloc, so every worker sees the
     # same storage without a new runtime helper or export. Mutex handles remain on the existing malloc path.
-
     use v5.42;
     no warnings qw[portable];
     use Brocken::ICB;
     use Brocken::Jenny::MIR;
-
-    use constant STACK_SIZE => 64 * 1024;
-    use constant RECORD_SIZE => 80;
-    use constant RESULT_OFFSET => 56;
+    use constant STACK_SIZE       => 64 * 1024;
+    use constant RECORD_SIZE      => 80;
+    use constant RESULT_OFFSET    => 56;
     use constant EXCEPTION_OFFSET => 64;
 
     # The release op is separate from the published state: 4 is a join that has already read the raw result word and
@@ -27,14 +25,10 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
     use constant RELEASE_JOIN_CONSUMED => 4;
 
     sub _mi ( $opcode, $operands, $comment ) {
-        return Brocken::Jenny::MIR::MachineInstruction->new(
-            opcode   => $opcode,
-            operands => $operands,
-            comment  => $comment
-        );
+        return Brocken::Jenny::MIR::MachineInstruction->new( opcode => $opcode, operands => $operands, comment => $comment );
     }
 
-    sub _imm ( $value ) {
+    sub _imm ($value) {
         return Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $value, type => Brocken::Lindsay::IR::Type::i64() );
     }
 
@@ -56,11 +50,11 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
     }
 
     sub alloc ( $mbb, $platform, $dst, $size, $comment ) {
-        my $i64 = Brocken::Lindsay::IR::Type::i64();
+        my $i64  = Brocken::Lindsay::IR::Type::i64();
         my @args = $platform->abi->argument_locations( ['int'] )->@*;
-        $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), _imm($size) ], "$comment: malloc size" ) );
-        $mbb->add_instruction( _mi( 'call_func', [ _func('malloc') ], "$comment: malloc" ) );
-        $mbb->add_instruction( _mi( 'mov', [ $dst, _phys( $platform->abi->return_register ) ], $comment ) );
+        $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[0] ), _imm($size) ],                 "$comment: malloc size" ) );
+        $mbb->add_instruction( _mi( 'call_func', [ _func('malloc') ],                                "$comment: malloc" ) );
+        $mbb->add_instruction( _mi( 'mov',       [ $dst, _phys( $platform->abi->return_register ) ], $comment ) );
         return $dst;
     }
 
@@ -70,34 +64,24 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
     sub alloc_shared ( $mbb, $platform, $dst, $size, $comment ) {
         my $ptr  = Brocken::Lindsay::IR::Type::ptr();
         my @args = $platform->abi->argument_locations( [ 'int', 'int' ] )->@*;
-        $mbb->add_instruction(
-            _mi( 'mov', [ _phys( $args[0] ), _vreg( '%__heap_base', $ptr ) ], "$comment: bump_alloc arg0 heap_base" )
-        );
-        $mbb->add_instruction(
-            _mi( 'mov', [ _phys( $args[1] ), _imm($size) ], "$comment: bump_alloc arg1 size" )
-        );
-        $mbb->add_instruction(
-            _mi( 'call_func', [ _func('Brocken::Runtime::bump_alloc') ], "$comment: bump_alloc" )
-        );
-        $mbb->add_instruction(
-            _mi( 'mov', [ $dst, _phys( $platform->abi->return_register ) ], "$comment: shared arena" )
-        );
+        $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[0] ), _vreg( '%__heap_base', $ptr ) ], "$comment: bump_alloc arg0 heap_base" ) );
+        $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[1] ), _imm($size) ],                   "$comment: bump_alloc arg1 size" ) );
+        $mbb->add_instruction( _mi( 'call_func', [ _func('Brocken::Runtime::bump_alloc') ],            "$comment: bump_alloc" ) );
+        $mbb->add_instruction( _mi( 'mov',       [ $dst, _phys( $platform->abi->return_register ) ],   "$comment: shared arena" ) );
         return $dst;
     }
 
     sub free ( $mbb, $platform, $ptr, $comment ) {
         my @args = $platform->abi->argument_locations( ['int'] )->@*;
-        $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), $ptr ], "$comment: free arg" ) );
-        $mbb->add_instruction( _mi( 'call_func', [ _func('free') ], "$comment: free" ) );
+        $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[0] ), $ptr ], "$comment: free arg" ) );
+        $mbb->add_instruction( _mi( 'call_func', [ _func('free') ],           "$comment: free" ) );
         return 1;
     }
 
     sub zero ( $mbb, $ptr, $size, $tag ) {
         my $i64 = Brocken::Lindsay::IR::Type::i64();
         for ( my $off = 0; $off < $size; $off += 8 ) {
-            $mbb->add_instruction(
-                _mi( 'store_imm', [ _mem( $ptr, $off, $i64 ), _imm(0) ], "$tag.zero[$off]" )
-            );
+            $mbb->add_instruction( _mi( 'store_imm', [ _mem( $ptr, $off, $i64 ), _imm(0) ], "$tag.zero[$off]" ) );
         }
         return 1;
     }
@@ -109,9 +93,7 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
         my $ptr = Brocken::Lindsay::IR::Type::ptr();
         alloc( $mbb, $platform, $view, Brocken::ICB::SIZE(), "$tag view" );
         zero( $mbb, $view, Brocken::ICB::SIZE(), "$tag.view" );
-        $mbb->add_instruction(
-            _mi( 'store', [ _mem( $view, Brocken::ICB::SHARED_HEAP(), $ptr ), $shared ], "$tag.view SHARED_HEAP" )
-        );
+        $mbb->add_instruction( _mi( 'store', [ _mem( $view, Brocken::ICB::SHARED_HEAP(), $ptr ), $shared ], "$tag.view SHARED_HEAP" ) );
         return $view;
     }
 
@@ -122,24 +104,16 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
         my $ptr = Brocken::Lindsay::IR::Type::ptr();
         alloc( $mbb, $platform, $record, RECORD_SIZE(), "$tag record" );
         zero( $mbb, $record, RECORD_SIZE(), "$tag.record" );
-        for my $pair (
-            [ 8,  $view ],
-            [ 16, $shared ],
-            [ 24, $stack ],
-            [ 32, $fcb ],
-            [ 40, $arg ],
-        ) {
-            $mbb->add_instruction(
-                _mi( 'store', [ _mem( $record, $pair->[0], $ptr ), $pair->[1] ], "$tag.record +$pair->[0]" )
-            );
+        for my $pair ( [ 8, $view ], [ 16, $shared ], [ 24, $stack ], [ 32, $fcb ], [ 40, $arg ] ) {
+            $mbb->add_instruction( _mi( 'store', [ _mem( $record, $pair->[0], $ptr ), $pair->[1] ], "$tag.record +$pair->[0]" ) );
         }
         return $record;
     }
 
     sub emit_release ( $mbb, $platform, $record, $op, $tag ) {
         my @args = $platform->abi->argument_locations( [ 'int', 'int' ] )->@*;
-        $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), $record ], "$tag release: record" ) );
-        $mbb->add_instruction( _mi( 'mov', [ _phys( $args[1] ), _imm($op) ], "$tag release: op=$op" ) );
+        $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[0] ), $record ],   "$tag release: record" ) );
+        $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[1] ), _imm($op) ], "$tag release: op=$op" ) );
         $mbb->add_instruction( _mi( 'call_func', [ _func('Brocken::Runtime::thread_record_release') ], "$tag release" ) );
         return 1;
     }
@@ -151,20 +125,12 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
     sub emit_join_boxes ( $mbb, $platform, $record, $value_slot, $exception_slot, $tag ) {
         my $i64       = Brocken::Lindsay::IR::Type::i64();
         my $ptr       = Brocken::Lindsay::IR::Type::ptr();
-        my $value     = _vreg( "$tag.join.value", $i64 );
+        my $value     = _vreg( "$tag.join.value",     $i64 );
         my $exception = _vreg( "$tag.join.exception", $ptr );
-        $mbb->add_instruction(
-            _mi( 'load', [ $value, _mem( $record, RESULT_OFFSET(), $i64 ) ], "$tag join: load raw result" )
-        );
-        $mbb->add_instruction(
-            _mi( 'load', [ $exception, _mem( $record, EXCEPTION_OFFSET(), $ptr ) ], "$tag join: load exception box" )
-        );
-        $mbb->add_instruction(
-            _mi( 'store', [ _mem( $value_slot, 0, $i64 ), $value ], "$tag join: store raw result" )
-        );
-        $mbb->add_instruction(
-            _mi( 'store', [ _mem( $exception_slot, 0, $ptr ), $exception ], "$tag join: store exception box" )
-        );
+        $mbb->add_instruction( _mi( 'load',  [ $value,     _mem( $record, RESULT_OFFSET(), $i64 ) ],    "$tag join: load raw result" ) );
+        $mbb->add_instruction( _mi( 'load',  [ $exception, _mem( $record, EXCEPTION_OFFSET(), $ptr ) ], "$tag join: load exception box" ) );
+        $mbb->add_instruction( _mi( 'store', [ _mem( $value_slot, 0, $i64 ),     $value ],     "$tag join: store raw result" ) );
+        $mbb->add_instruction( _mi( 'store', [ _mem( $exception_slot, 0, $ptr ), $exception ], "$tag join: store exception box" ) );
         return 1;
     }
 
@@ -174,12 +140,12 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
         $mbb->add_instruction( _mi( 'load', [ $thr, _mem( $record, 0, $ptr ) ], "$tag detach: load thread" ) );
         if ( $platform->is_windows ) {
             my @args = $platform->abi->argument_locations( ['int'] )->@*;
-            $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), $thr ], "$tag detach: CloseHandle arg" ) );
-            $mbb->add_instruction( _mi( 'call_func', [ _func('CloseHandle') ], "$tag detach: CloseHandle" ) );
+            $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[0] ), $thr ], "$tag detach: CloseHandle arg" ) );
+            $mbb->add_instruction( _mi( 'call_func', [ _func('CloseHandle') ],    "$tag detach: CloseHandle" ) );
         }
         else {
             my @args = $platform->abi->argument_locations( ['int'] )->@*;
-            $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), $thr ], "$tag detach: pthread_detach arg" ) );
+            $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[0] ), $thr ], "$tag detach: pthread_detach arg" ) );
             $mbb->add_instruction( _mi( 'call_func', [ _func('pthread_detach') ], "$tag detach: pthread_detach" ) );
         }
         emit_release( $mbb, $platform, $record, 1, "$tag.detach" );
@@ -190,19 +156,19 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
         my $i64 = Brocken::Lindsay::IR::Type::i64();
         if ( $platform->is_windows ) {
             my $slot = _vreg( "$tag.id.slot", Brocken::Lindsay::IR::Type::ptr() );
-            $mbb->add_instruction( _mi( 'alloca', [ $slot, _imm(8) ], "$tag thread id slot" ) );
+            $mbb->add_instruction( _mi( 'alloca',    [ $slot, _imm(8) ], "$tag thread id slot" ) );
             $mbb->add_instruction( _mi( 'store_imm', [ _mem( $slot, 0, $i64 ), _imm(0) ], "$tag thread id slot = 0" ) );
             $mbb->add_instruction( _mi( 'call_func', [ _func('GetCurrentThreadId') ], "$tag GetCurrentThreadId" ) );
+
             # A 32-bit DLL return zeroes the upper half of the full-width register on both x86-64 and AArch64, so storing
             # the ABI return register into an i64 slot yields a clean zero-extended id on every Windows backend.
             $mbb->add_instruction(
-                _mi( 'store', [ _mem( $slot, 0, $i64 ), _phys( $platform->abi->return_register ) ], "$tag store GetCurrentThreadId" )
-            );
+                _mi( 'store', [ _mem( $slot, 0, $i64 ), _phys( $platform->abi->return_register ) ], "$tag store GetCurrentThreadId" ) );
             $mbb->add_instruction( _mi( 'load', [ $dst, _mem( $slot, 0, $i64 ) ], "$tag thread_id result" ) );
         }
         else {
-            $mbb->add_instruction( _mi( 'call_func', [ _func('pthread_self') ], "$tag pthread_self" ) );
-            $mbb->add_instruction( _mi( 'mov', [ $dst, _phys( $platform->abi->return_register ) ], "$tag thread_id result" ) );
+            $mbb->add_instruction( _mi( 'call_func', [ _func('pthread_self') ],                          "$tag pthread_self" ) );
+            $mbb->add_instruction( _mi( 'mov',       [ $dst, _phys( $platform->abi->return_register ) ], "$tag thread_id result" ) );
         }
         return $dst;
     }
@@ -213,18 +179,17 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
     sub emit_sleep ( $mbb, $platform, $ms, $seconds, $nanos, $tag ) {
         my @args = $platform->abi->argument_locations( ['int'] )->@*;
         if ( $platform->is_windows ) {
-            $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), $ms ], "$tag sleep: Sleep arg" ) );
-            $mbb->add_instruction( _mi( 'call_func', [ _func('Sleep') ], "$tag sleep: Sleep" ) );
+            $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[0] ), $ms ], "$tag sleep: Sleep arg" ) );
+            $mbb->add_instruction( _mi( 'call_func', [ _func('Sleep') ],         "$tag sleep: Sleep" ) );
             return 1;
         }
-
         my $i64 = Brocken::Lindsay::IR::Type::i64();
         my $ptr = Brocken::Lindsay::IR::Type::ptr();
         my $ts  = _vreg( "$tag.sleep.ts", $ptr );
-        $mbb->add_instruction( _mi( 'alloca', [ $ts, _imm(16) ], "$tag sleep timespec" ) );
-        $mbb->add_instruction( _mi( 'store', [ _mem( $ts, 0, $i64 ), $seconds ], "$tag sleep seconds" ) );
-        $mbb->add_instruction( _mi( 'store', [ _mem( $ts, 8, $i64 ), $nanos ], "$tag sleep nanoseconds" ) );
-        $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), $ts ], "$tag sleep: nanosleep arg" ) );
+        $mbb->add_instruction( _mi( 'alloca',    [ $ts, _imm(16) ], "$tag sleep timespec" ) );
+        $mbb->add_instruction( _mi( 'store',     [ _mem( $ts, 0, $i64 ), $seconds ], "$tag sleep seconds" ) );
+        $mbb->add_instruction( _mi( 'store',     [ _mem( $ts, 8, $i64 ), $nanos ],   "$tag sleep nanoseconds" ) );
+        $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[0] ), $ts ], "$tag sleep: nanosleep arg" ) );
         $mbb->add_instruction( _mi( 'call_func', [ _func('nanosleep') ], "$tag sleep: nanosleep" ) );
         return 1;
     }
@@ -232,17 +197,16 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
     sub emit_yield ( $mbb, $platform, $tag ) {
         my @args = $platform->abi->argument_locations( ['int'] )->@*;
         if ( $platform->is_windows ) {
-            $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), _imm(0) ], "$tag yield: Sleep(0) arg" ) );
-            $mbb->add_instruction( _mi( 'call_func', [ _func('Sleep') ], "$tag yield: Sleep(0)" ) );
+            $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[0] ), _imm(0) ], "$tag yield: Sleep(0) arg" ) );
+            $mbb->add_instruction( _mi( 'call_func', [ _func('Sleep') ],             "$tag yield: Sleep(0)" ) );
             return 1;
         }
-
         my $ptr = Brocken::Lindsay::IR::Type::ptr();
         my $ts  = _vreg( "$tag.yield.ts", $ptr );
         $mbb->add_instruction( _mi( 'alloca', [ $ts, _imm(16) ], "$tag yield timespec" ) );
         zero( $mbb, $ts, 16, "$tag.yield" );
-        $mbb->add_instruction( _mi( 'mov', [ _phys( $args[0] ), $ts ], "$tag yield: nanosleep arg" ) );
-        $mbb->add_instruction( _mi( 'call_func', [ _func('nanosleep') ], "$tag yield: nanosleep(0)" ) );
+        $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[0] ), $ts ], "$tag yield: nanosleep arg" ) );
+        $mbb->add_instruction( _mi( 'call_func', [ _func('nanosleep') ],     "$tag yield: nanosleep(0)" ) );
         return 1;
     }
 
@@ -255,20 +219,20 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
         my $state = _vreg( "$tag.alive.state", $i64 );
         my $two   = _imm(2);
         $mbb->add_instruction( _mi( 'load', [ $state, _mem( $record, 48, $i64 ) ], "$tag alive: load release state" ) );
-
         if ( $platform->is_x64 ) {
+
             # setb writes only the low byte, so seed the full destination word first.
-            $mbb->add_instruction( _mi( 'mov',  [ $dst, _imm(0) ], "$tag alive result zero" ) );
-            $mbb->add_instruction( _mi( 'cmp',  [ $state, $two ], "$tag alive: state < 2" ) );
-            $mbb->add_instruction( _mi( 'setb', [$dst],            "$tag alive result" ) );
+            $mbb->add_instruction( _mi( 'mov',  [ $dst,   _imm(0) ], "$tag alive result zero" ) );
+            $mbb->add_instruction( _mi( 'cmp',  [ $state, $two ],    "$tag alive: state < 2" ) );
+            $mbb->add_instruction( _mi( 'setb', [$dst], "$tag alive result" ) );
         }
         elsif ( $platform->is_arm64 ) {
-            $mbb->add_instruction( _mi( 'cmp', [ $state, $two ], "$tag alive: state < 2" ) );
-            $mbb->add_instruction( _mi( 'cset_cc', [$dst], "$tag alive result" ) );
+            $mbb->add_instruction( _mi( 'cmp',     [ $state, $two ], "$tag alive: state < 2" ) );
+            $mbb->add_instruction( _mi( 'cset_cc', [$dst],           "$tag alive result" ) );
         }
         else {
-            $mbb->add_instruction( _mi( 'mv', [ $dst, $state ], "$tag alive: mv state" ) );
-            $mbb->add_instruction( _mi( 'sltiu', [ $dst, $two ], "$tag alive result" ) );
+            $mbb->add_instruction( _mi( 'mv',    [ $dst, $state ], "$tag alive: mv state" ) );
+            $mbb->add_instruction( _mi( 'sltiu', [ $dst, $two ],   "$tag alive result" ) );
         }
         return $dst;
     }

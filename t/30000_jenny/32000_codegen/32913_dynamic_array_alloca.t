@@ -125,6 +125,7 @@ my [i64; $n] @arr;
 @arr[0] = 5;
 exit @arr[0];
 BROCKEN
+
     # Keep the module alive: the count operand is a weak use of another instruction in the module's ownership tree.
     my ( $inspect_module, $alloc ) = find_alloc_array_call($src);
     ok $alloc, 'the alloc_array call is present';

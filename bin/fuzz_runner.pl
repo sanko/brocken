@@ -16,9 +16,9 @@ my $max_vars = 5;
 my $count;
 my $case_id;
 my $minimize_id;
-my $max_tests = 500;
+my $max_tests  = 500;
 my $max_rounds = 20;
-my $profile = 'general';
+my $profile    = 'general';
 my $help;
 GetOptions(
     'time-limit|t=i' => \$time_limit,
@@ -60,11 +60,7 @@ USAGE
 # Minimization mode. --id and --minimize are intentionally exclusive: one replays a case, the other rewrites it.
 if ( defined $minimize_id ) {
     die "--id and --minimize are mutually exclusive\n" if defined $case_id;
-    my $result = Brocken::Fuzz::minimize_case_id(
-        $minimize_id,
-        max_tests  => $max_tests,
-        max_rounds => $max_rounds,
-    );
+    my $result   = Brocken::Fuzz::minimize_case_id( $minimize_id, max_tests => $max_tests, max_rounds => $max_rounds );
     my $baseline = $result->{baseline};
     if ( $baseline->{status} eq 'pass' ) {
         print "Case $minimize_id: PASS\n";
@@ -90,12 +86,9 @@ if ( defined $case_id ) {
         exit(1);
     }
 }
+
 # --count is a survey: collect the full pass/fail breakdown. Only the time-limited loop stops on the first failure.
-my $fuzz = Brocken::Fuzz->new(
-    defined $seed ? ( seed => $seed ) : (),
-    profile      => $profile,
-    bail_on_fail => !defined $count,
-);
+my $fuzz = Brocken::Fuzz->new( defined $seed ? ( seed => $seed ) : (), profile => $profile, bail_on_fail => !defined $count );
 if ( defined $count ) {
     my $results = $fuzz->fuzz( $count, $max_ops, $max_vars );
     my $pass    = grep { $_->{status} eq 'pass' } $results->@*;

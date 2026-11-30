@@ -16,9 +16,9 @@ Brocken::ICB - Isolate Control Block layout constants
 =head1 DESCRIPTION
 
 An isolate's control block is the 320-byte structure at the base of its heap, holding everything the runtime needs to
-keep running: where the allocator is, how much fuel is left, what went wrong, where exceptions are going, and the scratch
-space the zero-cost unwinder needs while transferring control to a landing pad. This module is the layout of that
-structure, as constants.
+keep running: where the allocator is, how much fuel is left, what went wrong, where exceptions are going, and the
+scratch space the zero-cost unwinder needs while transferring control to a landing pad. This module is the layout of
+that structure, as constants.
 
 It exists because two things have to agree on those offsets. The runtime, written in Brocken, reaches its own fields
 with accessor functions, and the linker and the debug machinery in Perl need the same offsets as plain integers. Rather
@@ -128,8 +128,8 @@ The lazily built C<%ENV> table, cached here after the first read.
 
 =item 232 - C<STATE_TABLE>
 
-The isolate's persistent lexical storage table. The compiler allocates it on first use and stores one 16-byte guard/value
-cell per C<state> declaration.
+The isolate's persistent lexical storage table. The compiler allocates it on first use and stores one 16-byte
+guard/value cell per C<state> declaration.
 
 =item 240 - C<UNWIND_IP>
 
@@ -158,11 +158,12 @@ Scratch slot for the in-flight exception wrapper, so landing code can recover it
 =item 288 - C<SHARED_HEAP>
 
 Pointer to the process-owned heap state block. Zero for the main ICB and every isolate, which makes allocator accessors
-alias the ICB itself. A shared-memory thread keeps its control words in the ICB and points this field at a shared block.
+alias the ICB itself. A shared-memory thread keeps its control words in the ICB and points this field at a shared
+block.
 
 When C<SHARED_HEAP> is nonzero the state block reuses the 320-byte header for allocator metadata. C<SHARED_LOCK> is 184
-(a 64-byte process-owned mutex slot) in that shared block. The re-entrancy words stay on each ICB view instead: checking
-a shared owner word before taking the mutex would itself be a data race.
+(a 64-byte process-owned mutex slot) in that shared block. The re-entrancy words stay on each ICB view instead:
+checking a shared owner word before taking the mutex would itself be a data race.
 
 =item 296 - C<SHARED_LOCK_OWNER>
 
@@ -174,8 +175,9 @@ This view's re-entrancy count for nested allocator, RC, and collector boundaries
 
 =item 312 - C<THREAD_ID>
 
-Zero on the main ICB and every isolate. A shared-memory worker seeds this private word with its platform thread id, which
-prefixes runtime and compiler-emitted diagnostics with C<[thread ID]> without changing single-thread message text.
+Zero on the main ICB and every isolate. A shared-memory worker seeds this private word with its platform thread id,
+which prefixes runtime and compiler-emitted diagnostics with C<[thread ID]> without changing single-thread message
+text.
 
 =item 320 - C<SIZE>
 
@@ -227,14 +229,13 @@ C<ERR_OK>, C<ERR_OOM>, C<ERR_NO_FUEL>, C<ERR_SECURITY>, C<ERR_DIV_ZERO>, and C<E
 
 The field list is in the order the runtime initializes them, with the compiler-managed state table appended after the
 process fields and the native-unwind scratch slots appended after that. Several things the project wants on an isolate
-are not here yet:
-an isolated-thread count, a root set beyond the fiber list, and the fields a fiber needs beyond a bare pointer. Those
-are ahead of this.
+are not here yet: an isolated-thread count, a root set beyond the fiber list, and the fields a fiber needs beyond a
+bare pointer. Those are ahead of this.
 
 Note also that this table and the runtime's accessors are the same structure described twice. The accessors in
-F<lib/Brocken/Runtime/core.brocken> use named C<get_*> and C<set_*> calls rather than raw offsets, which is why adding a field
-means changing both, and nothing in the test suite checks that the two agree. The first 17 C<set_*> calls in the
-runtime's C<init_isolate> do currently match this field list in order, but that agreement is a convention being
+F<lib/Brocken/Runtime/core.brocken> use named C<get_*> and C<set_*> calls rather than raw offsets, which is why adding
+a field means changing both, and nothing in the test suite checks that the two agree. The first 17 C<set_*> calls in
+the runtime's C<init_isolate> do currently match this field list in order, but that agreement is a convention being
 maintained by hand rather than something enforced.
 
 =head1 LICENSE & LEGAL

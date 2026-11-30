@@ -116,8 +116,8 @@ roles into C<fields> and C<methods> before it turns them into a struct layout, a
 =head2 C<RoleDecl>
 
 A role declaration: C<name>, optional C<adjoins> of other roles, C<fields>, C<methods>, and C<requires> records. It is
-a compile-time fragment, not a class: the lowerer never gives it a class id or emits C<Role::method> symbols. A
-bare C<role NAME;> is a forward declaration.
+a compile-time fragment, not a class: the lowerer never gives it a class id or emits C<Role::method> symbols. A bare
+C<role NAME;> is a forward declaration.
 
 =head2 C<RequiresDecl> and C<Adjoin>
 

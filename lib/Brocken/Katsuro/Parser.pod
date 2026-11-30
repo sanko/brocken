@@ -119,10 +119,11 @@ from the body. The older C<< -> RetType >> spelling has been removed, and a C<su
 fails to parse.
 
 A tuple return such as C<:returns(i64, bool)> is parsed as an ordered list of type names and is supported on named subs
-and methods. Anonymous subs keep the uniform boxed closure ABI, so a tuple annotation on one is rejected. Named prototype
-declarations also accept C<:affix(library, symbol)>: C<library> is C<libc()>, C<libm()>, or a string literal DLL name, and
-C<symbol> defaults to the sub name. Native targets route these to their platform library; on Wasm, C<libc()> and
-C<libm()> calls fold to zero because there is no CRT to bind. Any other sub or method attribute is rejected.
+and methods. Anonymous subs keep the uniform boxed closure ABI, so a tuple annotation on one is rejected. Named
+prototype declarations also accept C<:affix(library, symbol)>: C<library> is C<libc()>, C<libm()>, or a string literal
+DLL name, and C<symbol> defaults to the sub name. Native targets route these to their platform library; on Wasm,
+C<libc()> and C<libm()> calls fold to zero because there is no CRT to bind. Any other sub or method attribute is
+rejected.
 
 =head2 C<if>
 
@@ -149,18 +150,28 @@ body is required.
 
 =head2 C<once> and C<permit>
 
-C<my once $o = Brocken::once_create();> and C<my semaphore $s = Brocken::semaphore_create($initial);> are feature-gated typed handles. They lower to pointer bits, require C<use feature 'brocken_shared_threads';>, and carry distinct IR families that Wasm rejects.
+C<my once $o = Brocken::once_create();> and C<my semaphore $s = Brocken::semaphore_create($initial);> are feature-gated
+typed handles. They lower to pointer bits, require C<use feature 'brocken_shared_threads';>, and carry distinct IR
+families that Wasm rejects.
 
-C<< once ($o) { ... } >> parses a scoped one-time initialization. The lowerer keeps a hidden claim token, failure flag, and saved exception, then wraps the body in hidden C<try>/C<catch>/C<finally> blocks. One thread claims and runs the body; other threads block until it publishes and then skip the body. A throw resets the object so a later caller can retry and rethrows the saved value after cleanup. Success publishes the object, and normal C<return>, C<last>, and C<next> paths also finish the claim. Fiber suspension inside the scope is rejected with C<once initialization is active>.
+C<< once ($o) { ... } >> parses a scoped one-time initialization. The lowerer keeps a hidden claim token, failure flag,
+and saved exception, then wraps the body in hidden C<try>/C<catch>/C<finally> blocks. One thread claims and runs the
+body; other threads block until it publishes and then skip the body. A throw resets the object so a later caller can
+retry and rethrows the saved value after cleanup. Success publishes the object, and normal C<return>, C<last>, and
+C<next> paths also finish the claim. Fiber suspension inside the scope is rejected with C<once initialization is
+active>.
 
-C<< permit ($s) { ... } >> parses a scoped semaphore acquisition. The lowerer waits for one permit and wraps the body in a hidden C<try>/C<finally> that posts it back on normal exit, C<return>, C<last>, C<next>, and exception unwind. Fiber suspension inside the scope is rejected with C<semaphore permit is active>. Neither scope joins the tooling lock-order graph.
+C<< permit ($s) { ... } >> parses a scoped semaphore acquisition. The lowerer waits for one permit and wraps the body
+in a hidden C<try>/C<finally> that posts it back on normal exit, C<return>, C<last>, C<next>, and exception unwind.
+Fiber suspension inside the scope is rejected with C<semaphore permit is active>. Neither scope joins the tooling
+lock-order graph.
 
 =head2 C<channel>, C<guard>, C<handoff>, C<parallel>, C<rendezvous>, C<cancellation>, and C<cancel>
 
-C<< channel ($c) { ... } >> is safe-tier scope sugar. It copies a simple scalar channel handle into a hidden local before
-the body runs, then closes that snapshot in a hidden C<try>/C<finally>. A reassignment inside the body or an early exit
-therefore cannot make the cleanup close a different handle. A non-variable handle is rejected because the parser wants
-one named scalar to snapshot.
+C<< channel ($c) { ... } >> is safe-tier scope sugar. It copies a simple scalar channel handle into a hidden local
+before the body runs, then closes that snapshot in a hidden C<try>/C<finally>. A reassignment inside the body or an
+early exit therefore cannot make the cleanup close a different handle. A non-variable handle is rejected because the
+parser wants one named scalar to snapshot.
 
 C<< guard (TYPE $name = EXPR) { ... } >> is safe-tier guarded state. TYPE must be an immediate scalar type; managed
 types and raw lock handles stay with the explicit typed-handle APIs. The parser creates a hidden mutex, binds C<$name>
@@ -175,23 +186,23 @@ literal no greater than 64 and defaults to one. EXPR is evaluated once in the pa
 mutex. The parser creates an ordinary deep-copy channel, sends one copy of the seed per worker, and generates one
 static isolate worker. Each worker receives its copy, binds it to C<$name> as a lexical of its own body, and runs the
 user statements. The mutex stays in the parent because isolates deliberately clear every shared capability bit; the
-worker never sees the channel or mutex handle. A hidden C<try>/C<finally> joins every worker and closes the channel. The
-payload follows the same lexical rules as C<guard>: reads after the scope, shadowing an outer lexical, and later
+worker never sees the channel or mutex handle. A hidden C<try>/C<finally> joins every worker and closes the channel.
+The payload follows the same lexical rules as C<guard>: reads after the scope, shadowing an outer lexical, and later
 redeclarations are compile errors. Wasm rejects the generated mutex and isolates through the shared-thread guards.
 
 C<< parallel (N) { ... } >> is the safe collective scope. C<N> must be a positive integer literal no greater than 64.
 The parser generates one static worker sub, one barrier, N worker handles, and a hidden C<try>/C<finally> that joins
 every handle. The worker sub is appended as a top-level declaration with the implicit barrier as its only parameter, so
 it does not capture parent state; inside a cancellation scope it also receives the active token as a typed
-C<Atomic<i64>> parameter. C<rendezvous();> is legal only in that body and lowers to a wait on the implicit
-barrier; it has no user-supplied participant count. These forms do not add runtime helpers and are rejected on Wasm by
-the existing shared-thread guard.
+C<Atomic<i64>> parameter. C<rendezvous();> is legal only in that body and lowers to a wait on the implicit barrier; it
+has no user-supplied participant count. These forms do not add runtime helpers and are rejected on Wasm by the existing
+shared-thread guard.
 
 C<< cancellation ($token) { ... } >> is safe-tier cooperative cancellation. It creates a hidden C<Atomic<i64>> token,
 binds C<$token> to it as a lexical of the body, and records the name while the body is parsed. A token that shadows an
-existing lexical or guard payload is a compile error, as is a later redeclaration of the same name. The parser emits
-an enter marker before the user body and a leave marker after it; the lowerer uses those markers to install the token
-at loop checks, calls, channel operations, and thread creation. C<cancellation> inside a C<handoff> body is rejected
+existing lexical or guard payload is a compile error, as is a later redeclaration of the same name. The parser emits an
+enter marker before the user body and a leave marker after it; the lowerer uses those markers to install the token at
+loop checks, calls, channel operations, and thread creation. C<cancellation> inside a C<handoff> body is rejected
 because isolates clear every shared capability bit; C<handoff> inside a cancellation scope is rejected for the same
 reason.
 
@@ -282,18 +293,18 @@ The set of known subs is collected by a flat scan of the whole token stream (the
 may name a sub declared later in the file; no prototype is required for the forward reference. A type keyword may be a
 sub name too (C<sub i64() { ... }>), so it takes part in exactly the same rules as an ordinary identifier.
 
-A known sub followed by C<[...]> uses Perl's bracketed array-reference call form: C<< Mutex[i64] >> parses as
-C<< Mutex([i64()]) >>, and C<< RwLock[Array[i64]] >> nests the same way. This is ordinary call syntax, not type
-parsing: the brackets build one anonymous arrayref argument and the callee decides what it means. The name is still a
-bareword before C<(>, C<< -> >>, C<{>/C<}>, and C<< => >>, where those tokens introduce a parenthesised call, a
-method/field access, a subscript, or a hash key respectively.
+A known sub followed by C<[...]> uses Perl's bracketed array-reference call form: C<< Mutex[i64] >> parses as C<<
+Mutex([i64()]) >>, and C<< RwLock[Array[i64]] >> nests the same way. This is ordinary call syntax, not type parsing:
+the brackets build one anonymous arrayref argument and the callee decides what it means. The name is still a bareword
+before C<(>, C<< -> >>, C<{>/C<}>, and C<< => >>, where those tokens introduce a parenthesised call, a method/field
+access, a subscript, or a hash key respectively.
 
 The argument list is syntactic, not inferred from the signature. C<< render 'Test' >> on a zero-parameter sub parses
 the same way as any other paren-less call and is then an ordinary arity error. Whether a name is called at all is
-decided by what follows it: C<[> starts the bracketed arrayref call above; a list terminator such as C<,>, C<;>,
-C<)>, or C<]> makes it a zero-argument call -- the C<i64> in C<< Mutex[i64] >> is called this way. Everywhere else a
-term becomes the arguments. Because a known sub name is special in this way, an unknown bareword is not silently
-turned into a call; it remains an identifier and is rejected later if it is not a valid expression.
+decided by what follows it: C<[> starts the bracketed arrayref call above; a list terminator such as C<,>, C<;>, C<)>,
+or C<]> makes it a zero-argument call -- the C<i64> in C<< Mutex[i64] >> is called this way. Everywhere else a term
+becomes the arguments. Because a known sub name is special in this way, an unknown bareword is not silently turned into
+a call; it remains an identifier and is rejected later if it is not a valid expression.
 
 =head1 FEATURE GATES
 
@@ -348,7 +359,8 @@ language can inspect.
 The C<use> statement is recognized only in the C<use feature "NAME"> form, and the features it sets are consulted in
 C<is_type> for the two gated type groups. C<parallel> and C<cancellation> also record C<brocken_shared_threads> so
 their generated barrier, thread, and atomic intrinsics pass the lowerer gate; they do not expose those raw handles to
-the programmer. A feature that is neither C<brocken_native_types> nor C<brocken_shared_threads> is accepted and ignored.
+the programmer. A feature that is neither C<brocken_native_types> nor C<brocken_shared_threads> is accepted and
+ignored.
 
 There is no C<do> or C<until> loop form, so C<While> nodes are always a plain C<while> in practice, and no C<unless>
 conditional even though the lexer has the keyword.

@@ -13,7 +13,6 @@ my @native_targets = grep { $_->[0] ne 'wasm32-unknown-wasi' } executable_target
 sub answers( $source, $want, $label ) {
     Test2::Tools::Brocken::answers( $source, $want, $label, targets => [@native_targets] );
 }
-
 subtest 'array_map applies a closure to every element' => sub {
     answers( <<'BROCKEN', 136, 'doubles each element and adds a captured value' );
 my ptr $hb = Brocken::heap_base();
@@ -38,7 +37,6 @@ my ptr $out = Brocken::Runtime::array_map($hb, $a, $f);
 exit Brocken::load_i64(Brocken::ptr_add($out, 8));
 BROCKEN
 };
-
 subtest 'array_grep keeps the elements whose closure answer is true' => sub {
     answers( <<'BROCKEN', 13, 'keeps the odd elements in order' );
 my ptr $hb = Brocken::heap_base();
@@ -61,5 +59,4 @@ my ptr $out = Brocken::Runtime::array_grep($hb, $a, $f);
 exit Brocken::load_i64(Brocken::ptr_add($out, 8));
 BROCKEN
 };
-
 done_testing;

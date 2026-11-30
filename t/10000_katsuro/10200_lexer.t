@@ -70,17 +70,17 @@ subtest 'FLOAT token for float literals' => sub {
     is scalar @nums,        0,    'no NUM tokens from float literals';
 };
 subtest 'no is a keyword for compatibility pragmas' => sub {
-    my $lexer  = Brocken::Katsuro::Lexer->new( source => 'no strict; no warnings;' );
-    my $tokens = $lexer->lex();
+    my $lexer    = Brocken::Katsuro::Lexer->new( source => 'no strict; no warnings;' );
+    my $tokens   = $lexer->lex();
     my @keywords = grep { $_->{type} eq 'KEYWORD' } @$tokens;
     is( [ map { $_->{value} } @keywords ], [qw[no no]], 'both no tokens are KEYWORD' );
 };
 subtest 'version literals for use VERSION' => sub {
-    my $lexer  = Brocken::Katsuro::Lexer->new( source => 'use v5.42; use 5.004;' );
-    my $tokens = $lexer->lex();
+    my $lexer    = Brocken::Katsuro::Lexer->new( source => 'use v5.42; use 5.004;' );
+    my $tokens   = $lexer->lex();
     my @versions = grep { $_->{type} eq 'VERSION' || $_->{type} eq 'FLOAT' } @$tokens;
-    is( [ map { $_->{type} } @versions ], [qw[VERSION FLOAT]], 'v-string and decimal version token kinds' );
-    is( [ map { $_->{value} } @versions ], [ 'v5.42', 5.004 ], 'version values are preserved' );
+    is( [ map { $_->{type} } @versions ],  [qw[VERSION FLOAT]], 'v-string and decimal version token kinds' );
+    is( [ map { $_->{value} } @versions ], [ 'v5.42', 5.004 ],  'version values are preserved' );
 };
 subtest 'FLOAT/NUM disambiguation: integer after float' => sub {
     my $lexer  = Brocken::Katsuro::Lexer->new( source => '3.14 99' );
@@ -138,10 +138,9 @@ subtest 'Lexer recognizes ++ and -- as single operators' => sub {
     is( scalar( grep { $_ eq '-' } @ops ), 0, 'no bare - token produced for --' );
 };
 subtest 'historical numeric spellings' => sub {
-    my $lexer  = Brocken::Katsuro::Lexer->new( source => '0b1010 0xFF 0755 1_000 1_000.5 0..3' );
-    my @tokens = grep { $_->{type} ne 'EOF' } @{ $lexer->lex() };
+    my $lexer    = Brocken::Katsuro::Lexer->new( source => '0b1010 0xFF 0755 1_000 1_000.5 0..3' );
+    my @tokens   = grep { $_->{type} ne 'EOF' } @{ $lexer->lex() };
     my @literals = grep { $_->{type} eq 'NUM' || $_->{type} eq 'FLOAT' } @tokens;
-
     is(
         [ map { $_->{type} } @literals ],
         [qw[NUM NUM NUM NUM FLOAT NUM NUM]],
@@ -164,27 +163,24 @@ subtest 'invalid octal digits are rejected' => sub {
 };
 subtest 'mutex, condvar, rwlock, barrier, and lock keywords' => sub {
     my $lexer = Brocken::Katsuro::Lexer->new(
-        source => 'my mutex $mu; my condvar $cv; my rwlock $rw; my barrier $bar; lock ($mu) { } read_lock ($rw) { } write_lock ($rw) { }'
-    );
-    my $tokens = $lexer->lex();
+        source => 'my mutex $mu; my condvar $cv; my rwlock $rw; my barrier $bar; lock ($mu) { } read_lock ($rw) { } write_lock ($rw) { }' );
+    my $tokens   = $lexer->lex();
     my @keywords = map { $_->{value} } grep { $_->{type} eq 'KEYWORD' } @$tokens;
-    ok( ( grep { $_ eq 'mutex' } @keywords ),     'mutex lexes as a type keyword' );
-    ok( ( grep { $_ eq 'condvar' } @keywords ),   'condvar lexes as a type keyword' );
-    ok( ( grep { $_ eq 'rwlock' } @keywords ),    'rwlock lexes as a type keyword' );
-    ok( ( grep { $_ eq 'barrier' } @keywords ),   'barrier lexes as a type keyword' );
-    ok( ( grep { $_ eq 'lock' } @keywords ),      'lock lexes as a statement keyword' );
-    ok( ( grep { $_ eq 'read_lock' } @keywords ), 'read_lock lexes as a statement keyword' );
+    ok( ( grep { $_ eq 'mutex' } @keywords ),      'mutex lexes as a type keyword' );
+    ok( ( grep { $_ eq 'condvar' } @keywords ),    'condvar lexes as a type keyword' );
+    ok( ( grep { $_ eq 'rwlock' } @keywords ),     'rwlock lexes as a type keyword' );
+    ok( ( grep { $_ eq 'barrier' } @keywords ),    'barrier lexes as a type keyword' );
+    ok( ( grep { $_ eq 'lock' } @keywords ),       'lock lexes as a statement keyword' );
+    ok( ( grep { $_ eq 'read_lock' } @keywords ),  'read_lock lexes as a statement keyword' );
     ok( ( grep { $_ eq 'write_lock' } @keywords ), 'write_lock lexes as a statement keyword' );
 };
 #
 subtest 'once, semaphore, and permit keywords' => sub {
-    my $lexer = Brocken::Katsuro::Lexer->new(
-        source => 'my once $o; my semaphore $s; once ($o) { } permit ($s) { }'
-    );
-    my $tokens = $lexer->lex();
+    my $lexer    = Brocken::Katsuro::Lexer->new( source => 'my once $o; my semaphore $s; once ($o) { } permit ($s) { }' );
+    my $tokens   = $lexer->lex();
     my @keywords = map { $_->{value} } grep { $_->{type} eq 'KEYWORD' } @$tokens;
     ok( ( grep { $_ eq 'once' } @keywords ),      'once lexes as a type and scope keyword' );
-    ok( ( grep { $_ eq 'semaphore' } @keywords ),  'semaphore lexes as a type keyword' );
-    ok( ( grep { $_ eq 'permit' } @keywords ),     'permit lexes as a statement keyword' );
+    ok( ( grep { $_ eq 'semaphore' } @keywords ), 'semaphore lexes as a type keyword' );
+    ok( ( grep { $_ eq 'permit' } @keywords ),    'permit lexes as a statement keyword' );
 };
 done_testing;

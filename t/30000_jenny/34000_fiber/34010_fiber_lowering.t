@@ -113,9 +113,8 @@ my $dyn  = Brocken::Lindsay::IR::Type::dynamic();
     my @cases = (
         [ x86_64  => 'x86_64-unknown-linux-gnu',  'Brocken::Jenny::Lowerer::X86_64' ],
         [ aarch64 => 'aarch64-unknown-linux-gnu', 'Brocken::Jenny::Lowerer::ARM64' ],
-        [ riscv64 => 'riscv64-unknown-linux-gnu', 'Brocken::Jenny::Lowerer::RISCV64' ],
+        [ riscv64 => 'riscv64-unknown-linux-gnu', 'Brocken::Jenny::Lowerer::RISCV64' ]
     );
-
     for my $case (@cases) {
         my ( $label, $triple, $class ) = @$case;
         my $b      = Brocken::Lindsay::IR::Builder->new();
@@ -130,6 +129,7 @@ my $dyn  = Brocken::Lindsay::IR::Type::dynamic();
         my $lowerer = $class->new( platform => Brocken::Katsuro::Platform::parse($triple) );
         my $mf      = $lowerer->lower($main);
         my $stores  = 0;
+
         for my $mbb ( $mf->blocks->@* ) {
             for my $inst ( $mbb->instructions->@* ) {
                 $stores++ if $inst->opcode eq 'store' && $inst->comment eq 'FCB.parent = resuming fiber';
@@ -144,9 +144,8 @@ my $dyn  = Brocken::Lindsay::IR::Type::dynamic();
     my @cases = (
         [ x86_64  => 'x86_64-unknown-linux-gnu',  'Brocken::Jenny::Lowerer::X86_64' ],
         [ aarch64 => 'aarch64-unknown-linux-gnu', 'Brocken::Jenny::Lowerer::ARM64' ],
-        [ riscv64 => 'riscv64-unknown-linux-gnu', 'Brocken::Jenny::Lowerer::RISCV64' ],
+        [ riscv64 => 'riscv64-unknown-linux-gnu', 'Brocken::Jenny::Lowerer::RISCV64' ]
     );
-
     for my $case (@cases) {
         my ( $label, $triple, $class ) = @$case;
         my $b      = Brocken::Lindsay::IR::Builder->new();
@@ -163,17 +162,18 @@ my $dyn  = Brocken::Lindsay::IR::Type::dynamic();
         my $mallocs  = 0;
         my $fcb_base = 0;
         my $fcb_off  = 0;
+
         for my $mbb ( $mf->blocks->@* ) {
             for my $inst ( $mbb->instructions->@* ) {
                 push @comments, $inst->comment if defined $inst->comment;
                 $mallocs++  if $inst->opcode eq 'call_func' && ( $inst->comment // '' ) =~ /fiber block: malloc\z/;
-                $fcb_base++ if $inst->opcode eq 'mov' && $inst->comment eq 'fiber FCB = block';
-                $fcb_off++  if $inst->opcode eq 'add' && $inst->comment eq 'fiber FCB += stack_sz';
+                $fcb_base++ if $inst->opcode eq 'mov'       && $inst->comment eq 'fiber FCB = block';
+                $fcb_off++  if $inst->opcode eq 'add'       && $inst->comment eq 'fiber FCB += stack_sz';
             }
         }
-        ok $mallocs,  "$label fiber_create mallocs one stack/FCB block";
-        ok $fcb_base, "$label fiber FCB starts at the owned block";
-        ok $fcb_off,  "$label fiber FCB is offset from the owned block";
+        ok $mallocs,                                                        "$label fiber_create mallocs one stack/FCB block";
+        ok $fcb_base,                                                       "$label fiber FCB starts at the owned block";
+        ok $fcb_off,                                                        "$label fiber FCB is offset from the owned block";
         ok !grep( { $_ eq 'fiber stack' || $_ eq 'fiber FCB' } @comments ), "$label fiber storage is not alloca'd";
     }
 }
@@ -234,6 +234,7 @@ my $dyn  = Brocken::Lindsay::IR::Type::dynamic();
     my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => Brocken::Katsuro::Platform::parse('x86_64-unknown-linux-gnu') );
     my $mf      = $lowerer->lower($func);
     my %opcodes;
+
     for my $mbb ( $mf->blocks->@* ) {
         for my $inst ( $mbb->instructions->@* ) {
             $opcodes{ $inst->opcode }++;
@@ -257,12 +258,13 @@ my $dyn  = Brocken::Lindsay::IR::Type::dynamic();
     my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => Brocken::Katsuro::Platform::parse('x86_64-unknown-linux-gnu') );
     my $mf      = $lowerer->lower($func);
     my %opcodes;
+
     for my $mbb ( $mf->blocks->@* ) {
         for my $inst ( $mbb->instructions->@* ) {
             $opcodes{ $inst->opcode }++;
         }
     }
-    ok $opcodes{load},     'fiber_done loads FCB.done';
+    ok $opcodes{load},      'fiber_done loads FCB.done';
     ok !$opcodes{ctx_swap}, 'fiber_done does not switch fibers';
 }
 done_testing;

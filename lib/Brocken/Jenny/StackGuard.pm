@@ -150,12 +150,10 @@ package Brocken::Jenny::StackGuard v0.0.1 {
         if ( $native_eh && $platform->is_x64 && ( $platform->format eq 'elf' || $platform->format eq 'pe' ) ) {
             my $raise = $platform->format eq 'pe' ? 'Brocken::Runtime::__seh_raise' : 'Brocken::Runtime::__eh_raise';
             my ($arg0) = $platform->abi->argument_locations( ['int'] )->@*;
-            $fail->add_instruction(
-                _mi( 'store', [ _mem( $hb_vreg, Brocken::ICB::THROWN_VALUE, $i64 ), $err ], 'stk: thrown_value = ERR_STACK' ) );
+            $fail->add_instruction( _mi( 'store', [ _mem( $hb_vreg, Brocken::ICB::THROWN_VALUE, $i64 ), $err ], 'stk: thrown_value = ERR_STACK' ) );
             $fail->add_instruction( _mi( 'mov', [ _phys($arg0), _vreg( '%__heap_base', $ptr ) ], 'stk: raise arg0 = heap base' ) );
             $fail->add_instruction(
-                _mi( 'call_func', [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'func', value => $raise ) ],
-                    'stk: native raise' ) );
+                _mi( 'call_func', [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'func', value => $raise ) ], 'stk: native raise' ) );
             $fail->add_instruction( _mi( 'jmp', [ _label('%stk.graceful') ], 'stk: raise returns only when unhandled' ) );
             my $grace = Brocken::Jenny::MIR::MachineBasicBlock->new( name => '%stk.graceful' );
             $grace->add_instruction( _mi( 'label', [ _label('%stk.graceful') ],                      'stk: graceful' ) );
@@ -245,7 +243,7 @@ package Brocken::Jenny::StackGuard v0.0.1 {
         my $want = _vreg( "%stk.$tag.want", $ptr );
         my $env  = _vreg( "%stk.$tag.env",  $ptr );
         $mbb->add_instruction( _mi( 'load', [ $want, _mem( $target, $fcb->{entry_want}, $ptr ) ], 'stk: param1 = entry want' ) );
-        $mbb->add_instruction( _mi( 'load', [ $env,  _mem( $target, $fcb->{entry_env},  $ptr ) ], 'stk: param2 = entry env' ) );
+        $mbb->add_instruction( _mi( 'load', [ $env,  _mem( $target, $fcb->{entry_env}, $ptr ) ],  'stk: param2 = entry env' ) );
         $mbb->add_instruction( _mi( 'mov',  [ _phys($arg1), $want ], 'stk: param1 = want' ) );
         $mbb->add_instruction( _mi( 'mov',  [ _phys($arg2), $env ],  'stk: param2 = env' ) );
         return 1;

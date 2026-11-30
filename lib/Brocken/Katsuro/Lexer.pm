@@ -3,13 +3,13 @@ use feature qw[class];
 no warnings qw[experimental::class];
 class Brocken::Katsuro::Lexer v0.0.1 {
     use Carp qw[croak];
-    field $source : param;
+    field $source   : param;
     field $filename : param = '(eval)';
-    field $pod6 : param = 0;                 # opt-in: keep POD as structured tokens instead of skipping it
-    field $regex_capture_count = 0;          # capture groups seen while compiling the current regex body
-    field $pos  = 0;
-    field $line = 1;
-    field $col  = 1;
+    field $pod6     : param = 0;          # opt-in: keep POD as structured tokens instead of skipping it
+    field $regex_capture_count = 0;       # capture groups seen while compiling the current regex body
+    field $pos                 = 0;
+    field $line                = 1;
+    field $col                 = 1;
     my %KEYWORDS = map { $_ => 1 } qw[
         my our state local const type sub method class role requires adjoin has field ADJUST DESTROY package
         return exit fiber yield transfer try catch finally throw defer die warn
@@ -75,7 +75,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
                         my $newline = index( $remaining, "\n", $offset );
                         my $end     = $newline < 0 ? $len : $newline + 1;
                         my $text    = substr( $remaining, $offset, $end - $offset );
-                        $offset     = $end;
+                        $offset = $end;
                         if ( $text =~ /^=cut\b/ ) {
                             $skip = $offset;
                             last;
@@ -136,7 +136,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             # special followed by an identifier, so the ordinary "reserved but not implemented" diagnostic is unchanged.
             if ( $pod6 && $remaining =~ /^\$=(?=pod(?![\w:]))/ ) {
                 push @tokens, $self->_token( 'SPECIAL', '$=pod' );
-                $self->_advance_pos( 5 );
+                $self->_advance_pos(5);
                 next;
             }
 
@@ -170,8 +170,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             if ( $remaining =~ /^(0(?:_?[0-7])+)/ ) {
                 my $raw  = $1;
                 my $tail = substr( $remaining, length($raw) );
-                croak "Invalid octal digit '$1' in numeric literal at $filename line $line, col $col"
-                    if $tail =~ /^_?([89])/;
+                croak "Invalid octal digit '$1' in numeric literal at $filename line $line, col $col" if $tail =~ /^_?([89])/;
                 push @tokens, $self->_token( 'NUM', $self->_integer_value( $raw, 8 ) );
                 $self->_advance_pos( length($raw) );
                 next;
@@ -209,8 +208,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
                 my $close = substr( $remaining, 0, 1 );
                 my $style = $close eq '"' ? 'double' : 'single';
                 my $val   = $self->_decode_string_body($raw);
-                push @tokens,
-                    $self->_token( 'STRING', $val, quote => $style, raw => $raw, quote_close => $close );
+                push @tokens, $self->_token( 'STRING', $val, quote => $style, raw => $raw, quote_close => $close );
                 $self->_advance_pos( length($raw) + 2 );    # account for quotes
                 next;
             }
@@ -219,7 +217,8 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             # Postfix dereference tokens come before `->` so `->@*` is one operator rather than `->` followed by a
             # sigil the general rules cannot lex (`@*` and `%*` have no identifier after the sigil).
             if ( $remaining
-                =~ /^(->\$\*|->@\*|->%\*|->@\[|->@\{|<<=|>>=|<<|>>|<=>|==|!=|=~|!~|<=|>=|=>|->|\+\+|\-\-|\&\&|\|\|=|\|\||\/\/=|\/\/|\+=|-=|\*=|\/=|%=|\&=|\|=|\^=|\.=|\.\.\.?)/ ) {
+                =~ /^(->\$\*|->@\*|->%\*|->@\[|->@\{|<<=|>>=|<<|>>|<=>|==|!=|=~|!~|<=|>=|=>|->|\+\+|\-\-|\&\&|\|\|=|\|\||\/\/=|\/\/|\+=|-=|\*=|\/=|%=|\&=|\|=|\^=|\.=|\.\.\.?)/
+            ) {
                 my $val = $1;
                 push @tokens, $self->_token( 'OP', $val );
                 $self->_advance_pos( length($val) );
@@ -264,7 +263,6 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         # `=cut` belongs to Perl POD's skip form. In Pod6 mode it simply ends a region; `=end NAME` is consumed by the
         # matching `=begin` scanner below, but a stray one is still harmless.
         return { tokens => [], consumed => $first_end } if $directive eq 'cut' || $directive eq 'end';
-
         my ( $name, $config );
         if ( $directive eq 'begin' || $directive eq 'for' ) {
             ( $name, $config ) = $rest =~ /^([A-Za-z_][\w:-]*)(?:\s+(.*))?$/;
@@ -283,24 +281,14 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             $argument = $1;
             $config   = $2 // '';
         }
-
         my $raw_token = sub ( $body, $consumed ) {
             my $raw = substr( $remaining, 0, $consumed );
             return {
-                tokens => [
-                    $self->_token(
-                        'POD', $raw,
-                        directive => $directive,
-                        name      => $name,
-                        config    => $config,
-                        argument  => $argument,
-                        body      => $body,
-                    )
-                ],
-                consumed => $consumed,
+                tokens =>
+                    [ $self->_token( 'POD', $raw, directive => $directive, name => $name, config => $config, argument => $argument, body => $body ) ],
+                consumed => $consumed
             };
         };
-
         if ( $directive eq 'begin' ) {
             my $scan     = $first_end;
             my $body     = '';
@@ -343,16 +331,15 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         my $cursor = length($op);
         $cursor++ while substr( $remaining, $cursor, 1 ) =~ /[ \t]/;
         return undef if substr( $remaining, $cursor, 2 ) eq '=>';
-
         my $delim = substr( $remaining, $cursor, 1 );
         return undef unless defined $delim && $delim =~ m{^[\(\{\[\<\|\!\#~/'"]$};
-
-        my %paired  = ( '(' => ')', '{' => '}', '[' => ']', '<' => '>' );
-        my $close   = $paired{$delim} // $delim;
+        my %paired = ( '(' => ')', '{' => '}', '[' => ']', '<' => '>' );
+        my $close  = $paired{$delim} // $delim;
         my @body;
         my $depth = 0;
         my $i     = $cursor + 1;
         my $len   = length($remaining);
+
         while ( $i < $len ) {
             my $ch = substr( $remaining, $i, 1 );
             if ( $ch eq '\\' && $i + 1 < $len ) {
@@ -376,39 +363,25 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             push @body, $ch;
             $i++;
         }
-        croak "Unterminated " . ( $opt{label} // "'$op' quote-like literal" ) . " at $filename line $line, col $col"
-            if $i >= $len;
-
+        croak "Unterminated " . ( $opt{label} // "'$op' quote-like literal" ) . " at $filename line $line, col $col" if $i >= $len;
         my $raw = join '', @body;
-        my $decoded = $opt{decode}
-            ? $opt{decode}->( $raw, $delim, $close )
-            : $self->_decode_string_body( $raw, { $delim => $delim, $close => $close } );
+        my $decoded
+            = $opt{decode} ? $opt{decode}->( $raw, $delim, $close ) : $self->_decode_string_body( $raw, { $delim => $delim, $close => $close } );
         my $consumed = $i + 1;
         if ( $opt{token_type} ) {
             return {
-                token => $self->_token(
-                    $opt{token_type}, $decoded,
-                    op          => $op,
-                    pattern     => $decoded,
-                    raw         => $raw,
-                    delim       => $delim,
-                    quote_close => $close
-                ),
+                token =>
+                    $self->_token( $opt{token_type}, $decoded, op => $op, pattern => $decoded, raw => $raw, delim => $delim, quote_close => $close ),
                 length => $consumed
             };
         }
         if ( $op eq 'qw' ) {
             ( my $words = $decoded ) =~ s/\\(\s)/$1/g;
-            my @words = grep { length } split /\s+/, $words;
+            my @words = grep {length} split /\s+/, $words;
             return { token => $self->_token( 'QW', \@words, quote => 'single' ), length => $consumed };
         }
         return {
-            token => $self->_token(
-                'STRING', $decoded,
-                quote       => $op eq 'qq' ? 'double' : 'single',
-                raw         => $raw,
-                quote_close => $close
-            ),
+            token  => $self->_token( 'STRING', $decoded, quote => $op eq 'qq' ? 'double' : 'single', raw => $raw, quote_close => $close ),
             length => $consumed
         };
     }
@@ -422,34 +395,34 @@ class Brocken::Katsuro::Lexer v0.0.1 {
     # edges.
     method _lex_regex_like( $op, $remaining ) {
         my $substitution = $op eq 's';
-        my $quoted = $self->_lex_quote_like(
+        my $quoted       = $self->_lex_quote_like(
             $op, $remaining,
-            token_type => $op eq 'qr' ? 'COMPILED_REGEX' : ( $substitution ? 'SUBST' : 'REGEX' ),
-            label      => $substitution ? 'substitution pattern' : ( $op eq 'qr' ? 'compiled regex literal' : 'regex literal' ),
+            token_type => $op eq 'qr'   ? 'COMPILED_REGEX'       : ( $substitution ? 'SUBST'                  : 'REGEX' ),
+            label      => $substitution ? 'substitution pattern' : ( $op eq 'qr'   ? 'compiled regex literal' : 'regex literal' ),
             decode     => sub { $_[0] }
         );
         return undef unless $quoted;
-
         my $cursor = $quoted->{length};
         my $replacement;
         my $pattern_var;
         if ($substitution) {
+
             # A substitution pattern that is exactly a scalar name denotes a compiled descriptor at runtime. Keep the
             # name rather than compiling those bytes as a literal regex, just as Perl treats `s/$re/.../` as a dynamic
             # pattern. Only simple `$name` spellings are admitted in this slice; `${name}` and interpolation stay
             # deferred with the rest of the string-eval work.
             my $raw_pattern = $quoted->{token}{raw};
-            $pattern_var = $raw_pattern
-                if $raw_pattern =~ /^\$([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)$/;
+            $pattern_var = $raw_pattern if $raw_pattern =~ /^\$([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)$/;
         }
         if ($substitution) {
+
             # `_lex_quote_like` skips the operator at the front, so re-prefix it to the tail rather than teaching the
             # quote scanner about an arbitrary starting offset. With a non-paired delimiter the pattern's closing byte
             # is also the replacement's opening byte, so that byte has to be reinserted in the synthetic tail; paired
             # delimiters already carry their own replacement opener.
-            my $token_delim = $quoted->{token}{delim};
-            my $inserted    = $quoted->{token}{quote_close} eq $token_delim ? 1 : 0;
-            my $tail        = $op . ( $inserted ? $token_delim : '' ) . substr( $remaining, $cursor );
+            my $token_delim        = $quoted->{token}{delim};
+            my $inserted           = $quoted->{token}{quote_close} eq $token_delim ? 1 : 0;
+            my $tail               = $op . ( $inserted ? $token_delim : '' ) . substr( $remaining, $cursor );
             my $quoted_replacement = $self->_lex_quote_like(
                 $op, $tail,
                 label  => 'substitution replacement',
@@ -458,37 +431,29 @@ class Brocken::Katsuro::Lexer v0.0.1 {
                 }
             );
             return undef unless $quoted_replacement;
-
             my $raw = $quoted_replacement->{token}{raw};
             my $i   = 0;
             while ( $i < length($raw) ) {
                 my $ch = substr( $raw, $i, 1 );
                 if ( $ch eq '\\' ) { $i += 2; next; }
-                croak "Substitution replacement interpolation is not supported yet at $filename line $line, col $col"
-                    if $ch eq '$' || $ch eq '@';
+                croak "Substitution replacement interpolation is not supported yet at $filename line $line, col $col" if $ch eq '$' || $ch eq '@';
                 $i++;
             }
             $replacement = $quoted_replacement->{token}{value};
-            croak "Substitution replacement may not contain a NUL byte at $filename line $line, col $col"
-                if index( $replacement, "\0" ) >= 0;
+            croak "Substitution replacement may not contain a NUL byte at $filename line $line, col $col" if index( $replacement, "\0" ) >= 0;
             $cursor += $quoted_replacement->{length} - length($op) - $inserted;
         }
-
         my ($flag_text) = substr( $remaining, $cursor ) =~ /^([A-Za-z]+)/;
         $cursor += length($flag_text) if defined $flag_text;
-
         my %modifier;
         if ( defined $flag_text && length $flag_text ) {
             for my $letter ( split //, $flag_text ) {
-                croak "Regex modifiers are not supported yet (found '$flag_text') at $filename line $line, col $col"
-                    unless $letter =~ /^[imsx]$/;
+                croak "Regex modifiers are not supported yet (found '$flag_text') at $filename line $line, col $col" unless $letter =~ /^[imsx]$/;
                 $modifier{$letter} = 1;
             }
         }
         my $flags = join '', grep { $modifier{$_} } qw(i m s x);
-        croak "Substitution pattern variables cannot carry modifiers yet at $filename line $line, col $col"
-            if defined $pattern_var && length $flags;
-
+        croak "Substitution pattern variables cannot carry modifiers yet at $filename line $line, col $col" if defined $pattern_var && length $flags;
         my $token = $quoted->{token};
         my ( $pattern, $program, $needs_matcher, $start, $capture_count );
         my ( $anchored_start, $anchored_end ) = ( 0, 0 );
@@ -504,10 +469,8 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             $body = $self->_strip_extended_regex_body($body) if $modifier{x};
             my ( $anchored_body, $start_anchor, $end_anchor ) = $self->_split_regex_anchors($body);
             ( $anchored_start, $anchored_end ) = ( $start_anchor, $end_anchor );
-            ( $pattern, $program, $needs_matcher, $start )
-                = $self->_compile_regex_body( $anchored_body, $token->{delim}, $token->{quote_close} );
-            $needs_matcher = 1
-                if $modifier{i} || ( $modifier{m} && ( $anchored_start || $anchored_end ) );
+            ( $pattern, $program, $needs_matcher, $start ) = $self->_compile_regex_body( $anchored_body, $token->{delim}, $token->{quote_close} );
+            $needs_matcher = 1 if $modifier{i} || ( $modifier{m} && ( $anchored_start || $anchored_end ) );
             $capture_count = $regex_capture_count;
         }
         $token->{value}          = $pattern;
@@ -582,7 +545,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         my $anchored_end   = 0;
         if ( length $body && substr( $body, 0, 1 ) eq '^' ) {
             $anchored_start = 1;
-            $body = substr( $body, 1 );
+            $body           = substr( $body, 1 );
         }
         if ( length $body && substr( $body, -1, 1 ) eq '$' ) {
             my $backslashes = 0;
@@ -591,7 +554,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             }
             if ( $backslashes % 2 == 0 ) {
                 $anchored_end = 1;
-                $body = substr( $body, 0, -1 );
+                $body         = substr( $body, 0, -1 );
             }
         }
         return ( $body, $anchored_start, $anchored_end );
@@ -608,10 +571,9 @@ class Brocken::Katsuro::Lexer v0.0.1 {
     # second helper.
     method _compile_regex_body( $raw, $delim, $close ) {
         $regex_capture_count = 0;
-        my $i = 0;
+        my $i    = 0;
         my $root = $self->_parse_regex_alternation( $raw, \$i, $delim, $close, 0 );
-        croak "Unmatched ')' in regex pattern at $filename line $line, col $col"
-            if $i < length($raw) && substr( $raw, $i, 1 ) eq ')';
+        croak "Unmatched ')' in regex pattern at $filename line $line, col $col" if $i < length($raw) && substr( $raw, $i, 1 ) eq ')';
         my ( $program, $start ) = $self->_emit_regex_program($root);
         my $needs_matcher = $self->_regex_is_plain_literal($root) ? 0 : 1;
         return ( $self->_regex_display($root), $program, $needs_matcher, $start );
@@ -641,8 +603,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
                 croak "Regex quantifier has nothing to repeat at $filename line $line, col $col";
             }
             croak "Unmatched ')' in regex pattern at $filename line $line, col $col" if $ch eq ')';
-
-            my $unit = $self->_parse_regex_unit( $raw, $i, $delim, $close );
+            my $unit  = $self->_parse_regex_unit( $raw, $i, $delim, $close );
             my $quant = $self->_parse_regex_quantifier( $raw, $i );
             if ($quant) {
                 croak "Regex quantifiers cannot repeat a pattern that matches the empty string at $filename line $line, col $col"
@@ -660,14 +621,12 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         my $ch  = substr( $raw, $$i, 1 );
         my $len = length $raw;
         if ( $ch eq '\\' ) {
-            croak "A regex pattern cannot end with a backslash at $filename line $line, col $col"
-                if $$i + 1 >= $len;
+            croak "A regex pattern cannot end with a backslash at $filename line $line, col $col" if $$i + 1 >= $len;
             my $esc  = substr( $raw, $$i + 1, 1 );
             my $item = $self->_regex_escape_item( $esc, $delim, $close );
             $$i += 2;
-            return $item->{kind} eq 'class'
-                ? { kind => 'atom', type => 'B', bitmap => $item->{bits}, display => $item->{display} }
-                : { kind => 'atom', type => 'L', arg => $item->{byte}, display => $item->{display} };
+            return $item->{kind} eq 'class' ? { kind => 'atom', type => 'B', bitmap => $item->{bits}, display => $item->{display} } :
+                { kind => 'atom', type => 'L', arg => $item->{byte}, display => $item->{display} };
         }
         if ( $ch eq '[' ) {
             my ( $bits, $next, $display ) = $self->_parse_regex_class( $raw, $$i, $delim, $close );
@@ -683,28 +642,24 @@ class Brocken::Katsuro::Lexer v0.0.1 {
                 if ( $$i + 2 < $len && substr( $raw, $$i + 2, 1 ) eq ':' ) {
                     $$i += 3;
                     my $body = $self->_parse_regex_alternation( $raw, $i, $delim, $close, 1 );
-                    croak "Unterminated regex group at $filename line $line, col $col"
-                        unless $$i < $len && substr( $raw, $$i, 1 ) eq ')';
+                    croak "Unterminated regex group at $filename line $line, col $col" unless $$i < $len && substr( $raw, $$i, 1 ) eq ')';
                     $$i++;
                     return { kind => 'group', body => $body };
                 }
                 croak "Brocken regular expressions do not support group modifiers yet at $filename line $line, col $col";
             }
             $regex_capture_count++;
-            croak "Regex patterns support at most 9 capture groups at $filename line $line, col $col"
-                if $regex_capture_count > 9;
+            croak "Regex patterns support at most 9 capture groups at $filename line $line, col $col" if $regex_capture_count > 9;
             my $index = $regex_capture_count;
             $$i++;
             my $body = $self->_parse_regex_alternation( $raw, $i, $delim, $close, 1 );
-            croak "Unterminated regex group at $filename line $line, col $col"
-                unless $$i < $len && substr( $raw, $$i, 1 ) eq ')';
+            croak "Unterminated regex group at $filename line $line, col $col" unless $$i < $len && substr( $raw, $$i, 1 ) eq ')';
             $$i++;
             return { kind => 'group', body => $body, capture => $index };
         }
-        croak "Brocken regular expressions do not support '$ch' yet at $filename line $line, col $col"
-            if $ch eq '^' || $ch eq '$';
-        croak "NUL bytes are not supported in regex patterns at $filename line $line, col $col" if $ch eq "\0";
-        croak "Regex patterns accept bytes only at $filename line $line, col $col" if ord($ch) > 255;
+        croak "Brocken regular expressions do not support '$ch' yet at $filename line $line, col $col" if $ch eq '^' || $ch eq '$';
+        croak "NUL bytes are not supported in regex patterns at $filename line $line, col $col"        if $ch eq "\0";
+        croak "Regex patterns accept bytes only at $filename line $line, col $col"                     if ord($ch) > 255;
         $$i++;
         return { kind => 'atom', type => 'L', arg => ord($ch), display => $ch };
     }
@@ -726,15 +681,13 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             my $end = index( $raw, '}', $$i + 1 );
             croak "Unterminated regex quantifier at $filename line $line, col $col" if $end < 0;
             my $spec = substr( $raw, $$i + 1, $end - $$i - 1 );
-            croak "Invalid regex quantifier '{$spec}' at $filename line $line, col $col"
-                unless $spec =~ /^\d+(?:,(?:\d*)?)?$/;
+            croak "Invalid regex quantifier '{$spec}' at $filename line $line, col $col" unless $spec =~ /^\d+(?:,(?:\d*)?)?$/;
             my ( $lo, $hi ) = split /,/, $spec, 2;
             $min = 0 + $lo;
             $max = !defined $hi ? $min : ( $hi eq '' ? 255 : 0 + $hi );
             croak "Regex repetition counts are limited to 254 in this slice at $filename line $line, col $col"
                 if $min > 254 || ( defined $hi && $hi ne '' && $max > 254 );
-            croak "Regex quantifier maximum $max is below minimum $min at $filename line $line, col $col"
-                if $max != 255 && $max < $min;
+            croak "Regex quantifier maximum $max is below minimum $min at $filename line $line, col $col" if $max != 255 && $max < $min;
             ( $suffix, $next ) = ( '{' . $spec . '}', $end + 1 );
         }
         else {
@@ -749,8 +702,8 @@ class Brocken::Katsuro::Lexer v0.0.1 {
     method _regex_min_width($node) {
         return 0 unless $node;
         my $kind = $node->{kind};
-        return 0 if $kind eq 'empty';
-        return 1 if $kind eq 'atom';
+        return 0                                        if $kind eq 'empty';
+        return 1                                        if $kind eq 'atom';
         return $self->_regex_min_width( $node->{body} ) if $kind eq 'group';
         if ( $kind eq 'seq' ) {
             my $width = 0;
@@ -807,14 +760,14 @@ class Brocken::Katsuro::Lexer v0.0.1 {
 
     method _regex_display($node) {
         my $kind = $node->{kind};
-        return '' if $kind eq 'empty';
+        return ''               if $kind eq 'empty';
         return $node->{display} if $kind eq 'atom';
         if ( $kind eq 'group' ) {
             my $body = $self->_regex_display( $node->{body} );
             return $node->{capture} ? '(' . $body . ')' : '(?:' . $body . ')';
         }
         return join( '|', map { $self->_regex_display($_) } $node->{branches}->@* ) if $kind eq 'alt';
-        return join( '', map { $self->_regex_display($_) } $node->{items}->@* ) if $kind eq 'seq';
+        return join( '',  map { $self->_regex_display($_) } $node->{items}->@* )    if $kind eq 'seq';
         return $self->_regex_display( $node->{node} ) . $node->{suffix} if $kind eq 'quant';
         croak "Unknown regex node '$kind' at $filename line $line, col $col";
     }
@@ -823,7 +776,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         my @records;
         my $pos = 0;
         $self->_regex_emit_record( 'F' . ( '0' x 12 ), \@records, \$pos );
-        my ( $end ) = $self->_regex_emit_record( 'E' . ( '0' x 12 ), \@records, \$pos );
+        my ($end) = $self->_regex_emit_record( 'E' . ( '0' x 12 ), \@records, \$pos );
         my $start = $self->_compile_regex_node( $root, $end, \@records, \$pos );
         return ( join( '', @records ), $start );
     }
@@ -837,10 +790,10 @@ class Brocken::Katsuro::Lexer v0.0.1 {
     }
 
     method _regex_emit_atom( $atom, $next, $records, $pos ) {
-        my $arg = $atom->{type} eq 'L' ? $atom->{arg} : 0;
+        my $arg    = $atom->{type} eq 'L' ? $atom->{arg} : 0;
         my $record = sprintf( '%s%02X%02X%02X%06X', $atom->{type}, $arg, 1, 1, $next );
         $record .= $atom->{bitmap} if $atom->{type} eq 'B';
-        my ( $address ) = $self->_regex_emit_record( $record, $records, $pos );
+        my ($address) = $self->_regex_emit_record( $record, $records, $pos );
         return $address;
     }
 
@@ -849,10 +802,8 @@ class Brocken::Katsuro::Lexer v0.0.1 {
     }
 
     method _regex_emit_clear( $mask, $next, $records, $pos ) {
-        my ($address) = $self->_regex_emit_record(
-            sprintf( 'C%02X%01X%01X%02X%06X', $mask & 0xff, ( $mask >> 8 ) & 0xff, 1, 1, $next ),
-            $records, $pos
-        );
+        my ($address)
+            = $self->_regex_emit_record( sprintf( 'C%02X%01X%01X%02X%06X', $mask & 0xff, ( $mask >> 8 ) & 0xff, 1, 1, $next ), $records, $pos );
         return $address;
     }
 
@@ -862,13 +813,9 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         if ( $kind eq 'group' ) {
             return $self->_compile_regex_node( $node->{body}, $next, $records, $pos ) unless $node->{capture};
             my $arg     = ( $node->{capture} - 1 ) * 2;
-            my ($close) = $self->_regex_emit_record(
-                sprintf( 'G%02X%02X%02X%06X', $arg + 1, 1, 1, $next ), $records, $pos
-            );
-            my $start = $self->_compile_regex_node( $node->{body}, $close, $records, $pos );
-            my ($open) = $self->_regex_emit_record(
-                sprintf( 'G%02X%02X%02X%06X', $arg, 1, 1, $start ), $records, $pos
-            );
+            my ($close) = $self->_regex_emit_record( sprintf( 'G%02X%02X%02X%06X', $arg + 1, 1, 1, $next ), $records, $pos );
+            my $start   = $self->_compile_regex_node( $node->{body}, $close, $records, $pos );
+            my ($open)  = $self->_regex_emit_record( sprintf( 'G%02X%02X%02X%06X', $arg, 1, 1, $start ), $records, $pos );
             return $open;
         }
         if ( $kind eq 'atom' ) {
@@ -876,8 +823,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
         }
         if ( $kind eq 'seq' ) {
             my $address = $next;
-            $address = $self->_compile_regex_node( $_, $address, $records, $pos )
-                for reverse $node->{items}->@*;
+            $address = $self->_compile_regex_node( $_, $address, $records, $pos ) for reverse $node->{items}->@*;
             return $address;
         }
         if ( $kind eq 'alt' ) {
@@ -898,9 +844,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
 
     method _compile_regex_quantifier( $node, $next, $records, $pos ) {
         my ( $child, $min, $max ) = ( $node->{node}, $node->{min}, $node->{max} );
-        return $self->_compile_regex_node( $child, $next, $records, $pos )
-            if $min == 1 && $max == 1;
-
+        return $self->_compile_regex_node( $child, $next, $records, $pos ) if $min == 1 && $max == 1;
         my $mask = $self->_regex_capture_mask($child);
         if ( $max == 255 ) {
             my ( $split, $index ) = $self->_regex_emit_split( 0, $next, $records, $pos );
@@ -914,14 +858,13 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             }
             return $address;
         }
-
         my $address = $next;
         for ( 1 .. $max - $min ) {
             my ( $split, $index ) = $self->_regex_emit_split( 0, $address, $records, $pos );
             my $body = $self->_compile_regex_node( $child, $address, $records, $pos );
-            $body = $self->_regex_emit_clear( $mask, $body, $records, $pos ) if $mask;
+            $body              = $self->_regex_emit_clear( $mask, $body, $records, $pos ) if $mask;
             $records->[$index] = sprintf( 'S%06X%06X', $body, $address );
-            $address = $split;
+            $address           = $split;
         }
         for ( 1 .. $min ) {
             my $body = $self->_compile_regex_node( $child, $address, $records, $pos );
@@ -953,10 +896,8 @@ class Brocken::Katsuro::Lexer v0.0.1 {
     }
 
     method _regex_class_shorthand( $kind, $negate ) {
-        my @ranges = $kind eq 'd' ? ( [ 48, 57 ] ) :
-            $kind eq 'w' ? ( [ 48, 57 ], [ 65, 90 ], [ 95, 95 ], [ 97, 122 ] ) :
-            ( [ 9, 13 ], [ 32, 32 ] );
-        my $bits = '0' x 256;
+        my @ranges = $kind eq 'd' ? ( [ 48, 57 ] ) : $kind eq 'w' ? ( [ 48, 57 ], [ 65, 90 ], [ 95, 95 ], [ 97, 122 ] ) : ( [ 9, 13 ], [ 32, 32 ] );
+        my $bits   = '0' x 256;
         for my $range (@ranges) {
             substr( $bits, $range->[0], $range->[1] - $range->[0] + 1 ) = '1' x ( $range->[1] - $range->[0] + 1 );
         }
@@ -987,8 +928,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             }
             my ( $lo, $hi, $class_bits, $part, $next ) = ( 0, 0, undef, '', $i );
             if ( $ch eq '\\' ) {
-                croak "A regex character class cannot end with a backslash at $filename line $line, col $col"
-                    if $i + 1 >= $len;
+                croak "A regex character class cannot end with a backslash at $filename line $line, col $col" if $i + 1 >= $len;
                 my $esc  = substr( $raw, $i + 1, 1 );
                 my $item = $self->_regex_escape_item( $esc, $delim, $close );
                 if ( $item->{kind} eq 'class' ) {
@@ -1009,8 +949,8 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             }
             if ( defined $class_bits ) {
                 croak "Regex character ranges need literal endpoints at $filename line $line, col $col"
-                    if $next < $len && substr( $raw, $next, 1 ) eq '-' && $next + 1 < $len
-                    && substr( $raw, $next + 1, 1 ) ne ']';
+                    if $next < $len && substr( $raw, $next, 1 ) eq '-' && $next + 1 < $len && substr( $raw, $next + 1, 1 ) ne ']';
+
                 # Fold the class shorthand into the class bitmap one byte at a time.
                 for my $byte ( 0 .. 255 ) {
                     if ( substr( $class_bits, $byte, 1 ) eq '1' ) { substr( $bits, $byte, 1 ) = '1'; }
@@ -1018,17 +958,14 @@ class Brocken::Katsuro::Lexer v0.0.1 {
                 $display .= $part;
             }
             else {
-                if ( $next < $len && substr( $raw, $next, 1 ) eq '-' && $next + 1 < $len
-                    && substr( $raw, $next + 1, 1 ) ne ']' ) {
+                if ( $next < $len && substr( $raw, $next, 1 ) eq '-' && $next + 1 < $len && substr( $raw, $next + 1, 1 ) ne ']' ) {
                     my $end_ch = substr( $raw, $next + 1, 1 );
                     my $end_part;
                     if ( $end_ch eq '\\' ) {
-                        croak "A regex character class cannot end with a backslash at $filename line $line, col $col"
-                            if $next + 2 >= $len;
+                        croak "A regex character class cannot end with a backslash at $filename line $line, col $col" if $next + 2 >= $len;
                         my $esc  = substr( $raw, $next + 2, 1 );
                         my $item = $self->_regex_escape_item( $esc, $delim, $close );
-                        croak "Regex character ranges need literal endpoints at $filename line $line, col $col"
-                            if $item->{kind} ne 'literal';
+                        croak "Regex character ranges need literal endpoints at $filename line $line, col $col" if $item->{kind} ne 'literal';
                         ( $hi, $end_part ) = ( $item->{byte}, '\\' . $esc );
                         $next += 3;
                     }
@@ -1037,8 +974,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
                         ( $hi, $end_part ) = ( ord($end_ch), $end_ch );
                         $next += 2;
                     }
-                    croak "Invalid reversed regex character range '$part-$end_part' at $filename line $line, col $col"
-                        if $hi < $lo;
+                    croak "Invalid reversed regex character range '$part-$end_part' at $filename line $line, col $col" if $hi < $lo;
                     $part .= '-' . $end_part;
                 }
                 for my $byte ( $lo .. $hi ) { substr( $bits, $byte, 1 ) = '1'; }
@@ -1048,7 +984,7 @@ class Brocken::Katsuro::Lexer v0.0.1 {
             $i    = $next;
         }
         croak "Unterminated regex character class at $filename line $line, col $col" unless $closed;
-        croak "Empty regex character class at $filename line $line, col $col" unless $have;
+        croak "Empty regex character class at $filename line $line, col $col"        unless $have;
         $bits =~ tr/01/10/ if $negated;
         return ( $bits, $i, '[' . ( $negated ? '^' : '' ) . $display . ']' );
     }

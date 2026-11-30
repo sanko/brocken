@@ -46,14 +46,10 @@ my $dyn  = Brocken::Lindsay::IR::Type::dynamic();
     my $b    = Brocken::Lindsay::IR::Builder->new();
     my $func = Brocken::Lindsay::IR::Function->new( name => 'terminating', return_type => $i32 );
     $b->position_at_end( $func->append_block('entry') );
-    my $ret = $b->build_fiber_return(
-        Brocken::Lindsay::IR::Constant->new( type => $dyn, value => 42 ), '%fret'
-    );
+    my $ret = $b->build_fiber_return( Brocken::Lindsay::IR::Constant->new( type => $dyn, value => 42 ), '%fret' );
     like $ret->render, qr/fiber_return/, 'fiber_return renders';
     like $ret->render, qr/dynamic 42/,   'fiber_return includes its boxed value';
-    my $done = $b->build_fiber_done(
-        Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 ), '%fdone'
-    );
+    my $done = $b->build_fiber_done( Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 ), '%fdone' );
     like $done->render, qr/fiber_done/, 'fiber_done renders';
     $b->build_ret( Brocken::Lindsay::IR::Constant->new( type => $i32, value => 0 ) );
     pass 'Fiber termination IR built successfully';

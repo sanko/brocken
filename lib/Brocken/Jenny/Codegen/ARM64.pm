@@ -16,7 +16,7 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
     use Brocken::Jenny::Codegen::ARM64::Encodings qw[:all];
     #
     field $platform : param;
-    field $output   : param = {};
+    field $output : param = {};
     #
     method emit_function($ir_func) {
         my $lowerer = Brocken::Jenny::Lowerer::ARM64->new( platform => $platform );
@@ -193,12 +193,12 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
         for my $block ( $func->blocks->@* ) {
             for my $inst ( $block->instructions->@* ) {
                 return 1
-                    if $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate')
-                    || $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateJoin')
-                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate')
-                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin')
-                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach')
-                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId');
+                    if $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate') ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateJoin')      ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate')     ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin')       ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach')     ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId');
             }
         }
         return 0;
@@ -1418,13 +1418,7 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
                             my $reg_num = $num_named + $j;
                             $bytes .= pack( 'V', STR_64 | ( $j << 10 ) | ( 31 << 5 ) | $reg_num );
                         }
-                        push @func_fixups,
-                            {
-                            offset  => $current_offset->(),
-                            type    => 'call_bl',
-                            target  => $func_name,
-                            library => $inst->ffi_library
-                            };
+                        push @func_fixups, { offset => $current_offset->(), type => 'call_bl', target => $func_name, library => $inst->ffi_library };
                         $bytes .= pack( 'V', BL );
                         $bytes .= pack( 'V', ADD_SP | ( $save_size << 10 ) );
                     }
@@ -1433,13 +1427,7 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
                         # `bl` leaves the return address in x30, so sp is already pointing at the first outgoing
                         # argument.  Subtracting anything put the arguments 64 bytes above where the callee reads them
                         # from, which is only visible once there is a ninth argument to read.
-                        push @func_fixups,
-                            {
-                            offset  => $current_offset->(),
-                            type    => 'call_bl',
-                            target  => $func_name,
-                            library => $inst->ffi_library
-                            };
+                        push @func_fixups, { offset => $current_offset->(), type => 'call_bl', target => $func_name, library => $inst->ffi_library };
                         $bytes .= pack( 'V', BL );
                     }
                 }

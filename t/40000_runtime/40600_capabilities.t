@@ -6,9 +6,9 @@ use Brocken;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 subtest 'capability constants' => sub {
-    is( $Brocken::CAP_SHARED_THREADS, 32, 'CAP_SHARED_THREADS remains the shared-domain enable bit' );
-    is( $Brocken::CAP_THREAD_CREATE, 64, 'CAP_THREAD_CREATE is bit 64' );
-    is( $Brocken::CAP_SHARED_MEMORY, 128, 'CAP_SHARED_MEMORY is bit 128' );
+    is( $Brocken::CAP_SHARED_THREADS,      32,  'CAP_SHARED_THREADS remains the shared-domain enable bit' );
+    is( $Brocken::CAP_THREAD_CREATE,       64,  'CAP_THREAD_CREATE is bit 64' );
+    is( $Brocken::CAP_SHARED_MEMORY,       128, 'CAP_SHARED_MEMORY is bit 128' );
     is( $Brocken::CAP_SHARED_CAPABILITIES, 224, 'the shared mask covers all three shared bits' );
     ok( $Brocken::default_capabilities & $Brocken::CAP_THREAD_CREATE, 'default capabilities allow thread creation' );
     ok( $Brocken::default_capabilities & $Brocken::CAP_SHARED_MEMORY, 'default capabilities allow shared memory' );

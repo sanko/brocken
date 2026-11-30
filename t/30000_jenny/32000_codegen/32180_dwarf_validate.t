@@ -172,21 +172,19 @@ subtest '.eh_frame_hdr structure validation' => sub {
     is( $loc1, 0x400020, 'second entry initial_location == text_base + fn[1].start' );
     cmp_ok( $loc0, '<', $loc1, 'entries sorted by initial_location' );
     cmp_ok( $fde0, '<', $fde1, 'FDE offsets in ascending order' );
-
-    my $eh       = $sections->{'.eh_frame'};
-    my $cie_len  = unpack 'L<', substr( $eh, 0, 4 );
-    my $cie_id   = unpack 'L<', substr( $eh, 4, 4 );
-    is( $cie_id, 0,      'first .eh_frame entry is a CIE' );
+    my $eh      = $sections->{'.eh_frame'};
+    my $cie_len = unpack 'L<', substr( $eh, 0, 4 );
+    my $cie_id  = unpack 'L<', substr( $eh, 4, 4 );
+    is( $cie_id,             0,    'first .eh_frame entry is a CIE' );
     is( substr( $eh, 9, 2 ), 'zR', 'CIE declares the zR augmentation' );
-
     my $fde_off = $cie_len + 4;
     my ( $fde_len, $cie_ptr ) = unpack 'L< L<', substr( $eh, $fde_off, 8 );
     is( $cie_ptr, $fde_off + 4, 'FDE CIE pointer is the distance from its field back to the CIE' );
     my $pcrel = unpack 'l<', substr( $eh, $fde_off + 8, 4 );
     is( $pcrel, 0x400000 - ( 1 + $fde_off + 8 ), 'FDE initial location is pcrel to its own field' );
     my $range = unpack 'L<', substr( $eh, $fde_off + 12, 4 );
-    is( $range, 24, 'FDE range matches the function length' );
-    is( ord( substr( $eh, $fde_off + 16, 1 ) ), 0, 'FDE has a zero-length augmentation after the range' );
+    is( $range,                                 24, 'FDE range matches the function length' );
+    is( ord( substr( $eh, $fde_off + 16, 1 ) ), 0,  'FDE has a zero-length augmentation after the range' );
     cmp_ok( $fde_len, '>', 13, 'FDE carries CFI instructions after its header' );
 };
 subtest '.eh_frame_hdr absent when eh_frame_base is 0' => sub {

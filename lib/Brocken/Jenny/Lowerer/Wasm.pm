@@ -93,18 +93,18 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                 # stub is emitted; the source front end already rejects the intrinsics, but IR can also arrive from a
                 # builder or another lowering pass. Existing isolate diagnostics and lowering stay untouched.
                 if ( $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate') ||
-                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin')  ||
-                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach') ||
-                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId')    ||
-                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadYield') ||
-                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadSleep') ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin')    ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach')  ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId')      ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadYield')   ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadSleep')   ||
                     $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadIsAlive') ||
-                    $inst->isa('Brocken::Lindsay::IR::Instruction::AtomicOp') ||
-                    $inst->isa('Brocken::Lindsay::IR::Instruction::MutexOp') ||
-                    $inst->isa('Brocken::Lindsay::IR::Instruction::CondvarOp') ||
-                    $inst->isa('Brocken::Lindsay::IR::Instruction::RwLockOp') ||
-                    $inst->isa('Brocken::Lindsay::IR::Instruction::BarrierOp') ||
-                    $inst->isa('Brocken::Lindsay::IR::Instruction::OnceOp') ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::AtomicOp')      ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::MutexOp')       ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::CondvarOp')     ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::RwLockOp')      ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::BarrierOp')     ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::OnceOp')        ||
                     $inst->isa('Brocken::Lindsay::IR::Instruction::SemaphoreOp') ) {
                     $self->_reject_wasm_thread($inst);
                 }
@@ -2165,8 +2165,8 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                     );
                 }
                 elsif ( $opcode eq 'neg' || $opcode eq 'abs' || $opcode eq 'sqrt' ) {
-                    my ($val) = $inst->operands->@*;
-                    my $kind = $inst->type ? $inst->type->kind : '';
+                    my ($val)       = $inst->operands->@*;
+                    my $kind        = $inst->type ? $inst->type->kind : '';
                     my $wide_result = 0;
                     if ( $kind eq 'float' ) {
                         my $p = $inst->type->bits >= 64 ? 'f64' : 'f32';
@@ -2182,18 +2182,13 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                         my ( $lo_src, $hi_src ) = $self->_split_i128($val);
                         my ( $lo_dst, $hi_dst ) = $self->_split_i128($inst);
                         my $zero = Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0 );
-                        $mbb->add_instruction( $self->_wasm_push_opnd( $zero, 'neg zero lo' ) );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $zero,   'neg zero lo' ) );
                         $mbb->add_instruction( $self->_wasm_push_opnd( $lo_src, 'neg lo_src' ) );
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_sub', operands => [], comment => 'neg lo' ) );
                         $mbb->add_instruction(
-                            Brocken::Jenny::MIR::MachineInstruction->new(
-                                opcode   => 'local_set',
-                                operands => [$lo_dst],
-                                comment  => 'store neg lo'
-                            )
-                        );
-                        $mbb->add_instruction( $self->_wasm_push_opnd( $zero, 'neg zero borrow' ) );
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$lo_dst], comment => 'store neg lo' ) );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $zero,   'neg zero borrow' ) );
                         $mbb->add_instruction( $self->_wasm_push_opnd( $lo_src, 'neg borrow src' ) );
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_lt_u', operands => [], comment => 'neg borrow' ) );
@@ -2216,7 +2211,7 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                                 comment  => 'save neg borrow'
                             )
                         );
-                        $mbb->add_instruction( $self->_wasm_push_opnd( $zero, 'neg zero hi' ) );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $zero,   'neg zero hi' ) );
                         $mbb->add_instruction( $self->_wasm_push_opnd( $hi_src, 'neg hi_src' ) );
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_sub', operands => [], comment => 'neg hi' ) );
@@ -2224,12 +2219,7 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_sub', operands => [], comment => 'neg hi borrow' ) );
                         $mbb->add_instruction(
-                            Brocken::Jenny::MIR::MachineInstruction->new(
-                                opcode   => 'local_set',
-                                operands => [$hi_dst],
-                                comment  => 'store neg hi'
-                            )
-                        );
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$hi_dst], comment => 'store neg hi' ) );
                         $wide_result = 1;
                     }
                     elsif ( $opcode eq 'neg' ) {
@@ -2278,7 +2268,11 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                     unless ($wide_result) {
                         my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
                         $mbb->add_instruction(
-                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$dst], comment => 'store ' . $inst->name )
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'local_set',
+                                operands => [$dst],
+                                comment  => 'store ' . $inst->name
+                            )
                         );
                     }
                 }
@@ -2604,7 +2598,6 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                     );
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_store', operands => [], comment => 'box: store header' ) );
-
                     if ($is_wide) {
                         my ( $lo, $hi ) = $self->_split_i128($val);
                         for my $half ( [ $lo, 8, 'lo' ], [ $hi, 16, 'hi' ] ) {
@@ -2639,7 +2632,12 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                                 );
                             }
                             $mbb->add_instruction(
-                                Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_store', operands => [], comment => "box: store i128 $label" ) );
+                                Brocken::Jenny::MIR::MachineInstruction->new(
+                                    opcode   => 'i64_store',
+                                    operands => [],
+                                    comment  => "box: store i128 $label"
+                                )
+                            );
                         }
                     }
                     else {
@@ -2707,7 +2705,7 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                     );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::BuildI128') ) {
-                    my ( $lo, $hi ) = $inst->operands->@*;
+                    my ( $lo,     $hi )     = $inst->operands->@*;
                     my ( $lo_dst, $hi_dst ) = $self->_split_i128($inst);
                     $mbb->add_instruction( $self->_wasm_push( $lo, 'build_i128 lo' ) );
                     $mbb->add_instruction(
@@ -2727,27 +2725,32 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                     );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::I128Word') ) {
-                    my ($wide)                  = $inst->operands->@*;
-                    my ( $lo_src, $hi_src )     = $self->_split_i128($wide);
-                    my $src                     = $inst->word == 0 ? $lo_src : $hi_src;
+                    my ($wide) = $inst->operands->@*;
+                    my ( $lo_src, $hi_src ) = $self->_split_i128($wide);
+                    my $src = $inst->word == 0 ? $lo_src : $hi_src;
                     $mbb->add_instruction( $self->_wasm_push_opnd( $src, 'i128_word ' . $inst->word ) );
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
                             opcode   => 'local_set',
-                            operands => [Brocken::Jenny::MIR::MachineOperand->new(
-                                kind => 'virt_reg', value => $inst->name, type => Brocken::Lindsay::IR::Type::i64() )],
-                            comment  => 'i128_word store ' . $inst->word
+                            operands => [
+                                Brocken::Jenny::MIR::MachineOperand->new(
+                                    kind  => 'virt_reg',
+                                    value => $inst->name,
+                                    type  => Brocken::Lindsay::IR::Type::i64()
+                                )
+                            ],
+                            comment => 'i128_word store ' . $inst->word
                         )
                     );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Incref') || $inst->isa('Brocken::Lindsay::IR::Instruction::Decref') ) {
                     my $val       = $inst->operands->[0];
                     my $op_name   = $inst->opcode;
-                    my $has_heap  = $inst->operands->[1] ? 1 : 0;
+                    my $has_heap  = $inst->operands->[1]                                                 ? 1         : 0;
                     my $suffix    = $inst->isa('Brocken::Lindsay::IR::Instruction::Incref') && $has_heap ? '_shared' : '';
                     my $func_name = 'Brocken::Runtime::' . $op_name . $suffix;
                     $mbb->add_instruction( $self->_wasm_push( $val, "$op_name arg 0" ) );
-                    if ( $has_heap ) {
+                    if ($has_heap) {
                         $mbb->add_instruction( $self->_wasm_push( $inst->operands->[1], "$op_name arg 1 (heap_base)" ) );
                     }
                     $mbb->add_instruction(
@@ -3073,46 +3076,27 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                     }
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanCreate') ) {
-                    my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
-                    my $callee = $inst->opcode eq 'chan_create_shared' ?
-                        'Brocken::Runtime::chan_create_shared' : 'Brocken::Runtime::chan_create';
-                    Brocken::Jenny::Channel::emit_wasm_call(
-                        $self, $mbb, $callee,
-                        [ $inst->operands->[0] ], $dst, 1
-                    );
+                    my $dst    = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
+                    my $callee = $inst->opcode eq 'chan_create_shared' ? 'Brocken::Runtime::chan_create_shared' : 'Brocken::Runtime::chan_create';
+                    Brocken::Jenny::Channel::emit_wasm_call( $self, $mbb, $callee, [ $inst->operands->[0] ], $dst, 1 );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanSend') ) {
-                    Brocken::Jenny::Channel::emit_wasm_call(
-                        $self, $mbb, 'Brocken::Runtime::chan_send',
-                        $inst->operands, undef
-                    );
+                    Brocken::Jenny::Channel::emit_wasm_call( $self, $mbb, 'Brocken::Runtime::chan_send', $inst->operands, undef );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanRecv') ) {
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
-                    Brocken::Jenny::Channel::emit_wasm_call(
-                        $self, $mbb, 'Brocken::Runtime::chan_recv',
-                        [ $inst->operands->[0] ], $dst, 1
-                    );
+                    Brocken::Jenny::Channel::emit_wasm_call( $self, $mbb, 'Brocken::Runtime::chan_recv', [ $inst->operands->[0] ], $dst, 1 );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanClose') ) {
-                    Brocken::Jenny::Channel::emit_wasm_call(
-                        $self, $mbb, 'Brocken::Runtime::chan_close',
-                        [ $inst->operands->[0] ], undef
-                    );
+                    Brocken::Jenny::Channel::emit_wasm_call( $self, $mbb, 'Brocken::Runtime::chan_close', [ $inst->operands->[0] ], undef );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanTrySend') ) {
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
-                    Brocken::Jenny::Channel::emit_wasm_call(
-                        $self, $mbb, 'Brocken::Runtime::chan_try_send',
-                        $inst->operands, $dst
-                    );
+                    Brocken::Jenny::Channel::emit_wasm_call( $self, $mbb, 'Brocken::Runtime::chan_try_send', $inst->operands, $dst );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanTryRecv') ) {
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
-                    Brocken::Jenny::Channel::emit_wasm_call(
-                        $self, $mbb, 'Brocken::Runtime::chan_try_recv',
-                        [ $inst->operands->[0] ], $dst, 1
-                    );
+                    Brocken::Jenny::Channel::emit_wasm_call( $self, $mbb, 'Brocken::Runtime::chan_try_recv', [ $inst->operands->[0] ], $dst, 1 );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Ret') ) {
                     if ( $inst->type->kind ne 'void' ) {
@@ -3438,9 +3422,9 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
         my $file = $inst->file // '';
         push @where, $file if length $file;
         my $line = $inst->line // 0;
-        my $col  = $inst->col // 0;
+        my $col  = $inst->col  // 0;
         push @where, 'line ' . $line if $line;
-        push @where, 'col ' . $col  if $col;
+        push @where, 'col ' . $col   if $col;
         my $name = $inst->name;
         push @where, $name if defined $name && length $name;
         push @where, $inst->opcode unless @where;

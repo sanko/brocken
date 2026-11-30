@@ -6,7 +6,6 @@ package Brocken::Jenny::Codegen v0.0.1 {
     #~ use Brocken::Jenny::Codegen::ARM64;
     #~ use Brocken::Jenny::Codegen::RISCV64;
     #~ use Brocken::Jenny::Codegen::Wasm;
-
     # Native EH has two x86-64 dispatchers: libgcc's _Unwind_* API on ELF and Windows SEH on PE. Every other target keeps
     # SJLJ/inert EH, so its core runtime must not emit any native helper. Shared here because each architecture has its
     # own emit_functions and all four backends need the same decision.
@@ -24,20 +23,14 @@ package Brocken::Jenny::Codegen v0.0.1 {
     # Output customizations are grouped under one compiler option so future image-shaping choices have a stable home.
     # strip_runtime_lines is on by default: runtime source locations dominate .brk_line in small programs, and function
     # names remain in .brk_sym for the backtrace fallback. Pass 0 to restore the old full line table.
-    my %OUTPUT_DEFAULTS = (
-        strip_runtime_lines => 1,
-        dce                 => 0,
-        abi_dce             => 0,
-        runtime_mode        => 'client',
-        runtime_library     => undef,
-        runtime_exports     => undef,
-    );
+    my %OUTPUT_DEFAULTS
+        = ( strip_runtime_lines => 1, dce => 0, abi_dce => 0, runtime_mode => 'client', runtime_library => undef, runtime_exports => undef );
 
-    sub normalize_output_options($opts = {}) {
+    sub normalize_output_options( $opts = {} ) {
         return { %OUTPUT_DEFAULTS, %{ $opts // {} } };
     }
 
-    sub output_option($opts, $name) {
+    sub output_option( $opts, $name ) {
         return normalize_output_options($opts)->{$name};
     }
 
@@ -89,15 +82,13 @@ package Brocken::Jenny::Codegen v0.0.1 {
     # client cannot load a runtime built for a different helper set. The project is unpublished, so the full
     # state-explicit helper set is the one published v1 ABI; bump this only for a future real ABI change.
     my $RUNTIME_ABI_VERSION = 1;
-
-    sub runtime_abi_version() { $RUNTIME_ABI_VERSION }
-
-    sub runtime_abi_marker() { "Brocken::Runtime::abi_v$RUNTIME_ABI_VERSION" }
+    sub runtime_abi_version() {$RUNTIME_ABI_VERSION}
+    sub runtime_abi_marker()  {"Brocken::Runtime::abi_v$RUNTIME_ABI_VERSION"}
 
     sub default_runtime_library($platform) {
         my $format = $platform && $platform->can('format') ? $platform->format : '';
-        return 'libbrocken_runtime.so' if $format eq 'elf';
-        return 'brocken_runtime.dll'   if $format eq 'pe';
+        return 'libbrocken_runtime.so'    if $format eq 'elf';
+        return 'brocken_runtime.dll'      if $format eq 'pe';
         return 'libbrocken_runtime.dylib' if $format eq 'macho';
         return undef;
     }
@@ -105,10 +96,10 @@ package Brocken::Jenny::Codegen v0.0.1 {
     # Validate and complete the ABI-DCE configuration once, so all four backends agree on defaults and unsupported
     # targets fail before emitting blobs. Wasm has no dynamic-link import path here, and Mach-O still hard-codes the
     # libSystem ordinal, so neither can host a shared-runtime ABI yet.
-    sub runtime_abi_options($output, $platform) {
-        my $opts       = normalize_output_options($output);
-        my $abi        = $opts->{abi_dce} ? 1 : 0;
-        my $mode       = $opts->{runtime_mode} // 'client';
+    sub runtime_abi_options( $output, $platform ) {
+        my $opts = normalize_output_options($output);
+        my $abi  = $opts->{abi_dce} ? 1 : 0;
+        my $mode = $opts->{runtime_mode} // 'client';
         die "unsupported runtime_mode '$mode'" unless $mode eq 'client' || $mode eq 'library';
         if ( $abi || $mode eq 'library' ) {
             my $format = $platform && $platform->can('format') ? $platform->format : '';
@@ -118,16 +109,10 @@ package Brocken::Jenny::Codegen v0.0.1 {
         die "abi_dce requires a runtime_library" if $abi && $mode eq 'client' && !defined $library;
         my $exports = $opts->{runtime_exports} // default_runtime_exports();
         my %allowed = map { $_ => 1 } @DEFAULT_RUNTIME_EXPORTS;
-        for my $name ( @$exports ) {
+        for my $name (@$exports) {
             die "unsupported runtime export '$name'" unless $allowed{$name};
         }
-        return {
-            %$opts,
-            abi_dce         => $abi,
-            runtime_mode    => $mode,
-            runtime_library => $library,
-            runtime_exports => $exports,
-        };
+        return { %$opts, abi_dce => $abi, runtime_mode => $mode, runtime_library => $library, runtime_exports => $exports };
     }
 
     # Conservative DCE over emitted blobs. The blob fixups are the authoritative call graph: several IR opcodes
@@ -150,25 +135,31 @@ package Brocken::Jenny::Codegen v0.0.1 {
         return 0;
     }
 
-    sub prune_runtime_blobs($blobs, $opts = {}) {
+    sub prune_runtime_blobs( $blobs, $opts = {} ) {
+
         # ABI-DCE may rewrite fixup libraries. Clone them even when DCE is already on, because cached core blobs are
         # shared between compiles and their caches must never learn about one image's imports.
         my @blobs = map {
-            { %$_, fixups => [ map { {%$_} } ( $_->{fixups} // [] )->@* ] }
+            {
+                %$_, fixups => [
+                    map {
+                        {%$_}
+                    } ( $_->{fixups} // [] )->@*
+                ]
+            }
         } @$blobs;
-        my $config  = normalize_output_options($opts);
-        my $library = $config->{runtime_mode} eq 'library' ? 1 : 0;
-        my $abi     = !$library && $config->{abi_dce} ? 1 : 0;
-        my %exports = map { $_ => 1 } @{ $config->{runtime_exports} // default_runtime_exports() };
+        my $config          = normalize_output_options($opts);
+        my $library         = $config->{runtime_mode} eq 'library' ? 1 : 0;
+        my $abi             = !$library && $config->{abi_dce}      ? 1 : 0;
+        my %exports         = map { $_ => 1 } @{ $config->{runtime_exports} // default_runtime_exports() };
         my $runtime_library = $config->{runtime_library};
         die "abi_dce requires a runtime_library" if $abi && !defined $runtime_library;
-
         my %by_name;
+
         for my $i ( 0 .. $#blobs ) {
             my $name = $blobs[$i]{name};
             push @{ $by_name{$name} }, $i if defined $name;
         }
-
         my @live = (0) x @blobs;
         my @work;
         my $mark_id = sub ($i) {
@@ -180,7 +171,6 @@ package Brocken::Jenny::Codegen v0.0.1 {
             return unless defined $name;
             $mark_id->($_) for @{ $by_name{$name} // [] };
         };
-
         my $mark_fixup = sub ($fx) {
             return if ( $fx->{type} // '' ) =~ /^(?:lea_rodata|rodata_addr)/;
             my $name = $fx->{target};
@@ -192,7 +182,6 @@ package Brocken::Jenny::Codegen v0.0.1 {
             }
             $mark_name->($name);
         };
-
         if ($library) {
 
             # A shared runtime has no user entry point and no image-local backtrace/EH tables. Only the declared
@@ -217,44 +206,33 @@ package Brocken::Jenny::Codegen v0.0.1 {
             my $blob = $blobs[ $work[ $next++ ] ];
             $mark_fixup->($_) for ( $blob->{fixups} // [] )->@*;
         }
-
         my @result = @blobs[ grep { $live[$_] } 0 .. $#blobs ];
 
         # A client imports a versioned marker through a deliberately unreachable call stub. The linker emits the import
         # and DT_NEEDED/IAT entry, so an older runtime library without this symbol fails to load instead of silently
         # exporting a different helper ABI. A library exports the marker from an equally inert blob.
         if ($library) {
-            push @result, {
-                name   => runtime_abi_marker(),
-                bytes  => "\x00" x 8,
-                fixups => [],
-            };
+            push @result, { name => runtime_abi_marker(), bytes => "\x00" x 8, fixups => [] };
         }
         elsif ($abi) {
-            push @result, {
+            push @result,
+                {
                 name   => 'Brocken::Runtime::__abi_guard_import',
                 bytes  => "\xE8" . ( "\x00" x 7 ),
-                fixups => [ {
-                    offset  => 0,
-                    type    => 'call_rel32',
-                    target  => runtime_abi_marker(),
-                    library => $runtime_library,
-                } ],
-            };
+                fixups => [ { offset => 0, type => 'call_rel32', target => runtime_abi_marker(), library => $runtime_library } ]
+                };
         }
-
         return \@result;
     }
 
     # Return true when a core-runtime helper belongs to a dispatcher this target cannot use, so the backend skips it.
     # The ICB scratch accessors and rt_native_throw are shared; each helper family is private to one x86-64 format.
-    sub _is_native_eh_helper($func, $platform = undef) {
+    sub _is_native_eh_helper( $func, $platform = undef ) {
         my $name = ref($func) ? $func->name : $func;
         return 0 unless $name =~ /^Brocken::Runtime::/;
         my $short = $name;
         $short =~ s/^Brocken::Runtime:://;
         return 0 unless $short =~ /^(?:__eh_|__seh_|rt_native_throw$|(?:get|set)_unwind_(?:action|exception)$)/;
-
         my $kind = defined $platform ? _native_eh_kind($platform) : undef;
         return 1 unless $kind;
         return 0 if $short eq 'rt_native_throw' || $short =~ /^(?:get|set)_unwind_(?:action|exception)$/;

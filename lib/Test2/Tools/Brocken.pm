@@ -11,7 +11,7 @@ package Test2::Tools::Brocken v0.0.1 {
     use File::Spec;
     use File::Temp;
     use JSON::PP ();
-    use POSIX qw[WNOHANG];
+    use POSIX    qw[WNOHANG];
     our @EXPORT_OK = qw[run_exec temp_path cross_available wasm_runner wasmtime_binary node_binary wasm_platform wasm_entry_value
         wasm_validates validates executable_targets answers phys_operands];
     our %EXPORT_TAGS = ( all => [@EXPORT_OK] );
@@ -21,7 +21,7 @@ package Test2::Tools::Brocken v0.0.1 {
     # use from parallel prove jobs without sharing a filename between snippets inside one process.
     sub temp_path ($basename) {
         state $TMPDIR //= File::Temp->newdir( CLEANUP => 1, TMPDIR => 1 );
-        state $serial  = 0;
+        state $serial = 0;
         my $dir = $TMPDIR->dirname;
         $dir =~ s/\\/\//g;
         my ( $stem, $ext ) = $basename =~ /^(.*?)(\.[^.\/\\]*)?$/;
@@ -153,8 +153,8 @@ package Test2::Tools::Brocken v0.0.1 {
     sub _target_profile () {
         my $raw = $ENV{BROCKEN_TEST_TARGETS};
         return '' unless defined $raw && length $raw;
-        my @tags = grep { length } map { lc } split /[\s,]+/, $raw;
-        my %known = map { $_ => 1 } qw[
+        my @tags  = grep {length} map {lc} split /[\s,]+/, $raw;
+        my %known = map  { $_ => 1 } qw[
             all host native cross wasm
             aarch64-unknown-linux-gnu riscv64-unknown-linux-gnu wasm32-unknown-wasi
         ];
@@ -171,12 +171,10 @@ package Test2::Tools::Brocken v0.0.1 {
         state ( $cached_profile, $cached );
         my $profile = _target_profile();
         return @$cached if $cached && defined $cached_profile && $cached_profile eq $profile;
-
         require Brocken::Katsuro::Platform;
-        my %want = map { $_ => 1 } grep { length } split /,/, $profile;
-        my $all  = !%want || $want{all};
+        my %want    = map { $_ => 1 } grep {length} split /,/, $profile;
+        my $all     = !%want || $want{all};
         my @targets = ( [ 'host', undef ] );
-
         if ( $all || $want{cross} || $want{'aarch64-unknown-linux-gnu'} || $want{'riscv64-unknown-linux-gnu'} ) {
             for my $triple ( 'aarch64-unknown-linux-gnu', 'riscv64-unknown-linux-gnu' ) {
                 my $platform = eval { Brocken::Katsuro::Platform::parse($triple) };
@@ -186,17 +184,15 @@ package Test2::Tools::Brocken v0.0.1 {
         if ( $all || $want{wasm} || $want{'wasm32-unknown-wasi'} ) {
             push @targets, [ 'wasm32-unknown-wasi', wasm_platform() ] if wasm_runner();
         }
-
         if ( !$all && %want ) {
             @targets = grep {
                 my $tag = $_->[0];
-                $want{$tag}
-                    || ( $want{native} && $tag eq 'host' )
-                    || ( $want{cross}  && $tag ne 'host' && $tag !~ /wasm/ )
-                    || ( $want{wasm}   && $tag =~ /wasm/ );
+                $want{$tag}                                              ||
+                    ( $want{native} && $tag eq 'host' )                  ||
+                    ( $want{cross} && $tag ne 'host' && $tag !~ /wasm/ ) ||
+                    ( $want{wasm} && $tag =~ /wasm/ );
             } @targets;
         }
-
         $cached_profile = $profile;
         $cached         = \@targets;
         return @targets;
@@ -210,10 +206,9 @@ package Test2::Tools::Brocken v0.0.1 {
         return ( undef, "no Wasm runner is available\n" ) unless $runner;
         my $memory = $args{memory} // 1024;
         my @argv   = @{ $args{args} // [] };
-        my %env    = %{ $args{env} // {} };
+        my %env    = %{ $args{env}  // {} };
         local %ENV = ( %ENV, map { $_ => "$env{$_}" } keys %env );
         my $output;
-
         if ( $runner eq 'wasmtime' ) {
 
             # `--invoke` takes the heap base as a function argument, so trailing words cannot also be WASI argv. Environment
@@ -304,8 +299,8 @@ JS
         require Brocken::Jenny::Linker::Wasm;
         my @targets  = @{ $args{targets} // [ executable_targets() ] };
         my $basename = $args{basename} // 'brocken';
-        my $argv     = $args{args} // [];
-        my $env      = $args{env}  // {};
+        my $argv     = $args{args}     // [];
+        my $env      = $args{env}      // {};
         for my $target (@targets) {
             my ( $tag, $platform ) = @$target;
             my $label   = $tag eq 'host' ? $name                                 : "$name [$tag]";
@@ -323,18 +318,13 @@ JS
             # ordinary scope exit reclaims it; no explicit teardown is needed.
             my $rodata = $module->rodata;
             if ( $platform && $platform->arch =~ /^wasm/ ) {
-                my $file   = temp_path($basename) . '.wasm';
-                my $linker = Brocken::Jenny::Linker::Wasm->new;
+                my $file               = temp_path($basename) . '.wasm';
+                my $linker             = Brocken::Jenny::Linker::Wasm->new;
                 my $uses_process_state = $brocken->linker->uses_process_state;
                 $linker->set_process_state_imports($uses_process_state);
                 $linker->set_rodata($rodata) if $rodata && keys %$rodata;
                 $linker->write_executable( $file, $funcs, $platform );
-                my ( $got, $output ) = wasm_entry_value(
-                    $file,
-                    runner => $args{runner},
-                    args   => $argv,
-                    env    => $env,
-                );
+                my ( $got, $output ) = wasm_entry_value( $file, runner => $args{runner}, args => $argv, env => $env );
                 is( $got + 0, $want, $label ) or diag($output);
                 _unlink_file($file);
                 next;
@@ -400,8 +390,8 @@ JS
     sub _win_arg ($arg) {
         my $value = "$arg";
         return $value if $value =~ /^[^\s"]+$/;
-        $value =~ s/(\\*)"/$1$1\\"/g;
-        $value =~ s/(\\*)$/$1$1/;
+        $value                  =~ s/(\\*)"/$1$1\\"/g;
+        $value                  =~ s/(\\*)$/$1$1/;
         return '"' . $value . '"';
     }
 
@@ -410,9 +400,7 @@ JS
         if ( $^O eq 'MSWin32' && eval { require Win32::Process; 1 } ) {
             my $process;
             my $command = join ' ', map { _win_arg($_) } @exec;
-            my $created = Win32::Process::Create(
-                $process, $exec[0], $command, 1, Win32::Process::NORMAL_PRIORITY_CLASS(), '.'
-            );
+            my $created = Win32::Process::Create( $process, $exec[0], $command, 1, Win32::Process::NORMAL_PRIORITY_CLASS(), '.' );
             croak "run_exec: cannot start $exec[0]: $^E" unless $created;
             return { process => $process, pid => $process->GetProcessID };
         }
@@ -443,8 +431,8 @@ JS
         while (1) {
             my $waited = waitpid( $child->{pid}, WNOHANG );
             croak "run_exec: waitpid($child->{pid}) failed: $!" if $waited == -1;
-            return $? if $waited == $child->{pid};
-            return undef if time >= $deadline;
+            return $?                                           if $waited == $child->{pid};
+            return undef                                        if time >= $deadline;
             select undef, undef, undef, 0.02;
         }
     }
@@ -478,8 +466,8 @@ JS
         my $keep     = $args{keep} // 0;
         my $argv     = $args{args} // [];
         my $env      = $args{env}  // {};
-        local %ENV   = ( %ENV, map { $_ => "$env->{$_}" } keys %$env );
-        my $ctx      = context();
+        local %ENV = ( %ENV, map { $_ => "$env->{$_}" } keys %$env );
+        my $ctx = context();
 
         # A foreign target needs an emulator, and this one is not always present.  Returning nothing leaves the caller
         # free to skip; running the file directly would only report a bad-executable error that says nothing about the
@@ -502,13 +490,14 @@ JS
         # 0. Signal death is now always a failure in its own right.
         my $signal;
         my $timed_out = 0;
-        my $run_once = sub {
+        my $run_once  = sub {
             my ( $code, $sig, $raw );
             if ($do_gdb) {
                 my $gdb_out;
                 if (
-                    open my $fh, '-|', 'gdb', '-batch', '-nx', '-ex', 'run', '-ex', 'bt',
-                    '-ex', 'info registers', '-ex', 'x/30i $rip-10', '-ex', 'quit', '--args', @exec
+                    open my $fh, '-|', 'gdb', '-batch', '-nx', '-ex',
+                    'run', '-ex', 'bt', '-ex', 'info registers', '-ex',
+                    'x/30i $rip-10', '-ex', 'quit', '--args', @exec
                 ) {
                     $gdb_out = do { local $/; <$fh> };
                     close $fh;
@@ -530,13 +519,13 @@ JS
                 $ctx->diag("GDB output for $name:\n$gdb_out") if length $gdb_out;
             }
             else {
-                my $child = _spawn_child(@exec);
+                my $child  = _spawn_child(@exec);
                 my $status = _wait_child( $child, $TIMEOUT );
                 if ( defined $status ) {
                     $timed_out = 0;
-                    $raw  = $status;
-                    $code = $raw >> 8;
-                    $sig  = $raw & 127;
+                    $raw       = $status;
+                    $code      = $raw >> 8;
+                    $sig       = $raw & 127;
                 }
                 else {
                     $timed_out = 1;
@@ -549,7 +538,6 @@ JS
             }
             return ( $code, $sig, $raw );
         };
-
         my $raw;
         ( $actual, $signal, $raw ) = $run_once->();
 
@@ -567,12 +555,9 @@ JS
         # compiler result: rerun the exact same file once before reporting a nonzero-expected/zero-observed mismatch,
         # and keep the anomaly visible as a diagnostic. A second 0 is treated as a real failure.
         if ( defined $expected && $expected != 0 && !$signal && defined $actual && $actual == 0 ) {
-            $ctx->diag(
-                "run_exec: $name returned exit code 0 on first launch (raw status \$?=$raw); rerunning the same image once"
-            );
+            $ctx->diag("run_exec: $name returned exit code 0 on first launch (raw status \$?=$raw); rerunning the same image once");
             ( $actual, $signal, $raw ) = $run_once->();
         }
-
         my $mismatch = $signal || ( defined $expected && $actual != $expected );
 
         # The result is asserted before anything can go wrong on the way out,

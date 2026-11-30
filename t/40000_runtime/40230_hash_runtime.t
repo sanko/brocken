@@ -75,26 +75,24 @@ subtest 'exists survives a rehash' => sub {
     answers( $src . ' if (exists %h{"nope"}) { exit 1; } exit 0;', 0, 'an absent key is still absent after growing' );
 };
 subtest 'the $ sigil reads and writes a hash element' => sub {
-    answers( 'my %h; $h{"a"} = 42; exit $h{"a"};',                       42, 'a store and read through $h{k}' );
-    answers( 'my %h; $h{"a"} = 1; $h{"b"} = 2; exit $h{"a"} + $h{"b"};', 3,  'two elements stay independent' );
-    answers( 'my %h; $h{"a"} = 5; if (exists $h{"a"}) { exit 1; } exit 0;', 1, 'exists accepts $h{k}' );
-    answers( 'my %h; $h{"a"} = 5; delete $h{"a"}; if (exists $h{"a"}) { exit 1; } exit 0;', 0, 'delete accepts $h{k}' );
-    answers( 'my %h; $h{"n"} = 4; $h{"n"} += 3; exit $h{"n"};',          7,  'compound assignment through $h{k}' );
-    answers( 'my %h; %h{"a"} = 8; exit $h{"a"};',                        8,  '$h{k} reads a key stored through %h{k}' );
+    answers( 'my %h; $h{"a"} = 42; exit $h{"a"};',                                          42, 'a store and read through $h{k}' );
+    answers( 'my %h; $h{"a"} = 1; $h{"b"} = 2; exit $h{"a"} + $h{"b"};',                    3,  'two elements stay independent' );
+    answers( 'my %h; $h{"a"} = 5; if (exists $h{"a"}) { exit 1; } exit 0;',                 1,  'exists accepts $h{k}' );
+    answers( 'my %h; $h{"a"} = 5; delete $h{"a"}; if (exists $h{"a"}) { exit 1; } exit 0;', 0,  'delete accepts $h{k}' );
+    answers( 'my %h; $h{"n"} = 4; $h{"n"} += 3; exit $h{"n"};',                             7,  'compound assignment through $h{k}' );
+    answers( 'my %h; %h{"a"} = 8; exit $h{"a"};',                                           8,  '$h{k} reads a key stored through %h{k}' );
 };
 
 # A key whose static type is `Any` is a box, not a string pointer. The runtime stringifies it through the box's tag
 # rather than reading the payload as a pointer -- a boxed integer's payload is its value, so the naive reinterpretation
 # dereferenced a small integer. A closure call always yields a box, which is how this first showed up.
 subtest 'a dynamic (Any) key is stringified through its box' => sub {
-    answers( 'my Any $k = 5; my %h; %h{$k} = 9; exit %h{5};',        9, 'an integer box key stringifies' );
-    answers( 'my Any $k = "x"; my %h; %h{$k} = 9; exit %h{"x"};',    9, 'a String box key stringifies' );
-    answers( 'my Any $k = 1.5; my %h; $h{$k} = 9; exit $h{$k};',    9, 'a float box key stringifies' );
-    answers( 'my Any $k; my %h; $h{$k} = 3; exit %h{""};',           3, 'an undef key is the empty string' );
-    answers( 'my $k = sub () :returns(i64) { return 1; }; my %h; %h{$k()} = 5; exit %h{1};',
-        5, 'a closure call as a store key' );
-    answers( 'my $k = sub () :returns(i64) { return 1; }; my %h; %h{1} = 7; exit %h{$k()};',
-        7, 'a closure call as a read key' );
+    answers( 'my Any $k = 5; my %h; %h{$k} = 9; exit %h{5};',                                9, 'an integer box key stringifies' );
+    answers( 'my Any $k = "x"; my %h; %h{$k} = 9; exit %h{"x"};',                            9, 'a String box key stringifies' );
+    answers( 'my Any $k = 1.5; my %h; $h{$k} = 9; exit $h{$k};',                             9, 'a float box key stringifies' );
+    answers( 'my Any $k; my %h; $h{$k} = 3; exit %h{""};',                                   3, 'an undef key is the empty string' );
+    answers( 'my $k = sub () :returns(i64) { return 1; }; my %h; %h{$k()} = 5; exit %h{1};', 5, 'a closure call as a store key' );
+    answers( 'my $k = sub () :returns(i64) { return 1; }; my %h; %h{1} = 7; exit %h{$k()};', 7, 'a closure call as a read key' );
     answers( 'my $k = sub () :returns(i64) { return 1; }; my %h; $h{1} = 5; if (exists $h{$k()}) { exit 1; } exit 0;',
         1, 'a closure call as an exists key' );
     answers( 'my $k = sub () :returns(i64) { return 1; }; my %h; $h{1} = 5; delete $h{$k()}; if (exists $h{1}) { exit 1; } exit 0;',

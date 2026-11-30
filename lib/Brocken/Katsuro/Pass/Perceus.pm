@@ -22,7 +22,6 @@ use Scalar::Util qw[refaddr];
 #
 # Only user functions are rewritten. The module's retained prefix is the snapshotted core runtime, whose IR objects
 # are shared by every compile in the process and must not be mutated here.
-
 class Brocken::Katsuro::Pass::Perceus v0.0.1 {
     method run($module) {
         my %annotations;
@@ -37,18 +36,11 @@ class Brocken::Katsuro::Pass::Perceus v0.0.1 {
     }
 
     method analyze_function($func) {
-        my %info = (
-            borrowed_params => {},
-            terminal_moves  => {},
-            elided_rc_pairs => 0,
-        );
-
+        my %info = ( borrowed_params => {}, terminal_moves => {}, elided_rc_pairs => 0 );
         my ( $slot_names, $param_slots ) = $self->_collect_slots($func);
         $info{borrowed_params} = $self->_infer_borrowed_params( $func, $param_slots );
-
         my %remove;
         $info{elided_rc_pairs} = $self->_elide_rc_pairs( $func, \%remove, $slot_names, $info{terminal_moves} );
-
         if (%remove) {
             for my $block ( $func->blocks->@* ) {
                 my @kept = grep { !$remove{ refaddr($_) } } $block->instructions->@*;
@@ -61,7 +53,7 @@ class Brocken::Katsuro::Pass::Perceus v0.0.1 {
     # Map a lexical alloca to its source name, and map each parameter's initial spill slot to the parameter itself.
     # The latter is what lets `borrowed_params` be inferred from IR instead of from the AST that produced it.
     method _collect_slots($func) {
-        my (%slot_names, %param_direct);
+        my ( %slot_names, %param_direct );
         for my $param ( $func->params->@* ) {
             $param_direct{ $self->_direct_key($param) } = $param->name // '<unnamed>';
         }
@@ -86,7 +78,7 @@ class Brocken::Katsuro::Pass::Perceus v0.0.1 {
     # A parameter that is only spilled once and never takes a new reference or a new value keeps the caller's borrow.
     # Overwrites and increfs are enough to disprove that; anything else is left unannotated, so a miss costs only the
     # metadata, never correctness.
-    method _infer_borrowed_params($func, $param_slots) {
+    method _infer_borrowed_params( $func, $param_slots ) {
         my %param_values;
         for my $param ( $func->params->@* ) {
             my $key = $self->_direct_key($param);
@@ -94,7 +86,6 @@ class Brocken::Katsuro::Pass::Perceus v0.0.1 {
         }
         my %overwritten;
         my %increfed;
-
         for my $block ( $func->blocks->@* ) {
             for my $inst ( $block->instructions->@* ) {
                 if ( $inst->isa('Brocken::Lindsay::IR::Instruction::Store') ) {
@@ -109,14 +100,13 @@ class Brocken::Katsuro::Pass::Perceus v0.0.1 {
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Incref') ) {
                     my $value = $inst->operands->[0];
-                    my $dkey = $self->_direct_key($value);
+                    my $dkey  = $self->_direct_key($value);
                     my $pname = defined $dkey && exists $param_values{$dkey} ? $param_values{$dkey} : undef;
                     $pname //= $param_slots->{ $self->_value_key($value) // '' };
                     $increfed{$pname} = 1 if defined $pname;
                 }
             }
         }
-
         my %borrowed;
         for my $name ( values %$param_slots ) {
             next if $overwritten{$name} || $increfed{$name};
@@ -127,7 +117,7 @@ class Brocken::Katsuro::Pass::Perceus v0.0.1 {
 
     # Cancel redundant return-affine incref/decref pairs. The canonical key follows a load back to its alloca, which is
     # necessary because return lowering and scope cleanup emit separate loads of the same lexical slot.
-    method _elide_rc_pairs($func, $remove, $slot_names, $terminal) {
+    method _elide_rc_pairs( $func, $remove, $slot_names, $terminal ) {
         my $count = 0;
         for my $block ( $func->blocks->@* ) {
             my $insts = $block->instructions;
@@ -158,8 +148,7 @@ class Brocken::Katsuro::Pass::Perceus v0.0.1 {
                         last;
                     }
                     next unless $returned;
-
-                    $claimed{$i} = $claimed{$j} = 1;
+                    $claimed{$i}               = $claimed{$j} = 1;
                     $remove->{ refaddr($inc) } = $inc;
                     $remove->{ refaddr($dec) } = $dec;
                     ++$count;
@@ -173,14 +162,14 @@ class Brocken::Katsuro::Pass::Perceus v0.0.1 {
 
     # Nothing between the two RC operations may consume the value, overwrite its slot, or cross a control-flow edge.
     # Loads from the same alloca are fine: a fresh SSA name reading the same slot is how scope cleanup spells its decref.
-    method _clean_range($insts, $from, $to, $key, $remove) {
+    method _clean_range( $insts, $from, $to, $key, $remove ) {
         for my $idx ( $from + 1 .. $to - 1 ) {
             my $inst = $insts->[$idx];
             next if $remove->{ refaddr($inst) };
-            return 0 if $inst->isa('Brocken::Lindsay::IR::Instruction::Ret')
-                     || $inst->isa('Brocken::Lindsay::IR::Instruction::Br')
-                     || $inst->isa('Brocken::Lindsay::IR::Instruction::CondBr');
-
+            return 0
+                if $inst->isa('Brocken::Lindsay::IR::Instruction::Ret') ||
+                $inst->isa('Brocken::Lindsay::IR::Instruction::Br') ||
+                $inst->isa('Brocken::Lindsay::IR::Instruction::CondBr');
             if ( $inst->isa('Brocken::Lindsay::IR::Instruction::Store') ) {
                 my $ptr = $inst->operands->[1];
                 return 0 if defined $ptr && ( $self->_storage_key($ptr) // '' ) eq $key;
@@ -205,9 +194,7 @@ class Brocken::Katsuro::Pass::Perceus v0.0.1 {
     # The alloca a load reads, if any. This is the canonical name of a lexical slot.
     method _storage_key($v) {
         return undef unless ref $v;
-        return 'slot:' . refaddr($v)
-            if $v->isa('Brocken::Lindsay::IR::Instruction::Alloca')
-            || $v->isa('Brocken::Lindsay::IR::CellRef');
+        return 'slot:' . refaddr($v) if $v->isa('Brocken::Lindsay::IR::Instruction::Alloca') || $v->isa('Brocken::Lindsay::IR::CellRef');
         return undef;
     }
 
@@ -226,6 +213,6 @@ class Brocken::Katsuro::Pass::Perceus v0.0.1 {
     method _key_label($key) {
         return $key // '<none>';
     }
-}
-#
-1;
+    }
+    #
+    1;

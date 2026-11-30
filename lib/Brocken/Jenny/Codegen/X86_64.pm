@@ -14,7 +14,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
     use Brocken::ICB;
     use Brocken::Jenny::Codegen::X86_64::Encodings qw[:all];
     field $platform : param;
-    field $output   : param = {};
+    field $output : param = {};
 
     sub _is_core_runtime_func($func) {
         my $name = ref($func) ? $func->name : $func;
@@ -53,12 +53,30 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 %{ $blob->{unwind} // {} },
                 frame => {
                     %{ ( $blob->{unwind}{frame} // {} ) },
-                    cfa_rows   => [ map { {%$_} } ( $blob->{unwind}{frame}{cfa_rows} // [] )->@* ],
-                    saved_regs => [ map { {%$_} } ( $blob->{unwind}{frame}{saved_regs} // [] )->@* ],
+                    cfa_rows => [
+                        map {
+                            {%$_}
+                        } ( $blob->{unwind}{frame}{cfa_rows} // [] )->@*
+                    ],
+                    saved_regs => [
+                        map {
+                            {%$_}
+                        } ( $blob->{unwind}{frame}{saved_regs} // [] )->@*
+                    ]
                 },
-                regions => [ map { { %$_, ranges => [ map { {%$_} } $_->{ranges}->@* ] } } ( $blob->{unwind}{regions} // [] )->@* ],
+                regions => [
+                    map {
+                        {
+                            %$_, ranges => [
+                                map {
+                                    {%$_}
+                                } $_->{ranges}->@*
+                            ]
+                        }
+                    } ( $blob->{unwind}{regions} // [] )->@*
+                ]
             },
-            line_locs  => [
+            line_locs => [
                 map {
                     {%$_}
                 } ( $blob->{line_locs} // [] )->@*
@@ -71,18 +89,16 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
     # publishes as CFA saves is encoded into each PE scope site so the SEH helper can reload it.
     # rax is the return register and is never spilled, so the allocator's saved list starts at rcx. The mask indices
     # must match that list exactly or every restored register comes from its neighbour's slot.
-    my %X64_CALLER_REG_BIT = (
-        rcx => 1, rdx => 2, r8 => 4, r9 => 8, r10 => 16, r11 => 32,
-    );
+    my %X64_CALLER_REG_BIT = ( rcx => 1, rdx => 2, r8 => 4, r9 => 8, r10 => 16, r11 => 32 );
 
     # Resolve Katsuro's block-name EH facts to machine-code offsets once encoding is complete. Keeping this separate
     # from lowering matters because nested bodies can append blocks after the landing pad was allocated.
-    method _attach_unwind_regions($blob, $ir_func) {
+    method _attach_unwind_regions( $blob, $ir_func ) {
         my $regions = $ir_func->unwind_regions // [];
         return unless @$regions;
-        my $labels = $blob->{label_map} // {};
-        my $cs     = $blob->{unwind}{caller_save} // {};
-        my $cs_base  = $cs->{base} // 0;
+        my $labels   = $blob->{label_map}                         // {};
+        my $cs       = $blob->{unwind}{caller_save}               // {};
+        my $cs_base  = $cs->{base}                                // 0;
         my $cs_shift = $blob->{unwind}{frame}{caller_stack_shift} // 0;
         my $cs_mask  = 0;
         for my $reg ( ( $cs->{regs} // [] )->@* ) {
@@ -112,7 +128,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 cs_shift    => $cs_shift,
                 cs_mask     => $cs_mask,
                 line        => $region->{line},
-                col         => $region->{col},
+                col         => $region->{col}
                 };
         }
         $blob->{unwind}{regions} = \@resolved if @resolved;
@@ -231,7 +247,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 $fname = '_real_main';
             }
             my @landing_blocks = map { $_->{landing} } ( $ir_fn->unwind_regions // [] )->@*;
-            my $blob = $self->_emit_single_mf( $mf, $fname, \@landing_blocks );
+            my $blob           = $self->_emit_single_mf( $mf, $fname, \@landing_blocks );
             $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $ir_fn, $blob, $strip );
             $self->_attach_unwind_regions( $blob, $ir_fn );
             push @user_blobs, $blob;
@@ -316,17 +332,10 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         my %source_map;
         my %label_map;
         my %unwind_meta = (
-            caller_save => {
-                base     => $caller_base,
-                regs     => \@gp_caller,
-                fp_base  => $caller_base + scalar(@gp_caller),
-                fp_regs  => \@fp_caller,
-            },
-            landing_blocks => $landing_blocks,
+            caller_save    => { base => $caller_base, regs => \@gp_caller, fp_base => $caller_base + scalar(@gp_caller), fp_regs => \@fp_caller },
+            landing_blocks => $landing_blocks
         );
-        my ( $bytes, $func_fixups ) = $self->_encode(
-            $mf, \%assignment, \@used_callee, \%alloca_map, \%source_map, \%label_map, \%unwind_meta
-        );
+        my ( $bytes, $func_fixups ) = $self->_encode( $mf, \%assignment, \@used_callee, \%alloca_map, \%source_map, \%label_map, \%unwind_meta );
         $mf->release;
         return {
             name       => $fname,
@@ -335,7 +344,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
             alloca_map => \%alloca_map,
             source_map => \%source_map,
             label_map  => \%label_map,
-            unwind     => \%unwind_meta,
+            unwind     => \%unwind_meta
         };
     }
 
@@ -356,12 +365,12 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         for my $block ( $func->blocks->@* ) {
             for my $inst ( $block->instructions->@* ) {
                 return 1
-                    if $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate')
-                    || $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateJoin')
-                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate')
-                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin')
-                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach')
-                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId');
+                    if $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate') ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateJoin')      ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate')     ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin')       ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach')     ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId');
             }
         }
         return 0;
@@ -837,12 +846,12 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         my $total_frame = ( $callee_size + $spill_frame + $call_arg_frame + $total_alloca + 15 ) & ~15;
         my $needs_frame = $total_frame > 0 || $used_callee->@* > 0 || $total_alloca > 0 || $uses_fp;
         $unwind_meta->{frame} = {
-            frame_size        => $total_frame,
+            frame_size         => $total_frame,
             caller_stack_shift => $total_alloca + $call_arg_frame,
-            prolog_end => 0,
-            alloc_end  => undef,
-            cfa_rows   => [ { offset => 0, reg => $platform->stack_reg, cfa_offset => 8 } ],
-            saved_regs => [],
+            prolog_end         => 0,
+            alloc_end          => undef,
+            cfa_rows           => [ { offset => 0, reg => $platform->stack_reg, cfa_offset => 8 } ],
+            saved_regs         => []
         };
         if ( $is_leaf && !$needs_frame ) {
 
@@ -851,12 +860,10 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         else {
             # X86_64 Standard Frame Pointer Prologue
             $bytes .= pack( 'C', PUSH_BASE + 5 );         # push rbp
-            push $unwind_meta->{frame}{cfa_rows}->@*,
-                { offset => length($bytes), reg => $platform->stack_reg, cfa_offset => 16 };
+            push $unwind_meta->{frame}{cfa_rows}->@*, { offset => length($bytes), reg => $platform->stack_reg, cfa_offset => 16 };
             push $unwind_meta->{frame}{saved_regs}->@*, { reg => 'rbp', cfa_offset => -16, at => length($bytes) };
             $bytes .= pack( 'CCC', 0x48, 0x89, 0xE5 );    # mov rbp, rsp
-            push $unwind_meta->{frame}{cfa_rows}->@*,
-                { offset => length($bytes), reg => $platform->frame_reg, cfa_offset => 16 };
+            push $unwind_meta->{frame}{cfa_rows}->@*, { offset => length($bytes), reg => $platform->frame_reg, cfa_offset => 16 };
             if ( $total_frame > 0 ) {
 
                 # Windows x64 requires stack probing for frames > 4KB to
@@ -894,12 +901,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 my $rex = 0x48 | ( $rid >= 8 ? 4 : 0 );
                 $bytes .= pack( 'C', $rex ) . pack( 'CCCV', 0x89, ( 2 << 6 ) | ( ( $rid & 7 ) << 3 ) | 4, 0x24, $off );
                 push $unwind_meta->{frame}{saved_regs}->@*,
-                    {
-                    reg        => $reg,
-                    cfa_offset => -( $call_arg_frame + ( $i * 8 ) + 24 ),
-                    stack_offset => $off,
-                    at         => length($bytes),
-                    };
+                    { reg => $reg, cfa_offset => -( $call_arg_frame + ( $i * 8 ) + 24 ), stack_offset => $off, at => length($bytes) };
             }
             $unwind_meta->{frame}{prolog_end} = length($bytes);
         }
@@ -909,20 +911,17 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         # unwind landing block recover the frame base register instead of reading a clobbered r10. Win64 unwind codes
         # describe only nonvolatile registers, so PE keeps its original frame shape here.
         if ( $platform->format eq 'elf' && $platform->is_x64 && $total_frame > 0 && $unwind_meta->{caller_save} ) {
-            my $cs         = $unwind_meta->{caller_save};
-            my $base       = $cs->{base} // 0;
+            my $cs          = $unwind_meta->{caller_save};
+            my $base        = $cs->{base} // 0;
             my $stack_shift = $total_alloca + $call_arg_frame;
-            my $idx        = 0;
+            my $idx         = 0;
             for my $reg ( $cs->{regs}->@* ) {
+
                 # MIR spill displacements are logical; mem_modrm adds the alloca/call-argument area before encoding them.
                 # The CFA is rbp+16 after the standard prologue, so subtract both the frame size and that 16-byte delta.
                 my $disp = ( $base + $idx ) * 8 + $stack_shift;
                 push $unwind_meta->{frame}{saved_regs}->@*,
-                    {
-                    reg        => $reg,
-                    cfa_offset => $disp - $total_frame - 16,
-                    at         => $unwind_meta->{frame}{prolog_end} // 0,
-                    };
+                    { reg => $reg, cfa_offset => $disp - $total_frame - 16, at => $unwind_meta->{frame}{prolog_end} // 0 };
                 $idx++;
             }
         }
@@ -1007,9 +1006,8 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         # them. Reload each caller-saved GPR from the same CFI-described slot the unwinder used, anchored on rbp, before
         # any generated landing instruction runs.
         if ( $self->_native_eh_active && $unwind_meta->{landing_blocks} && $unwind_meta->{landing_blocks}->@* ) {
-            my %landing = map { $_ => 1 } $unwind_meta->{landing_blocks}->@*;
-            my $i64_ty  = Brocken::Lindsay::IR::Type::i64();
-
+            my %landing       = map { $_ => 1 } $unwind_meta->{landing_blocks}->@*;
+            my $i64_ty        = Brocken::Lindsay::IR::Type::i64();
             my $make_restores = sub () {
                 my @restore;
                 my %restored;
@@ -1020,7 +1018,8 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                     my $idx         = 0;
                     for my $reg ( $cs->{regs}->@* ) {
                         my $disp = ( $base + $idx ) * 8 + $stack_shift - $total_frame;
-                        push @restore, Brocken::Jenny::MIR::MachineInstruction->new(
+                        push @restore,
+                            Brocken::Jenny::MIR::MachineInstruction->new(
                             opcode   => 'load',
                             operands => [
                                 Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $reg, type => $i64_ty ),
@@ -1028,10 +1027,10 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                                     kind  => 'mem',
                                     value => { base => 'rbp', disp => $disp, raw => 'entry' },
                                     type  => $i64_ty
-                                ),
+                                )
                             ],
                             comment => 'EH landing caller-save restore'
-                        );
+                            );
                         $restored{$reg} = 1;
                         $idx++;
                     }
@@ -1040,7 +1039,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 # The first alloca vreg is the frame-base register the body uses for stack slots. If that register is
                 # not one of the restored caller-saved GPRs, rebuild it from rbp as before.
                 my $frame_base_vreg;
-                BLOCK:
+            BLOCK:
                 for my $bb ( $mf->blocks->@* ) {
                     for my $inst ( $bb->instructions->@* ) {
                         if ( $inst->opcode eq 'alloca' ) {
@@ -1051,12 +1050,14 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 }
                 my $frame_base_reg = $frame_base_vreg ? $assignment->{$frame_base_vreg} : undef;
                 if ( $frame_base_reg && !$restored{$frame_base_reg} ) {
+
                     # The first alloca is placed just above the outgoing-argument/shadow area, so its address is
                     # RSP + call_arg_frame. RSP at the throw site is rbp - frame_size; rsp-relative spill slots are
                     # shifted past the whole alloca area, but the frame-base alloca itself is not. ELF has no shadow
                     # space and its first alloca starts at RSP.
                     my $landing_base_disp = -$total_frame + ( $platform->format eq 'pe' ? $call_arg_frame : 0 );
-                    push @restore, Brocken::Jenny::MIR::MachineInstruction->new(
+                    push @restore,
+                        Brocken::Jenny::MIR::MachineInstruction->new(
                         opcode   => 'lea',
                         operands => [
                             Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $frame_base_reg, type => $i64_ty ),
@@ -1064,24 +1065,22 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                                 kind  => 'mem',
                                 value => { base => 'rbp', disp => $landing_base_disp, raw => 'entry' },
                                 type  => $i64_ty
-                            ),
+                            )
                         ],
                         comment => 'EH landing frame base'
-                    );
+                        );
                 }
                 return @restore;
             };
-
             for my $mbb ( $mf->blocks->@* ) {
                 next unless $landing{ $mbb->name };
                 my $instrs = $mbb->instructions;
-                my $pos = 0;
+                my $pos    = 0;
                 $pos++ while $pos < @$instrs && $instrs->[$pos]->opcode ne 'label';
                 $pos++ if $pos < @$instrs && $instrs->[$pos]->opcode eq 'label';
                 splice @$instrs, $pos, 0, $make_restores->();
             }
         }
-
         for my $mbb ( $mf->blocks->@* ) {
             for my $inst ( $mbb->instructions->@* ) {
                 if ( $source_map && $inst->ir_inst_idx >= 0 && !exists $source_map->{ $inst->ir_inst_idx } ) {
@@ -1893,13 +1892,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 }
                 elsif ( $opcode eq 'call_func' ) {
                     my $func_name = $dst->value;
-                    push @func_fixups,
-                        {
-                        offset  => $current_offset->(),
-                        type    => 'call_rel32',
-                        target  => $func_name,
-                        library => $inst->ffi_library
-                        };
+                    push @func_fixups, { offset => $current_offset->(), type => 'call_rel32', target => $func_name, library => $inst->ffi_library };
                     $bytes .= pack( 'C', 0xE8 ) . "\x00\x00\x00\x00";
                 }
                 elsif ( $opcode eq 'call_indirect' ) {
@@ -2005,7 +1998,14 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
 
     # Builds DWARF debug sections from IR functions and emitted code.
     # Returns a hashref of section_name => bytes suitable for Linker::set_debug_data.
-    method build_debug_data( $ir_funcs, $func_blobs, $source_file = 'source.brocken', $text_base = 0, $class_info = {}, $debug_level = 0, $eh_frame_base = 0 ) {
+    method build_debug_data(
+        $ir_funcs, $func_blobs,
+        $source_file   = 'source.brocken',
+        $text_base     = 0,
+        $class_info    = {},
+        $debug_level   = 0,
+        $eh_frame_base = 0
+    ) {
         require Brocken::Jenny::Linker::DWARF;
         my @func_ranges;
         my @source_locs;
@@ -2016,7 +2016,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         # blobs (setjmp stubs, GC class trampolines) that have no matching IR function. Indexing the two arrays in
         # lockstep used to misalign every range after the first extra blob, which made .eh_frame FDEs point at the
         # wrong code.
-        for my $blob ( @$func_blobs ) {
+        for my $blob (@$func_blobs) {
             my $fname      = $blob->{name};
             my $ir_name    = $fname eq '_real_main' ? '_BROCKEN_ENTRY' : $fname;
             my $ir_fn      = $ir_by_name{$ir_name};
@@ -2058,13 +2058,13 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
             my $func_source_file = $fname =~ /^Brocken::Runtime::/ ? '<runtime>' : $source_file;
             push @func_ranges,
                 {
-                name         => $fname,
-                start        => $fstart,
-                end          => $fend,
-                params       => \@params,
-                locals       => \@locals,
-                source_file  => $func_source_file,
-                unwind       => $blob->{unwind} // {},
+                name        => $fname,
+                start       => $fstart,
+                end         => $fend,
+                params      => \@params,
+                locals      => \@locals,
+                source_file => $func_source_file,
+                unwind      => $blob->{unwind} // {}
                 };
 
             # Collect source_locs from IR instructions using precise byte offsets from source_map
@@ -2086,12 +2086,12 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         my %seen;
         my @uniq_files = grep { !$seen{$_}++ } map { $_->{source_file} // $source_file } @func_ranges;
         my $dwarf      = Brocken::Jenny::Linker::DWARF->new(
-            source_locs  => \@source_locs,
-            text_base    => $text_base,
-            source_file  => $source_file,
-            source_files => \@uniq_files,
-            func_ranges  => \@func_ranges,
-            class_info   => $class_info,
+            source_locs   => \@source_locs,
+            text_base     => $text_base,
+            source_file   => $source_file,
+            source_files  => \@uniq_files,
+            func_ranges   => \@func_ranges,
+            class_info    => $class_info,
             arch          => 'x64',
             platform      => $platform,
             debug         => $debug_level,

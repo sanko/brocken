@@ -140,7 +140,7 @@ subtest 'Mach-O entry-stub exit() GOT reference survives a .got shift' => sub {
         # .__const (and hence .got) a page while the already-emitted entry stub still holds the pre-shift RVA.
         for my $pad ( ( $page - $esize - $stub - 2 ) .. ( $page - $esize + 2 ) ) {
             my $funcs
-                = [ { name => '_BROCKEN_ENTRY', bytes => "\x90" x $pad, fixups => [ { type => 'call_rel32', target => 'puts', offset => 0 } ], } ];
+                = [ { name => '_BROCKEN_ENTRY', bytes => "\x90" x $pad, fixups => [ { type => 'call_rel32', target => 'puts', offset => 0 } ] } ];
             my $lnk = Brocken::Jenny::Linker::MachO->new();
             $lnk->write_executable( $out, $funcs, $platform );
             my $sec    = _macho_sections($out);
@@ -153,14 +153,16 @@ subtest 'Mach-O entry-stub exit() GOT reference survives a .got shift' => sub {
     }
     unlink glob "$tmp/entry_got_*";
 };
-
 subtest 'arbitrary Mach-O dylibs are rejected' => sub {
     my $platform = Brocken::Katsuro::Platform::parse('x86_64-apple-darwin-macho');
     my $linker   = Brocken::Jenny::Linker::MachO->new();
     my $tmp      = Brocken->new->tmpdir . '/affix_dylib_macho';
-    my $funcs
-        = [ { name => '_BROCKEN_ENTRY', bytes => "\xE8" . ( "\0" x 4 ) . "\xC3",
-            fixups => [ { type => 'call_rel32', target => 'pow', offset => 1, library => 'libX.dylib' } ] } ];
+    my $funcs    = [
+        {   name   => '_BROCKEN_ENTRY',
+            bytes  => "\xE8" . ( "\0" x 4 ) . "\xC3",
+            fixups => [ { type => 'call_rel32', target => 'pow', offset => 1, library => 'libX.dylib' } ]
+        }
+    ];
     eval { $linker->write_executable( $tmp, $funcs, $platform ) };
     like( $@, qr/unsupported foreign library/, 'an unbound dylib fails instead of being bound to libSystem' );
     unlink $tmp;

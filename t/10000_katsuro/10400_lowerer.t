@@ -14,6 +14,7 @@ sub find_function {
     }
     return undef;
 }
+
 sub find_struct_type {
     my ( $mod, $name ) = @_;
     for my $f ( $mod->functions->@* ) {
@@ -859,12 +860,11 @@ BROCKEN
     like( $ir, qr/i64\s+1/,              'first arg (fd=1) preserved' );
     like( $ir, qr/i64\s+6/,              'third arg (count=6) preserved' );
     like( $ir, qr/cap_violation/,        'foreign call site enforces CAP_FFI' );
-
     my $extern = find_function( $mod, 'write' );
     ok( $extern->is_foreign, 'declaration is marked foreign' );
-    is( $extern->foreign_library, 'libc', 'library travels into the IR' );
-    is( scalar $extern->params->@*, 3, 'foreign ABI has no hidden Brocken parameters' );
-    is( $extern->params->[0]->name, '%fd', 'first foreign parameter is the declared one' );
+    is( $extern->foreign_library,   'libc', 'library travels into the IR' );
+    is( scalar $extern->params->@*, 3,      'foreign ABI has no hidden Brocken parameters' );
+    is( $extern->params->[0]->name, '%fd',  'first foreign parameter is the declared one' );
 };
 subtest 'Affix declaration can rename the foreign symbol' => sub {
     my $c   = Brocken->new;
@@ -876,8 +876,7 @@ sub foo() :returns(i64) {
 BROCKEN
     my $ir = find_function( $mod, 'foo' )->as_string;
     like( $ir, qr/call\s+i64\s+\@abs/, 'renamed declaration calls the C symbol' );
-    unlike( $ir, qr/\@absolute/,       'source name is not emitted as a symbol' );
-
+    unlike( $ir, qr/\@absolute/, 'source name is not emitted as a symbol' );
     my $extern = find_function( $mod, 'abs' );
     ok( $extern, 'IR function carries the foreign symbol' );
     is( $extern->foreign_library, 'libc', 'renamed binding keeps its library' );
@@ -893,7 +892,7 @@ sub foo() :returns(f64) {
 BROCKEN
     my $ir = find_function( $mod, 'foo' )->as_string;
     like( $ir, qr/call\s+f64\s+\@pow/, 'libm binding keeps an f64 return' );
-    like( $ir, qr/f64\s+2(?:\.0+)?\b/,  'f64 argument preserved' );
+    like( $ir, qr/f64\s+2(?:\.0+)?\b/, 'f64 argument preserved' );
     is( find_function( $mod, 'pow' )->foreign_library, 'libm', 'libm library recorded on the IR function' );
 };
 subtest 'Brocken::libc is removed' => sub {
@@ -906,24 +905,14 @@ subtest 'Affix declaration validation' => sub {
     my $c = Brocken->new;
     eval { $c->compile( 'sub abs(i64 $v) :returns(i64) :affix(libc()) { return $v; }', 'test.br' ) };
     like( $@, qr/cannot have a body/, 'a foreign declaration cannot also define a body' );
-
     eval { $c->compile( 'sub abs(i64 $v) :affix(libc());', 'test.br' ) };
     like( $@, qr/explicit :returns type/, 'a foreign declaration needs an explicit return type' );
-
     eval { $c->compile( 'sub abs(i64 $v) :returns(i64, i64) :affix(libc());', 'test.br' ) };
     like( $@, qr/explicit :returns type/, 'tuple returns are rejected on foreign declarations' );
-
     eval { $c->compile( 'sub abs :returns(i64) :affix(libc());', 'test.br' ) };
     like( $@, qr/cannot be variadic/, 'a foreign declaration needs a fixed signature' );
-
-    eval {
-        $c->compile(
-            'sub abs(i64 $v) :returns(i64) :affix(libc()); sub abs(i64 $v) :returns(i64) :affix(libc());',
-            'test.br'
-        );
-    };
+    eval { $c->compile( 'sub abs(i64 $v) :returns(i64) :affix(libc()); sub abs(i64 $v) :returns(i64) :affix(libc());', 'test.br' ); };
     like( $@, qr/declared more than once/, 'duplicate foreign declarations are rejected' );
-
     eval { $c->compile( 'sub abs(i64 $v) :returns(i64) :affix(libc()) :affix(libc());', 'test.br' ) };
     like( $@, qr/must appear exactly once/, 'exactly one affix annotation is required' );
 };
@@ -1076,12 +1065,11 @@ BROCKEN
     ok( find_function( $mod, 'Widget::total' ),      'the class method is still present' );
     ok( find_function( $mod, 'Widget::start' ),      'the role field generated its reader on the class' );
     ok( !( grep { $_->name =~ /^Counter::/ } $mod->functions->@* ), 'no Role::method symbol is emitted' );
-
     my $st = find_struct_type( $mod, 'Widget' );
     ok( $st, 'found the flattened Widget struct' );
-    is( [$st->field_names->@*], [qw[own start]], 'class field comes before role field' );
-    is( $st->field_offset(0), 8,  'class field starts after the header' );
-    is( $st->field_offset(1), 16, 'role field follows it' );
+    is( [ $st->field_names->@* ], [qw[own start]], 'class field comes before role field' );
+    is( $st->field_offset(0),     8,               'class field starts after the header' );
+    is( $st->field_offset(1),     16,              'role field follows it' );
     ok( !find_struct_type( $mod, 'Counter' ), 'a role has no struct layout' );
 };
 subtest 'One role can flatten into several classes' => sub {
@@ -1107,7 +1095,6 @@ class Tagged {
 }
 BROCKEN
     ok( find_function( $gen, 'Tagged::label' ), 'the generated reader satisfies the requirement' );
-
     my $inherited = Brocken->new->compile(<<'BROCKEN');
 role Named {
     requires label() :returns(i64);
@@ -1155,7 +1142,7 @@ my f64 $f = 18446744073709551616.0;
 my u128 $v = $f;
 say($v);
 BROCKEN
-    my $f    = find_function( $mod, '_BROCKEN_ENTRY' );
+    my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found the top-level entry function' );
     my $text = $f->as_string;
     like( $text, qr/build_i128/, 'nonconstant float-to-u128 rebuilds a wide pair' );

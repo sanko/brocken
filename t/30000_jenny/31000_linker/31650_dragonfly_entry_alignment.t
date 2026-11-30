@@ -16,13 +16,13 @@ sub walk_stack {
     my $n = length $b;
     while ( $i < $n ) {
         my $here = substr $b, $i;
-        if    ( substr( $here, 0, 3 ) eq "\x49\x89\xE4" ) { $i += 3 }                                                                 # mov r12, rsp
-        elsif ( substr( $here, 0, 4 ) eq "\x49\x8B\x04\x24" ) { $i += 4 }                                                             # mov rax, [r12]
-        elsif ( substr( $here, 0, 5 ) eq "\x49\x8D\x54\x24\x08" ) { $i += 5 }                                                         # lea rdx, [r12+8]
-        elsif ( substr( $here, 0, 3 ) eq "\x48\x89\x87" ) { $i += 7 }                                                                 # mov [rdi+disp32], rax
-        elsif ( substr( $here, 0, 3 ) eq "\x48\x89\x97" ) { $i += 7 }                                                                 # mov [rdi+disp32], rdx
-        elsif ( substr( $here, 0, 3 ) eq "\x48\xC7\x87" ) { $i += 11 }                                                                # mov qword [rdi+disp32], imm32
-        elsif ( substr( $here, 0, 4 ) eq "\x48\x83\xE4\xF0" ) { $mod = 0; $i += 4 }                                                   # and rsp, -16
+        if    ( substr( $here, 0, 3 ) eq "\x49\x89\xE4" )         { $i += 3 }                                         # mov r12, rsp
+        elsif ( substr( $here, 0, 4 ) eq "\x49\x8B\x04\x24" )     { $i += 4 }                                         # mov rax, [r12]
+        elsif ( substr( $here, 0, 5 ) eq "\x49\x8D\x54\x24\x08" ) { $i += 5 }                                         # lea rdx, [r12+8]
+        elsif ( substr( $here, 0, 3 ) eq "\x48\x89\x87" )         { $i += 7 }                                         # mov [rdi+disp32], rax
+        elsif ( substr( $here, 0, 3 ) eq "\x48\x89\x97" )         { $i += 7 }                                         # mov [rdi+disp32], rdx
+        elsif ( substr( $here, 0, 3 ) eq "\x48\xC7\x87" )         { $i += 11 }                                        # mov qword [rdi+disp32], imm32
+        elsif ( substr( $here, 0, 4 ) eq "\x48\x83\xE4\xF0" )     { $mod = 0; $i += 4 }                               # and rsp, -16
         elsif ( substr( $here, 0, 3 ) eq "\x48\x81\xEC" ) { $mod = ( $mod - unpack( 'l<', substr( $here, 3, 4 ) ) ) & 15; $i += 7 }   # sub rsp, imm32
         elsif ( substr( $here, 0, 4 ) eq "\x48\x83\xEC\x08" )                { $mod = ( $mod - 8 ) & 15; $i += 4 }                    # sub rsp, 8
         elsif ( substr( $here, 0, 4 ) eq "\x48\x83\xC4\x08" )                { $mod = ( $mod + 8 ) & 15; $i += 4 }                    # add rsp, 8

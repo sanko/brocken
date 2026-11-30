@@ -71,7 +71,7 @@ package Brocken::Examples v0.0.1 {
         if ( $module->rodata && keys %{ $module->rodata } ) {
             $brocken->linker->set_rodata( $module->rodata );
         }
-        my $dir  = './';#tempdir( 'brocken-example-XXXXXX', TMPDIR => 1, CLEANUP => 1 );
+        my $dir  = './';                                                 #tempdir( 'brocken-example-XXXXXX', TMPDIR => 1, CLEANUP => 1 );
         my $file = File::Spec->catfile( $dir, $name . $brocken->ext );
         $brocken->linker->write_executable( $file, $funcs, $brocken->platform );
         open my $run, '-|', $file or croak "cannot run $file: $!";
@@ -83,7 +83,7 @@ package Brocken::Examples v0.0.1 {
         $stdout =~ s/\n\z//;
         return {
             name            => $name,
-            exe => $file,
+            exe             => $file,
             file            => $path,
             exit            => $raw >> 8,
             signal          => $raw & 127,

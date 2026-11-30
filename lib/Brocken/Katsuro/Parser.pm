@@ -7,30 +7,30 @@ class Brocken::Katsuro::Parser v0.0.1 {
     use Brocken::Katsuro::Pod;
     use Brocken::Katsuro::Special;
     use Carp ();
-    field $tokens   : param;
-    field $filename : param = '';
-    field $pos      : param = 0;
-    field $pod6           : param = 0;  # opt-in flag; set from source/API/CLI by the caller
-    field $pod6_meta      : param = 0;  # gate for validating Pod6 meta annotations
-    field $pod_blocks     = [];         # raw POD tokens collected for the document tree
-    field $pending_pod    = [];         # blocks waiting for the next declaration
+    field $tokens    : param;
+    field $filename  : param = '';
+    field $pos       : param = 0;
+    field $pod6      : param = 0;       # opt-in flag; set from source/API/CLI by the caller
+    field $pod6_meta : param = 0;       # gate for validating Pod6 meta annotations
+    field $pod_blocks      = [];        # raw POD tokens collected for the document tree
+    field $pending_pod     = [];        # blocks waiting for the next declaration
     field $features        = {};
-    field $pragmas         = {};       # compatibility pragmas (`use strict`, `use VERSION`, and friends)
-    field $current_package = undef;    # namespace from a `package NAME` declaration; stamped onto following nodes
-    field $class_type_names;           # cache: { ClassName => 1 } for every `class NAME` in the token stream
-    field $_sub_names;                 # cache: { subname => 1 } for every `sub NAME` in the token stream
+    field $pragmas         = {};        # compatibility pragmas (`use strict`, `use VERSION`, and friends)
+    field $current_package = undef;     # namespace from a `package NAME` declaration; stamped onto following nodes
+    field $class_type_names;            # cache: { ClassName => 1 } for every `class NAME` in the token stream
+    field $_sub_names;                  # cache: { subname => 1 } for every `sub NAME` in the token stream
     field $state_counter = 0;           # stable slot index for each `state` declaration in this parse
     field $constants     = {};          # source spelling (`$NAME`) -> folded Expr::Const for each `const` declaration
-    field $io_builtins;                  # cached builtin-name set, with user `sub` declarations removed
-    field $uses_match_state = 0;         # a capture regex or match variable needs the hidden match-record slot
-    field $generated_decls  = [];        # hidden worker subs created by safe concurrency scope sugar
-    field $safe_scope_counter = 0;       # stable unique suffix for generated concurrency names
-    field $rendezvous_handle;            # barrier variable name while parsing a `parallel` worker body
-    field $guarded_names = [];           # payload names currently visible inside a `guard` block
-    field $guard_payload_names = {};     # every payload name introduced by a `guard` in this parse
-    field $cancellation_names = [];      # cancellation token names currently in scope
-    field $handoff_body_depth = 0;       # inside a handoff worker body, where all shared capability bits are cleared
-    field $known_names = {};             # lexical names already declared in source order, for shadow checks
+    field $io_builtins;                 # cached builtin-name set, with user `sub` declarations removed
+    field $uses_match_state   = 0;      # a capture regex or match variable needs the hidden match-record slot
+    field $generated_decls    = [];     # hidden worker subs created by safe concurrency scope sugar
+    field $safe_scope_counter = 0;      # stable unique suffix for generated concurrency names
+    field $rendezvous_handle;           # barrier variable name while parsing a `parallel` worker body
+    field $guarded_names       = [];    # payload names currently visible inside a `guard` block
+    field $guard_payload_names = {};    # every payload name introduced by a `guard` in this parse
+    field $cancellation_names  = [];    # cancellation token names currently in scope
+    field $handoff_body_depth  = 0;     # inside a handoff worker body, where all shared capability bits are cleared
+    field $known_names         = {};    # lexical names already declared in source order, for shadow checks
 
     # Precedence constants
     use constant {
@@ -51,17 +51,18 @@ class Brocken::Katsuro::Parser v0.0.1 {
         PREC_CALL    => 60,
         PREC_DEREF   => 65
     };
-    my %TYPE_KEYWORDS = map { $_ => 1 } qw[Int String Any Bool chan ptr thread shared mutex condvar rwlock barrier once semaphore int bool i1 i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64];
+    my %TYPE_KEYWORDS = map { $_ => 1 }
+        qw[Int String Any Bool chan ptr thread shared mutex condvar rwlock barrier once semaphore int bool i1 i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64];
     my %FEATURE_TYPES = (
-        i128    => 'brocken_native_types',
-        u128    => 'brocken_native_types',
-        thread  => 'brocken_shared_threads',
-        shared  => 'brocken_shared_threads',
-        mutex   => 'brocken_shared_threads',
-        condvar => 'brocken_shared_threads',
-        rwlock  => 'brocken_shared_threads',
-        barrier => 'brocken_shared_threads',
-        once    => 'brocken_shared_threads',
+        i128      => 'brocken_native_types',
+        u128      => 'brocken_native_types',
+        thread    => 'brocken_shared_threads',
+        shared    => 'brocken_shared_threads',
+        mutex     => 'brocken_shared_threads',
+        condvar   => 'brocken_shared_threads',
+        rwlock    => 'brocken_shared_threads',
+        barrier   => 'brocken_shared_threads',
+        once      => 'brocken_shared_threads',
         semaphore => 'brocken_shared_threads'
     );
     my %ATOMIC_ELEMENT_TYPES = map { $_ => 1 } qw[i64 u64 bool ptr];
@@ -79,10 +80,10 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # counting. The target sub-expressions are re-evaluated once (a `%map{key}` key is computed twice).
     my %ASSIGN_OPS      = map { $_ => 1 } qw[= += -= *= /= %= &= |= ^= <<= >>= .= //= ||=];
     my %COMPOUND_ASSIGN = map { $_ => 1 } qw[+= -= *= /= %= &= |= ^= <<= >>= .=];
-    method peek()       { $tokens->[$pos] }
-    method peek_at($n)  { $tokens->[ $pos + $n ] }
-    method prev()       { $tokens->[ $pos - 1 ] }
-    method advance()    { $tokens->[ $pos++ ] }
+    method peek()      { $tokens->[$pos] }
+    method peek_at($n) { $tokens->[ $pos + $n ] }
+    method prev()      { $tokens->[ $pos - 1 ] }
+    method advance()   { $tokens->[ $pos++ ] }
 
     method _pos_token( $token = undef ) {
         $token //= $self->prev();
@@ -107,8 +108,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     method _has_pod6_meta_suffix() {
         my $colon = $tokens->[$pos];
         my $meta  = $tokens->[ $pos + 1 ];
-        return $colon && $colon->{type} eq 'OP' && $colon->{value} eq ':'
-            && $meta && $meta->{type} eq 'IDENT' && $meta->{value} eq 'meta';
+        return $colon && $colon->{type} eq 'OP' && $colon->{value} eq ':' && $meta && $meta->{type} eq 'IDENT' && $meta->{value} eq 'meta';
     }
 
     method _consume_pod6_meta_suffix() {
@@ -121,33 +121,21 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # names become a string constant that the Lowerer folds through the Pod document. Other argument forms fall back
     # to an ordinary call so they can use the runtime table when the program requested one.
     method _parse_pod_why_call($token) {
+
         # The call parenthesis has already been consumed by the Pratt loop before `led` runs.
         if ( $self->check( 'OP', '&' ) || $self->check('STRING') || $self->check('IDENT') ) {
             $self->advance() if $self->check( 'OP', '&' );
-            my $name_tok = $self->check('STRING') ? $self->advance()
-                : $self->check('IDENT')          ? $self->advance()
-                :                                  undef;
+            my $name_tok = $self->check('STRING') ? $self->advance() : $self->check('IDENT') ? $self->advance() : undef;
             Carp::croak( "WHY() expects &name, name, or 'name' at " . $self->_loc($name_tok) ) unless $name_tok;
             $self->consume(')');
-            my $literal = Brocken::Katsuro::AST::Expr::Const->new(
-                $self->_pos_token($name_tok),
-                value => $name_tok->{value},
-                type  => 'String',
-            );
-            return Brocken::Katsuro::AST::Expr::Call->new(
-                $self->_pos_token($token),
-                func_name => 'WHY',
-                args      => [$literal],
-            );
+            my $literal = Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($name_tok), value => $name_tok->{value}, type => 'String' );
+            return Brocken::Katsuro::AST::Expr::Call->new( $self->_pos_token($token), func_name => 'WHY', args => [$literal] );
         }
+
         # Keep the old empty-call diagnostic exactly as it was before dynamic arguments were allowed.
         Carp::croak( "WHY() expects &name, name, or 'name' at " . $self->_loc() ) if $self->check(')');
         my $args = $self->parse_call_args_after_paren();
-        return Brocken::Katsuro::AST::Expr::Call->new(
-            $self->_pos_token($token),
-            func_name => 'WHY',
-            args      => $args,
-        );
+        return Brocken::Katsuro::AST::Expr::Call->new( $self->_pos_token($token), func_name => 'WHY', args => $args );
     }
 
     method consume( $type, $value = undef, $msg = undef ) {
@@ -181,21 +169,18 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # only immediate scalar/pointer payloads; the lowerer carries the element spelling as source-type metadata while
     # the cell itself lowers to an ordinary pointer. Keeping this narrow avoids introducing a general generic type
     # system just to describe lock-serialized shared slots.
-    method _is_atomic_type_at($offset = 0) {
+    method _is_atomic_type_at( $offset = 0 ) {
         my $head = $self->peek_at($offset) // return 0;
         return 0 unless $head->{type} eq 'IDENT' && $head->{value} eq 'Atomic';
         my $lt = $self->peek_at( $offset + 1 );
         return 0 unless $lt && $lt->{type} eq 'OP' && $lt->{value} eq '<';
         Carp::croak( "Atomic<T> requires use feature 'brocken_shared_threads' at " . $self->_loc($head) )
             unless $features->{'brocken_shared_threads'};
-
         my $param = $self->peek_at( $offset + 2 );
         Carp::croak( "Atomic<T> accepts only i64, u64, bool, or ptr at " . $self->_loc($param) )
             unless $param && $param->{type} eq 'KEYWORD' && $ATOMIC_ELEMENT_TYPES{ $param->{value} };
-
         my $gt = $self->peek_at( $offset + 3 );
-        Carp::croak( "Expected '>' after Atomic<T> at " . $self->_loc($gt) )
-            unless $gt && $gt->{type} eq 'OP' && $gt->{value} eq '>';
+        Carp::croak( "Expected '>' after Atomic<T> at " . $self->_loc($gt) ) unless $gt && $gt->{type} eq 'OP' && $gt->{value} eq '>';
         return 1;
     }
 
@@ -204,9 +189,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $self->is_type( $self->peek() ) ? 1 : 0;
     }
 
-    method _consume_type($msg = undef) {
+    method _consume_type( $msg = undef ) {
         if ( $self->_is_atomic_type_at() ) {
-            $self->advance();                       # Atomic
+            $self->advance();    # Atomic
             $self->consume( 'OP', '<' );
             my $param = $self->advance()->{value};
             $self->consume( 'OP', '>' );
@@ -251,9 +236,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 if ( $t && $t->{type} eq 'KEYWORD' && $t->{value} eq 'sub' ) {
                     my $n = $tokens->[ $i + 1 ];
                     if ($n) {
-                        $names{ $n->{value} } = 1
-                            if $n->{type} eq 'IDENT'
-                            || ( $n->{type} eq 'KEYWORD' && $TYPE_KEYWORDS{ $n->{value} } );
+                        $names{ $n->{value} } = 1 if $n->{type} eq 'IDENT' || ( $n->{type} eq 'KEYWORD' && $TYPE_KEYWORDS{ $n->{value} } );
                     }
                 }
                 $i++;
@@ -269,7 +252,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     method _io_builtin_names() {
         $io_builtins //= do {
             my %names = map { $_ => 1 } qw[open close readline eof];
-            my $i = 0;
+            my $i     = 0;
             while ( $i < $tokens->@* ) {
                 my $t = $tokens->[$i];
                 if ( $t && $t->{type} eq 'KEYWORD' && $t->{value} eq 'sub' ) {
@@ -307,6 +290,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return 0 if $next->{type} eq '(';
         return 0 if $next->{type} eq '{' || $next->{type} eq '}';
         return 0 if $next->{type} eq '[';
+
         # `]` ends the enclosing bracketed argument list, so a known sub before it is a zero-argument call: `Mutex[i64]`
         # is `Mutex([i64()])`, exactly as Perl parses it.
         return 0 if $next->{type} eq 'OP' && ( $next->{value} eq '->' || $next->{value} eq '=>' );
@@ -346,29 +330,23 @@ class Brocken::Katsuro::Parser v0.0.1 {
             push @elements, $self->parse_expression(0);
         }
         $self->consume(']');
-
-        my $list = Brocken::Katsuro::AST::Expr::List->new(
-            $self->_pos_token($token), elements => \@elements
-        );
-        my $array_ref = Brocken::Katsuro::AST::Expr::Ref->new(
-            $self->_pos_token($token), operand => $list
-        );
-        return Brocken::Katsuro::AST::Expr::Call->new(
-            $self->_pos_token($token), func_name => $name, args => [$array_ref]
-        );
+        my $list      = Brocken::Katsuro::AST::Expr::List->new( $self->_pos_token($token), elements => \@elements );
+        my $array_ref = Brocken::Katsuro::AST::Expr::Ref->new( $self->_pos_token($token), operand => $list );
+        return Brocken::Katsuro::AST::Expr::Call->new( $self->_pos_token($token), func_name => $name, args => [$array_ref] );
     }
 
     # === Top level ===
     method parse_program() {
-        $uses_match_state = 0;
-        $generated_decls  = [];
-        $safe_scope_counter = 0;
-        $rendezvous_handle  = undef;
-        $guarded_names      = [];
+        $uses_match_state    = 0;
+        $generated_decls     = [];
+        $safe_scope_counter  = 0;
+        $rendezvous_handle   = undef;
+        $guarded_names       = [];
         $guard_payload_names = {};
         $handoff_body_depth  = 0;
-        $known_names        = {};
+        $known_names         = {};
         my @stmts;
+
         while ( !$self->check('EOF') ) {
             if ( $self->check('POD') || $self->check('DATA') ) {
                 $self->_collect_pod_token( $self->advance() );
@@ -377,12 +355,15 @@ class Brocken::Katsuro::Parser v0.0.1 {
             my $stmt = $self->parse_decl_or_stmt();
             push @stmts, $stmt if defined $stmt;
         }
-        my $document = @$pod_blocks
-            ? Brocken::Katsuro::Pod->build_document( $pod_blocks, meta_gate => $pod6_meta )
-            : undef;
+        my $document = @$pod_blocks ? Brocken::Katsuro::Pod->build_document( $pod_blocks, meta_gate => $pod6_meta ) : undef;
         push @stmts, @$generated_decls;
-        return Brocken::Katsuro::AST::Program->new( $self->_pos_token( $tokens->[0] // $stmts[0] ), statements => \@stmts,
-            pod => $document, uses_match_state => $uses_match_state, features => { %$features } );
+        return Brocken::Katsuro::AST::Program->new(
+            $self->_pos_token( $tokens->[0] // $stmts[0] ),
+            statements       => \@stmts,
+            pod              => $document,
+            uses_match_state => $uses_match_state,
+            features         => {%$features}
+        );
     }
 
     method parse_decl_or_stmt() {
@@ -402,10 +383,11 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # never walks it.
     method _collect_pod_token($token) {
         if ( $token->{type} eq 'POD' ) {
+
             # Keep one Block instance shared by the pending declarator attachment and the document tree, so a qualified
             # symbol recorded by `_attach_pod` is the same one the document index sees.
             my $block = Brocken::Katsuro::Pod->block_from_token($token);
-            push @$pod_blocks, $block;
+            push @$pod_blocks,  $block;
             push @$pending_pod, $block;
         }
         return;
@@ -419,7 +401,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $package ? "$package::$name" : $name;
     }
 
-    method _attach_pod($stmt, $owner = undef) {
+    method _attach_pod( $stmt, $owner = undef ) {
         return $stmt unless defined $stmt && @$pending_pod && $stmt->can('set_why');
         my $block  = $pending_pod->[-1];
         my $symbol = Brocken::Katsuro::Pod->symbol_for_block($block) // $self->_stmt_symbol($stmt);
@@ -479,36 +461,36 @@ class Brocken::Katsuro::Parser v0.0.1 {
     }
 
     method _parse_statement() {
-        return $self->_parse_use() if $self->check( 'KEYWORD', 'use' );
-        return $self->_parse_no()  if $self->check( 'KEYWORD', 'no' );
-        return $self->parse_var_decl()     if $self->check( 'KEYWORD', 'my' );
+        return $self->_parse_use()            if $self->check( 'KEYWORD', 'use' );
+        return $self->_parse_no()             if $self->check( 'KEYWORD', 'no' );
+        return $self->parse_var_decl()        if $self->check( 'KEYWORD', 'my' );
         return $self->parse_var_decl('state') if $self->check( 'KEYWORD', 'state' );
-        return $self->parse_var_decl('our') if $self->check( 'KEYWORD', 'our' );
+        return $self->parse_var_decl('our')   if $self->check( 'KEYWORD', 'our' );
         return $self->parse_var_decl('local') if $self->check( 'KEYWORD', 'local' );
-        return $self->parse_const_decl()   if $self->check( 'KEYWORD', 'const' );
-        return $self->parse_if()           if $self->check( 'KEYWORD', 'if' );
-        return $self->parse_unless()       if $self->check( 'KEYWORD', 'unless' );
-        return $self->parse_while()        if $self->check( 'KEYWORD', 'while' );
-        return $self->parse_until()        if $self->check( 'KEYWORD', 'until' );
-        return $self->parse_for()          if $self->check( 'KEYWORD', 'for' ) || $self->check( 'KEYWORD', 'foreach' );
-        return $self->parse_return()       if $self->check( 'KEYWORD', 'return' );
-        return $self->parse_throw()        if $self->check( 'KEYWORD', 'throw' );
-        return $self->parse_exit()         if $self->check( 'KEYWORD', 'exit' );
-        return $self->parse_warn()         if $self->check( 'KEYWORD', 'warn' );
-        return $self->parse_die()          if $self->check( 'KEYWORD', 'die' );
-        return $self->parse_trycatch()     if $self->check( 'KEYWORD', 'try' );
-        return $self->parse_lock()         if $self->check( 'KEYWORD', 'lock' )
-            || $self->check( 'KEYWORD', 'read_lock' ) || $self->check( 'KEYWORD', 'write_lock' );
-        return $self->parse_once()         if $self->check( 'KEYWORD', 'once' );
-        return $self->parse_permit()       if $self->check( 'KEYWORD', 'permit' );
-        return $self->parse_guard()        if $self->check( 'KEYWORD', 'guard' );
-        return $self->parse_handoff()      if $self->check( 'KEYWORD', 'handoff' );
-        return $self->parse_channel_scope() if $self->check( 'KEYWORD', 'channel' );
-        return $self->parse_parallel()     if $self->check( 'KEYWORD', 'parallel' );
-        return $self->parse_rendezvous()   if $self->check( 'KEYWORD', 'rendezvous' );
+        return $self->parse_const_decl()      if $self->check( 'KEYWORD', 'const' );
+        return $self->parse_if()              if $self->check( 'KEYWORD', 'if' );
+        return $self->parse_unless()          if $self->check( 'KEYWORD', 'unless' );
+        return $self->parse_while()           if $self->check( 'KEYWORD', 'while' );
+        return $self->parse_until()           if $self->check( 'KEYWORD', 'until' );
+        return $self->parse_for()             if $self->check( 'KEYWORD', 'for' ) || $self->check( 'KEYWORD', 'foreach' );
+        return $self->parse_return()          if $self->check( 'KEYWORD', 'return' );
+        return $self->parse_throw()           if $self->check( 'KEYWORD', 'throw' );
+        return $self->parse_exit()            if $self->check( 'KEYWORD', 'exit' );
+        return $self->parse_warn()            if $self->check( 'KEYWORD', 'warn' );
+        return $self->parse_die()             if $self->check( 'KEYWORD', 'die' );
+        return $self->parse_trycatch()        if $self->check( 'KEYWORD', 'try' );
+        return $self->parse_lock()
+            if $self->check( 'KEYWORD', 'lock' ) || $self->check( 'KEYWORD', 'read_lock' ) || $self->check( 'KEYWORD', 'write_lock' );
+        return $self->parse_once()               if $self->check( 'KEYWORD', 'once' );
+        return $self->parse_permit()             if $self->check( 'KEYWORD', 'permit' );
+        return $self->parse_guard()              if $self->check( 'KEYWORD', 'guard' );
+        return $self->parse_handoff()            if $self->check( 'KEYWORD', 'handoff' );
+        return $self->parse_channel_scope()      if $self->check( 'KEYWORD', 'channel' );
+        return $self->parse_parallel()           if $self->check( 'KEYWORD', 'parallel' );
+        return $self->parse_rendezvous()         if $self->check( 'KEYWORD', 'rendezvous' );
         return $self->parse_cancellation_scope() if $self->check( 'KEYWORD', 'cancellation' );
-        return $self->parse_cancel()       if $self->check( 'KEYWORD', 'cancel' );
-        return $self->parse_loop_control() if $self->check( 'KEYWORD', 'last' ) || $self->check( 'KEYWORD', 'next' );
+        return $self->parse_cancel()             if $self->check( 'KEYWORD', 'cancel' );
+        return $self->parse_loop_control()       if $self->check( 'KEYWORD', 'last' ) || $self->check( 'KEYWORD', 'next' );
 
         if ( $self->check( 'KEYWORD', 'say' ) || $self->check( 'KEYWORD', 'print' ) ) {
             return $self->parse_builtin_print();
@@ -540,14 +522,12 @@ class Brocken::Katsuro::Parser v0.0.1 {
     method _parse_use() {
         my $use_tok = $self->advance();
         my $next    = $self->peek();
-
         if ( $next && ( $next->{type} eq 'VERSION' || $next->{type} eq 'NUM' || $next->{type} eq 'FLOAT' ) ) {
             my $version = $self->advance();
             $pragmas->{version} = $version->{value};
             $self->_semicolon("Expected ';' after use VERSION");
             return undef;
         }
-
         if ( $next && $next->{type} eq 'IDENT' && $next->{value} eq 'feature' ) {
             $self->advance();
             my $name_tok = $self->consume( 'STRING', undef, "Expected feature name string after 'use feature'" );
@@ -556,7 +536,6 @@ class Brocken::Katsuro::Parser v0.0.1 {
             $pod6 = 1 if $name_tok->{value} eq 'pod6';
             return undef;
         }
-
         if ( $next && $next->{type} eq 'IDENT' && $next->{value} eq 'brocken::pod6' ) {
             $self->advance();
             $pragmas->{'brocken::pod6'} = 1;
@@ -569,18 +548,14 @@ class Brocken::Katsuro::Parser v0.0.1 {
             $self->_semicolon("Expected ';' after use brocken::pod6");
             return undef;
         }
-
         if ( $next && $next->{type} eq 'IDENT' && $NOOP_PRAGMAS{ $next->{value} } ) {
             my $pragma = $self->advance()->{value};
             $pragmas->{$pragma} = 1;
             $self->_semicolon("Expected ';' after use $pragma");
             return undef;
         }
-
         my $got = $next ? "$next->{type} '$next->{value}'" : 'EOF';
-        Carp::croak(
-            "Unsupported use form: expected VERSION, 'feature', 'strict', or 'warnings', got $got at " . $self->_loc($next)
-        );
+        Carp::croak( "Unsupported use form: expected VERSION, 'feature', 'strict', or 'warnings', got $got at " . $self->_loc($next) );
     }
 
     # The matching `no` forms are also no-ops, except `no feature '...'` which can turn a previously enabled Brocken
@@ -588,7 +563,6 @@ class Brocken::Katsuro::Parser v0.0.1 {
     method _parse_no() {
         my $no_tok = $self->advance();
         my $next   = $self->peek();
-
         if ( $next && $next->{type} eq 'IDENT' && $next->{value} eq 'feature' ) {
             $self->advance();
             my $name_tok = $self->consume( 'STRING', undef, "Expected feature name string after 'no feature'" );
@@ -597,12 +571,11 @@ class Brocken::Katsuro::Parser v0.0.1 {
             $pod6 = 0 if $name_tok->{value} eq 'pod6';
             return undef;
         }
-
         if ( $next && $next->{type} eq 'IDENT' && $next->{value} eq 'brocken::pod6' ) {
             $self->advance();
             $pragmas->{'brocken::pod6'} = 0;
-            $pod6 = 0;
-            $pod6_meta = 0;
+            $pod6                       = 0;
+            $pod6_meta                  = 0;
             if ( $self->_has_pod6_meta_suffix() ) {
                 $self->_consume_pod6_meta_suffix();
                 delete $pragmas->{'brocken::pod6:meta'};
@@ -610,18 +583,14 @@ class Brocken::Katsuro::Parser v0.0.1 {
             $self->_semicolon("Expected ';' after no brocken::pod6");
             return undef;
         }
-
         if ( $next && $next->{type} eq 'IDENT' && $NOOP_PRAGMAS{ $next->{value} } ) {
             my $pragma = $self->advance()->{value};
             $pragmas->{$pragma} = 0;
             $self->_semicolon("Expected ';' after no $pragma");
             return undef;
         }
-
         my $got = $next ? "$next->{type} '$next->{value}'" : 'EOF';
-        Carp::croak(
-            "Unsupported no form: expected 'feature', 'strict', or 'warnings', got $got at " . $self->_loc($next)
-        );
+        Carp::croak( "Unsupported no form: expected 'feature', 'strict', or 'warnings', got $got at " . $self->_loc($next) );
     }
 
     # Consume the `;` that ends a simple statement. Perl makes it optional on the last statement of a block, so its
@@ -651,11 +620,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
             $stmt->set_package($current_package);
             my $cond = $self->parse_expression(0);
             $self->_semicolon("Expected ';' after postfix $modifier->{value}");
-            if (
-                $stmt->isa('Brocken::Katsuro::AST::Stmt::VarDecl') ||
+            if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::VarDecl') ||
                 $stmt->isa('Brocken::Katsuro::AST::Stmt::ArrayDecl') ||
-                $stmt->isa('Brocken::Katsuro::AST::Stmt::ListVarDecl')
-            ) {
+                $stmt->isa('Brocken::Katsuro::AST::Stmt::ListVarDecl') ) {
                 $stmt->set_postfix( $modifier->{value} eq 'unless', $cond );
                 return $stmt;
             }
@@ -671,7 +638,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $stmt;
     }
 
-    method parse_var_decl($keyword = 'my') {
+    method parse_var_decl( $keyword = 'my' ) {
         $self->advance();
         if ( $self->check('[') || $self->check('(') ) {
             Carp::croak("'$keyword' arrays and list declarations are not supported; use a scalar '$keyword \$x'")
@@ -683,7 +650,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             $type = $self->_consume_type();
         }
         if ( $keyword eq 'local' ) {
-            my $next = $self->peek();
+            my $next     = $self->peek();
             my $spelling = $next->{type} eq 'SPECIAL' || $next->{type} eq 'VAR' ? $next->{value} : '';
             if ( length $spelling && Brocken::Katsuro::Special::special_status($spelling) ) {
                 Carp::croak( "localizing special variable '$spelling' is not supported at " . $self->_loc($next) );
@@ -692,14 +659,14 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $var_token = $self->consume( 'VAR', undef, "Expected variable name after '$keyword'" );
         my $sigil     = substr( $var_token->{value}, 0, 1 );
         my $name      = substr( $var_token->{value}, 1 );
-        Carp::croak("'$keyword' currently supports scalar variables only at " . $self->_loc())
+        Carp::croak( "'$keyword' currently supports scalar variables only at " . $self->_loc() )
             if ( $keyword eq 'state' || $keyword eq 'our' || $keyword eq 'local' ) && $sigil ne '$';
-        Carp::croak( "Variable '$sigil$name' shadows a guarded state payload at " . $self->_loc($var_token) )
-            if $guard_payload_names->{$name};
+        Carp::croak( "Variable '$sigil$name' shadows a guarded state payload at " . $self->_loc($var_token) ) if $guard_payload_names->{$name};
         $known_names->{$name} = 1;
         my $attrs   = $self->parse_attrs();
         my $init    = undef;
         my $init_op = '=';
+
         if ( $self->check( 'OP', '=' ) || $self->check( 'OP', '//=' ) || $self->check( 'OP', '||=' ) ) {
             $init_op = $self->advance()->{value};
             $init    = $self->parse_expression(0);
@@ -724,21 +691,18 @@ class Brocken::Katsuro::Parser v0.0.1 {
     method parse_const_decl() {
         $self->advance();
         my $type_tok = $self->peek();
-        Carp::croak( 'A const declaration requires an explicit type at ' . $self->_loc($type_tok) )
-            unless $self->_has_type();
-        my $type = $self->_consume_type();
-        my $var  = $self->consume( 'VAR', undef, "Expected scalar variable name after 'const $type'" );
+        Carp::croak( 'A const declaration requires an explicit type at ' . $self->_loc($type_tok) ) unless $self->_has_type();
+        my $type     = $self->_consume_type();
+        my $var      = $self->consume( 'VAR', undef, "Expected scalar variable name after 'const $type'" );
         my $spelling = $var->{value};
-        Carp::croak("'const' currently supports scalar variables only at " . $self->_loc($var))
-            unless $spelling =~ /^\$/;
+        Carp::croak( "'const' currently supports scalar variables only at " . $self->_loc($var) ) unless $spelling =~ /^\$/;
         $self->consume( 'OP', '=', "Expected '=' in const declaration" );
         my $init = $self->parse_expression(0);
         Carp::croak( 'Statement modifiers are not supported on const declarations at ' . $self->_loc() )
             if $self->check( 'KEYWORD', 'if' ) || $self->check( 'KEYWORD', 'unless' );
         $self->_semicolon("Expected ';' after const declaration");
-
-        my $folded = $self->_fold_const_expr($init)
-            or Carp::croak( "The initializer for const $spelling must be a compile-time constant at " . $self->_loc($var) );
+        my $folded = $self->_fold_const_expr($init) or
+            Carp::croak( "The initializer for const $spelling must be a compile-time constant at " . $self->_loc($var) );
         my $constant = $self->_coerce_const_type( $folded, $type, $spelling, $var );
         $constants->{$spelling} = $self->_const_clone( $constant, name => $spelling );
         return undef;
@@ -751,7 +715,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             $self->_pos_token($token),
             value => exists $overrides{value} ? $overrides{value} : $const->value,
             type  => exists $overrides{type}  ? $overrides{type}  : $const->type,
-            name  => exists $overrides{name}  ? $overrides{name}  : $const->name,
+            name  => exists $overrides{name}  ? $overrides{name}  : $const->name
         );
     }
 
@@ -762,7 +726,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             col   => $const->col,
             value => exists $overrides{value} ? $overrides{value} : $const->value,
             type  => exists $overrides{type}  ? $overrides{type}  : $const->type,
-            name  => exists $overrides{name}  ? $overrides{name}  : $const->name,
+            name  => exists $overrides{name}  ? $overrides{name}  : $const->name
         );
     }
 
@@ -795,7 +759,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     }
 
     method _const_string_value($const) {
-        return '' . $const->value if $const->type eq 'String';
+        return '' . $const->value                       if $const->type eq 'String';
         return $self->_const_truthy($const) ? '1' : '0' if $const->type eq 'Bool' || $const->type eq 'bool';
         return '' . $const->value;
     }
@@ -820,81 +784,82 @@ class Brocken::Katsuro::Parser v0.0.1 {
         if ( $expr->isa( $prefix . 'UnOp' ) ) {
             my $operand = $self->_fold_const_expr( $expr->expr ) or return undef;
             my $op      = $expr->op;
-            return $self->_const_clone( $operand, value => ( $self->_const_truthy($operand) ? 0 : 1 ), type => 'Bool' )
-                if $op eq '!';
+            return $self->_const_clone( $operand, value => ( $self->_const_truthy($operand) ? 0 : 1 ), type => 'Bool' ) if $op eq '!';
             return undef unless $self->_const_is_numeric($operand);
             return $self->_const_clone( $operand, value => -$operand->value ) if $op eq '-';
-            return $self->_const_clone($operand) if $op eq '+';
+            return $self->_const_clone($operand)                              if $op eq '+';
             return undef;
         }
         return undef unless $expr->isa( $prefix . 'BinOp' );
-
-        my $op = $expr->op;
+        my $op  = $expr->op;
         my $lhs = $self->_fold_const_expr( $expr->lhs ) or return undef;
         my $rhs = $self->_fold_const_expr( $expr->rhs ) or return undef;
-
         if ( $op eq '&&' || $op eq '||' || $op eq '//' ) {
             my $lhs_true = $self->_const_truthy($lhs);
             return $self->_const_clone( $op eq '&&' && !$lhs_true || $op eq '||' && $lhs_true ? $rhs : $lhs );
         }
         if ( $op eq '.' ) {
-            return $self->_const_clone(
-                $lhs,
-                value => $self->_const_string_value($lhs) . $self->_const_string_value($rhs),
-                type  => 'String'
-            );
+            return $self->_const_clone( $lhs, value => $self->_const_string_value($lhs) . $self->_const_string_value($rhs), type => 'String' );
         }
         my %string_cmp = map { $_ => 1 } qw[eq ne lt gt le ge cmp];
         if ( $string_cmp{$op} ) {
-            my $cmp = $self->_const_string_value($lhs) cmp $self->_const_string_value($rhs);
+            my $cmp   = $self->_const_string_value($lhs) cmp $self->_const_string_value($rhs);
             my %value = ( eq => $cmp == 0, ne => $cmp != 0, lt => $cmp < 0, gt => $cmp > 0, le => $cmp <= 0, ge => $cmp >= 0 );
             return $self->_const_clone( $lhs, value => $op eq 'cmp' ? $cmp : ( $value{$op} ? 1 : 0 ), type => $op eq 'cmp' ? 'Int' : 'Bool' );
         }
         return undef unless $self->_const_is_numeric($lhs) && $self->_const_is_numeric($rhs);
-        my $float = $self->_const_is_float($lhs) || $self->_const_is_float($rhs);
+        my $float       = $self->_const_is_float($lhs) || $self->_const_is_float($rhs);
         my $result_type = $float ? 'Float' : 'Int';
         my ( $l, $r ) = ( $lhs->value, $rhs->value );
         if ( $op eq '/' || $op eq '%' ) {
             Carp::croak( 'Division by zero in const initializer at ' . $self->_const_loc($expr) ) if $r == 0;
             my $quotient = $l / $r;
-            return $self->_const_clone( $lhs, value => $op eq '%' ? $l - int($quotient) * $r : $quotient, type => $result_type )
-                if $float;
+            return $self->_const_clone( $lhs, value => $op eq '%' ? $l - int($quotient) * $r : $quotient, type => $result_type ) if $float;
             my $truncated = int($quotient);
             return $self->_const_clone( $lhs, value => $op eq '%' ? $l - $truncated * $r : $truncated, type => $result_type );
         }
         my %value = (
-            '+'  => sub { $l + $r },             '-'  => sub { $l - $r },
-            '*'  => sub { $l * $r },             '&'  => sub { $l & $r },
-            '|'  => sub { $l | $r },             '^'  => sub { $l ^ $r },
-            '<<' => sub { $l << $r },            '>>' => sub { $l >> $r },
-            '==' => sub { $l == $r },            '!=' => sub { $l != $r },
-            '<'  => sub { $l < $r },             '>'  => sub { $l > $r },
-            '<=' => sub { $l <= $r },            '>=' => sub { $l >= $r },
-            '<=>' => sub { $l <=> $r },
+            '+'   => sub { $l + $r },
+            '-'   => sub { $l - $r },
+            '*'   => sub { $l * $r },
+            '&'   => sub { $l & $r },
+            '|'   => sub { $l | $r },
+            '^'   => sub { $l ^ $r },
+            '<<'  => sub { $l << $r },
+            '>>'  => sub { $l >> $r },
+            '=='  => sub { $l == $r },
+            '!='  => sub { $l != $r },
+            '<'   => sub { $l < $r },
+            '>'   => sub { $l > $r },
+            '<='  => sub { $l <= $r },
+            '>='  => sub { $l >= $r },
+            '<=>' => sub { $l <=> $r }
         );
         return undef unless $value{$op};
         my $is_compare = $op =~ /^(?:==|!=|<|>|<=|>=)$/ ? 1 : 0;
-        return $self->_const_clone(
-            $lhs,
-            value => $value{$op}->(),
-            type  => $is_compare ? 'Bool' : ( $op eq '<=>' ? 'Int' : $result_type )
-        );
+        return $self->_const_clone( $lhs, value => $value{$op}->(), type => $is_compare ? 'Bool' : ( $op eq '<=>' ? 'Int' : $result_type ) );
     }
 
     method _coerce_const_type( $const, $type, $spelling, $token ) {
-        if ( $type eq 'Any' || $type eq 'ptr' || $type eq 'chan' || $type eq 'thread' || $type eq 'shared'
-            || $type eq 'mutex' || $type eq 'condvar' || $type eq 'rwlock' || $type eq 'barrier'
-            || $type eq 'once' || $type eq 'semaphore'
-            || $type =~ /^Atomic<(?:i64|u64|bool|ptr)>$/ ) {
+        if ( $type eq 'Any' ||
+            $type eq 'ptr'       ||
+            $type eq 'chan'      ||
+            $type eq 'thread'    ||
+            $type eq 'shared'    ||
+            $type eq 'mutex'     ||
+            $type eq 'condvar'   ||
+            $type eq 'rwlock'    ||
+            $type eq 'barrier'   ||
+            $type eq 'once'      ||
+            $type eq 'semaphore' ||
+            $type =~ /^Atomic<(?:i64|u64|bool|ptr)>$/ ) {
             Carp::croak( "const $spelling cannot hold a raw $type value at " . $self->_loc($token) );
         }
         if ( $type eq 'String' ) {
-            Carp::croak( "The initializer for const $spelling must be a string at " . $self->_loc($token) )
-                unless $const->type eq 'String';
+            Carp::croak( "The initializer for const $spelling must be a string at " . $self->_loc($token) ) unless $const->type eq 'String';
             return $self->_const_clone( $const, type => $type );
         }
-        Carp::croak( "The initializer for const $spelling must be numeric at " . $self->_loc($token) )
-            unless $self->_const_is_numeric($const);
+        Carp::croak( "The initializer for const $spelling must be numeric at " . $self->_loc($token) ) unless $self->_const_is_numeric($const);
         if ( $type eq 'Bool' || $type eq 'bool' || $type eq 'i1' ) {
             return $self->_const_clone( $const, value => ( $self->_const_truthy($const) ? 1 : 0 ), type => $type );
         }
@@ -912,9 +877,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # source spelling rides on the constant node precisely so this diagnostic can name what the programmer wrote.
     method _assert_not_const_write( $expr, $what, $token = undef ) {
         return unless $expr && $expr->isa('Brocken::Katsuro::AST::Expr::Const') && defined $expr->name;
-        Carp::croak(
-            "Cannot modify compile-time constant '" . $expr->name . "' with $what at " . $self->_loc($token)
-        );
+        Carp::croak( "Cannot modify compile-time constant '" . $expr->name . "' with $what at " . $self->_loc($token) );
     }
 
     # my ($a, $b) = expr
@@ -977,7 +940,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
 
     # `unless` is `if` with a negated condition. Keeping one parser for both means `elsif`/`else` clauses keep their
     # normal meaning and the inversion is visible in the AST as an ordinary `!` expression for the lowerer.
-    method parse_if($unless = 0) {
+    method parse_if( $unless = 0 ) {
         my $if_token = $self->advance();
         $self->consume('(');
         my $cond = $self->parse_expression(0);
@@ -986,6 +949,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $then = $self->parse_block();
         my @elsif;
         my $else = undef;
+
         while ( $self->check( 'KEYWORD', 'elsif' ) ) {
             $self->advance();
             $self->consume('(');
@@ -1007,7 +971,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
 
     # `until` is likewise `while` with a negated condition. The lexer already reserves the word; this closes the gap
     # between the keyword table and the statement parser for another common Perl v5.4x control-flow form.
-    method parse_while($until = 0) {
+    method parse_while( $until = 0 ) {
         my $while_token = $self->advance();
         $self->consume('(');
         my $cond = $self->parse_expression(0);
@@ -1254,20 +1218,15 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # block, not of a value. One AST node carries a mode so the existing walkers need no duplication.
     method parse_lock() {
         my $lock_token = $self->advance();
-        my $keyword = $lock_token->{value};
-        my $mode = $keyword eq 'read_lock' ? 'read' : $keyword eq 'write_lock' ? 'write' : 'mutex';
+        my $keyword    = $lock_token->{value};
+        my $mode       = $keyword eq 'read_lock' ? 'read' : $keyword eq 'write_lock' ? 'write' : 'mutex';
         Carp::croak( "$keyword requires use feature 'brocken_shared_threads' at " . $self->_loc($lock_token) )
             unless $features->{'brocken_shared_threads'};
         $self->consume('(');
         my $expr = $self->parse_expression(0);
         $self->consume(')');
         my $body = $self->parse_block();
-        return Brocken::Katsuro::AST::Stmt::Lock->new(
-            $self->_pos_token($lock_token),
-            mode => $mode,
-            expr => $expr,
-            body => $body
-        );
+        return Brocken::Katsuro::AST::Stmt::Lock->new( $self->_pos_token($lock_token), mode => $mode, expr => $expr, body => $body );
     }
 
     # `once ($o) { ... }` runs its body only in the thread that claims initialization. The lowerer turns the claim token
@@ -1275,32 +1234,22 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # waiter. `permit ($sem) { ... }` is the scoped form of wait/post, so a permit is returned on every exit path.
     method parse_once() {
         my $token = $self->advance();
-        Carp::croak( "once requires use feature 'brocken_shared_threads' at " . $self->_loc($token) )
-            unless $features->{'brocken_shared_threads'};
+        Carp::croak( "once requires use feature 'brocken_shared_threads' at " . $self->_loc($token) ) unless $features->{'brocken_shared_threads'};
         $self->consume('(');
         my $expr = $self->parse_expression(0);
         $self->consume(')');
         my $body = $self->parse_block();
-        return Brocken::Katsuro::AST::Stmt::Once->new(
-            $self->_pos_token($token),
-            expr => $expr,
-            body => $body
-        );
+        return Brocken::Katsuro::AST::Stmt::Once->new( $self->_pos_token($token), expr => $expr, body => $body );
     }
 
     method parse_permit() {
         my $token = $self->advance();
-        Carp::croak( "permit requires use feature 'brocken_shared_threads' at " . $self->_loc($token) )
-            unless $features->{'brocken_shared_threads'};
+        Carp::croak( "permit requires use feature 'brocken_shared_threads' at " . $self->_loc($token) ) unless $features->{'brocken_shared_threads'};
         $self->consume('(');
         my $expr = $self->parse_expression(0);
         $self->consume(')');
         my $body = $self->parse_block();
-        return Brocken::Katsuro::AST::Stmt::Permit->new(
-            $self->_pos_token($token),
-            expr => $expr,
-            body => $body
-        );
+        return Brocken::Katsuro::AST::Stmt::Permit->new( $self->_pos_token($token), expr => $expr, body => $body );
     }
 
     # `guard (i64 $state = 0) { ... }` is safe-tier state sugar. It creates a hidden mutex, acquires it with the
@@ -1310,22 +1259,17 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $token = $self->advance();
         $self->consume('(');
         my $type_token = $self->peek();
-        Carp::croak( "guard requires an explicit scalar type at " . $self->_loc($type_token) )
-            unless $self->_has_type();
+        Carp::croak( "guard requires an explicit scalar type at " . $self->_loc($type_token) ) unless $self->_has_type();
         my $type = $self->_consume_type();
-        Carp::croak( "guard supports only immediate scalar types at " . $self->_loc($type_token) )
-            unless $GUARD_TYPES{$type};
-
+        Carp::croak( "guard supports only immediate scalar types at " . $self->_loc($type_token) ) unless $GUARD_TYPES{$type};
         my $var_token = $self->peek();
         my $var       = $self->consume( 'VAR', undef, 'Expected scalar variable name in guard' );
         my $sigil     = substr( $var->{value}, 0, 1 );
         my $name      = substr( $var->{value}, 1 );
-        Carp::croak( "guard expects a scalar variable at " . $self->_loc($var) )
-            unless $sigil eq '$';
+        Carp::croak( "guard expects a scalar variable at " . $self->_loc($var) ) unless $sigil eq '$';
         Carp::croak( "guard payload '\$$name' shadows an existing lexical at " . $self->_loc($var) )
             if $known_names->{$name} || grep( { $_ eq $name } $guarded_names->@* );
         $guard_payload_names->{$name} = 1;
-
         $self->consume( 'OP', '=', "Expected '=' initializer in guard" );
         my $init = $self->parse_expression(0);
         $self->consume(')');
@@ -1334,56 +1278,39 @@ class Brocken::Katsuro::Parser v0.0.1 {
         # symbol table for plain lexical slots; without this guard a read after the block would still name the stale
         # alloca instead of being rejected.
         push $guarded_names->@*, $name;
-        my $body = eval { $self->parse_block() };
+        my $body        = eval { $self->parse_block() };
         my $parse_error = $@;
         pop $guarded_names->@*;
         die $parse_error if $parse_error;
-
         return $self->_build_guard_block( $token, $var_token, $type, $name, $init, $body );
     }
 
     # Shared constructor for `guard` and the per-worker guards generated by `handoff`. Only the generated internals
     # opt into the shared-thread gate; raw spellings in user code still need their own `use feature`.
-    method _build_guard_block($token, $var_token, $type, $name, $init, $body) {
+    method _build_guard_block( $token, $var_token, $type, $name, $init, $body ) {
         $features->{'brocken_shared_threads'} = 1;
-
         my $id     = $safe_scope_counter++;
         my $handle = '__bkn_guard_lock_' . $id;
-        my $handle_expr = $self->_stamp_generated(
-            Brocken::Katsuro::AST::Expr::Var->new(
-                $self->_pos_token($token), sigil => '$', name => $handle
-            )
-        );
+        my $handle_expr
+            = $self->_stamp_generated( Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => '$', name => $handle ) );
         my $lock_decl = $self->_stamp_generated(
             Brocken::Katsuro::AST::Stmt::VarDecl->new(
                 $self->_pos_token($token),
-                sigil => '$', name => $handle, type => 'mutex',
+                sigil => '$',
+                name  => $handle,
+                type  => 'mutex',
                 init  => $self->_stamp_generated(
-                    Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-                        $self->_pos_token($token), name => 'mutex_create', args => []
-                    )
+                    Brocken::Katsuro::AST::Expr::IntrinsicCall->new( $self->_pos_token($token), name => 'mutex_create', args => [] )
                 )
             )
         );
         my $state_decl = $self->_stamp_generated(
-            Brocken::Katsuro::AST::Stmt::VarDecl->new(
-                $self->_pos_token($var_token),
-                sigil => '$', name => $name, type => $type, init => $init
-            )
-        );
+            Brocken::Katsuro::AST::Stmt::VarDecl->new( $self->_pos_token($var_token), sigil => '$', name => $name, type => $type, init => $init ) );
         unshift $body->statements->@*, $state_decl;
         $body = $self->_stamp_generated($body);
-
         my $lock = $self->_stamp_generated(
-            Brocken::Katsuro::AST::Stmt::Lock->new(
-                $self->_pos_token($token), mode => 'mutex', expr => $handle_expr, body => $body
-            )
-        );
-        return $self->_stamp_generated(
-            Brocken::Katsuro::AST::Stmt::Block->new(
-                $self->_pos_token($token), statements => [ $lock_decl, $lock ]
-            )
-        );
+            Brocken::Katsuro::AST::Stmt::Lock->new( $self->_pos_token($token), mode => 'mutex', expr => $handle_expr, body => $body ) );
+        return $self->_stamp_generated( Brocken::Katsuro::AST::Stmt::Block->new( $self->_pos_token($token), statements => [ $lock_decl, $lock ] ) );
     }
 
     # `handoff (N, TYPE $name = EXPR) { ... }` is safe-tier cross-worker state transfer. The initializer is evaluated
@@ -1394,15 +1321,12 @@ class Brocken::Katsuro::Parser v0.0.1 {
     # finally, so a worker cannot outlive the scope and no raw handle is exposed to the user.
     method parse_handoff() {
         my $token = $self->advance();
-        Carp::croak( "handoff cannot observe a cancellation scope because isolates are share-nothing at "
-            . $self->_loc($token) )
+        Carp::croak( "handoff cannot observe a cancellation scope because isolates are share-nothing at " . $self->_loc($token) )
             if @$cancellation_names;
         $self->consume('(');
-
         my $count_token = $self->peek();
-        my $count = 1;
-        if ( $count_token->{type} eq 'NUM'
-            && ( $self->peek_at(1) // {} )->{type} eq ',' ) {
+        my $count       = 1;
+        if ( $count_token->{type} eq 'NUM' && ( $self->peek_at(1) // {} )->{type} eq ',' ) {
             $count_token = $self->advance();
             $self->consume(',');
             Carp::croak( "handoff expects a positive integer literal group size at " . $self->_loc($count_token) )
@@ -1410,70 +1334,45 @@ class Brocken::Katsuro::Parser v0.0.1 {
             $count = 0 + $count_token->{value};
             Carp::croak( "handoff count must not exceed 64 at " . $self->_loc($count_token) ) if $count > 64;
         }
-        my $count_ast = Brocken::Katsuro::AST::Expr::Const->new(
-            $self->_pos_token($count_token), value => $count, type => 'Int'
-        );
-
+        my $count_ast  = Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($count_token), value => $count, type => 'Int' );
         my $type_token = $self->peek();
-        Carp::croak( "handoff requires an explicit scalar type at " . $self->_loc($type_token) )
-            unless $self->_has_type();
+        Carp::croak( "handoff requires an explicit scalar type at " . $self->_loc($type_token) ) unless $self->_has_type();
         my $type = $self->_consume_type();
-        Carp::croak( "handoff supports only immediate scalar types at " . $self->_loc($type_token) )
-            unless $GUARD_TYPES{$type};
-
+        Carp::croak( "handoff supports only immediate scalar types at " . $self->_loc($type_token) ) unless $GUARD_TYPES{$type};
         my $var_token = $self->peek();
         my $var       = $self->consume( 'VAR', undef, 'Expected scalar variable name in handoff' );
         my $sigil     = substr( $var->{value}, 0, 1 );
         my $name      = substr( $var->{value}, 1 );
-        Carp::croak( "handoff expects a scalar variable at " . $self->_loc($var) )
-            unless $sigil eq '$';
+        Carp::croak( "handoff expects a scalar variable at " . $self->_loc($var) ) unless $sigil eq '$';
         Carp::croak( "handoff payload '\$$name' shadows an existing lexical at " . $self->_loc($var) )
             if $known_names->{$name} || grep( { $_ eq $name } $guarded_names->@* );
         $guard_payload_names->{$name} = 1;
-
         $self->consume( 'OP', '=', "Expected '=' initializer in handoff" );
         my $init = $self->parse_expression(0);
         $self->consume(')');
-
         push $guarded_names->@*, $name;
         $handoff_body_depth++;
-        my $body = eval { $self->parse_block() };
+        my $body        = eval { $self->parse_block() };
         my $parse_error = $@;
         $handoff_body_depth--;
         pop $guarded_names->@*;
         die $parse_error if $parse_error;
-
-        my $id     = $safe_scope_counter++;
-        my $chan   = '__bkn_handoff_chan_'   . $id;
-        my $seed   = '__bkn_handoff_seed_'   . $id;
-        my $worker = '__bkn_handoff_worker_' . $id;
-        my $recv   = '__bkn_handoff_recv_'   . $id;
-
-        my $chan_var = $self->_stamp_generated(
-            Brocken::Katsuro::AST::Expr::Var->new(
-                $self->_pos_token($token), sigil => '$', name => $chan
-            )
-        );
-        my $seed_var = $self->_stamp_generated(
-            Brocken::Katsuro::AST::Expr::Var->new(
-                $self->_pos_token($token), sigil => '$', name => $seed
-            )
-        );
+        my $id       = $safe_scope_counter++;
+        my $chan     = '__bkn_handoff_chan_' . $id;
+        my $seed     = '__bkn_handoff_seed_' . $id;
+        my $worker   = '__bkn_handoff_worker_' . $id;
+        my $recv     = '__bkn_handoff_recv_' . $id;
+        my $chan_var = $self->_stamp_generated( Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => '$', name => $chan ) );
+        my $seed_var = $self->_stamp_generated( Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => '$', name => $seed ) );
         my @sends;
+
         for ( 1 .. $count ) {
-            push @sends, $self->_stamp_generated(
-                Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-                    $self->_pos_token($token),
-                    name => 'chan_send',
-                    args => [ $chan_var, $seed_var ]
-                )
-            );
+            push @sends,
+                $self->_stamp_generated(
+                Brocken::Katsuro::AST::Expr::IntrinsicCall->new( $self->_pos_token($token), name => 'chan_send', args => [ $chan_var, $seed_var ] ) );
         }
-        my $send_block = $self->_stamp_generated(
-            Brocken::Katsuro::AST::Stmt::Block->new(
-                $self->_pos_token($token), statements => \@sends
-            )
-        );
+        my $send_block = $self->_stamp_generated( Brocken::Katsuro::AST::Stmt::Block->new( $self->_pos_token($token), statements => \@sends ) );
+
         # The seed is parent-owned state. Guard it while copies are made, then release the mutex before any worker runs.
         my $seed_guard = $self->_build_guard_block( $token, $var_token, $type, $seed, $init, $send_block );
 
@@ -1482,36 +1381,30 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $recv_decl = $self->_stamp_generated(
             Brocken::Katsuro::AST::Stmt::VarDecl->new(
                 $self->_pos_token($token),
-                sigil => '$', name => $recv, type => $type,
+                sigil => '$',
+                name  => $recv,
+                type  => $type,
                 init  => $self->_stamp_generated(
-                    Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-                        $self->_pos_token($token), name => 'chan_recv', args => [ $chan_var ]
-                    )
+                    Brocken::Katsuro::AST::Expr::IntrinsicCall->new( $self->_pos_token($token), name => 'chan_recv', args => [$chan_var] )
                 )
             )
         );
-        my $recv_var = $self->_stamp_generated(
-            Brocken::Katsuro::AST::Expr::Var->new(
-                $self->_pos_token($token), sigil => '$', name => $recv
-            )
-        );
-        my $payload_decl = $self->_stamp_generated(
-            Brocken::Katsuro::AST::Stmt::VarDecl->new(
-                $self->_pos_token($var_token),
-                sigil => '$', name => $name, type => $type, init => $recv_var
-            )
-        );
+        my $recv_var = $self->_stamp_generated( Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => '$', name => $recv ) );
+        my $payload_decl
+            = $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::VarDecl->new( $self->_pos_token($var_token), sigil => '$', name => $name, type => $type, init => $recv_var )
+            );
         unshift $body->statements->@*, $recv_decl, $payload_decl;
-        push $body->statements->@*, $self->_stamp_generated(
+        push $body->statements->@*,
+            $self->_stamp_generated(
             Brocken::Katsuro::AST::Stmt::Return->new(
                 $self->_pos_token($token),
-                expr => Brocken::Katsuro::AST::Expr::Const->new(
-                    $self->_pos_token($token), value => 0, type => 'Int'
-                )
+                expr => Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => 0, type => 'Int' )
             )
-        );
+            );
         my $worker_body = $self->_stamp_generated($body);
-        push @$generated_decls, $self->_stamp_generated(
+        push @$generated_decls,
+            $self->_stamp_generated(
             Brocken::Katsuro::AST::Stmt::SubDecl->new(
                 $self->_pos_token($token),
                 name        => $worker,
@@ -1519,88 +1412,74 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 return_type => 'i64',
                 body        => $worker_body
             )
-        );
-
+            );
         my @statements = (
             $self->_stamp_generated(
                 Brocken::Katsuro::AST::Stmt::VarDecl->new(
                     $self->_pos_token($token),
-                    sigil => '$', name => $chan, type => 'chan',
+                    sigil => '$',
+                    name  => $chan,
+                    type  => 'chan',
                     init  => $self->_stamp_generated(
-                        Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-                            $self->_pos_token($token), name => 'chan_create', args => [$count_ast]
-                        )
+                        Brocken::Katsuro::AST::Expr::IntrinsicCall->new( $self->_pos_token($token), name => 'chan_create', args => [$count_ast] )
                     )
                 )
             ),
             $seed_guard
         );
-
         my @cleanup;
+
         for my $i ( 0 .. $count - 1 ) {
             my $handle = '__bkn_handoff_isolate_' . $id . '_' . $i;
-            push @statements, $self->_stamp_generated(
+            push @statements,
+                $self->_stamp_generated(
                 Brocken::Katsuro::AST::Stmt::VarDecl->new(
                     $self->_pos_token($token),
-                    sigil => '$', name => $handle, type => 'i64',
+                    sigil => '$',
+                    name  => $handle,
+                    type  => 'i64',
                     init  => $self->_stamp_generated(
                         Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
                             $self->_pos_token($token),
                             name => 'isolate_create',
-                            args => [
-                                Brocken::Katsuro::AST::Expr::Ident->new(
-                                    $self->_pos_token($token), name => $worker
-                                ),
-                                $chan_var
-                            ]
+                            args => [ Brocken::Katsuro::AST::Expr::Ident->new( $self->_pos_token($token), name => $worker ), $chan_var ]
                         )
                     )
                 )
-            );
-            push @cleanup, $self->_stamp_generated(
+                );
+            push @cleanup,
+                $self->_stamp_generated(
                 Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
                     $self->_pos_token($token),
                     name => 'isolate_join',
-                    args => [ $self->_stamp_generated(
-                        Brocken::Katsuro::AST::Expr::Var->new(
-                            $self->_pos_token($token), sigil => '$', name => $handle
-                        )
-                    ) ]
+                    args => [
+                        $self->_stamp_generated( Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => '$', name => $handle ) )
+                    ]
                 )
-            );
+                );
         }
-        push @cleanup, $self->_stamp_generated(
-            Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-                $self->_pos_token($token), name => 'chan_close', args => [$chan_var]
-            )
-        );
-        push @statements, $self->_stamp_generated(
+        push @cleanup,
+            $self->_stamp_generated(
+            Brocken::Katsuro::AST::Expr::IntrinsicCall->new( $self->_pos_token($token), name => 'chan_close', args => [$chan_var] ) );
+        push @statements,
+            $self->_stamp_generated(
             Brocken::Katsuro::AST::Stmt::TryCatch->new(
                 $self->_pos_token($token),
                 try_body     => Brocken::Katsuro::AST::Stmt::Block->new( $self->_pos_token($token), statements => [] ),
                 catch_var    => undef,
                 catch_body   => undef,
-                finally_body => $self->_stamp_generated(
-                    Brocken::Katsuro::AST::Stmt::Block->new(
-                        $self->_pos_token($token), statements => \@cleanup
-                    )
-                )
+                finally_body =>
+                    $self->_stamp_generated( Brocken::Katsuro::AST::Stmt::Block->new( $self->_pos_token($token), statements => \@cleanup ) )
             )
-        );
-
+            );
         $features->{'brocken_shared_threads'} = 1;
-        return $self->_stamp_generated(
-            Brocken::Katsuro::AST::Stmt::Block->new(
-                $self->_pos_token($token), statements => \@statements
-            )
-        );
+        return $self->_stamp_generated( Brocken::Katsuro::AST::Stmt::Block->new( $self->_pos_token($token), statements => \@statements ) );
     }
 
     # Safe-tier scopes are parser sugar over the existing intrinsic surface. Generated nodes do not pass through
     # parse_statement, so stamp them with the package in force at the source location just as real statements are.
     method _stamp_generated($node) {
-        $node->set_package($current_package)
-            if defined $current_package && $node->isa('Brocken::Katsuro::AST::Node');
+        $node->set_package($current_package) if defined $current_package && $node->isa('Brocken::Katsuro::AST::Node');
         return $node;
     }
 
@@ -1612,34 +1491,20 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $token = $self->advance();
         $self->consume('(');
         my $handle_token = $self->peek();
-        my $handle = $self->parse_expression(0);
+        my $handle       = $self->parse_expression(0);
         $self->consume(')');
         Carp::croak( "channel expects a simple scalar handle at " . $self->_loc($handle_token) )
             unless $handle->isa('Brocken::Katsuro::AST::Expr::Var') && $handle->sigil eq '$';
-
-        my $id      = $safe_scope_counter++;
-        my $guarded = '__bkn_channel_scope_' . $id;
-        my $body    = $self->parse_block();
+        my $id       = $safe_scope_counter++;
+        my $guarded  = '__bkn_channel_scope_' . $id;
+        my $body     = $self->parse_block();
         my $snapshot = $self->_stamp_generated(
-            Brocken::Katsuro::AST::Stmt::VarDecl->new(
-                $self->_pos_token($token),
-                sigil => '$', name => $guarded, type => 'chan', init => $handle
-            )
-        );
-        my $guarded_var = Brocken::Katsuro::AST::Expr::Var->new(
-            $self->_pos_token($token), sigil => '$', name => $guarded
-        );
-        my $close = $self->_stamp_generated(
-            Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-                $self->_pos_token($token), name => 'chan_close', args => [$guarded_var]
-            )
-        );
-        my $finally = $self->_stamp_generated(
-            Brocken::Katsuro::AST::Stmt::Block->new(
-                $self->_pos_token($token), statements => [$close]
-            )
-        );
-        my $scope = $self->_stamp_generated(
+            Brocken::Katsuro::AST::Stmt::VarDecl->new( $self->_pos_token($token), sigil => '$', name => $guarded, type => 'chan', init => $handle ) );
+        my $guarded_var = Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => '$', name => $guarded );
+        my $close       = $self->_stamp_generated(
+            Brocken::Katsuro::AST::Expr::IntrinsicCall->new( $self->_pos_token($token), name => 'chan_close', args => [$guarded_var] ) );
+        my $finally = $self->_stamp_generated( Brocken::Katsuro::AST::Stmt::Block->new( $self->_pos_token($token), statements => [$close] ) );
+        my $scope   = $self->_stamp_generated(
             Brocken::Katsuro::AST::Stmt::TryCatch->new(
                 $self->_pos_token($token),
                 try_body     => $body,
@@ -1648,11 +1513,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 finally_body => $finally
             )
         );
-        return $self->_stamp_generated(
-            Brocken::Katsuro::AST::Stmt::Block->new(
-                $self->_pos_token($token), statements => [ $snapshot, $scope ]
-            )
-        );
+        return $self->_stamp_generated( Brocken::Katsuro::AST::Stmt::Block->new( $self->_pos_token($token), statements => [ $snapshot, $scope ] ) );
     }
 
     # `parallel (N) { ... }` is the safe collective scope. It creates one barrier, spawns N static workers that all
@@ -1664,115 +1525,93 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $token = $self->advance();
         $self->consume('(');
         my $count_token = $self->peek();
-        my $count_ast = $self->parse_expression(0);
+        my $count_ast   = $self->parse_expression(0);
         $self->consume(')');
         Carp::croak( "parallel expects a positive integer literal count at " . $self->_loc($count_token) )
-            unless $count_ast->isa('Brocken::Katsuro::AST::Expr::Const')
-                && $count_ast->type eq 'Int'
-                && 0 + $count_ast->value > 0;
+            unless $count_ast->isa('Brocken::Katsuro::AST::Expr::Const') && $count_ast->type eq 'Int' && 0 + $count_ast->value > 0;
         my $count = 0 + $count_ast->value;
         Carp::croak( "parallel count must not exceed 64 at " . $self->_loc($count_token) ) if $count > 64;
-
-        my $id      = $safe_scope_counter++;
-        my $bar     = '__bkn_parallel_barrier_' . $id;
-        my $worker  = '__bkn_parallel_worker_'  . $id;
+        my $id          = $safe_scope_counter++;
+        my $bar         = '__bkn_parallel_barrier_' . $id;
+        my $worker      = '__bkn_parallel_worker_' . $id;
         my $cancel_name = @$cancellation_names ? $cancellation_names->[-1] : undef;
-        my $previous = $rendezvous_handle;
+        my $previous    = $rendezvous_handle;
         $rendezvous_handle = $bar;
         my $body = $self->parse_block();
         $rendezvous_handle = $previous;
-
         my @worker_body;
+
         if ( defined $cancel_name ) {
-            my $cancel_var = Brocken::Katsuro::AST::Expr::Var->new(
-                $self->_pos_token($token), sigil => '$', name => $cancel_name
-            );
-            push @worker_body, $self->_stamp_generated(
-                Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-                    $self->_pos_token($token), name => '__cancel_scope_enter', args => [$cancel_var]
-                )
-            );
+            my $cancel_var = Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => '$', name => $cancel_name );
+            push @worker_body,
+                $self->_stamp_generated(
+                Brocken::Katsuro::AST::Expr::IntrinsicCall->new( $self->_pos_token($token), name => '__cancel_scope_enter', args => [$cancel_var] ) );
         }
         push @worker_body, $body->statements->@*;
         if ( defined $cancel_name ) {
-            push @worker_body, $self->_stamp_generated(
-                Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-                    $self->_pos_token($token), name => '__cancel_scope_leave', args => []
-                )
-            );
+            push @worker_body,
+                $self->_stamp_generated(
+                Brocken::Katsuro::AST::Expr::IntrinsicCall->new( $self->_pos_token($token), name => '__cancel_scope_leave', args => [] ) );
         }
-        push @worker_body, $self->_stamp_generated(
+        push @worker_body,
+            $self->_stamp_generated(
             Brocken::Katsuro::AST::Stmt::Return->new(
                 $self->_pos_token($token),
-                expr => Brocken::Katsuro::AST::Expr::Const->new(
-                    $self->_pos_token($token), value => 0, type => 'Int'
-                )
+                expr => Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => 0, type => 'Int' )
             )
-        );
+            );
         my @worker_params = ( { type => 'barrier', sigil => '$', name => $bar, default => undef } );
-        push @worker_params, { type => 'Atomic<i64>', sigil => '$', name => $cancel_name, default => undef }
-            if defined $cancel_name;
-        push @$generated_decls, $self->_stamp_generated(
+        push @worker_params, { type => 'Atomic<i64>', sigil => '$', name => $cancel_name, default => undef } if defined $cancel_name;
+        push @$generated_decls,
+            $self->_stamp_generated(
             Brocken::Katsuro::AST::Stmt::SubDecl->new(
                 $self->_pos_token($token),
                 name        => $worker,
                 params      => \@worker_params,
                 return_type => 'i64',
-                body        => Brocken::Katsuro::AST::Stmt::Block->new(
-                    $self->_pos_token($token), statements => \@worker_body
-                )
+                body        => Brocken::Katsuro::AST::Stmt::Block->new( $self->_pos_token($token), statements => \@worker_body )
             )
-        );
-
-        my $barrier_var = Brocken::Katsuro::AST::Expr::Var->new(
-            $self->_pos_token($token), sigil => '$', name => $bar
-        );
-        my @statements = $self->_stamp_generated(
+            );
+        my $barrier_var = Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => '$', name => $bar );
+        my @statements  = $self->_stamp_generated(
             Brocken::Katsuro::AST::Stmt::VarDecl->new(
                 $self->_pos_token($token),
-                sigil => '$', name => $bar, type => 'barrier',
-                init  => Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-                    $self->_pos_token($token), name => 'barrier_create', args => [$count_ast]
-                )
+                sigil => '$',
+                name  => $bar,
+                type  => 'barrier',
+                init  => Brocken::Katsuro::AST::Expr::IntrinsicCall->new( $self->_pos_token($token), name => 'barrier_create', args => [$count_ast] )
             )
         );
-
         my @joins;
+
         for my $i ( 0 .. $count - 1 ) {
-            my $name = '__bkn_parallel_thread_' . $id . '_' . $i;
-            my @create_args = (
-                Brocken::Katsuro::AST::Expr::Ident->new( $self->_pos_token($token), name => $worker ),
-                $barrier_var
-            );
-            push @create_args, Brocken::Katsuro::AST::Expr::Var->new(
-                $self->_pos_token($token), sigil => '$', name => $cancel_name
-            ) if defined $cancel_name;
-            push @statements, $self->_stamp_generated(
+            my $name        = '__bkn_parallel_thread_' . $id . '_' . $i;
+            my @create_args = ( Brocken::Katsuro::AST::Expr::Ident->new( $self->_pos_token($token), name => $worker ), $barrier_var );
+            push @create_args, Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => '$', name => $cancel_name )
+                if defined $cancel_name;
+            push @statements,
+                $self->_stamp_generated(
                 Brocken::Katsuro::AST::Stmt::VarDecl->new(
                     $self->_pos_token($token),
-                    sigil => '$', name => $name, type => 'thread',
-                    init  => Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-                        $self->_pos_token($token),
-                        name => 'thread_create',
-                        args => \@create_args
-                    )
+                    sigil => '$',
+                    name  => $name,
+                    type  => 'thread',
+                    init  =>
+                        Brocken::Katsuro::AST::Expr::IntrinsicCall->new( $self->_pos_token($token), name => 'thread_create', args => \@create_args )
                 )
-            );
-            push @joins, $self->_stamp_generated(
+                );
+            push @joins,
+                $self->_stamp_generated(
                 Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
                     $self->_pos_token($token),
                     name => 'thread_join',
-                    args => [ Brocken::Katsuro::AST::Expr::Var->new(
-                        $self->_pos_token($token), sigil => '$', name => $name
-                    ) ]
+                    args => [ Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => '$', name => $name ) ]
                 )
-            );
+                );
         }
-
-        my $finally = Brocken::Katsuro::AST::Stmt::Block->new(
-            $self->_pos_token($token), statements => \@joins
-        );
-        push @statements, $self->_stamp_generated(
+        my $finally = Brocken::Katsuro::AST::Stmt::Block->new( $self->_pos_token($token), statements => \@joins );
+        push @statements,
+            $self->_stamp_generated(
             Brocken::Katsuro::AST::Stmt::TryCatch->new(
                 $self->_pos_token($token),
                 try_body     => Brocken::Katsuro::AST::Stmt::Block->new( $self->_pos_token($token), statements => [] ),
@@ -1780,32 +1619,25 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 catch_body   => undef,
                 finally_body => $self->_stamp_generated($finally)
             )
-        );
+            );
 
         # The safe construct opts its generated intrinsics into the shared-thread source gate. Programmers still need
         # the gate for raw thread/mutex/condvar/rwlock/barrier calls; `parallel` itself does not expose those handles.
         $features->{'brocken_shared_threads'} = 1;
-        return $self->_stamp_generated(
-            Brocken::Katsuro::AST::Stmt::Block->new(
-                $self->_pos_token($token), statements => \@statements
-            )
-        );
+        return $self->_stamp_generated( Brocken::Katsuro::AST::Stmt::Block->new( $self->_pos_token($token), statements => \@statements ) );
     }
 
     # `rendezvous()` is only meaningful inside the worker body of a `parallel` scope. It lowers directly to a wait on
     # the generated barrier handle; there is no user-supplied participant count to drift out of sync with the group.
     method parse_rendezvous() {
         my $token = $self->advance();
-        Carp::croak( "rendezvous requires a parallel scope at " . $self->_loc($token) )
-            unless defined $rendezvous_handle;
+        Carp::croak( "rendezvous requires a parallel scope at " . $self->_loc($token) ) unless defined $rendezvous_handle;
         $self->consume('(');
         $self->consume(')');
         my $wait = Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
             $self->_pos_token($token),
             name => 'barrier_wait',
-            args => [ Brocken::Katsuro::AST::Expr::Var->new(
-                $self->_pos_token($token), sigil => '$', name => $rendezvous_handle
-            ) ]
+            args => [ Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => '$', name => $rendezvous_handle ) ]
         );
         return $self->_end_statement( $wait, "Expected ';' after rendezvous" );
     }
@@ -1817,65 +1649,57 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $keyword = $self->advance();
         $self->consume('(');
         my $name_token = $self->consume( 'VAR', undef, "cancellation expects a scalar token name" );
-        my $sigil = substr( $name_token->{value}, 0, 1 );
-        my $name  = substr( $name_token->{value}, 1 );
-        Carp::croak( "cancellation expects a scalar token name at " . $self->_loc($name_token) )
-            unless $sigil eq '$';
-        Carp::croak( "cancellation cannot run in a handoff isolate because isolates are share-nothing at "
-            . $self->_loc($keyword) )
+        my $sigil      = substr( $name_token->{value}, 0, 1 );
+        my $name       = substr( $name_token->{value}, 1 );
+        Carp::croak( "cancellation expects a scalar token name at " . $self->_loc($name_token) ) unless $sigil eq '$';
+        Carp::croak( "cancellation cannot run in a handoff isolate because isolates are share-nothing at " . $self->_loc($keyword) )
             if $handoff_body_depth;
-        Carp::croak( "cancellation token '$name' shadows a guarded state payload at " . $self->_loc($name_token) )
-            if $guard_payload_names->{$name};
-        Carp::croak( "cancellation token '$name' shadows an existing lexical at " . $self->_loc($name_token) )
-            if $known_names->{$name};
+        Carp::croak( "cancellation token '$name' shadows a guarded state payload at " . $self->_loc($name_token) ) if $guard_payload_names->{$name};
+        Carp::croak( "cancellation token '$name' shadows an existing lexical at " . $self->_loc($name_token) )     if $known_names->{$name};
         $self->consume(')');
         $known_names->{$name} = 1;
         push $cancellation_names->@*, $name;
         my $body = $self->parse_block();
         pop $cancellation_names->@*;
-
-        my $var = Brocken::Katsuro::AST::Expr::Var->new(
-            $self->_pos_token($name_token), sigil => '$', name => $name
-        );
+        my $var  = Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($name_token), sigil => '$', name => $name );
         my $decl = $self->_stamp_generated(
             Brocken::Katsuro::AST::Stmt::VarDecl->new(
                 $self->_pos_token($name_token),
-                sigil => '$', name => $name, type => 'Atomic<i64>',
+                sigil => '$',
+                name  => $name,
+                type  => 'Atomic<i64>',
                 init  => $self->_stamp_generated(
-                    Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-                        $self->_pos_token($keyword), name => '__cancel_token_create', args => []
-                    )
+                    Brocken::Katsuro::AST::Expr::IntrinsicCall->new( $self->_pos_token($keyword), name => '__cancel_token_create', args => [] )
                 )
             )
         );
         my $enter = $self->_stamp_generated(
             Brocken::Katsuro::AST::Stmt::Block->new(
                 $self->_pos_token($keyword),
-                statements => [ $self->_stamp_generated(
-                    Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-                        $self->_pos_token($keyword), name => '__cancel_scope_enter', args => [$var]
+                statements => [
+                    $self->_stamp_generated(
+                        Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
+                            $self->_pos_token($keyword),
+                            name => '__cancel_scope_enter',
+                            args => [$var]
+                        )
                     )
-                ) ]
+                ]
             )
         );
         my $leave = $self->_stamp_generated(
             Brocken::Katsuro::AST::Stmt::Block->new(
                 $self->_pos_token($keyword),
-                statements => [ $self->_stamp_generated(
-                    Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-                        $self->_pos_token($keyword), name => '__cancel_scope_leave', args => []
+                statements => [
+                    $self->_stamp_generated(
+                        Brocken::Katsuro::AST::Expr::IntrinsicCall->new( $self->_pos_token($keyword), name => '__cancel_scope_leave', args => [] )
                     )
-                ) ]
+                ]
             )
         );
-
         $features->{'brocken_shared_threads'} = 1;
         return $self->_stamp_generated(
-            Brocken::Katsuro::AST::Stmt::Block->new(
-                $self->_pos_token($keyword),
-                statements => [ $decl, $enter, $body, $leave ]
-            )
-        );
+            Brocken::Katsuro::AST::Stmt::Block->new( $self->_pos_token($keyword), statements => [ $decl, $enter, $body, $leave ] ) );
     }
 
     # `cancel()` requests the innermost active token. An explicit `cancel($token)` is accepted only for a name
@@ -1885,8 +1709,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         $self->consume('(');
         my $name;
         if ( $self->check(')') ) {
-            Carp::croak( "cancel requires an active cancellation scope at " . $self->_loc($keyword) )
-                unless @$cancellation_names;
+            Carp::croak( "cancel requires an active cancellation scope at " . $self->_loc($keyword) ) unless @$cancellation_names;
             $name = $cancellation_names->[-1];
         }
         else {
@@ -1901,9 +1724,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $call = Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
             $self->_pos_token($keyword),
             name => '__cancel_request',
-            args => [ Brocken::Katsuro::AST::Expr::Var->new(
-                $self->_pos_token($keyword), sigil => '$', name => $name
-            ) ]
+            args => [ Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($keyword), sigil => '$', name => $name ) ]
         );
         return $self->_end_statement( $self->_stamp_generated($call), "Expected ';' after cancel" );
     }
@@ -1947,11 +1768,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         Carp::croak( "caller requires parentheses at " . $self->_loc($token) ) unless $self->check('(');
         $self->advance();
         my @args = $self->parse_call_args_after_paren()->@*;
-        return Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-            $self->_pos_token($token),
-            name => 'builtin::caller',
-            args => \@args,
-        );
+        return Brocken::Katsuro::AST::Expr::IntrinsicCall->new( $self->_pos_token($token), name => 'builtin::caller', args => \@args );
     }
 
     # `open`/`close`/`readline`/`eof` are source-level builtins that compile to opaque I/O descriptors. They remain
@@ -1966,12 +1783,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
         else {
             @args = $self->parse_parenless_args()->@*;
         }
-        return Brocken::Katsuro::AST::Expr::Call->new(
-            $self->_pos_token($token),
-            func_name  => $name,
-            args       => \@args,
-            builtin_io => 1,
-        );
+        return Brocken::Katsuro::AST::Expr::Call->new( $self->_pos_token($token), func_name => $name, args => \@args, builtin_io => 1 );
     }
 
     # Perl's diamond read operator. `<$fh>` and `<STDIN>` are syntax, so they always lower to the readline builtin even
@@ -1997,14 +1809,13 @@ class Brocken::Katsuro::Parser v0.0.1 {
             Carp::croak( "Expected a handle or '>' after '<' at " . $self->_loc($next) );
         }
         $self->consume( 'OP', '>', "Expected '>' after input handle at " . $self->_loc() );
-
         return Brocken::Katsuro::AST::Expr::Call->new(
             $self->_pos_token($token),
-            func_name    => 'readline',
-            args         => [],
-            handle       => $handle,
-            handle_expr  => $handle_expr,
-            builtin_io   => 1,
+            func_name   => 'readline',
+            args        => [],
+            handle      => $handle,
+            handle_expr => $handle_expr,
+            builtin_io  => 1
         );
     }
 
@@ -2022,12 +1833,12 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 my $candidate = $self->peek();
                 if ( $candidate->{value} =~ /^(?:STDOUT|STDERR|STDIN)$/ ) {
                     $self->advance();
-                    Carp::croak( "Brocken I/O: STDIN is not an output handle at " . $self->_loc($candidate) )
-                        if $candidate->{value} eq 'STDIN';
+                    Carp::croak( "Brocken I/O: STDIN is not an output handle at " . $self->_loc($candidate) ) if $candidate->{value} eq 'STDIN';
                     $handle = $candidate->{value};
                 }
             }
             elsif ( $self->check('VAR') && $self->_starts_argument( $self->peek_at(1) ) ) {
+
                 # Brocken I/O filehandles are opaque `ptr` values returned by `open`. `print $fh ...` selects one
                 # without disturbing the existing bareword STDOUT/STDERR path. A lone `say $e` (or a comma after the
                 # variable) keeps the Perl reading: the variable is data, not a handle.
@@ -2050,10 +1861,10 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $self->_end_statement(
             Brocken::Katsuro::AST::Expr::Call->new(
                 $self->_pos_token($tok),
-                func_name    => $name,
-                args         => $args,
-                handle       => $handle,
-                handle_expr  => $handle_expr,
+                func_name   => $name,
+                args        => $args,
+                handle      => $handle,
+                handle_expr => $handle_expr
             ),
             "Expected ';' after $name()"
         );
@@ -2095,7 +1906,6 @@ class Brocken::Katsuro::Parser v0.0.1 {
         $self->advance();    # ':'
         my $attr = $self->consume( 'IDENT', 'affix', "Expected 'affix' attribute name" );
         $self->consume( '(', undef, "Expected '(' after ':affix'" );
-
         my $library_token = $self->peek();
         my $library;
         if ( $library_token && $library_token->{type} eq 'IDENT' && $library_token->{value} =~ /\A(?:libc|libm)\z/ ) {
@@ -2110,7 +1920,6 @@ class Brocken::Katsuro::Parser v0.0.1 {
         else {
             Carp::croak( "Expected a library helper or string literal in ':affix(...)' at " . $self->_loc($library_token) );
         }
-
         my $symbol;
         if ( $self->check(',') ) {
             $self->advance();
@@ -2124,14 +1933,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             }
         }
         $self->consume( ')', undef, "Expected ')' after ':affix(...)'" );
-
-        return {
-            name    => 'affix',
-            arg     => $symbol,
-            library => $library,
-            line    => $attr->{line},
-            col     => $attr->{col}
-        };
+        return { name => 'affix', arg => $symbol, library => $library, line => $attr->{line}, col => $attr->{col} };
     }
 
     # Parse all named-sub annotations after the signature. `:returns` keeps its original parser and diagnostic; the
@@ -2182,12 +1984,10 @@ class Brocken::Katsuro::Parser v0.0.1 {
             my $named = 0;
             if ( $self->check( 'OP', ':' ) ) {
                 my $colon = $self->advance();
-                Carp::croak( "Named parameters are only supported in sub and method signatures at " . $self->_loc($colon) )
-                    unless $allow_named;
+                Carp::croak( "Named parameters are only supported in sub and method signatures at " . $self->_loc($colon) ) unless $allow_named;
                 $named = 1;
             }
-            Carp::croak( "A positional parameter cannot follow a named one at " . $self->_loc( $self->peek() ) )
-                if $seen_named && !$named;
+            Carp::croak( "A positional parameter cannot follow a named one at " . $self->_loc( $self->peek() ) ) if $seen_named && !$named;
             $seen_named ||= $named;
             my $ptype = 'Any';
             if ( $self->_has_type() ) {
@@ -2199,7 +1999,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             Carp::croak( "Parameter '$psigil$pname' shadows a guarded state payload at " . $self->_loc($var_token) )
                 if $guard_payload_names->{$pname};
             $known_names->{$pname} = 1;
-            my $default   = undef;
+            my $default = undef;
             if ( $self->check( 'OP', '=' ) ) {
                 $self->advance();
                 $default = $self->parse_expression( PREC_ASSIGN - 1 );
@@ -2227,7 +2027,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             return { sigil => '%' };
         }
         $self->consume('(');
-        my $elem = $self->_parse_type_name("Expected element type in ':$kind(...)'");
+        my $elem  = $self->_parse_type_name("Expected element type in ':$kind(...)'");
         my $count = undef;
         if ( $kind eq 'ref_array' && $self->check(',') ) {
             $self->advance();
@@ -2253,7 +2053,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             my $t = $self->peek();
             Carp::croak("Tuple returns are only supported on named subs and methods at line $t->{line}, col $t->{col}");
         }
-        my $body        = $self->parse_block();
+        my $body = $self->parse_block();
         return Brocken::Katsuro::AST::Expr::AnonSub->new(
             $self->_pos_token($sub_token),
             params      => $params,
@@ -2276,8 +2076,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $name_token = $self->_peek_sub_name_token();
         Carp::croak( "Expected subroutine name after 'sub' at " . $self->_loc() ) unless $name_token;
         $self->advance();
-        my ( $params, $has_parens ) = $self->_parse_params();
-        my ( $return_type, $attrs ) = $self->parse_sub_attributes();
+        my ( $params,      $has_parens ) = $self->_parse_params();
+        my ( $return_type, $attrs )      = $self->parse_sub_attributes();
 
         # `sub f();` is a prototype: the signature is declared but no body exists, so the SubDecl is flagged and the
         # definition that follows supplies it. A flagged prototype is never lowered to a definition of its own.
@@ -2406,13 +2206,11 @@ class Brocken::Katsuro::Parser v0.0.1 {
     method parse_role_decl() {
         my $role_token = $self->advance();
         my $name_token = $self->consume( 'IDENT', undef, "Expected role name after 'role'" );
-
         my $version;
         if ( $self->check('VERSION') || $self->check('FLOAT') || $self->check('NUM') ) {
             $version = $self->advance()->{value};
         }
         my $attrs = $self->parse_attrs();
-
         if ( $self->check(';') ) {
             $self->advance();
             return Brocken::Katsuro::AST::Stmt::RoleDecl->new(
@@ -2423,7 +2221,6 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 package => $current_package
             );
         }
-
         $self->consume('{');
         my @adjoins;
         my @fields;
@@ -2457,7 +2254,6 @@ class Brocken::Katsuro::Parser v0.0.1 {
         # A role member keeps the package it was written in. The lowerer flattens role members into a consuming class
         # only when both declarations share that package, so the stamp identifies the namespace its bodies resolve in.
         $_->set_package($current_package) for @adjoins, @fields, @methods, @requires;
-
         return Brocken::Katsuro::AST::Stmt::RoleDecl->new(
             $self->_pos_token($role_token),
             name     => $name_token->{value},
@@ -2472,7 +2268,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
     }
 
     method parse_requires_decl() {
-        my $req_token = $self->advance();    # consume 'requires'
+        my $req_token  = $self->advance();                                                            # consume 'requires'
         my $name_token = $self->consume( 'IDENT', undef, "Expected method name after 'requires'" );
         my ( $params, $has_parens ) = $self->_parse_params();
         my $return_type = $self->parse_return_annotation();
@@ -2488,18 +2284,14 @@ class Brocken::Katsuro::Parser v0.0.1 {
     }
 
     method parse_adjoin() {
-        my $adjoin_tok = $self->advance();    # consume 'adjoin'
+        my $adjoin_tok = $self->advance();                                                        # consume 'adjoin'
         my $name_token = $self->consume( 'IDENT', undef, "Expected role name after 'adjoin'" );
         $self->_semicolon("Expected ';' after 'adjoin $name_token->{value}'");
-        return Brocken::Katsuro::AST::Stmt::Adjoin->new(
-            $self->_pos_token($adjoin_tok),
-            name    => $name_token->{value},
-            package => $current_package
-        );
+        return Brocken::Katsuro::AST::Stmt::Adjoin->new( $self->_pos_token($adjoin_tok), name => $name_token->{value}, package => $current_package );
     }
 
     method parse_field_decl() {
-        my $field_tok = $self->advance();    # consume 'field'
+        my $field_tok = $self->advance();                                                         # consume 'field'
 
         # Array/hash fields get two shapes beyond the scalar `field T $name`:
         #
@@ -2645,18 +2437,16 @@ class Brocken::Katsuro::Parser v0.0.1 {
     method parse_list_op($token) {
         my $op   = $token->{value};
         my $body = $self->parse_block();
-        my @params = $op eq 'sort'
-            ? (
-                { type => 'Any', sigil => '$', name => 'a', default => undef },
-                { type => 'Any', sigil => '$', name => 'b', default => undef }
-            )
-            : ( { type => 'Any', sigil => '$', name => '_', default => undef } );
+        my @params
+            = $op eq 'sort' ?
+            ( { type => 'Any', sigil => '$', name => 'a', default => undef }, { type => 'Any', sigil => '$', name => 'b', default => undef } ) :
+            ( { type => 'Any', sigil => '$', name => '_', default => undef } );
         my $anon = Brocken::Katsuro::AST::Expr::AnonSub->new(
             $self->_pos_token($token),
             params      => \@params,
             return_type => 'Any',
             body        => $body,
-            package     => $current_package,
+            package     => $current_package
         );
         my $list = $self->parse_expression(PREC_UNARY);
         return Brocken::Katsuro::AST::Expr::ListOp->new( $self->_pos_token($token), op => $op, block => $anon, list => $list );
@@ -2673,14 +2463,14 @@ class Brocken::Katsuro::Parser v0.0.1 {
         return $self->_const_node_at( $const, $token ) if $const;
         my $sp = Brocken::Katsuro::Special::special_status($spelling);
         if ($sp) {
-            Carp::croak( "The special variable '$spelling' is reserved but not implemented"
-                    . ( $sp->{note} ? " ($sp->{note})" : '' ) . " at " . $self->_loc($token) )
+            Carp::croak( "The special variable '$spelling' is reserved but not implemented" .
+                    ( $sp->{note} ? " ($sp->{note})" : '' ) . " at " .
+                    $self->_loc($token) )
                 if $sp->{status} eq 'unsupported';
             $uses_match_state = 1 if $self->_is_match_special( $sp->{sigil}, $sp->{name} );
             return Brocken::Katsuro::AST::Expr::Var->new( $self->_pos_token($token), sigil => $sp->{sigil}, name => $sp->{name} );
         }
-        Carp::croak( "Unknown special variable '$spelling' at " . $self->_loc($token) )
-            if ( $token->{type} // 'VAR' ) eq 'SPECIAL';
+        Carp::croak( "Unknown special variable '$spelling' at " . $self->_loc($token) ) if ( $token->{type} // 'VAR' ) eq 'SPECIAL';
         my $sigil = substr( $spelling, 0, 1 );
         my $name  = substr( $spelling, 1 );
         Carp::croak( "Guarded variable '$spelling' is only visible inside its guard block at " . $self->_loc($token) )
@@ -2705,18 +2495,15 @@ class Brocken::Katsuro::Parser v0.0.1 {
         my $close = $token->{quote_close};
         my %esc   = ( 'n' => "\n", 't' => "\t", 'r' => "\r", '0' => "\0", '\\' => "\\", '"' => '"', "'" => "'" );
         $esc{$close} = $close if defined $close && length $close;
-
         my @parts;
-        my $literal = '';
+        my $literal    = '';
         my $uses_parts = 0;
-        my $flush = sub {
+        my $flush      = sub {
             if ( length $literal ) {
-                push @parts,
-                    Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => $literal, type => 'String' );
+                push @parts, Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => $literal, type => 'String' );
                 $literal = '';
             }
         };
-
         my $i   = 0;
         my $len = length($raw);
         while ( $i < $len ) {
@@ -2724,7 +2511,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             if ( $ch eq '\\' && $i + 1 < $len ) {
                 my $next = substr( $raw, $i + 1, 1 );
                 if ( $next eq '$' ) {
-                    $literal   .= '$';
+                    $literal .= '$';
                     $uses_parts = 1;
                 }
                 else {
@@ -2738,32 +2525,30 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 $i++;
                 next;
             }
-
             my $rest = substr( $raw, $i );
             my ( $spelling, $consumed, $var_type );
             if ( $rest =~ /^\$\{([^{}]*)\}/ ) {
                 my $inner = $1;
                 Carp::croak( 'Empty ${} in string at ' . $self->_loc($token) ) unless length $inner;
-                $spelling  = '$' . $inner;
-                $consumed  = length($&);
-                $var_type  = $inner =~ /^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*$/ ? 'VAR' : 'SPECIAL';
+                $spelling = '$' . $inner;
+                $consumed = length($&);
+                $var_type = $inner =~ /^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*$/ ? 'VAR' : 'SPECIAL';
             }
             elsif ( $rest =~ /^\$([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)/ ) {
-                $spelling  = $&;
-                $consumed  = length($&);
-                $var_type  = 'VAR';
+                $spelling = $&;
+                $consumed = length($&);
+                $var_type = 'VAR';
             }
             elsif ( $rest =~ /^(\$\^[A-Za-z]|\$[0-9]+|\$[^\w\s])/ ) {
-                $spelling  = $1;
-                $consumed  = length($1);
-                $var_type  = 'SPECIAL';
+                $spelling = $1;
+                $consumed = length($1);
+                $var_type = 'SPECIAL';
             }
             else {
                 $literal .= '$';
                 $i++;
                 next;
             }
-
             $flush->();
             my $var_token = { %$token, type => $var_type, value => $spelling };
             push @parts, $self->_variable_node_from_spelling( $spelling, $var_token );
@@ -2771,12 +2556,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
             $i += $consumed;
         }
         $flush->();
-
         my $expr = shift @parts;
         for my $part (@parts) {
-            $expr = Brocken::Katsuro::AST::Expr::BinOp->new(
-                $self->_pos_token($token), op => '.', lhs => $expr, rhs => $part
-            );
+            $expr = Brocken::Katsuro::AST::Expr::BinOp->new( $self->_pos_token($token), op => '.', lhs => $expr, rhs => $part );
         }
         return $expr if $expr && $uses_parts;
         return Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => $token->{value}, type => 'String' );
@@ -2808,35 +2590,34 @@ class Brocken::Katsuro::Parser v0.0.1 {
             return Brocken::Katsuro::AST::Expr::List->new(
                 $self->_pos_token($token),
                 elements => [
-                    map { Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => $_, type => 'String' ) }
-                        $token->{value}->@*
+                    map { Brocken::Katsuro::AST::Expr::Const->new( $self->_pos_token($token), value => $_, type => 'String' ) } $token->{value}->@*
                 ]
             );
         }
         if ( $token->{type} eq 'REGEX' || $token->{type} eq 'SUBST' || $token->{type} eq 'COMPILED_REGEX' ) {
             my $capture_count = $token->{capture_count} // 0;
+
             # A compiled descriptor can be stored and matched later, so reserve the hidden match record at the point of
             # creation rather than relying on a later `=~` node to be visible in this AST.
             $uses_match_state = 1 if $capture_count || $token->{type} eq 'COMPILED_REGEX';
             my $regex = Brocken::Katsuro::AST::Expr::Regex->new(
                 $self->_pos_token($token),
-                pattern        => $token->{pattern} // $token->{value},
-                program        => $token->{program} // '',
-                start          => $token->{start} // 0,
+                pattern        => $token->{pattern}       // $token->{value},
+                program        => $token->{program}       // '',
+                start          => $token->{start}         // 0,
                 needs_matcher  => $token->{needs_matcher} // 0,
-                flags          => $token->{flags} // '',
+                flags          => $token->{flags}         // '',
                 capture_count  => $capture_count,
                 anchored_start => $token->{anchored_start} // 0,
-                anchored_end   => $token->{anchored_end} // 0
+                anchored_end   => $token->{anchored_end}   // 0
             );
             if ( $token->{type} eq 'SUBST' ) {
+
                 # Substitution always commits offsets into the hidden match record, even for a plain literal pattern,
                 # because the replacement needs the successful match's byte range. A pattern written as `$re` names a
                 # runtime descriptor instead of a literal program, so carry that variable node through to the lowerer.
                 $uses_match_state = 1;
-                my $pattern = defined $token->{pattern_var}
-                    ? $self->_variable_node_from_spelling( $token->{pattern_var}, $token )
-                    : $regex;
+                my $pattern = defined $token->{pattern_var} ? $self->_variable_node_from_spelling( $token->{pattern_var}, $token ) : $regex;
                 return Brocken::Katsuro::AST::Expr::Substitution->new(
                     $self->_pos_token($token),
                     op          => undef,
@@ -2846,10 +2627,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 );
             }
             if ( $token->{type} eq 'COMPILED_REGEX' ) {
-                return Brocken::Katsuro::AST::Expr::CompiledRegex->new(
-                    $self->_pos_token($token),
-                    regex => $regex
-                );
+                return Brocken::Katsuro::AST::Expr::CompiledRegex->new( $self->_pos_token($token), regex => $regex );
             }
             return $regex;
         }
@@ -2861,12 +2639,12 @@ class Brocken::Katsuro::Parser v0.0.1 {
 
             # Perl parses a known sub followed by brackets as a call with one arrayref argument (`Mutex[i64]` is
             # `Mutex([i64()])`). That check must precede the ordinary paren-less-call and bareword paths.
-            return $self->parse_bracket_call( $name, $token )
-                if $self->_sub_names->{$name} && $self->check('[');
+            return $self->parse_bracket_call( $name, $token ) if $self->_sub_names->{$name} && $self->check('[');
+
             # A known sub may be called without parentheses: `render2 'Alex'`. The name is left a bareword when a
             # parenthesised call, a method/field access, or a subscript follows (see `_is_parenless_call`).
             return $self->parse_parenless_call( $name, $token ) if $self->_sub_names->{$name} && $self->_is_parenless_call( $self->peek() );
-            return $self->parse_builtin_io( $name, $token ) if $self->_io_builtin_names->{$name};
+            return $self->parse_builtin_io( $name, $token )     if $self->_io_builtin_names->{$name};
             return Brocken::Katsuro::AST::Expr::Ident->new( $self->_pos_token($token), name => $name );
         }
         if ( $token->{type} eq '(' ) {
@@ -2917,12 +2695,13 @@ class Brocken::Katsuro::Parser v0.0.1 {
             return Brocken::Katsuro::AST::Expr::List->new( $self->_pos_token($token), elements => [ map { $_->{value} } @elements ] );
         }
         if ( $token->{type} eq 'KEYWORD' ) {
+
             # Type keywords can be ordinary sub names in Perl-ish source (`sub i64() { ... }`). In expression
             # position they behave exactly like IDENT sub names, including the bracketed arrayref call form. This
             # only applies when the name is actually declared as a sub, so `my i64 $x` and casts stay type syntax.
             my $kw = $token->{value};
             if ( $TYPE_KEYWORDS{$kw} && $self->_sub_names->{$kw} ) {
-                return $self->parse_bracket_call( $kw, $token ) if $self->check('[');
+                return $self->parse_bracket_call( $kw, $token )   if $self->check('[');
                 return $self->parse_parenless_call( $kw, $token ) if $self->_is_parenless_call( $self->peek() );
                 return Brocken::Katsuro::AST::Expr::Ident->new( $self->_pos_token($token), name => $kw );
             }
@@ -3000,6 +2779,7 @@ class Brocken::Katsuro::Parser v0.0.1 {
             Carp::croak( "Unexpected keyword '$token->{value}' in expression at " . $self->_loc($token) );
         }
         if ( $token->{type} eq 'OP' ) {
+
             # A leading `<` is the diamond read operator. Infix `$a < $b` still reaches `led` with `$a` as its left
             # operand, so this prefix case cannot steal a comparison.
             return $self->parse_readline_operator($token) if $token->{value} eq '<';
@@ -3011,20 +2791,15 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 $ok ||= $operand->isa('Brocken::Katsuro::AST::Expr::Hash');
                 $ok ||= $operand->isa('Brocken::Katsuro::AST::Expr::List');
                 $ok ||= $operand->isa('Brocken::Katsuro::AST::Expr::AnonSub');
-                Carp::croak( 'A reference needs a variable, string literal, list, hash literal, or anonymous sub at '
-                    . $self->_loc($token) ) unless $ok;
+                Carp::croak( 'A reference needs a variable, string literal, list, hash literal, or anonymous sub at ' . $self->_loc($token) )
+                    unless $ok;
                 $self->_assert_not_const_write( $operand, 'a reference', $token );
                 return Brocken::Katsuro::AST::Expr::Ref->new( $self->_pos_token($token), operand => $operand );
             }
             if ( $token->{value} eq '++' || $token->{value} eq '--' ) {
                 my $operand = $self->parse_expression(PREC_UNARY);
                 $self->_assert_not_const_write( $operand, $token->{value}, $token );
-                return Brocken::Katsuro::AST::Expr::IncDec->new(
-                    $self->_pos_token($token),
-                    op      => $token->{value},
-                    prefix  => 1,
-                    operand => $operand
-                );
+                return Brocken::Katsuro::AST::Expr::IncDec->new( $self->_pos_token($token), op => $token->{value}, prefix => 1, operand => $operand );
             }
             if ( $token->{value} eq '-' ) {
                 return Brocken::Katsuro::AST::Expr::UnOp->new( $self->_pos_token($token), op => '-', expr => $self->parse_expression(PREC_UNARY) );
@@ -3061,15 +2836,10 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 my $pattern = $rhs;
                 $pattern = $pattern->expr while $pattern->isa('Brocken::Katsuro::AST::Expr::Paren');
                 Carp::croak( "The right operand of $op must be a regex or substitution literal at " . $self->_loc($token) )
-                    unless $pattern->isa('Brocken::Katsuro::AST::Expr::Regex')
-                    || $pattern->isa('Brocken::Katsuro::AST::Expr::CompiledRegex')
-                    || ( $pattern->isa('Brocken::Katsuro::AST::Expr::Var') && $pattern->sigil eq '$' );
-                return Brocken::Katsuro::AST::Expr::Match->new(
-                    $self->_pos_token($token),
-                    op    => $op,
-                    expr  => $left,
-                    regex => $rhs
-                );
+                    unless $pattern->isa('Brocken::Katsuro::AST::Expr::Regex')  ||
+                    $pattern->isa('Brocken::Katsuro::AST::Expr::CompiledRegex') ||
+                    ( $pattern->isa('Brocken::Katsuro::AST::Expr::Var') && $pattern->sigil eq '$' );
+                return Brocken::Katsuro::AST::Expr::Match->new( $self->_pos_token($token), op => $op, expr => $left, regex => $rhs );
             }
             if ( $op eq '++' || $op eq '--' ) {
                 $self->_assert_not_const_write( $left, $op, $token );
@@ -3090,10 +2860,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
                         if ( $self->check( 'OP', '..' ) ) {
                             my $range_token = $self->advance();
                             my $to          = $self->parse_expression(0);
-                            Carp::croak( "a range must be the whole postderef slice subscript at " . $self->_loc($range_token) )
-                                if @subscripts;
-                            $element = Brocken::Katsuro::AST::Expr::Range->new(
-                                $self->_pos_token($range_token), from => $element, to => $to );
+                            Carp::croak( "a range must be the whole postderef slice subscript at " . $self->_loc($range_token) ) if @subscripts;
+                            $element = Brocken::Katsuro::AST::Expr::Range->new( $self->_pos_token($range_token), from => $element, to => $to );
                         }
                         push @subscripts, $element;
                     }
@@ -3110,9 +2878,14 @@ class Brocken::Katsuro::Parser v0.0.1 {
                     $self->consume('}');
                 }
                 return Brocken::Katsuro::AST::Expr::PostDeref->new(
-                    $self->_pos_token($token), operand => $left, form => $form, subscripts => \@subscripts );
+                    $self->_pos_token($token),
+                    operand    => $left,
+                    form       => $form,
+                    subscripts => \@subscripts
+                );
             }
             if ( $op eq '->' ) {
+
                 # `$r->()` calls a code reference. The scalar deref yields the closure box that `\(sub {...})` stored,
                 # and the call goes through the same indirect-call path as `$c()`.
                 if ( $self->check('(') ) {
@@ -3120,11 +2893,11 @@ class Brocken::Katsuro::Parser v0.0.1 {
                     my $args = $self->parse_call_args_after_paren();
                     return Brocken::Katsuro::AST::Expr::IndirectCall->new(
                         $self->_pos_token($token),
-                        callee => Brocken::Katsuro::AST::Expr::PostDeref->new(
-                            $self->_pos_token($token), operand => $left, form => '$*' ),
-                        args => $args
+                        callee => Brocken::Katsuro::AST::Expr::PostDeref->new( $self->_pos_token($token), operand => $left, form => '$*' ),
+                        args   => $args
                     );
                 }
+
                 # `$r->{key}` and `$r->[index]` are the ordinary arrow forms for hash/array references. Both reuse the
                 # postderef lowering: the braces become a `%*` deref feeding a hash element, and the brackets become a
                 # one-subscript `@[]` slice (whose scalar context is the element itself).
@@ -3134,9 +2907,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
                     $self->consume('}');
                     return Brocken::Katsuro::AST::Expr::HashIndex->new(
                         $self->_pos_token($token),
-                        hash => Brocken::Katsuro::AST::Expr::PostDeref->new(
-                            $self->_pos_token($token), operand => $left, form => '%*' ),
-                        key => $key
+                        hash => Brocken::Katsuro::AST::Expr::PostDeref->new( $self->_pos_token($token), operand => $left, form => '%*' ),
+                        key  => $key
                     );
                 }
                 if ( $self->check('[') ) {
@@ -3148,7 +2920,11 @@ class Brocken::Katsuro::Parser v0.0.1 {
                     }
                     $self->consume(']');
                     return Brocken::Katsuro::AST::Expr::PostDeref->new(
-                        $self->_pos_token($token), operand => $left, form => '@[]', subscripts => \@subscripts );
+                        $self->_pos_token($token),
+                        operand    => $left,
+                        form       => '@[]',
+                        subscripts => \@subscripts
+                    );
                 }
                 my $ident;
                 if ( $self->check('IDENT') ) {
@@ -3300,9 +3076,9 @@ class Brocken::Katsuro::Parser v0.0.1 {
 
                 # A lone ordinary index (`@a[3]`, `@a[$i]`) is the element `$a[...]` and keeps the `ArrayIndex` node, so
                 # the common element forms are unchanged; a comma list, a range, or an array of indices is a real slice.
-                if ( @indices == 1
-                    && !$indices[0]->isa('Brocken::Katsuro::AST::Expr::Range')
-                    && !( $indices[0]->isa('Brocken::Katsuro::AST::Expr::Var') && $indices[0]->sigil eq '@' ) ) {
+                if ( @indices == 1 &&
+                    !$indices[0]->isa('Brocken::Katsuro::AST::Expr::Range') &&
+                    !( $indices[0]->isa('Brocken::Katsuro::AST::Expr::Var') && $indices[0]->sigil eq '@' ) ) {
                     return Brocken::Katsuro::AST::Expr::ArrayIndex->new( $self->_pos_token($token), array => $left, index => $indices[0] );
                 }
                 return Brocken::Katsuro::AST::Expr::ArraySlice->new( $self->_pos_token($token), array => $left, indices => \@indices );
@@ -3350,7 +3126,6 @@ class Brocken::Katsuro::Parser v0.0.1 {
                 $name = $left->name;
             }
             else {
-
                 # A call whose callee is not a statically named sub -- `$c(...)`, `$obj.field(...)`, an element of a
                 # container -- is an indirect call through a runtime closure value.
                 my $args = $self->parse_call_args_after_paren();
@@ -3428,7 +3203,8 @@ class Brocken::Katsuro::Parser v0.0.1 {
             return PREC_BITOR   if $op eq '|';
             return PREC_BITXOR  if $op eq '^';
             return PREC_BITAND  if $op eq '&';
-            return PREC_COMPARE if $op eq '==' || $op eq '!=' || $op eq '<' || $op eq '>' || $op eq '<=' || $op eq '>=' || $op eq '<=>' || $op eq '=~' || $op eq '!~';
+            return PREC_COMPARE
+                if $op eq '==' || $op eq '!=' || $op eq '<' || $op eq '>' || $op eq '<=' || $op eq '>=' || $op eq '<=>' || $op eq '=~' || $op eq '!~';
             return PREC_SHIFT   if $op eq '<<' || $op eq '>>';
             return PREC_SUM     if $op eq '+'  || $op eq '-' || $op eq '.';
             return PREC_PRODUCT if $op eq '*'  || $op eq '/' || $op eq '%';

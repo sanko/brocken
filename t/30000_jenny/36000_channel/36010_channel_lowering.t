@@ -20,7 +20,7 @@ sub build_and_lower {
     my $b    = Brocken::Lindsay::IR::Builder->new();
     my $main = Brocken::Lindsay::IR::Function->new( name => 'main', return_type => $i64 );
     $b->position_at_end( $main->append_block('entry') );
-    my $ch = $b->build_chan_create( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 16 ), '%ch' );
+    my $ch     = $b->build_chan_create( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 16 ), '%ch' );
     my $shared = $b->build_chan_create_shared( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 4 ), '%shared' );
     $b->build_chan_send( $ch, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 42 ) );
     $b->build_chan_recv( $ch, '%rv' );
@@ -42,25 +42,20 @@ sub build_and_lower {
     my @calls;
     for my $mbb ( $mf->blocks->@* ) {
         for my $inst ( $mbb->instructions->@* ) {
-            push @calls, $inst->operands->[0]->value
-                if $inst->opcode eq 'call_func'
-                && $inst->operands->[0]
-                && $inst->operands->[0]->kind eq 'func';
+            push @calls, $inst->operands->[0]->value if $inst->opcode eq 'call_func' && $inst->operands->[0] && $inst->operands->[0]->kind eq 'func';
         }
     }
     return \@calls;
 }
-
-my @expected = map { "Brocken::Runtime::$_" } qw[
+my @expected = map {"Brocken::Runtime::$_"} qw[
     chan_create chan_create_shared chan_send chan_recv chan_close chan_try_send chan_try_recv
 ];
-
 for my $case (
-    [ X86_64 => 'Brocken::Jenny::Lowerer::X86_64', 'x86_64-unknown-linux-gnu' ],
-    [ ARM64  => 'Brocken::Jenny::Lowerer::ARM64',  'aarch64-unknown-linux-gnu' ],
+    [ X86_64  => 'Brocken::Jenny::Lowerer::X86_64',  'x86_64-unknown-linux-gnu' ],
+    [ ARM64   => 'Brocken::Jenny::Lowerer::ARM64',   'aarch64-unknown-linux-gnu' ],
     [ RISCV64 => 'Brocken::Jenny::Lowerer::RISCV64', 'riscv64-unknown-linux-gnu' ],
-    [ Wasm   => 'Brocken::Jenny::Lowerer::Wasm',   'wasm32-unknown-unknown' ],
-    ) {
+    [ Wasm    => 'Brocken::Jenny::Lowerer::Wasm',    'wasm32-unknown-unknown' ]
+) {
     my ( $label, $lowerer, $platform ) = @$case;
     my $calls = build_and_lower( $lowerer, $platform );
     for my $fn (@expected) {

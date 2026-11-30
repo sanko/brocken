@@ -4,52 +4,31 @@ package Brocken::ICB v0.0.1 {
     BEGIN {
         require Brocken::Layout;
         my @FIELD_DEFS = (
-            { name => 'heap_cursor',             type => 'ptr' },
-            { name => 'current_fcb',             type => 'ptr' },
-            { name => 'fiber_head',              type => 'ptr' },
-            { name => 'immix_cursor',            type => 'ptr' },
-            { name => 'immix_limit',             type => 'ptr' },
-            { name => 'free_blocks',             type => 'ptr' },
-            { name => 'free16_head',             type => 'ptr' },
-            { name => 'suspect_buffer_head',     type => 'ptr' },
-            { name => 'fuel',                    type => 'i64' },
-            { name => 'err_code',                type => 'i64' },
-            { name => 'current_block',           type => 'ptr' },
-            { name => 'memory_limit',            type => 'i64' },
-            { name => 'memory_used',             type => 'i64' },
-            { name => 'capabilities',            type => 'i64' },
-            { name => 'gate_table',              type => 'ptr' },
-            { name => 'host_icb',                type => 'ptr' },
-            { name => 'exception_handler_stack', type => 'ptr' },
-            { name => 'thrown_value',            type => 'i64' },
-            { name => 'free_big_head',           type => 'ptr' },
-            { name => 'stack_limit',             type => 'ptr' },
-            { name => 'suspect_count',           type => 'i64' },
-            { name => 'arena_size',              type => 'i64' },
-            { name => 'los_head',                type => 'ptr' },
-            { name => 'process_argc',            type => 'i64' },
-            { name => 'process_argv',            type => 'ptr' },
-            { name => 'process_envc',            type => 'i64' },
-            { name => 'process_envp',            type => 'ptr' },
-            { name => 'process_argv_value',      type => 'ptr' },
-            { name => 'process_env_value',       type => 'ptr' },
-            { name => 'state_table',             type => 'ptr' },
-            { name => 'unwind_ip',               type => 'ptr' },
-            { name => 'unwind_fp',               type => 'ptr' },
-            { name => 'unwind_landing',          type => 'ptr' },
-            { name => 'unwind_frame_size',       type => 'i64' },
-            { name => 'unwind_action',           type => 'i64' },
-            { name => 'unwind_exception',        type => 'ptr' },
+            { name => 'heap_cursor',  type => 'ptr' }, { name => 'current_fcb',         type => 'ptr' }, { name => 'fiber_head',    type => 'ptr' },
+            { name => 'immix_cursor', type => 'ptr' }, { name => 'immix_limit',         type => 'ptr' }, { name => 'free_blocks',   type => 'ptr' },
+            { name => 'free16_head',  type => 'ptr' }, { name => 'suspect_buffer_head', type => 'ptr' }, { name => 'fuel',          type => 'i64' },
+            { name => 'err_code',     type => 'i64' }, { name => 'current_block',       type => 'ptr' }, { name => 'memory_limit',  type => 'i64' },
+            { name => 'memory_used',  type => 'i64' }, { name => 'capabilities',        type => 'i64' }, { name => 'gate_table',    type => 'ptr' },
+            { name => 'host_icb', type => 'ptr' }, { name => 'exception_handler_stack', type => 'ptr' }, { name => 'thrown_value',  type => 'i64' },
+            { name => 'free_big_head',      type => 'ptr' }, { name => 'stack_limit',   type => 'ptr' }, { name => 'suspect_count', type => 'i64' },
+            { name => 'arena_size',         type => 'i64' }, { name => 'los_head',      type => 'ptr' }, { name => 'process_argc',  type => 'i64' },
+            { name => 'process_argv',       type => 'ptr' }, { name => 'process_envc',  type => 'i64' }, { name => 'process_envp',  type => 'ptr' },
+            { name => 'process_argv_value', type => 'ptr' }, { name => 'process_env_value', type => 'ptr' },
+            { name => 'state_table',      type => 'ptr' }, { name => 'unwind_ip',         type => 'ptr' }, { name => 'unwind_fp',     type => 'ptr' },
+            { name => 'unwind_landing',   type => 'ptr' }, { name => 'unwind_frame_size', type => 'i64' }, { name => 'unwind_action', type => 'i64' },
+            { name => 'unwind_exception', type => 'ptr' },
+
             # Zero for the main ICB and every isolate ICB: allocator access then aliases the ICB itself. A shared-memory
             # thread points this at a process-owned heap state block while keeping the control fields above private.
-            { name => 'shared_heap',             type => 'ptr' },
+            { name => 'shared_heap', type => 'ptr' },
+
             # Re-entrancy bookkeeping for the process lock. These stay on each ICB view: reading the owner word from the
             # shared state block would be a data race before the mutex is held.
-            { name => 'shared_lock_owner',       type => 'ptr' },
-            { name => 'shared_lock_depth',       type => 'i64' },
+            { name => 'shared_lock_owner', type => 'ptr' }, { name => 'shared_lock_depth', type => 'i64' },
+
             # Zero on the main ICB and every isolate. A shared-memory worker seeds this with its platform thread id so
             # runtime and compiler-emitted diagnostics can carry a stable tag without changing single-thread text.
-            { name => 'thread_id',               type => 'i64' }
+            { name => 'thread_id', type => 'i64' }
         );
         my $layout    = Brocken::Layout::layout_fields(@FIELD_DEFS);
         my %ERR_CODES = ( OK => 0, OOM => 1, NO_FUEL => 2, SECURITY => 3, DIV_ZERO => 4, THROW => 5, STACK => 6, CANCELLED => 7 );

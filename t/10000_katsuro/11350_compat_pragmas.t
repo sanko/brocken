@@ -9,7 +9,6 @@ use Test2::Tools::Brocken qw[answers executable_targets];
 # full parse/compile/run path, not just the token stream. The pragmas are recorded by the parser and produce no AST.
 my @native_targets = grep { $_->[0] ne 'wasm32-unknown-wasi' } executable_targets();
 sub native_case { answers( $_[0], $_[1], $_[2], targets => [@native_targets] ) }
-
 subtest 'use VERSION and no-op pragmas compile and run' => sub {
     native_case( <<'BROCKEN', 42, 'v5.42, 5.004, strict, and warnings are consumed' );
 use v5.42;
@@ -22,7 +21,6 @@ no warnings;
 exit $x;
 BROCKEN
 };
-
 subtest 'Brocken features still work alongside compatibility pragmas' => sub {
     native_case( <<'BROCKEN', 7, 'use feature and no feature keep their meaning' );
 use v5.4;
@@ -33,5 +31,4 @@ my i64 $y = $x;
 exit $y;
 BROCKEN
 };
-
 done_testing;

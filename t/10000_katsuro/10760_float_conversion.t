@@ -90,10 +90,13 @@ subtest 'float to 128 uses both words on every target' => sub {
         1, 'f64 3*2^62 + 2^64 -> u128' );
     answers( $gate . 'my f32 $t = 18446744073709551616.0; my u128 $v = $t; my u128 $e = 18446744073709551616; exit($v == $e ? 1 : 0);',
         1, 'f32 2^64 -> u128' );
-    answers( $gate . 'my f64 $t = 340282366920938463463374607431768211456.0; my u128 $v = $t; my u128 $e = 340282366920938463463374607431768211455; exit($v == $e ? 1 : 0);',
-        1, 'f64 2^128 saturates to u128 max' );
-    answers( $gate . 'my f64 $t = builtin::nan(); my u128 $v = $t; exit($v == 0 ? 1 : 0);',
-        1, 'NaN -> u128 zero' );
+    answers(
+        $gate .
+            'my f64 $t = 340282366920938463463374607431768211456.0; my u128 $v = $t; my u128 $e = 340282366920938463463374607431768211455; exit($v == $e ? 1 : 0);',
+        1,
+        'f64 2^128 saturates to u128 max'
+    );
+    answers( $gate . 'my f64 $t = builtin::nan(); my u128 $v = $t; exit($v == 0 ? 1 : 0);', 1, 'NaN -> u128 zero' );
     answers( $gate . 'my f64 $t = builtin::inf(); my u128 $v = $t; my u128 $e = 340282366920938463463374607431768211455; exit($v == $e ? 1 : 0);',
         1, 'inf -> u128 max' );
     answers( $gate . 'my f64 $t = builtin::inf(-1); my i128 $v = $t; my i128 $e = -170141183460469231731687303715884105728; exit($v == $e ? 1 : 0);',

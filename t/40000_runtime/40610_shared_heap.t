@@ -5,7 +5,6 @@ use blib;
 use Brocken;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
-
 subtest 'SHARED_HEAP redirects allocator state while control words stay private' => sub {
     my $brocken = Brocken->new();
     my $host    = $brocken->platform;

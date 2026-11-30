@@ -31,25 +31,20 @@ sub build_cyclic_module {
     my $f2  = Brocken::Lindsay::IR::Function->new( name => 'f2', return_type => Brocken::Lindsay::IR::Type::i64() );
     $mod->add_function($f1);
     $mod->add_function($f2);
-
     my $entry1 = $f1->append_block('entry1');
     my $entry2 = $f2->append_block('entry2');
     my $b      = Brocken::Lindsay::IR::Builder->new();
-
     $b->position_at_end($entry1);
     $b->build_call( $f2, [], 'call2' );
     my $phi  = $b->build_phi( Brocken::Lindsay::IR::Type::i64(), 'i' );
     my $next = $b->build_add( $phi, Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 1 ), 'next' );
     $phi->add_incoming( $next, $entry1 );
     $b->build_br($entry1);
-
     $b->position_at_end($entry2);
     $b->build_call( $f1, [], 'call1' );
     $b->build_ret( Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 ) );
-
     return ( $mod, $f1, $phi );
 }
-
 subtest 'cyclic IR is collected by ordinary scope exit' => sub {
     my ( $mod, $f1, $phi ) = build_cyclic_module();
     my $weak_f1  = $f1;
@@ -59,28 +54,22 @@ subtest 'cyclic IR is collected by ordinary scope exit' => sub {
     undef $f1;
     undef $phi;
     undef $mod;
-    ok( !defined $weak_f1, 'mutually recursive function was collected without release' );
+    ok( !defined $weak_f1,  'mutually recursive function was collected without release' );
     ok( !defined $weak_phi, 'loop-carried phi was collected without release' );
 };
-
 subtest 'unowned extern declarations are owned by their call' => sub {
-    my $decl = Brocken::Lindsay::IR::Function->new(
-        name        => 'extern_fn',
-        return_type => Brocken::Lindsay::IR::Type::i64(),
-        params      => [],
-    );
+    my $decl = Brocken::Lindsay::IR::Function->new( name => 'extern_fn', return_type => Brocken::Lindsay::IR::Type::i64(), params => [] );
     my $call = Brocken::Lindsay::IR::Instruction::Call->new(
         name     => 'r',
         type     => Brocken::Lindsay::IR::Type::i64(),
         opcode   => 'call',
         callee   => $decl,
-        operands => [],
+        operands => []
     );
     undef $decl;
     ok( $call->callee && $call->callee->name eq 'extern_fn', 'call keeps its unowned callee alive' );
     like( $call->render, qr/\@extern_fn/, 'render still sees the declaration' );
 };
-
 subtest 'building and dropping cyclic IR leaks nothing' => sub {
     no_leaks_ok {
         my ( $mod, $f1, $phi ) = build_cyclic_module();
@@ -90,5 +79,4 @@ subtest 'building and dropping cyclic IR leaks nothing' => sub {
     }
     'module, functions, blocks and instructions are reclaimed automatically';
 };
-
 done_testing;

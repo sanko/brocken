@@ -49,7 +49,6 @@ class Brocken::Jenny::Linker::Wasm v0.0.1 : isa(Brocken::Jenny::Linker) {
         $size += length( $self->rodata->{$_} ) for keys $self->rodata->%*;
         return $size;
     }
-
     method _process_scratch_base () { return $self->_rodata_base + $self->_rodata_size }
 
     # args_get/environ_get take both a pointer table and a string buffer. They have to be distinct: overlapping them
@@ -57,10 +56,10 @@ class Brocken::Jenny::Linker::Wasm v0.0.1 : isa(Brocken::Jenny::Linker) {
     method _process_regions () {
         my $base = $self->_process_scratch_base;
         return (
-            $base,                                      # argv pointer table
-            $base + PROCESS_REGION_SIZE,                # argv string bytes
-            $base + 2 * PROCESS_REGION_SIZE,            # environ pointer table
-            $base + 3 * PROCESS_REGION_SIZE             # environ string bytes
+            $base,                              # argv pointer table
+            $base + PROCESS_REGION_SIZE,        # argv string bytes
+            $base + 2 * PROCESS_REGION_SIZE,    # environ pointer table
+            $base + 3 * PROCESS_REGION_SIZE     # environ string bytes
         );
     }
 
@@ -116,7 +115,6 @@ class Brocken::Jenny::Linker::Wasm v0.0.1 : isa(Brocken::Jenny::Linker) {
         my $content = $self->_uleb(1) . $entry;
         return pack( 'C', 6 ) . $self->_uleb( length $content ) . $content;
     }
-
     method _process_import_count() { return $self->uses_process_state ? scalar(@WASI_PROCESS_IMPORTS) : 0 }
 
     # The four imports share one type: (i32, i32) -> i32. It is appended after the defined functions' types, so no
@@ -124,18 +122,17 @@ class Brocken::Jenny::Linker::Wasm v0.0.1 : isa(Brocken::Jenny::Linker) {
     method _process_import_type_index($defined_type_count) { return $self->_process_import_count ? $defined_type_count : undef }
 
     method _wasi_type_entry() {
-        return pack( 'C', 0x60 ) . $self->_uleb(2) . pack( 'C', 0x7F ) . pack( 'C', 0x7F ) .
-            $self->_uleb(1) . pack( 'C', 0x7F );
+        return pack( 'C', 0x60 ) . $self->_uleb(2) . pack( 'C', 0x7F ) . pack( 'C', 0x7F ) . $self->_uleb(1) . pack( 'C', 0x7F );
     }
 
     method _process_import_section($type_idx) {
         return '' unless $self->_process_import_count;
-        my $module = WASI_MODULE();
+        my $module  = WASI_MODULE();
         my $content = $self->_uleb( scalar @WASI_PROCESS_IMPORTS );
         for my $field (@WASI_PROCESS_IMPORTS) {
             $content .= $self->_uleb( length $module ) . $module;
-            $content .= $self->_uleb( length $field )  . $field;
-            $content .= pack( 'C', 0x00 ) . $self->_uleb($type_idx);       # kind func, type index
+            $content .= $self->_uleb( length $field ) . $field;
+            $content .= pack( 'C', 0x00 ) . $self->_uleb($type_idx);    # kind func, type index
         }
         return pack( 'C', 2 ) . $self->_uleb( length $content ) . $content;
     }
@@ -184,39 +181,45 @@ class Brocken::Jenny::Linker::Wasm v0.0.1 : isa(Brocken::Jenny::Linker) {
     # and the tables and strings live in separate reserved regions above the literals. None of that writes the
     # cached-container slots: they are the sentinel the lazy getters use to decide whether to build the containers.
     method _wasi_capture_bytes( $scratch_local, $argv_table, $argv_buf, $envp_table, $env_buf ) {
-        my $local_get  = 0x20;
-        my $local_set  = 0x21;
-        my $i32_const  = 0x41;
-        my $i64_const  = 0x42;
-        my $i32_load   = 0x28;
-        my $i32_store  = 0x36;
-        my $i64_add    = 0x7C;
-        my $i32_wrap   = 0xA7;
-        my $i64_ext_u  = 0xAD;
-        my $i64_store  = 0x37;
-        my $call       = 0x10;
-        my $drop       = 0x1A;
-
-        my $addr = sub ($offset) {
-            return pack( 'C', $local_get ) . $self->_uleb(0) .                       # heap base parameter
-                pack( 'C', $i64_const ) . $self->_sleb($offset) .
-                pack( 'C', $i64_add ) . pack( 'C', $i32_wrap );
+        my $local_get = 0x20;
+        my $local_set = 0x21;
+        my $i32_const = 0x41;
+        my $i64_const = 0x42;
+        my $i32_load  = 0x28;
+        my $i32_store = 0x36;
+        my $i64_add   = 0x7C;
+        my $i32_wrap  = 0xA7;
+        my $i64_ext_u = 0xAD;
+        my $i64_store = 0x37;
+        my $call      = 0x10;
+        my $drop      = 0x1A;
+        my $addr      = sub ($offset) {
+            return pack( 'C', $local_get ) . $self->_uleb(0) .    # heap base parameter
+                pack( 'C', $i64_const ) . $self->_sleb($offset) . pack( 'C', $i64_add ) . pack( 'C', $i32_wrap );
         };
         my $zero = sub ($offset) {
-            return $addr->($offset) . pack( 'C', $i64_const ) . $self->_sleb(0) .
-                pack( 'C', $i64_store ) . $self->_uleb(3) . $self->_uleb(0);
+            return $addr->($offset) . pack( 'C', $i64_const ) . $self->_sleb(0) . pack( 'C', $i64_store ) . $self->_uleb(3) . $self->_uleb(0);
         };
         my $normalize = sub ($offset) {
-            return $addr->($offset) . pack( 'C', $i32_load ) . $self->_uleb(2) . $self->_uleb(0) .
-                pack( 'C', $i64_ext_u ) . pack( 'C', $local_set ) . $self->_uleb($scratch_local) .
-                $addr->($offset) . pack( 'C', $local_get ) . $self->_uleb($scratch_local) .
-                pack( 'C', $i64_store ) . $self->_uleb(3) . $self->_uleb(0);
+            return $addr->($offset) .
+                pack( 'C', $i32_load ) .
+                $self->_uleb(2) .
+                $self->_uleb(0) .
+                pack( 'C', $i64_ext_u ) .
+                pack( 'C', $local_set ) .
+                $self->_uleb($scratch_local) .
+                $addr->($offset) .
+                pack( 'C', $local_get ) .
+                $self->_uleb($scratch_local) .
+                pack( 'C', $i64_store ) .
+                $self->_uleb(3) .
+                $self->_uleb(0);
         };
+
         # WASI fills the pointer table at the address it is given; record that address in the ICB as the i64 the
         # runtime later dereferences. It is not a 32-bit output to widen like argc and envc.
         my $record_table = sub ( $offset, $table ) {
-            return $addr->($offset) . pack( 'C', $i64_const ) . $self->_sleb($table) .
-                pack( 'C', $i64_store ) . $self->_uleb(3) . $self->_uleb(0);
+            return $addr->($offset) . pack( 'C', $i64_const ) . $self->_sleb($table) . pack( 'C', $i64_store ) . $self->_uleb(3) . $self->_uleb(0);
         };
         my $invoke = sub ( $idx, $first, $second ) {
             return $first . $second . pack( 'C', $call ) . $self->_uleb($idx) . pack( 'C', $drop );
@@ -225,30 +228,26 @@ class Brocken::Jenny::Linker::Wasm v0.0.1 : isa(Brocken::Jenny::Linker) {
             return pack( 'C', $i32_const ) . $self->_sleb($address);
         };
         my $zero_word = sub ($address) {
-            return $const_addr->($address) .
-                pack( 'C', $i32_const ) . $self->_uleb(0) .
-                pack( 'C', $i32_store ) . $self->_uleb(2) . $self->_uleb(0);
+            return $const_addr->($address) . pack( 'C', $i32_const ) . $self->_uleb(0) . pack( 'C', $i32_store ) . $self->_uleb(2) . $self->_uleb(0);
         };
-
-        my $ARGC  = Brocken::ICB::PROCESS_ARGC();
-        my $ARGV  = Brocken::ICB::PROCESS_ARGV();
-        my $ENVC  = Brocken::ICB::PROCESS_ENVC();
-        my $ENVP  = Brocken::ICB::PROCESS_ENVP();
-        my $ARGVV = Brocken::ICB::PROCESS_ARGV_VALUE();
-        my $ENVV  = Brocken::ICB::PROCESS_ENV_VALUE();
-        my $ARGS_SIZE = 64;                         # below the 1024 bump-allocator start
+        my $ARGC      = Brocken::ICB::PROCESS_ARGC();
+        my $ARGV      = Brocken::ICB::PROCESS_ARGV();
+        my $ENVC      = Brocken::ICB::PROCESS_ENVC();
+        my $ENVP      = Brocken::ICB::PROCESS_ENVP();
+        my $ARGVV     = Brocken::ICB::PROCESS_ARGV_VALUE();
+        my $ENVV      = Brocken::ICB::PROCESS_ENV_VALUE();
+        my $ARGS_SIZE = 64;                                                              # below the 1024 bump-allocator start
         my $ENV_SIZE  = 72;
-
-        my $out = '';
+        my $out       = '';
         $out .= $zero->($_) for ( $ARGC, $ARGV, $ENVC, $ENVP, $ARGVV, $ENVV );
         $out .= $zero_word->($ARGS_SIZE) . $zero_word->($ENV_SIZE);
-        $out .= $invoke->( 0, $addr->($ARGC), $const_addr->($ARGS_SIZE) );             # args_sizes_get
+        $out .= $invoke->( 0, $addr->($ARGC), $const_addr->($ARGS_SIZE) );               # args_sizes_get
         $out .= $normalize->($ARGC);
-        $out .= $invoke->( 1, $const_addr->($argv_table), $const_addr->($argv_buf) );  # args_get
+        $out .= $invoke->( 1, $const_addr->($argv_table), $const_addr->($argv_buf) );    # args_get
         $out .= $record_table->( $ARGV, $argv_table );
-        $out .= $invoke->( 2, $addr->($ENVC), $const_addr->($ENV_SIZE) );              # environ_sizes_get
+        $out .= $invoke->( 2, $addr->($ENVC), $const_addr->($ENV_SIZE) );                # environ_sizes_get
         $out .= $normalize->($ENVC);
-        $out .= $invoke->( 3, $const_addr->($envp_table), $const_addr->($env_buf) );   # environ_get
+        $out .= $invoke->( 3, $const_addr->($envp_table), $const_addr->($env_buf) );     # environ_get
         $out .= $record_table->( $ENVP, $envp_table );
         return $out;
     }
@@ -257,17 +256,16 @@ class Brocken::Jenny::Linker::Wasm v0.0.1 : isa(Brocken::Jenny::Linker) {
         return unless $self->_process_import_count;
         my ($entry) = grep { $_->{name} eq '_BROCKEN_ENTRY' } $func_data->@*;
         die 'Wasm write_executable: process state requested without _BROCKEN_ENTRY' unless $entry;
-
         my $bytes = $entry->{bytes};
         my ( $groups, $locals_end, $extra_locals ) = $self->_decode_locals($bytes);
         my $scratch = scalar( $entry->{param_valtypes}->@* ) + $extra_locals;
-        push $groups->@*, [ 1, 0x7E ];                             # one i64 scratch for widened WASI pointers
-
+        push $groups->@*, [ 1, 0x7E ];                                                   # one i64 scratch for widened WASI pointers
         my @regions = $self->_process_regions;
         my $cap     = $self->_wasi_capture_bytes( $scratch, @regions );
-        my $locals   = $self->_encode_locals($groups);
-        my $delta    = length($locals) - $locals_end + length($cap);
+        my $locals  = $self->_encode_locals($groups);
+        my $delta   = length($locals) - $locals_end + length($cap);
         $entry->{bytes} = $locals . $cap . substr( $bytes, $locals_end );
+
         for my $fixup ( $entry->{fixups}->@* ) {
             $fixup->{offset} += $delta;
         }

@@ -13,7 +13,7 @@ class Brocken::Jenny::Codegen::RISCV64 v0.0.1 {
     use Brocken::Jenny::FCB                         qw[fcb_layout];
     use Brocken::Jenny::Codegen::RISCV64::Encodings qw[:all];
     field $platform : param;
-    field $output   : param = {};
+    field $output : param = {};
 
     method emit_function($ir_func) {
         my $lowerer = Brocken::Jenny::Lowerer::RISCV64->new( platform => $platform );
@@ -178,12 +178,12 @@ class Brocken::Jenny::Codegen::RISCV64 v0.0.1 {
         for my $block ( $func->blocks->@* ) {
             for my $inst ( $block->instructions->@* ) {
                 return 1
-                    if $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate')
-                    || $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateJoin')
-                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate')
-                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin')
-                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach')
-                    || $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId');
+                    if $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate') ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateJoin')      ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate')     ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin')       ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach')     ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId');
             }
         }
         return 0;
@@ -1507,13 +1507,7 @@ class Brocken::Jenny::Codegen::RISCV64 v0.0.1 {
                     }
                     elsif ( $opcode eq 'call_func' ) {
                         my $func_name = $dst->value;
-                        push @func_fixups,
-                            {
-                            offset  => $current_offset->(),
-                            type    => 'call_jal',
-                            target  => $func_name,
-                            library => $inst->ffi_library
-                            };
+                        push @func_fixups, { offset => $current_offset->(), type => 'call_jal', target => $func_name, library => $inst->ffi_library };
                         $bytes .= pack( 'V', JAL | ( 1 << 7 ) | 0x6F );
                     }
                     elsif ( $opcode eq 'call_indirect' ) {

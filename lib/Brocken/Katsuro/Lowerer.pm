@@ -6,9 +6,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     use Brocken::Lindsay::IR::Builder;
     use Brocken::ICB;
     use Brocken::Katsuro::PodTable ();
-    use Carp        ();
-    use Digest::MD5 ();
-    use Scalar::Util qw[blessed refaddr];
+    use Carp                       ();
+    use Digest::MD5                ();
+    use Scalar::Util               qw[blessed refaddr];
     #
     field $module : param = Brocken::Lindsay::IR::Module->new( name => 'main' );
     field $platform : reader : param = undef;
@@ -25,99 +25,98 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Set when the user program reads a process-backed global. The Wasm linker uses it to decide whether to emit WASI
     # argv/environ imports; programs that never mention @ARGV or %ENV keep the old import-free module shape.
     field $uses_process_state : param : reader = 0;
-    field $features       = {};     # enabled `use feature '...'` names from the current Program
-    field $source_types   = {};     # variable name -> declared source type, for boundary checks that IR cannot express
-    field $fuel           : param = $Brocken::default_fuel;
-    field $mem_limit      : param = $Brocken::default_mem_limit;
-    field $capabilities   : param = $Brocken::default_capabilities;
-    field $tooling_build  : param = 0;                # opt-in tooling-only diagnostics; release lowering is unchanged
+    field $features                            = {};    # enabled `use feature '...'` names from the current Program
+    field $source_types                        = {};    # variable name -> declared source type, for boundary checks that IR cannot express
+    field $fuel          : param = $Brocken::default_fuel;
+    field $mem_limit     : param = $Brocken::default_mem_limit;
+    field $capabilities  : param = $Brocken::default_capabilities;
+    field $tooling_build : param = 0;                                # opt-in tooling-only diagnostics; release lowering is unchanged
     field $builder = Brocken::Lindsay::IR::Builder->new();
     field $current_func;
     field $current_block;
-    field $current_class;                     # class name when inside a method/ADJUST
-    field $current_package;                   # namespace from the innermost `package NAME` (see _qualify)
-    field $symbols                   = {};    # "name" -> ptr (alloca or GEP result)
-    field $functions                 = {};    # "name" -> Brocken::Lindsay::IR::Function
-    field $classes : reader          = {};    # "ClassName" -> { fields => [...], total_size => N, methods => [...], struct_type => T }
-    field $known_class_names         = {};    # "ClassName" -> 1 (every class name in the program, scanned before registration)
-    field $roles                     = {};    # "RoleName" -> RoleDecl (compile-time fragments only; never classes)
-    field $class_roles               = {};    # "ClassName" -> [role names], for validation and class metadata
-    field $class_requirements        = {};    # "ClassName" -> [ [role name, RequiresDecl], ... ]
-    field $package_versions : reader = {};    # "Package::Name" -> declared version, from `package NAME VERSION`
-    field $block_id                  = 0;
-    field $value_id                  = 0;     # monotonic counter making local SSA storage names unique
-    field $fiber_wrapper_id          = 0;     # monotonic counter for synthesized static fiber entry functions
-    field $add_fiber_record_class : param = 1; # user modules get the GC-owned fiber record; the core snapshot does not
-    field $isolate_wrapper_id        = 0;     # monotonic counter for synthesized static isolate entry functions
-    field $thread_wrapper_id         = 0;     # monotonic counter for synthesized static shared-thread entry functions
-    field $var_class                 = {};    # var_name -> class_name (for ptr vars from constructors)
-    field $function_return_class     = {};    # func_name -> class_name (for functions returning a class ptr)
-    field $function_tuple_returns    = {};    # func_name -> [ IR type, ... ] for a multi-value `:returns(...)`
-    field $function_tuple_type_names = {};    # func_name -> [ surface type name, ... ] for `want(TYPE)`
-    field $function_param_types      = {};    # func_name -> [ declared source type name, ... ] for user parameters
-    field $param_defaults            = {};    # "name" -> [ {name, default}, ... ] per user parameter, for omitted trailing args
-    field $param_ref_shapes          = {};    # func_name -> [ ref metadata or undef, ... ] per user parameter
-    field $needs_rc                  = {};    # var_name -> 1 (RC-tracked variable: an Any box or a class instance)
-    field $rc_owner                  = {};    # var_name -> owning $_dyn_scope_stack entry (declaring block/loop scope)
-    field $class_owned               = {};    # var_name -> class_name (an owned class instance; released through its destructor)
-    field $class_escaped             = {};    # var_name -> 1 (used as a value, so its instance must not be reclaimed)
-    field $borrowed_params           = {};    # param_name -> 1 (caller-owned Any parameter; the callee must not release it)
-    field $weak_var                  = {};    # var_name -> 1 (a weak local: it stores without owning a reference)
-    field $promote_any               = {};    # var_name -> 1 (a `bool` local widened to a boxed `Any`; see _scan_promotions)
-    field $returns_owned             = {};    # func_name -> 1 (a dynamic return hands the caller an owned +1 reference)
-    field $class_returns_owned       = {};    # func_name -> 1 (a class-returning call hands the caller an owned instance)
-    field $variadic_functions        = {};    # func_name -> 1 (no parameter list: arguments bind to `@_`; no arity checks)
-    field $named_params              = {};    # func_name -> { param_name => user_index } for colon-prefixed named parameters
-    field $array_elem_types          = {};    # '@name' -> element IR type (for heap-array GEP scaling)
-    field $array_counts              = {};    # '@name' -> compile-time element count, when it is a constant
-    field $growable_arrays           = {};    # '@name' -> element-type name for a runtime-sized (growable) local array
-    field $array_owned_elem          = {};    # '@name' -> 1 (heap array whose `Any` elements are owned; released by array_release)
-    field $hash_var                  = {};    # var_name -> 1 (a local %hash; its slot holds a tag-8 table released by hash_release)
-    field $hash_value_type           = {};    # var_name -> IR type of the hash's stored values (defaults to dynamic)
-    field $ref_info                  = {};    # var_name -> Expr::Ref whose pointer the variable holds (postderef metadata)
-    field $regex_descriptor_slots    = {};    # refaddr(slot) -> 1 for a scalar statically known to hold a qr// descriptor
-    field $rodata : reader           = {};    # label -> bytes for string constants
-    field $pod_document              = undef; # opt-in Pod6 document for the Program currently being lowered
-    field $pod_table_requested       = 0;     # true when this Program reads $=pod or a Pod6 table builtin
-    field $pod_table_value           = undef; # cached RodataRef for the lazily emitted Pod6 block table
-    field $writer_map                = {};    # "Class::name" -> class name (auto-generated writers return their receiver)
-    field $_loop_header_blocks       = [];    # stack of header block labels
-    field $_loop_check_blocks        = [];    # stack of iteration-check block labels (counter guard)
-    field $_loop_exit_blocks         = [];    # stack of exit block labels for break (last)
-    field $_loop_body_scopes         = [];    # stack of dynamic-stack scopes opened for each in-progress loop body
+    field $current_class;                                            # class name when inside a method/ADJUST
+    field $current_package;                                          # namespace from the innermost `package NAME` (see _qualify)
+    field $symbols                        = {};       # "name" -> ptr (alloca or GEP result)
+    field $functions                      = {};       # "name" -> Brocken::Lindsay::IR::Function
+    field $classes : reader               = {};       # "ClassName" -> { fields => [...], total_size => N, methods => [...], struct_type => T }
+    field $known_class_names              = {};       # "ClassName" -> 1 (every class name in the program, scanned before registration)
+    field $roles                          = {};       # "RoleName" -> RoleDecl (compile-time fragments only; never classes)
+    field $class_roles                    = {};       # "ClassName" -> [role names], for validation and class metadata
+    field $class_requirements             = {};       # "ClassName" -> [ [role name, RequiresDecl], ... ]
+    field $package_versions : reader      = {};       # "Package::Name" -> declared version, from `package NAME VERSION`
+    field $block_id                       = 0;
+    field $value_id                       = 0;        # monotonic counter making local SSA storage names unique
+    field $fiber_wrapper_id               = 0;        # monotonic counter for synthesized static fiber entry functions
+    field $add_fiber_record_class : param = 1;        # user modules get the GC-owned fiber record; the core snapshot does not
+    field $isolate_wrapper_id             = 0;        # monotonic counter for synthesized static isolate entry functions
+    field $thread_wrapper_id              = 0;        # monotonic counter for synthesized static shared-thread entry functions
+    field $var_class                      = {};       # var_name -> class_name (for ptr vars from constructors)
+    field $function_return_class          = {};       # func_name -> class_name (for functions returning a class ptr)
+    field $function_tuple_returns         = {};       # func_name -> [ IR type, ... ] for a multi-value `:returns(...)`
+    field $function_tuple_type_names      = {};       # func_name -> [ surface type name, ... ] for `want(TYPE)`
+    field $function_param_types           = {};       # func_name -> [ declared source type name, ... ] for user parameters
+    field $param_defaults                 = {};       # "name" -> [ {name, default}, ... ] per user parameter, for omitted trailing args
+    field $param_ref_shapes               = {};       # func_name -> [ ref metadata or undef, ... ] per user parameter
+    field $needs_rc                       = {};       # var_name -> 1 (RC-tracked variable: an Any box or a class instance)
+    field $rc_owner                       = {};       # var_name -> owning $_dyn_scope_stack entry (declaring block/loop scope)
+    field $class_owned                    = {};       # var_name -> class_name (an owned class instance; released through its destructor)
+    field $class_escaped                  = {};       # var_name -> 1 (used as a value, so its instance must not be reclaimed)
+    field $borrowed_params                = {};       # param_name -> 1 (caller-owned Any parameter; the callee must not release it)
+    field $weak_var                       = {};       # var_name -> 1 (a weak local: it stores without owning a reference)
+    field $promote_any                    = {};       # var_name -> 1 (a `bool` local widened to a boxed `Any`; see _scan_promotions)
+    field $returns_owned                  = {};       # func_name -> 1 (a dynamic return hands the caller an owned +1 reference)
+    field $class_returns_owned            = {};       # func_name -> 1 (a class-returning call hands the caller an owned instance)
+    field $variadic_functions             = {};       # func_name -> 1 (no parameter list: arguments bind to `@_`; no arity checks)
+    field $named_params                   = {};       # func_name -> { param_name => user_index } for colon-prefixed named parameters
+    field $array_elem_types               = {};       # '@name' -> element IR type (for heap-array GEP scaling)
+    field $array_counts                   = {};       # '@name' -> compile-time element count, when it is a constant
+    field $growable_arrays                = {};       # '@name' -> element-type name for a runtime-sized (growable) local array
+    field $array_owned_elem               = {};       # '@name' -> 1 (heap array whose `Any` elements are owned; released by array_release)
+    field $hash_var                       = {};       # var_name -> 1 (a local %hash; its slot holds a tag-8 table released by hash_release)
+    field $hash_value_type                = {};       # var_name -> IR type of the hash's stored values (defaults to dynamic)
+    field $ref_info                       = {};       # var_name -> Expr::Ref whose pointer the variable holds (postderef metadata)
+    field $regex_descriptor_slots         = {};       # refaddr(slot) -> 1 for a scalar statically known to hold a qr// descriptor
+    field $rodata : reader                = {};       # label -> bytes for string constants
+    field $pod_document                   = undef;    # opt-in Pod6 document for the Program currently being lowered
+    field $pod_table_requested            = 0;        # true when this Program reads $=pod or a Pod6 table builtin
+    field $pod_table_value                = undef;    # cached RodataRef for the lazily emitted Pod6 block table
+    field $writer_map                     = {};       # "Class::name" -> class name (auto-generated writers return their receiver)
+    field $_loop_header_blocks            = [];       # stack of header block labels
+    field $_loop_check_blocks             = [];       # stack of iteration-check block labels (counter guard)
+    field $_loop_exit_blocks              = [];       # stack of exit block labels for break (last)
+    field $_loop_body_scopes              = [];       # stack of dynamic-stack scopes opened for each in-progress loop body
     field $_loop_handler_depths
         = [];    # stack of $_try_handler_depth at each loop's entry, so `last`/`next` pop what a `try` inside the loop body pushed
-    field $_loop_cleanup_depths
-        = [];    # stack of $_try_cleanup_stack sizes at each loop's entry, for non-local `finally` execution
-    field $_try_handler_depth = 0;     # number of try-body exception handlers pushed and not yet popped, so `return` can pop them
-    field $_try_cleanup_stack = [];    # active try bodies/catches with a finally block, innermost last
-    field $_dyn_scope_stack   = [];    # stack of scope records for each in-progress block/loop (RC ownership)
-    field $_local_active_flags = {};   # refaddr(local AST) -> i64 alloca; 1 only while its saving is live
-    field $_local_unwind_records = []; # declaration-order saves for the function's hidden cross-frame cleanup
-    field $_local_unwind_handler = 0;  # a cleanup-kind SJLJ handler was pushed for this function's locals
-    field $_local_unwind_landing_block; # hidden landing block shared by native EH and SJLJ local cleanup
-    field $_active_lock_depth = 0;      # compile-time lock scopes around the statement being lowered
-    field $_once_blocking_depth = 0;    # compile-time once scopes that a claimant is still initializing
-    field $_permit_blocking_depth = 0;  # compile-time permit scopes holding a semaphore permit
-    field $_once_scope_id = 0;          # hidden status local names for synthesized once scopes
-    field $_mutex_lowered_handles = {}; # refaddr(IR value) -> 1 for handles captured by a synthesized `lock` cleanup
-    field $_rwlock_lowered_handles = {}; # refaddr(IR value) -> 1 for handles captured by a synthesized read/write lock cleanup
-    field $_once_lowered_handles = {};   # refaddr(IR value) -> 1 for handles captured by a synthesized once cleanup
-    field $_semaphore_lowered_handles = {}; # refaddr(IR value) -> 1 for handles captured by a synthesized permit cleanup
-    field $_thread_consumers = {};     # refaddr(handle storage or create result) -> { refaddr(consumer AST) => op }
-    field $_thread_aliases   = {};     # refaddr(handle storage) -> { refaddr(alias storage) => 1 } for typed copies
-    field $_active_lock_handles = [];   # stack of { ast, handle, kind, lock_order } for active mutex/read/write lock scopes
-    field $_lock_order_edges = {};      # tooling-only nested lock-order graph: key -> { key => 1 }
-    field $_lock_order_labels = {};     # stable key -> display label for lock-order diagnostics
-    field $_cancel_tokens = [];        # stack of lowered Atomic<i64> tokens for in-progress cancellation scopes
-    field $fuel_exit_block;            # set in lower_function, used by call-site fuel checks
-    field $_want_override = undef;     # i64 mask forced on a call while lowering a list-consuming position (a `for` iterable or an argument list)
-    field $_list_ctx      = 0;         # 1 while lowering an expression that sits in list context (a slice there yields its list, not its last element)
-    field $closure_cells     = {};     # func_name -> { var_name => 1 } locals/params that a nested closure captures
-    field $captured_cell     = {};     # var_name -> 1 (in the function being lowered: names that live in an immortal heap cell)
-    field $anon_counter      = 0;      # monotonic counter naming synthesized hidden closure functions
-    field $closure_arity     = {};     # var_name -> N (user-parameter count of the closure currently bound to a variable)
-    field $worker_bodies     = {};     # refaddr(AnonSub) -> inline isolate/thread worker metadata for the hoist pass
+    field $_loop_cleanup_depths  = [];         # stack of $_try_cleanup_stack sizes at each loop's entry, for non-local `finally` execution
+    field $_try_handler_depth    = 0;          # number of try-body exception handlers pushed and not yet popped, so `return` can pop them
+    field $_try_cleanup_stack    = [];         # active try bodies/catches with a finally block, innermost last
+    field $_dyn_scope_stack      = [];         # stack of scope records for each in-progress block/loop (RC ownership)
+    field $_local_active_flags   = {};         # refaddr(local AST) -> i64 alloca; 1 only while its saving is live
+    field $_local_unwind_records = [];         # declaration-order saves for the function's hidden cross-frame cleanup
+    field $_local_unwind_handler = 0;          # a cleanup-kind SJLJ handler was pushed for this function's locals
+    field $_local_unwind_landing_block;        # hidden landing block shared by native EH and SJLJ local cleanup
+    field $_active_lock_depth         = 0;     # compile-time lock scopes around the statement being lowered
+    field $_once_blocking_depth       = 0;     # compile-time once scopes that a claimant is still initializing
+    field $_permit_blocking_depth     = 0;     # compile-time permit scopes holding a semaphore permit
+    field $_once_scope_id             = 0;     # hidden status local names for synthesized once scopes
+    field $_mutex_lowered_handles     = {};    # refaddr(IR value) -> 1 for handles captured by a synthesized `lock` cleanup
+    field $_rwlock_lowered_handles    = {};    # refaddr(IR value) -> 1 for handles captured by a synthesized read/write lock cleanup
+    field $_once_lowered_handles      = {};    # refaddr(IR value) -> 1 for handles captured by a synthesized once cleanup
+    field $_semaphore_lowered_handles = {};    # refaddr(IR value) -> 1 for handles captured by a synthesized permit cleanup
+    field $_thread_consumers          = {};    # refaddr(handle storage or create result) -> { refaddr(consumer AST) => op }
+    field $_thread_aliases            = {};    # refaddr(handle storage) -> { refaddr(alias storage) => 1 } for typed copies
+    field $_active_lock_handles       = [];    # stack of { ast, handle, kind, lock_order } for active mutex/read/write lock scopes
+    field $_lock_order_edges          = {};    # tooling-only nested lock-order graph: key -> { key => 1 }
+    field $_lock_order_labels         = {};    # stable key -> display label for lock-order diagnostics
+    field $_cancel_tokens             = [];    # stack of lowered Atomic<i64> tokens for in-progress cancellation scopes
+    field $fuel_exit_block;                    # set in lower_function, used by call-site fuel checks
+    field $_want_override   = undef;  # i64 mask forced on a call while lowering a list-consuming position (a `for` iterable or an argument list)
+    field $_list_ctx        = 0;      # 1 while lowering an expression that sits in list context (a slice there yields its list, not its last element)
+    field $closure_cells    = {};     # func_name -> { var_name => 1 } locals/params that a nested closure captures
+    field $captured_cell    = {};     # var_name -> 1 (in the function being lowered: names that live in an immortal heap cell)
+    field $anon_counter     = 0;      # monotonic counter naming synthesized hidden closure functions
+    field $closure_arity    = {};     # var_name -> N (user-parameter count of the closure currently bound to a variable)
+    field $worker_bodies    = {};     # refaddr(AnonSub) -> inline isolate/thread worker metadata for the hoist pass
     field $state_decls      = {};     # slot -> { ast, type } for every persistent declaration in the program
     field $state_slot_count = 0;      # number of persistent-state cells this program needs
     field $state_var        = {};     # var_name -> 1 for persistent variables visible in the function being lowered
@@ -156,94 +155,94 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $name =~ s/^_//;
         return $name;
     }
+
     # Source type names for the gated shared-memory thread domain. They lower to ordinary pointer bits, but keeping the
     # names here lets the lowerer reject the whole domain on Wasm until native thread primitives land.
     my %ATOMIC_ELEMENT_TYPES = map { $_ => 1 } qw[i64 u64 bool ptr];
-    my %SHARED_THREAD_TYPES = map { $_ => 1 } qw[
+    my %SHARED_THREAD_TYPES  = map { $_ => 1 } qw[
         thread shared mutex condvar rwlock barrier once semaphore Atomic<i64> Atomic<u64> Atomic<bool> Atomic<ptr>
     ];
 
     # Explicit memory orders for the shared-memory atomic scalar surface. Loads cannot release, stores cannot acquire,
     # and RMW/fence operations accept the full C++-style set. The order is validated at source and carried into IR;
     # native backends currently serialize every accepted order with the shared process mutex.
-    my %ATOMIC_LOAD_ORDERS = map { $_ => 1 } qw[relaxed acquire seq_cst];
+    my %ATOMIC_LOAD_ORDERS  = map { $_ => 1 } qw[relaxed acquire seq_cst];
     my %ATOMIC_STORE_ORDERS = map { $_ => 1 } qw[relaxed release seq_cst];
     my %ATOMIC_RMW_ORDERS   = map { $_ => 1 } qw[relaxed acquire release acq_rel seq_cst];
-
-    my %TYPE_MAP = (
-        i1     => Brocken::Lindsay::IR::Type::i1(),
-        i8     => Brocken::Lindsay::IR::Type::i8(),
-        i16    => Brocken::Lindsay::IR::Type::i16(),
-        i32    => Brocken::Lindsay::IR::Type::i32(),
-        i64    => Brocken::Lindsay::IR::Type::i64(),
-        i128   => Brocken::Lindsay::IR::Type::i128(),
-        u8     => Brocken::Lindsay::IR::Type::u8(),
-        u16    => Brocken::Lindsay::IR::Type::u16(),
-        u32    => Brocken::Lindsay::IR::Type::u32(),
-        u64    => Brocken::Lindsay::IR::Type::u64(),
-        u128   => Brocken::Lindsay::IR::Type::u128(),
-        f32    => Brocken::Lindsay::IR::Type::f32(),
-        f64    => Brocken::Lindsay::IR::Type::f64(),
-        ptr    => Brocken::Lindsay::IR::Type::ptr(),
-        void   => Brocken::Lindsay::IR::Type::void(),
-        int    => Brocken::Lindsay::IR::Type::i64(),
-        bool   => Brocken::Lindsay::IR::Type::i1(),
-        Int    => Brocken::Lindsay::IR::Type::i64(),
-        Float  => Brocken::Lindsay::IR::Type::f64(),
-        Bool   => Brocken::Lindsay::IR::Type::i1(),
-        Any    => Brocken::Lindsay::IR::Type::dynamic(),
-        chan   => Brocken::Lindsay::IR::Type::ptr(),
-        thread => Brocken::Lindsay::IR::Type::ptr(),
-        shared  => Brocken::Lindsay::IR::Type::ptr(),
-        mutex   => Brocken::Lindsay::IR::Type::ptr(),
-        condvar => Brocken::Lindsay::IR::Type::ptr(),
-        rwlock  => Brocken::Lindsay::IR::Type::ptr(),
-        barrier => Brocken::Lindsay::IR::Type::ptr(),
-        once    => Brocken::Lindsay::IR::Type::ptr(),
-        semaphore => Brocken::Lindsay::IR::Type::ptr(),
-        String  => Brocken::Lindsay::IR::Type::ptr(),
-        'Atomic<i64>' => Brocken::Lindsay::IR::Type::ptr(),
-        'Atomic<u64>' => Brocken::Lindsay::IR::Type::ptr(),
+    my %TYPE_MAP            = (
+        i1             => Brocken::Lindsay::IR::Type::i1(),
+        i8             => Brocken::Lindsay::IR::Type::i8(),
+        i16            => Brocken::Lindsay::IR::Type::i16(),
+        i32            => Brocken::Lindsay::IR::Type::i32(),
+        i64            => Brocken::Lindsay::IR::Type::i64(),
+        i128           => Brocken::Lindsay::IR::Type::i128(),
+        u8             => Brocken::Lindsay::IR::Type::u8(),
+        u16            => Brocken::Lindsay::IR::Type::u16(),
+        u32            => Brocken::Lindsay::IR::Type::u32(),
+        u64            => Brocken::Lindsay::IR::Type::u64(),
+        u128           => Brocken::Lindsay::IR::Type::u128(),
+        f32            => Brocken::Lindsay::IR::Type::f32(),
+        f64            => Brocken::Lindsay::IR::Type::f64(),
+        ptr            => Brocken::Lindsay::IR::Type::ptr(),
+        void           => Brocken::Lindsay::IR::Type::void(),
+        int            => Brocken::Lindsay::IR::Type::i64(),
+        bool           => Brocken::Lindsay::IR::Type::i1(),
+        Int            => Brocken::Lindsay::IR::Type::i64(),
+        Float          => Brocken::Lindsay::IR::Type::f64(),
+        Bool           => Brocken::Lindsay::IR::Type::i1(),
+        Any            => Brocken::Lindsay::IR::Type::dynamic(),
+        chan           => Brocken::Lindsay::IR::Type::ptr(),
+        thread         => Brocken::Lindsay::IR::Type::ptr(),
+        shared         => Brocken::Lindsay::IR::Type::ptr(),
+        mutex          => Brocken::Lindsay::IR::Type::ptr(),
+        condvar        => Brocken::Lindsay::IR::Type::ptr(),
+        rwlock         => Brocken::Lindsay::IR::Type::ptr(),
+        barrier        => Brocken::Lindsay::IR::Type::ptr(),
+        once           => Brocken::Lindsay::IR::Type::ptr(),
+        semaphore      => Brocken::Lindsay::IR::Type::ptr(),
+        String         => Brocken::Lindsay::IR::Type::ptr(),
+        'Atomic<i64>'  => Brocken::Lindsay::IR::Type::ptr(),
+        'Atomic<u64>'  => Brocken::Lindsay::IR::Type::ptr(),
         'Atomic<bool>' => Brocken::Lindsay::IR::Type::ptr(),
-        'Atomic<ptr>' => Brocken::Lindsay::IR::Type::ptr()
+        'Atomic<ptr>'  => Brocken::Lindsay::IR::Type::ptr()
     );
 
     # Native representation types for constants (never dynamic/boxed)
     my %TYPE_NATIVE_MAP = (
-        int    => Brocken::Lindsay::IR::Type::i64(),
-        bool   => Brocken::Lindsay::IR::Type::i1(),
-        Int    => Brocken::Lindsay::IR::Type::i64(),
-        Bool   => Brocken::Lindsay::IR::Type::i1(),
-        Any    => Brocken::Lindsay::IR::Type::i64(),
-        String => Brocken::Lindsay::IR::Type::ptr(),
-        i1     => Brocken::Lindsay::IR::Type::i1(),
-        i8     => Brocken::Lindsay::IR::Type::i8(),
-        i16    => Brocken::Lindsay::IR::Type::i16(),
-        i32    => Brocken::Lindsay::IR::Type::i32(),
-        i64    => Brocken::Lindsay::IR::Type::i64(),
-        i128   => Brocken::Lindsay::IR::Type::i128(),
-        u8     => Brocken::Lindsay::IR::Type::u8(),
-        u16    => Brocken::Lindsay::IR::Type::u16(),
-        u32    => Brocken::Lindsay::IR::Type::u32(),
-        u64    => Brocken::Lindsay::IR::Type::u64(),
-        u128   => Brocken::Lindsay::IR::Type::u128(),
-        f32    => Brocken::Lindsay::IR::Type::f32(),
-        f64    => Brocken::Lindsay::IR::Type::f64(),
-        chan   => Brocken::Lindsay::IR::Type::ptr(),
-        thread => Brocken::Lindsay::IR::Type::ptr(),
-        shared  => Brocken::Lindsay::IR::Type::ptr(),
-        mutex   => Brocken::Lindsay::IR::Type::ptr(),
-        condvar => Brocken::Lindsay::IR::Type::ptr(),
-        rwlock  => Brocken::Lindsay::IR::Type::ptr(),
-        barrier => Brocken::Lindsay::IR::Type::ptr(),
-        once    => Brocken::Lindsay::IR::Type::ptr(),
-        semaphore => Brocken::Lindsay::IR::Type::ptr(),
-        ptr     => Brocken::Lindsay::IR::Type::ptr(),
-        void   => Brocken::Lindsay::IR::Type::void(),
-        'Atomic<i64>' => Brocken::Lindsay::IR::Type::ptr(),
-        'Atomic<u64>' => Brocken::Lindsay::IR::Type::ptr(),
+        int            => Brocken::Lindsay::IR::Type::i64(),
+        bool           => Brocken::Lindsay::IR::Type::i1(),
+        Int            => Brocken::Lindsay::IR::Type::i64(),
+        Bool           => Brocken::Lindsay::IR::Type::i1(),
+        Any            => Brocken::Lindsay::IR::Type::i64(),
+        String         => Brocken::Lindsay::IR::Type::ptr(),
+        i1             => Brocken::Lindsay::IR::Type::i1(),
+        i8             => Brocken::Lindsay::IR::Type::i8(),
+        i16            => Brocken::Lindsay::IR::Type::i16(),
+        i32            => Brocken::Lindsay::IR::Type::i32(),
+        i64            => Brocken::Lindsay::IR::Type::i64(),
+        i128           => Brocken::Lindsay::IR::Type::i128(),
+        u8             => Brocken::Lindsay::IR::Type::u8(),
+        u16            => Brocken::Lindsay::IR::Type::u16(),
+        u32            => Brocken::Lindsay::IR::Type::u32(),
+        u64            => Brocken::Lindsay::IR::Type::u64(),
+        u128           => Brocken::Lindsay::IR::Type::u128(),
+        f32            => Brocken::Lindsay::IR::Type::f32(),
+        f64            => Brocken::Lindsay::IR::Type::f64(),
+        chan           => Brocken::Lindsay::IR::Type::ptr(),
+        thread         => Brocken::Lindsay::IR::Type::ptr(),
+        shared         => Brocken::Lindsay::IR::Type::ptr(),
+        mutex          => Brocken::Lindsay::IR::Type::ptr(),
+        condvar        => Brocken::Lindsay::IR::Type::ptr(),
+        rwlock         => Brocken::Lindsay::IR::Type::ptr(),
+        barrier        => Brocken::Lindsay::IR::Type::ptr(),
+        once           => Brocken::Lindsay::IR::Type::ptr(),
+        semaphore      => Brocken::Lindsay::IR::Type::ptr(),
+        ptr            => Brocken::Lindsay::IR::Type::ptr(),
+        void           => Brocken::Lindsay::IR::Type::void(),
+        'Atomic<i64>'  => Brocken::Lindsay::IR::Type::ptr(),
+        'Atomic<u64>'  => Brocken::Lindsay::IR::Type::ptr(),
         'Atomic<bool>' => Brocken::Lindsay::IR::Type::ptr(),
-        'Atomic<ptr>' => Brocken::Lindsay::IR::Type::ptr()
+        'Atomic<ptr>'  => Brocken::Lindsay::IR::Type::ptr()
     );
 
     # The native type names, grouped by the kind of value each holds. A declared native type is a hint, not a
@@ -251,24 +250,24 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # (see `_scan_promotions`). `bool`/`Bool` are ints here but are handled specially -- they are *logical*, so any
     # value that is not itself a boolean degrades them.
     my %NATIVE_KIND = (
-        i1   => 'int',
-        i8   => 'int',
-        i16  => 'int',
-        i32  => 'int',
-        i64  => 'int',
-        i128 => 'int',
-        u8   => 'int',
-        u16  => 'int',
-        u32  => 'int',
-        u64  => 'int',
-        u128 => 'int',
-        int  => 'int',
-        bool => 'int',
-        Bool => 'int',
-        f32  => 'float',
-        f64  => 'float',
-        chan   => 'ptr',
-        thread => 'ptr',
+        i1      => 'int',
+        i8      => 'int',
+        i16     => 'int',
+        i32     => 'int',
+        i64     => 'int',
+        i128    => 'int',
+        u8      => 'int',
+        u16     => 'int',
+        u32     => 'int',
+        u64     => 'int',
+        u128    => 'int',
+        int     => 'int',
+        bool    => 'int',
+        Bool    => 'int',
+        f32     => 'float',
+        f64     => 'float',
+        chan    => 'ptr',
+        thread  => 'ptr',
         shared  => 'ptr',
         mutex   => 'ptr',
         condvar => 'ptr',
@@ -282,15 +281,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # pointer to a separate raw input buffer into the upper bits of the error word: malloc pointers are at least 8-byte
     # aligned, so the low byte stays free for the latched error flag. The side buffer is deliberately outside the
     # managed heap because the leaf descriptor's aux word (which would mark scanned pointers) is reserved for the GC tag.
-    my %IO_HANDLE_LAYOUT = (
-        STDIN  => { fd => 0, mode => 1 },
-        STDOUT => { fd => 1, mode => 2 },
-        STDERR => { fd => 2, mode => 2 },
-    );
-    my $IO_MODE_MASK      = 0xff;      # low byte of the descriptor's error word
-    my $IO_STATE_SHIFT    = 8;         # input side-buffer pointer lives above the error byte
-    my $IO_STATE_HEADER   = 40;        # buffer ptr, capacity, start, end, eof
-    my $IO_BUFFER_SIZE    = 4096;      # raw read-ahead chunk
+    my %IO_HANDLE_LAYOUT = ( STDIN => { fd => 0, mode => 1 }, STDOUT => { fd => 1, mode => 2 }, STDERR => { fd => 2, mode => 2 } );
+    my $IO_MODE_MASK     = 0xff;    # low byte of the descriptor's error word
+    my $IO_STATE_SHIFT   = 8;       # input side-buffer pointer lives above the error byte
+    my $IO_STATE_HEADER  = 40;      # buffer ptr, capacity, start, end, eof
+    my $IO_BUFFER_SIZE   = 4096;    # raw read-ahead chunk
 
     # The `Brocken::*` intrinsics that yield no value -- the stores write through a pointer and hand back nothing.
     # They are what a bare expression statement in `core.brocken` most often is (`sub set_x { Brocken::store_i64(...) }`),
@@ -319,23 +314,30 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
 
     method _is_shared_source_type($name) {
-        return 1 if defined $name && ( $name eq 'shared' || $name eq 'mutex' || $name eq 'condvar' || $name eq 'rwlock' || $name eq 'barrier' || $name eq 'once' || $name eq 'semaphore' );
+        return 1
+            if defined $name &&
+            ( $name eq 'shared' ||
+            $name eq 'mutex'   ||
+            $name eq 'condvar' ||
+            $name eq 'rwlock'  ||
+            $name eq 'barrier' ||
+            $name eq 'once'    ||
+            $name eq 'semaphore' );
         return defined $self->_atomic_element_type($name) ? 1 : 0;
     }
 
     method _atomic_ir_type($element) {
-        return Brocken::Lindsay::IR::Type::i64()  if $element eq 'i64';
-        return Brocken::Lindsay::IR::Type::u64()  if $element eq 'u64';
-        return Brocken::Lindsay::IR::Type::i1()   if $element eq 'bool';
-        return Brocken::Lindsay::IR::Type::ptr()  if $element eq 'ptr';
+        return Brocken::Lindsay::IR::Type::i64() if $element eq 'i64';
+        return Brocken::Lindsay::IR::Type::u64() if $element eq 'u64';
+        return Brocken::Lindsay::IR::Type::i1()  if $element eq 'bool';
+        return Brocken::Lindsay::IR::Type::ptr() if $element eq 'ptr';
         Carp::croak("Unknown atomic element type '$element'");
     }
 
     method _reject_shared_thread_type($name) {
         return unless defined $name && $SHARED_THREAD_TYPES{$name};
         return unless $target_is_wasm;
-        Carp::croak("Shared-memory threads are not supported on Wasm targets at $name")
-            if $self->_atomic_element_type($name);
+        Carp::croak("Shared-memory threads are not supported on Wasm targets at $name") if $self->_atomic_element_type($name);
         Carp::croak("Shared-memory thread types are not supported on Wasm targets ('$name')");
     }
 
@@ -396,11 +398,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # reference. An unrecognised name is treated as a reference so a native slot never silently swallows it.
     method _value_kind($name) {
         return undef unless defined $name;
-        return 'int'     if $name =~ /^(?:i1|i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|int|bool|Bool)$/;
-        return 'float'   if $name eq 'f32' || $name eq 'f64';
-        return 'ptr'     if $name eq 'ptr' || $name eq 'chan' || $name eq 'thread' || $name eq 'shared'
-            || $name eq 'mutex' || $name eq 'condvar' || $name eq 'rwlock' || $name eq 'barrier'
-            || $self->_atomic_element_type($name);
+        return 'int'   if $name =~ /^(?:i1|i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|int|bool|Bool)$/;
+        return 'float' if $name eq 'f32' || $name eq 'f64';
+        return 'ptr'
+            if $name eq 'ptr'  ||
+            $name eq 'chan'    ||
+            $name eq 'thread'  ||
+            $name eq 'shared'  ||
+            $name eq 'mutex'   ||
+            $name eq 'condvar' ||
+            $name eq 'rwlock'  ||
+            $name eq 'barrier' ||
+            $self->_atomic_element_type($name);
         return 'string'  if $name eq 'String';
         return 'dynamic' if $name eq 'Any';
         return 'reference';
@@ -550,7 +559,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             }
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::If') ) {
                 $self->_collect_local_decl_nodes( $stmt->then, $out );
-                $self->_collect_local_decl_nodes( $_->[1], $out ) for $stmt->elsif->@*;
+                $self->_collect_local_decl_nodes( $_->[1],     $out ) for $stmt->elsif->@*;
                 $self->_collect_local_decl_nodes( $stmt->else, $out ) if $stmt->else;
             }
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::While') || $stmt->isa('Brocken::Katsuro::AST::Stmt::For') ) {
@@ -574,11 +583,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # callee already owns. The caller consumes it instead of taking a second reference (F13).
     method _owned_call_result($val) {
         return 0 unless ref $val;
+
         # A fiber transfer/yield hands the caller a box the resumed side deposited in the payload slot. Treat it as an
         # owned reference so storing it into an `Any` local consumes it instead of taking a second reference.
-        return 1 if $val->isa('Brocken::Lindsay::IR::Instruction::FiberTransfer')
-            || $val->isa('Brocken::Lindsay::IR::Instruction::FiberYield')
-            || $val->isa('Brocken::Lindsay::IR::Instruction::FiberReturn');
+        return 1
+            if $val->isa('Brocken::Lindsay::IR::Instruction::FiberTransfer') ||
+            $val->isa('Brocken::Lindsay::IR::Instruction::FiberYield') ||
+            $val->isa('Brocken::Lindsay::IR::Instruction::FiberReturn');
         return 0 unless $val->isa('Brocken::Lindsay::IR::Instruction::Call');
         return 0 unless $val->type && $val->type->kind eq 'dynamic';
         return 0 unless $val->callee;
@@ -841,8 +852,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Generic atomics take their result type from the declared cell. A hand-built or untyped cell falls back to i64,
     # matching the legacy `atomic_*_i64` surface rather than widening the inferred return to `Any`.
     method _atomic_result_source_type($expr) {
-        my $cell = $expr->args->[0] // return 'i64';
-        my $src  = $self->_atomic_source_type($cell);
+        my $cell    = $expr->args->[0] // return 'i64';
+        my $src     = $self->_atomic_source_type($cell);
         my $element = $self->_atomic_element_type($src) // return 'i64';
         return $element;
     }
@@ -864,25 +875,30 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # fallback rather than being mistaken for an integer.)
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $expr->name !~ /^builtin::/ ) {
             my $name = $expr->name;
-            return 'f64' if $name eq 'load_f64';
+            return 'f64'                  if $name eq 'load_f64';
             return '__BrockenFiberRecord' if $name eq 'fiber_create';
-            return 'ptr' if $name eq 'ptr_add' || $name eq 'ptr_sub' || $name eq 'heap_base' || $name eq 'frame_addr';
-            return 'chan' if $name eq 'chan_create' || $name eq 'chan_create_shared';
-            return 'thread' if $name eq 'thread_create';
-            return 'mutex' if $name eq 'mutex_create';
-            return 'condvar' if $name eq 'condvar_create';
-            return 'rwlock' if $name eq 'rwlock_create';
-            return 'barrier' if $name eq 'barrier_create';
-            return 'once' if $name eq 'once_create';
-            return 'semaphore' if $name eq 'semaphore_create';
-            return 'ptr' if $name eq 'thread_join_result';   # a tag-7 (value, exception) list pointer
+            return 'ptr'                  if $name eq 'ptr_add'     || $name eq 'ptr_sub' || $name eq 'heap_base' || $name eq 'frame_addr';
+            return 'chan'                 if $name eq 'chan_create' || $name eq 'chan_create_shared';
+            return 'thread'               if $name eq 'thread_create';
+            return 'mutex'                if $name eq 'mutex_create';
+            return 'condvar'              if $name eq 'condvar_create';
+            return 'rwlock'               if $name eq 'rwlock_create';
+            return 'barrier'              if $name eq 'barrier_create';
+            return 'once'                 if $name eq 'once_create';
+            return 'semaphore'            if $name eq 'semaphore_create';
+            return 'ptr'                  if $name eq 'thread_join_result';    # a tag-7 (value, exception) list pointer
             return $self->_atomic_result_source_type($expr)
-                if $name eq 'atomic_load' || $name eq 'atomic_exchange'
-                || $name eq 'atomic_cmpxchg' || $name eq 'atomic_fetch_add';
-            return 'i64' if $name eq 'isolate_create' || $name eq 'isolate_join' || $name eq 'thread_join' || $name eq 'thread_id'
-                || $name eq 'thread_is_alive'
-                || $name eq 'atomic_load_i64' || $name eq 'atomic_exchange_i64'
-                || $name eq 'atomic_cmpxchg_i64' || $name eq 'atomic_fetch_add_i64';
+                if $name eq 'atomic_load' || $name eq 'atomic_exchange' || $name eq 'atomic_cmpxchg' || $name eq 'atomic_fetch_add';
+            return 'i64'
+                if $name eq 'isolate_create'   ||
+                $name eq 'isolate_join'        ||
+                $name eq 'thread_join'         ||
+                $name eq 'thread_id'           ||
+                $name eq 'thread_is_alive'     ||
+                $name eq 'atomic_load_i64'     ||
+                $name eq 'atomic_exchange_i64' ||
+                $name eq 'atomic_cmpxchg_i64'  ||
+                $name eq 'atomic_fetch_add_i64';
             return 'Any' if $name eq 'fiber_call' || $name eq 'fiber_yield' || $name eq 'fiber_await';
             return 'i64';
         }
@@ -1077,23 +1093,21 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return undef;
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Var') ) {
-            return 'String' if $expr->sigil eq '$' && $expr->name eq '@';    # `$@`/`$EVAL_ERROR` is a string
-            return 'i64' if $expr->sigil eq '$' && ( $expr->name eq '$' || $expr->name eq '!' );
-            return 'i64' if $expr->sigil eq '@' && $expr->name eq 'ARGV';    # scalar @ARGV is a count
-            return 'Hash' if $expr->sigil eq '%' && $expr->name eq 'ENV';
+            return 'String' if $expr->sigil eq '$' && $expr->name eq '@';                             # `$@`/`$EVAL_ERROR` is a string
+            return 'i64'    if $expr->sigil eq '$' && ( $expr->name eq '$' || $expr->name eq '!' );
+            return 'i64'    if $expr->sigil eq '@' && $expr->name eq 'ARGV';                          # scalar @ARGV is a count
+            return 'Hash'   if $expr->sigil eq '%' && $expr->name eq 'ENV';
             return undef unless $expr->sigil eq '$';
             return $types->{ $expr->name };
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::ArrayIndex') ) {
             my $a = $expr->array;
-            return 'String'
-                if $a->isa('Brocken::Katsuro::AST::Expr::Var') && $a->name eq 'ARGV';
+            return 'String' if $a->isa('Brocken::Katsuro::AST::Expr::Var') && $a->name eq 'ARGV';
             return undef;
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::HashIndex') ) {
             my $h = $expr->hash;
-            return 'String'
-                if $h->isa('Brocken::Katsuro::AST::Expr::Var') && $h->sigil eq '%' && $h->name eq 'ENV';
+            return 'String' if $h->isa('Brocken::Katsuro::AST::Expr::Var') && $h->sigil eq '%' && $h->name eq 'ENV';
             return undef;
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::UnOp') ) {
@@ -1425,27 +1439,29 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # made there. The analysis is a pre-pass: the hidden function must be registered alongside the others, and a
     # captured variable has to be allocated as a cell from the moment it is declared, which is long before the
     # closure expression itself is lowered.
-
     # Child AST nodes of a node, for the closure walk. Only fields that can hold statements or expressions are
     # listed; names, types and operators are plain scalars, not nodes.
     method _closure_children($node) {
         my @kids;
-        if    ( $node->isa('Brocken::Katsuro::AST::Stmt::VarDecl') )   { push @kids, $node->init if defined $node->init }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::ArrayDecl') ) { push @kids, $node->size_expr if defined $node->size_expr; push @kids, $node->init if defined $node->init }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Assign') )    { push @kids, $node->target, $node->expr }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Block') )     { push @kids, $node->statements->@* }
+        if    ( $node->isa('Brocken::Katsuro::AST::Stmt::VarDecl') ) { push @kids, $node->init if defined $node->init }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::ArrayDecl') ) {
+            push @kids, $node->size_expr if defined $node->size_expr;
+            push @kids, $node->init      if defined $node->init;
+        }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Assign') ) { push @kids, $node->target, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Block') )  { push @kids, $node->statements->@* }
         elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::If') ) {
             push @kids, $node->cond, $node->then;
             for my $pair ( $node->elsif->@* ) { push @kids, $pair->[0], $pair->[1] }
             push @kids, $node->else if defined $node->else;
         }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::While') )     { push @kids, $node->cond, $node->body }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::For') )       { push @kids, $node->expr if defined $node->expr; push @kids, $node->body }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Return') )    { push @kids, $node->expr if defined $node->expr }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Throw') )     { push @kids, $node->expr }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Exit') )      { push @kids, $node->code if defined $node->code }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Warn') )      { push @kids, $node->args->@* }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Die') )       { push @kids, $node->args->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::While') )  { push @kids, $node->cond, $node->body }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::For') )    { push @kids, $node->expr if defined $node->expr; push @kids, $node->body }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Return') ) { push @kids, $node->expr if defined $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Throw') )  { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Exit') )   { push @kids, $node->code if defined $node->code }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Warn') )   { push @kids, $node->args->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Die') )    { push @kids, $node->args->@* }
         elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::TryCatch') ) {
             push @kids, $node->try_body;
             push @kids, $node->catch_body   if defined $node->catch_body;
@@ -1461,46 +1477,51 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::ClassDecl') ) {
             push @kids, $node->fields->@*, $node->methods->@*, $node->adjusts->@*, $node->destroys->@*;
         }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::SubDecl') )    { push @kids, $node->body }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::FieldDecl') )  { push @kids, $node->default if defined $node->default; push @kids, $node->size_expr if defined $node->size_expr }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::MethodDecl') ) { push @kids, $node->body }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Adjust') )     { push @kids, $node->body }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::BinOp') )      { push @kids, $node->lhs, $node->rhs }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Match') )      { push @kids, $node->expr, $node->regex }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Substitution') ) { push @kids, $node->target, $node->regex }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::SubDecl') ) { push @kids, $node->body }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::FieldDecl') ) {
+            push @kids, $node->default   if defined $node->default;
+            push @kids, $node->size_expr if defined $node->size_expr;
+        }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::MethodDecl') )    { push @kids, $node->body }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Stmt::Adjust') )        { push @kids, $node->body }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::BinOp') )         { push @kids, $node->lhs,    $node->rhs }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Match') )         { push @kids, $node->expr,   $node->regex }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Substitution') )  { push @kids, $node->target, $node->regex }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::CompiledRegex') ) { push @kids, $node->regex }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Regex') )      { }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::LoweredValue') ) { }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::UnOp') )       { push @kids, $node->expr }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::IncDec') )     { push @kids, $node->operand }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Paren') )      { push @kids, $node->expr }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Ref') )        { push @kids, $node->operand }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Call') )       {
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Regex') )         { }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::LoweredValue') )  { }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::UnOp') )          { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::IncDec') )        { push @kids, $node->operand }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Paren') )         { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Ref') )           { push @kids, $node->operand }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Call') ) {
             push @kids, $node->handle_expr if defined $node->handle_expr;
             push @kids, $node->args->@*;
         }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') ) { push @kids, $node->args->@* }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::FieldAccess') ){ push @kids, $node->obj }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::ArrayIndex') ) { push @kids, $node->array, $node->index }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::ArraySlice') ) { push @kids, $node->array, $node->indices->@* }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::HashIndex') )  { push @kids, $node->hash, $node->key }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::HashSlice') )  { push @kids, $node->hash, $node->keys->@* }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Exists') )     { push @kids, $node->expr }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Defined') )    { push @kids, $node->expr }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Delete') )     { push @kids, $node->expr }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::HashKeys') )   { push @kids, $node->expr }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Each') )       { push @kids, $node->expr }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::UndefOp') )    { push @kids, $node->expr }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::ArrayOp') )    { push @kids, $node->array, $node->args->@* }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::MethodCall') ) { push @kids, $node->obj, $node->args->@* }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Ternary') )    { push @kids, $node->cond, $node->then, $node->else }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::List') )       { push @kids, $node->elements->@* }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Hash') )       { for my $p ( $node->pairs->@* ) { push @kids, $p->{key}, $p->{value} } }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Range') )      { push @kids, $node->from, $node->to }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::AnonSub') )    { push @kids, $node->body }
-        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::ListOp') )     { push @kids, $node->block, $node->list }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::FieldAccess') )   { push @kids, $node->obj }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::ArrayIndex') )    { push @kids, $node->array, $node->index }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::ArraySlice') )    { push @kids, $node->array, $node->indices->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::HashIndex') )     { push @kids, $node->hash,  $node->key }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::HashSlice') )     { push @kids, $node->hash,  $node->keys->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Exists') )        { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Defined') )       { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Delete') )        { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::HashKeys') )      { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Each') )          { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::UndefOp') )       { push @kids, $node->expr }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::ArrayOp') )       { push @kids, $node->array, $node->args->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::MethodCall') )    { push @kids, $node->obj,   $node->args->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Ternary') )       { push @kids, $node->cond,  $node->then, $node->else }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::List') )          { push @kids, $node->elements->@* }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Hash') ) {
+            for my $p ( $node->pairs->@* ) { push @kids, $p->{key}, $p->{value} }
+        }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::Range') )        { push @kids, $node->from, $node->to }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::AnonSub') )      { push @kids, $node->body }
+        elsif ( $node->isa('Brocken::Katsuro::AST::Expr::ListOp') )       { push @kids, $node->block,  $node->list }
         elsif ( $node->isa('Brocken::Katsuro::AST::Expr::IndirectCall') ) { push @kids, $node->callee, $node->args->@* }
-        return grep { defined } @kids;
+        return grep {defined} @kids;
     }
 
     # `sub Mutex($type)` with `Mutex[i64]` is an ordinary Perl signature: the brackets pass one anonymous arrayref.
@@ -1526,10 +1547,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $operand = $node->operand;
             if ( $operand->isa('Brocken::Katsuro::AST::Expr::Var') && $operand->sigil eq '$' ) {
                 my $form = $node->form // '';
-                my $ref = $form =~ /^@/ ? { sigil => '@', elem_type => 'Any' }
-                        : $form =~ /^%/ ? { sigil => '%' }
-                        : $form eq '$*'  ? { sigil => '$', type => 'Any' }
-                        :                  undef;
+                my $ref
+                    = $form =~ /^@/ ? { sigil => '@', elem_type => 'Any' } :
+                    $form =~ /^%/   ? { sigil => '%' } :
+                    $form eq '$*'   ? { sigil => '$', type => 'Any' } :
+                    undef;
                 $body_ref->{$fq}{ $operand->name } //= $ref if $ref;
             }
         }
@@ -1544,7 +1566,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             if ( $declared->{$fq} ) {
                 for my $di ( 0 .. $#{ $node->args } ) {
                     my $shape = $self->_anonymous_list_ref_shape( $node->args->[$di] );
-                    my $slot = ( $slots->{$fq}{$di} //= { all_list_ref => 1 } );
+                    my $slot  = ( $slots->{$fq}{$di} //= { all_list_ref => 1 } );
                     $slot->{all_list_ref} = 0 unless $shape;
                     $slot->{shape} //= $shape if $shape;
                 }
@@ -1561,7 +1583,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             next if $stmt->prototype;
             $declared{ $self->_qualify( $stmt->name, $stmt->package ) } = $stmt;
         }
-
         my %body_ref;
         for my $stmt (@$decls) {
             next unless $stmt->isa('Brocken::Katsuro::AST::Stmt::SubDecl');
@@ -1569,14 +1590,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $fq = $self->_qualify( $stmt->name, $stmt->package );
             $self->_scan_bracket_body_refs( $stmt->body, $fq, \%body_ref );
         }
-
         my %slots;
         $self->_walk_bracket_call_args( $_, \%declared, \%slots ) for @$decls;
-
         for my $fq ( keys %slots ) {
             my $decl = $declared{$fq} // next;
             for my $di ( keys %{ $slots{$fq} } ) {
-                my $slot  = $slots{$fq}{$di};
+                my $slot = $slots{$fq}{$di};
                 next unless $slot->{all_list_ref} && $slot->{shape};
                 my $param = $decl->params->[$di] // next;
                 next unless $param->{sigil} eq '$' && !$param->{ref};
@@ -1584,7 +1603,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $param->{ref} = { sigil => '@', elem_type => 'Any' };
             }
         }
-
         for my $fq ( keys %body_ref ) {
             my $decl = $declared{$fq} // next;
             for my $param ( $decl->params->@* ) {
@@ -1673,7 +1691,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # normal function with those names as parameters instead of environment cells. Fibers are deliberately absent:
     # their capture restriction stays exactly as it was.
     method _mark_worker_bodies($decls) {
-        for my $stmt ( @$decls ) {
+        for my $stmt (@$decls) {
             $self->_mark_worker_bodies_in($stmt);
         }
         return;
@@ -1682,18 +1700,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _mark_worker_bodies_in($node) {
         return unless defined $node && ref $node;
         if ( $node->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') ) {
-            my $kind = $node->name eq 'isolate_create' ? 'isolate' :
-                       $node->name eq 'thread_create'   ? 'thread'   : undef;
+            my $kind = $node->name eq 'isolate_create' ? 'isolate' : $node->name eq 'thread_create' ? 'thread' : undef;
             if ($kind) {
                 my $args = $node->args;
                 if ( @$args && $args->[0]->isa('Brocken::Katsuro::AST::Expr::AnonSub') ) {
                     my $anon = $args->[0];
-                    Carp::croak( "Inline $kind worker bodies do not take parameters at " . $self->_loc($anon) )
-                        if $anon->params->@*;
-                    $worker_bodies->{ refaddr($anon) } = {
-                        kind => $kind,
-                        args => [ @$args[ 1 .. $#$args ] ],
-                    };
+                    Carp::croak( "Inline $kind worker bodies do not take parameters at " . $self->_loc($anon) ) if $anon->params->@*;
+                    $worker_bodies->{ refaddr($anon) } = { kind => $kind, args => [ @$args[ 1 .. $#$args ] ] };
                 }
             }
         }
@@ -1711,58 +1724,53 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             if ( grep { defined $_->{default} } $anon->params->@* ) {
                 Carp::croak( "Default parameter values on an anonymous sub are not supported at " . $self->_loc($anon) );
             }
-            my $free = $self->_closure_free($anon);
-            my $worker = $worker_bodies->{ refaddr($anon) };
+            my $free           = $self->_closure_free($anon);
+            my $worker         = $worker_bodies->{ refaddr($anon) };
             my %free_available = map { $_ => $available->{$_} } grep { exists $available->{$_} } keys %$free;
             my @captures;
             if ($worker) {
                 my %seen;
                 for my $arg ( $worker->{args}->@* ) {
                     my $is_scalar_var = $arg->isa('Brocken::Katsuro::AST::Expr::Var') && $arg->sigil eq '$';
-                    Carp::croak( "Inline $worker->{kind} worker captures must name a lexical scalar at "
-                        . $self->_loc($arg) )
-                        unless $is_scalar_var;
+                    Carp::croak( "Inline $worker->{kind} worker captures must name a lexical scalar at " . $self->_loc($arg) ) unless $is_scalar_var;
                     my $name = $arg->name;
-                    Carp::croak( "Inline $worker->{kind} worker capture '\$$name' is not used by the body at "
-                        . $self->_loc($arg) )
+                    Carp::croak( "Inline $worker->{kind} worker capture '\$$name' is not used by the body at " . $self->_loc($arg) )
                         unless exists $free_available{$name};
-                    Carp::croak( "Inline $worker->{kind} worker capture '\$$name' is passed more than once at "
-                        . $self->_loc($arg) )
+                    Carp::croak( "Inline $worker->{kind} worker capture '\$$name' is passed more than once at " . $self->_loc($arg) )
                         if $seen{$name}++;
                     push @captures, { name => $name, sigil => '$', type => $free_available{$name} };
                 }
                 for my $name ( sort keys %free_available ) {
-                    Carp::croak( "Inline $worker->{kind} worker capture '\$$name' must be passed explicitly as a "
-                        . "typed argument at " . $self->_loc($anon) )
+                    Carp::croak( "Inline $worker->{kind} worker capture '\$$name' must be passed explicitly as a " .
+                            "typed argument at " .
+                            $self->_loc($anon) )
                         unless $seen{$name};
                 }
             }
             else {
-                push @captures, { name => $_, sigil => '$', type => $available->{$_} }
-                    for sort keys %free_available;
+                push @captures, { name => $_, sigil => '$', type => $available->{$_} } for sort keys %free_available;
             }
-            my $hidden = $worker ? '__inline_' . $worker->{kind} . '_' . $anon_counter++
-                                 : '__closure_' . $anon_counter++;
+            my $hidden = $worker ? '__inline_' . $worker->{kind} . '_' . $anon_counter++ : '__closure_' . $anon_counter++;
             $anon->set_closure( $hidden, $worker ? [] : \@captures );
             if ( !$worker ) {
                 $closure_cells->{$func_name}{ $_->{name} } = 1 for @captures;
             }
+
             # Inside the hidden function the same names are visible: its own locals, its parameters, and the names it
             # binds from its environment (so a nested closure can close over a transitive capture). An ordinary
             # anonymous sub is called through a value whose static signature the caller does not know, so its own
             # parameters are uniform boxed `Any`. An inline worker is called directly by its synthesized wrapper,
             # so its explicit captures keep their declared types and it returns the worker's raw `i64` word.
-            my @hidden_params = $worker
-                ? map { { name => $_->{name}, sigil => '$', type => $_->{type}, default => undef } } @captures
-                : map { $_->{sigil} eq '$' ? { %$_, type => 'Any' } : $_ } $anon->params->@*;
+            my @hidden_params = $worker ? map { { name => $_->{name}, sigil => '$', type => $_->{type}, default => undef } }
+                @captures : map { $_->{sigil} eq '$' ? { %$_, type => 'Any' } : $_ } $anon->params->@*;
             my %inner;
             $self->_closure_locals( $anon->body, \%inner );
             $inner{ $_->{name} } = $_->{type} // 'Any' for grep { $_->{sigil} eq '$' } @hidden_params;
             if ( !$worker ) {
                 $inner{ $_->{name} } = $_->{type} for @captures;
             }
-
-            push @$new_decls, Brocken::Katsuro::AST::Stmt::SubDecl->new(
+            push @$new_decls,
+                Brocken::Katsuro::AST::Stmt::SubDecl->new(
                 file        => $anon->file,
                 line        => $anon->line,
                 col         => $anon->col,
@@ -1771,22 +1779,22 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 params      => \@hidden_params,
                 return_type => $worker ? 'i64' : 'Any',
                 body        => $anon->body,
-                closure_env => $worker ? 0 : 1,
+                closure_env => $worker ? 0  : 1,
                 captures    => $worker ? [] : \@captures,
-                class       => $class,
-            );
+                class       => $class
+                );
             $self->_hoist_closures( $anon->body, $hidden, \%inner, $new_decls, $class );
         }
         return;
     }
 
     # Walk every function and method body, hoisting anonymous subs and recording the cells each function must mint.
-    method hoist_all_closures( $decls ) {
+    method hoist_all_closures($decls) {
         my @new_decls;
         for my $stmt ( $decls->@* ) {
             if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::SubDecl') ) {
                 next if $stmt->prototype;
-                my $name = $self->_qualify( $stmt->name, $stmt->package );
+                my $name  = $self->_qualify( $stmt->name, $stmt->package );
                 my %avail = map { $_->{name} => ( $_->{type} // 'Any' ) } grep { $_->{sigil} eq '$' } $stmt->params->@*;
                 $self->_closure_locals( $stmt->body, \%avail );
                 $self->_hoist_closures( $stmt->body, $name, \%avail, \@new_decls );
@@ -1794,7 +1802,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::ClassDecl') ) {
                 my $class = $self->_qualify( $stmt->name, $stmt->package );
                 for my $m ( $stmt->methods->@* ) {
-                    my $full = $class . '::' . $m->name;
+                    my $full  = $class . '::' . $m->name;
                     my %avail = ( self => 'ptr' );
                     $avail{ $_->{name} } = $_->{type} // 'Any' for grep { $_->{sigil} eq '$' } $m->params->@*;
                     $self->_closure_locals( $m->body, \%avail );
@@ -1810,7 +1818,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # slot, so repeating `our $x` in several functions never resets the value. This runs before closure hoisting
     # duplicates anonymous-sub bodies, so one source declaration keeps exactly one slot. The declaration site
     # allocates and zeroes the table lazily.
-    method _collect_state_decls($roots, $explicit_match_state = 0) {
+    method _collect_state_decls( $roots, $explicit_match_state = 0 ) {
         $state_decls      = {};
         $state_slot_count = 0;
         $global_slots     = {};
@@ -1819,6 +1827,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $uses_match_state = $explicit_match_state ? 1 : $self->_ast_uses_match_state($roots);
         $match_state_slot = undef;
         my @queue = @$roots;
+
         while (@queue) {
             my $node = shift @queue;
             next unless defined $node && ref $node;
@@ -1839,8 +1848,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                             Carp::croak( "Two persistent declarations share slot $slot at " . $self->_loc($node) );
                         }
                         $state_decls->{$slot} = { ast => $node, type => $node->type // 'Any', global_key => $key };
-                        $global_slots->{$key} = $slot if defined $key;
-                        $state_slot_count = $slot + 1 if $slot + 1 > $state_slot_count;
+                        $global_slots->{$key} = $slot     if defined $key;
+                        $state_slot_count     = $slot + 1 if $slot + 1 > $state_slot_count;
                     }
                 }
             }
@@ -1853,7 +1862,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ($uses_io_handles) {
             for my $handle (qw[STDIN STDOUT STDERR]) {
                 my $slot = $state_slot_count++;
-                $state_decls->{$slot} = { type => 'ptr', hidden => 1, handle => $handle };
+                $state_decls->{$slot}       = { type => 'ptr', hidden => 1, handle => $handle };
                 $io_handle_slots->{$handle} = $slot;
             }
         }
@@ -1883,27 +1892,23 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $node = shift @queue;
             next unless ref $node && blessed($node);
             next if $seen{ refaddr($node) }++;
+
             # Any runtime matcher call needs a real heap base and state cell: `regex_match` takes both as pointer slots,
             # and a null heap base is not a valid helper argument even when no capture is read. Only capture and match
             # variable programs need the record's committed half, but reserving the cell for every matcher is what keeps
             # the helper's pointer conventions uniform.
-            return 1
-                if $node->isa('Brocken::Katsuro::AST::Expr::Regex')
-                && ( ( $node->capture_count // 0 ) > 0 || $node->needs_matcher );
+            return 1 if $node->isa('Brocken::Katsuro::AST::Expr::Regex') && ( ( $node->capture_count // 0 ) > 0 || $node->needs_matcher );
+
             # A compiled descriptor is matched through the runtime helper, which always owns the hidden record so its
             # captures and match variables are available at the later `=~` site. A scalar RHS is the same case when the
             # scalar holds a descriptor, so reserve the cell there too (and reject non-pointer values at lowering).
-            return 1
-                if $node->isa('Brocken::Katsuro::AST::Expr::Match')
-                && !$node->regex->isa('Brocken::Katsuro::AST::Expr::Regex');
+            return 1 if $node->isa('Brocken::Katsuro::AST::Expr::Match') && !$node->regex->isa('Brocken::Katsuro::AST::Expr::Regex');
             return 1 if $node->isa('Brocken::Katsuro::AST::Expr::CompiledRegex');
+
             # A substitution needs the committed byte range even when its pattern is a plain literal, so it always
             # reserves the hidden match record.
             return 1 if $node->isa('Brocken::Katsuro::AST::Expr::Substitution');
-            return 1
-                if $node->isa('Brocken::Katsuro::AST::Expr::Var')
-                && $node->sigil eq '$'
-                && $self->_is_match_special_name( $node->name );
+            return 1 if $node->isa('Brocken::Katsuro::AST::Expr::Var') && $node->sigil eq '$' && $self->_is_match_special_name( $node->name );
             push @queue, $self->_closure_children($node);
         }
         return 0;
@@ -1934,14 +1939,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $name = $node->func_name // '';
             return 1 if $name =~ /\A(?:pod_blocks|pod_for|pod_block_field|pod_block_text)\z/;
         }
-        for my $accessor (qw[
+        for my $accessor (
+            qw[
             statements body then elsif else expr args lhs rhs target init cond code obj hash array key index indices
             keys elements pairs list block params fields methods adjusts destroys adjoins captures default size_expr
             postfix from to try_body catch_body finally_body callee operand subscripts
-        ]) {
+            ]
+        ) {
             next unless $node->can($accessor);
             my $child = eval { $node->$accessor() };
-            next if $@;
+            next     if $@;
             return 1 if $self->_pod_uses_runtime_table( $child, $seen );
         }
         return 0;
@@ -1949,6 +1956,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     # Main entry point
     method lower_program($ast) {
+
         # Reset per Program: the runtime snapshot is lowered with its own AST first, and only the user AST can carry a
         # Pod6 document. Without this reset a stale document could leak into a later compile on a reused lowerer.
         $pod_document        = $ast->pod;
@@ -1979,7 +1987,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # entry) is lowered. Walking the original AST -- before closure hoisting duplicates anonymous-sub bodies -- keeps
         # one slot per source declaration.
         $self->_collect_state_decls( [ @decls, @top_stmts ], $ast->uses_match_state );
-        if (@top_stmts || $state_slot_count) {
+        if ( @top_stmts || $state_slot_count ) {
             my $main_body = Brocken::Katsuro::AST::Stmt::Block->new( statements => \@top_stmts );
             my $main_sub
                 = Brocken::Katsuro::AST::Stmt::SubDecl->new( name => '_BROCKEN_ENTRY', return_type => 'i64', params => [], body => $main_body );
@@ -2140,7 +2148,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $self->lower_function($stmt);
             }
         }
-
         return $module;
     }
 
@@ -2152,7 +2159,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # per platform. The class-dispatch thunks are the exception -- their bodies depend on the user's classes, so they
     # are left out here and regenerated by every lower_program call.
     method core_snapshot($core_module) {
-        my $is_dispatch = qr/^Brocken::Runtime::gc_(?:scan|restore|destroy)_class$/;
+        my $is_dispatch    = qr/^Brocken::Runtime::gc_(?:scan|restore|destroy)_class$/;
         my @core_functions = grep { $_->name !~ $is_dispatch } $core_module->functions->@*;
         my %functions      = %$functions;
         delete @functions{ grep { $_ =~ $is_dispatch } keys %functions };
@@ -2160,33 +2167,32 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # Keep the template module alive for the process and mark the whole prefix as shared. Perceus and later passes
         # use that boundary to leave snapshot runtime IR untouched; lifetime is handled by ordinary refcounting.
         $core_module->retain_first( scalar $core_module->functions->@* );
-
         return {
             module                    => $core_module,
             module_functions          => \@core_functions,
             functions                 => \%functions,
-            classes                   => { %$classes },
-            known_class_names         => { %$known_class_names },
+            classes                   => {%$classes},
+            known_class_names         => {%$known_class_names},
             roles                     => {},
             class_roles               => {},
             class_requirements        => {},
-            package_versions          => { %$package_versions },
-            rodata                    => { %$rodata },
-            writer_map                => { %$writer_map },
-            function_return_class     => { %$function_return_class },
-            function_tuple_returns    => { %$function_tuple_returns },
-            function_tuple_type_names => { %$function_tuple_type_names },
-            function_param_types      => { %$function_param_types },
-            param_defaults            => { %$param_defaults },
-            param_ref_shapes          => { %$param_ref_shapes },
-            returns_owned             => { %$returns_owned },
-            class_returns_owned       => { %$class_returns_owned },
-            variadic_functions        => { %$variadic_functions },
-            named_params              => { %$named_params },
-            closure_cells             => { %$closure_cells },
-            var_class                 => { %$var_class },
-            array_elem_types          => { %$array_elem_types },
-            array_counts              => { %$array_counts },
+            package_versions          => {%$package_versions},
+            rodata                    => {%$rodata},
+            writer_map                => {%$writer_map},
+            function_return_class     => {%$function_return_class},
+            function_tuple_returns    => {%$function_tuple_returns},
+            function_tuple_type_names => {%$function_tuple_type_names},
+            function_param_types      => {%$function_param_types},
+            param_defaults            => {%$param_defaults},
+            param_ref_shapes          => {%$param_ref_shapes},
+            returns_owned             => {%$returns_owned},
+            class_returns_owned       => {%$class_returns_owned},
+            variadic_functions        => {%$variadic_functions},
+            named_params              => {%$named_params},
+            closure_cells             => {%$closure_cells},
+            var_class                 => {%$var_class},
+            array_elem_types          => {%$array_elem_types},
+            array_counts              => {%$array_counts},
             block_id                  => $block_id,
             value_id                  => $value_id,
             anon_counter              => $anon_counter,
@@ -2197,7 +2203,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             target_platform           => $target_platform,
             fuel                      => $fuel,
             mem_limit                 => $mem_limit,
-            capabilities              => $capabilities,
+            capabilities              => $capabilities
         };
     }
 
@@ -2246,7 +2252,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $module->retain_first( scalar $snap->{module_functions}->@* );
         return $self;
     }
-
     method set_uses_process_state($value) { $uses_process_state = $value ? 1 : 0 }
 
     # Flatten the program's top-level statements. A `package NAME { ... }` block is a container, not a runtime
@@ -2255,7 +2260,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method collect_decls( $stmts, $decls, $top_stmts, $role_decls ) {
         for my $stmt ( $stmts->@* ) {
             if ( $stmt->isa('Brocken::Katsuro::AST::Stmt::PackageDecl') ) {
-                $package_versions->{ $stmt->name } = $stmt->version                                    if defined $stmt->version;
+                $package_versions->{ $stmt->name } = $stmt->version                              if defined $stmt->version;
                 $self->collect_decls( $stmt->body->statements, $decls, $top_stmts, $role_decls ) if $stmt->body;
             }
             elsif ( $stmt->isa('Brocken::Katsuro::AST::Stmt::RoleDecl') ) {
@@ -2281,10 +2286,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $existing = $roles->{$full};
 
             # A bare `role NAME;` is a forward declaration. It neither replaces a definition nor emits anything.
-            if ( $existing && !$self->_role_has_members($r) ) { next }
+            if ( $existing && !$self->_role_has_members($r) )        {next}
             if ( $existing && !$self->_role_has_members($existing) ) { $roles->{$full} = $r; next }
             Carp::croak( "Duplicate role '$full' at " . $self->_loc($r) ) if $existing;
-
             $self->_validate_role($r);
             $roles->{$full} = $r;
         }
@@ -2333,9 +2337,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _check_role_package( $role_name, $role_pkg, $consumer, $consumer_pkg ) {
         my $from = $role_pkg     // '';
         my $to   = $consumer_pkg // '';
-        Carp::croak(
-            "Role '$role_name' is declared in package '$from' and cannot be adjoined by '$consumer' in package '$to'"
-        ) if $from ne $to;
+        Carp::croak("Role '$role_name' is declared in package '$from' and cannot be adjoined by '$consumer' in package '$to'") if $from ne $to;
         return;
     }
 
@@ -2343,20 +2345,17 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # detects cycles; `$visited` makes a diamond composition include a shared base role exactly once.
     method _collect_role_members( $role_name, $active, $visited, $fields, $methods, $requires, $consumer ) {
         Carp::croak("Cyclic role composition involving '$role_name'") if $active->{$role_name};
-        return if $visited->{ $role_name }++;
+        return                                                        if $visited->{$role_name}++;
         local $active->{$role_name} = 1;
-        my $role = $roles->{$role_name}
-            or Carp::croak("Unknown role '$role_name' adjoined by '$consumer'");
+        my $role = $roles->{$role_name} or Carp::croak("Unknown role '$role_name' adjoined by '$consumer'");
         $self->_check_role_package( $role_name, $role->package, $consumer, $role->package );
-
-        push @$fields,  $role->fields->@*;
-        push @$methods, $role->methods->@*;
+        push @$fields,   $role->fields->@*;
+        push @$methods,  $role->methods->@*;
         push @$requires, map { [ $role_name, $_ ] } $role->requires->@*;
 
         for my $adj ( $role->adjoins->@* ) {
             my $nested = $self->_resolve_role_ident( $adj->name, $role->package // $adj->package );
-            Carp::croak( "Unknown role '" . $adj->name . "' adjoined by role '$role_name' at " . $self->_loc($adj) )
-                unless $nested;
+            Carp::croak( "Unknown role '" . $adj->name . "' adjoined by role '$role_name' at " . $self->_loc($adj) ) unless $nested;
             $self->_collect_role_members( $nested, $active, $visited, $fields, $methods, $requires, $role_name );
         }
         return;
@@ -2365,9 +2364,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method flatten_roles($class_ast) {
         my $class = $self->_qualify( $class_ast->name, $class_ast->package );
         return unless $class_ast->adjoins->@*;
-
-        my @fields   = $class_ast->fields->@*;
-        my @methods  = $class_ast->methods->@*;
+        my @fields  = $class_ast->fields->@*;
+        my @methods = $class_ast->methods->@*;
         my @requires;
         my @applied;
         my %active;
@@ -2376,15 +2374,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         for my $adj ( $class_ast->adjoins->@* ) {
             my $role = $self->_resolve_role_ident( $adj->name, $class_ast->package // $adj->package );
-            Carp::croak( "Unknown role '" . $adj->name . "' adjoined by class '$class' at " . $self->_loc($adj) )
-                unless $role;
-            Carp::croak( "Class '$class' adjoins role '$role' more than once at " . $self->_loc($adj) )
-                if $direct_roles{$role}++;
+            Carp::croak( "Unknown role '" . $adj->name . "' adjoined by class '$class' at " . $self->_loc($adj) ) unless $role;
+            Carp::croak( "Class '$class' adjoins role '$role' more than once at " . $self->_loc($adj) ) if $direct_roles{$role}++;
             $self->_check_role_package( $role, $roles->{$role}->package, $class, $class_ast->package );
             push @applied, $role;
             $self->_collect_role_members( $role, \%active, \%visited, \@fields, \@methods, \@requires, $class );
         }
-
         $class_roles->{$class}        = \@applied;
         $class_requirements->{$class} = \@requires;
         $self->_validate_flattened_members( $class, $class_ast, \@fields, \@methods );
@@ -2402,7 +2397,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             Carp::croak( "Role flattening into class '$class' produced duplicate field '" . $f->name . "' at " . $self->_loc($f) )
                 if $field_names{ $f->name }++;
         }
-
         my %method_names = map { $_->name => 1 } $methods->@*;
         for my $m ( $methods->@* ) {
             Carp::croak( "Role flattening into class '$class' produced duplicate method '" . $m->name . "' at " . $self->_loc($m) )
@@ -2413,17 +2407,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         for my $f ( $fields->@* ) {
             my @generated;
             if ( $self->has_attr( $f->attrs, 'reader' ) || $self->has_attr( $f->attrs, 'accessor' ) ) {
-                push @generated, $self->attr_arg( $f->attrs, 'reader' ) //
-                    $self->attr_arg( $f->attrs, 'accessor' ) // $self->strip_underscore( $f->name );
+                push @generated,
+                    $self->attr_arg( $f->attrs, 'reader' ) // $self->attr_arg( $f->attrs, 'accessor' ) // $self->strip_underscore( $f->name );
             }
             if ( $self->has_attr( $f->attrs, 'writer' ) || $self->has_attr( $f->attrs, 'accessor' ) ) {
                 my $base = $self->attr_arg( $f->attrs, 'accessor' ) // $self->strip_underscore( $f->name );
                 push @generated, $self->attr_arg( $f->attrs, 'writer' ) // 'set_' . $base;
             }
             for my $name (@generated) {
-                Carp::croak(
-                    "Role flattening into class '$class' produced conflicting method '$name' at " . $self->_loc($f)
-                ) if $method_names{$name}++;
+                Carp::croak( "Role flattening into class '$class' produced conflicting method '$name' at " . $self->_loc($f) )
+                    if $method_names{$name}++;
             }
         }
         return;
@@ -2443,8 +2436,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $inherited{ $_->{name} } = 1 for $acd->{fields}->@*;
             }
             for my $f ( $cd->{own_fields}->@* ) {
-                Carp::croak( "Role field '$f->{name}' conflicts with an inherited field of class '$class'" )
-                    if $inherited{ $f->{name} };
+                Carp::croak("Role field '$f->{name}' conflicts with an inherited field of class '$class'") if $inherited{ $f->{name} };
             }
         }
         return;
@@ -2458,9 +2450,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 my ( $role, $req ) = @$entry;
                 my $full = $self->_resolve_method( $class, $req->name );
                 my $fn   = $full ? $functions->{$full} : undef;
-                Carp::croak(
-                    "Class '$class' does not satisfy role '$role': required method '" . $req->name . "' is missing at " . $self->_loc($req)
-                ) unless $fn;
+                Carp::croak( "Class '$class' does not satisfy role '$role': required method '" . $req->name . "' is missing at " . $self->_loc($req) )
+                    unless $fn;
                 next unless $req->has_signature;
 
                 # A variadic implementation accepts any argument list, so it satisfies a signature requirement. Tuple
@@ -2469,25 +2460,28 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 my $tuple_slots = scalar @{ $function_tuple_returns->{$full} // [] };
                 my $want_args   = scalar $req->params->@*;
                 my $got_args    = scalar $fn->params->@* - 3 - $tuple_slots;
-                Carp::croak(
-                    "Class '$class' does not satisfy role '$role': required method '" . $req->name . "' expects $want_args argument(s), got $got_args at "
-                        . $self->_loc($req)
-                ) if $want_args != $got_args;
-
+                Carp::croak( "Class '$class' does not satisfy role '$role': required method '" .
+                        $req->name .
+                        "' expects $want_args argument(s), got $got_args at " .
+                        $self->_loc($req) )
+                    if $want_args != $got_args;
                 for my $i ( 0 .. $want_args - 1 ) {
                     my $want = $self->type_from_name( $req->params->[$i]{type} );
                     my $got  = $fn->params->[ $i + 3 ]->type;
-                    Carp::croak(
-                        "Class '$class' does not satisfy role '$role': argument " . ( $i + 1 ) . " of '" . $req->name
-                            . "' has the wrong type at " . $self->_loc($req)
-                    ) unless $got == $want;
+                    Carp::croak( "Class '$class' does not satisfy role '$role': argument " .
+                            ( $i + 1 ) . " of '" .
+                            $req->name .
+                            "' has the wrong type at " .
+                            $self->_loc($req) )
+                        unless $got == $want;
                 }
                 if ( defined $req->return_type ) {
                     my $want = $self->type_from_name( $req->return_type );
-                    Carp::croak(
-                        "Class '$class' does not satisfy role '$role': required method '" . $req->name
-                            . "' has the wrong return type at " . $self->_loc($req)
-                    ) unless $fn->return_type == $want;
+                    Carp::croak( "Class '$class' does not satisfy role '$role': required method '" .
+                            $req->name .
+                            "' has the wrong return type at " .
+                            $self->_loc($req) )
+                        unless $fn->return_type == $want;
                 }
             }
         }
@@ -2592,6 +2586,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $f = $self->_reflect_rodata('');
             return $builder->build_select( $val, $t, $f, undef, $line, $col );
         }
+
         # A 128-bit value is one IR value that the backends split into a register pair. Handing it to i64_to_str keeps
         # only the low word, so route it through the full-width runtime helpers instead.
         if ( $kind eq 'int' && $type->bits == 128 ) {
@@ -2692,13 +2687,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $line, $col );
         my $pstr = $builder->build_call( $self->_reflect_runtime( 'unbox_ptr', $ast, $line, $col ), [$val], undef, $line, $col );
         my $wstr = $istr;
+
         if ( $functions->{'Brocken::Runtime::i128_box_to_str'} && $symbols->{'__heap_base'} ) {
             my $hb = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col );
             $wstr = $builder->build_call( $functions->{'Brocken::Runtime::i128_box_to_str'}, [ $hb, $val, $tag ], undef, $line, $col );
         }
-        my $num  = $builder->build_select( $is_float, $fstr, $istr, undef, $line, $col );
-        $num     = $builder->build_select( $is_wide,  $wstr, $num,  undef, $line, $col );
-        my $str  = $builder->build_select( $is_str,   $pstr, $num,  undef, $line, $col );
+        my $num = $builder->build_select( $is_float, $fstr, $istr, undef, $line, $col );
+        $num = $builder->build_select( $is_wide, $wstr, $num, undef, $line, $col );
+        my $str = $builder->build_select( $is_str, $pstr, $num, undef, $line, $col );
 
         # undef renders as the empty string (Perl's behaviour), and it is the one box left with tag 0.
         return $builder->build_select( $is_undef, $self->_reflect_rodata(''), $str, undef, $line, $col );
@@ -2813,13 +2809,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $classes->{$full_name} = {
             name       => $full_name,
             own_fields => \@own_fields,
-            fields     => \@own_fields,          # replaced with the ancestor chain by _layout_class
+            fields     => \@own_fields,                       # replaced with the ancestor chain by _layout_class
             methods    => [],
             package    => $ast->package,
             version    => $ast->version,
             attrs      => [ $ast->attrs->@* ],
             roles      => $class_roles->{$full_name} // [],
-            parent     => undef,                 # set by resolve_inheritance
+            parent     => undef,                              # set by resolve_inheritance
         };
     }
 
@@ -2967,10 +2963,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         if ( $ref->{sigil} eq '@' ) {
             my $elem_type = $self->type_from_name( $ref->{elem_type} // 'Any' );
-            my $kind = $elem_type->kind eq 'float' && $elem_type->bits == 64 ? 1
-                     : $elem_type->kind eq 'dynamic'                         ? 2
-                     :                                                         0;
-            my $count = defined $ref->{count} ? $ref->{count} + 0 : undef;
+            my $kind      = $elem_type->kind eq 'float' && $elem_type->bits == 64 ? 1 : $elem_type->kind eq 'dynamic' ? 2 : 0;
+            my $count     = defined $ref->{count} ? $ref->{count} + 0 : undef;
             return { sigil => '@', elem_type => $elem_type, kind => $kind, count => $count, is_heap => defined($count) ? 0 : 1 };
         }
         if ( $ref->{sigil} eq '%' ) {
@@ -2996,7 +2990,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _seed_param_ref_info( $name, $params_ast ) {
         my $shapes = $param_ref_shapes->{$name} // return;
         for my $di ( 0 .. $#$shapes ) {
-            my $shape = $shapes->[$di] // next;
+            my $shape = $shapes->[$di]     // next;
             my $param = $params_ast->[$di] // next;
             $ref_info->{ $param->{name} } = $shape;
         }
@@ -3005,22 +2999,20 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Register an Affix-style `sub name(...) :returns(T) :affix(library, symbol);` as a blockless extern. It keeps the
     # source name as the call target in `%functions`, while the IR function carries the real symbol and library so the
     # native linker can route the fixup. Unlike an ordinary prototype it has no hidden Brocken parameters.
-    method register_foreign_function($ast, $affix) {
+    method register_foreign_function( $ast, $affix ) {
         my @affixes = grep { $_->{name} eq 'affix' } $ast->attrs->@*;
         Carp::croak( "An :affix declaration must appear exactly once at " . $self->_loc($ast) ) unless @affixes == 1;
-        Carp::croak( "An :affix declaration cannot have a body at " . $self->_loc($ast) ) unless $ast->prototype;
+        Carp::croak( "An :affix declaration cannot have a body at " . $self->_loc($ast) )       unless $ast->prototype;
         Carp::croak( "An :affix declaration cannot be variadic at " . $self->_loc($ast) ) if $ast->variadic;
         Carp::croak( "An :affix declaration needs an explicit :returns type at " . $self->_loc($ast) )
             unless defined $ast->return_type && !ref $ast->return_type;
-
         my $name = $self->_qualify( $ast->name, $ast->package );
         Carp::croak( "Function '$name' is declared more than once at " . $self->_loc($ast) ) if exists $functions->{$name};
-
         my $return_type = $self->type_from_name( $ast->return_type );
         Carp::croak( "An :affix declaration cannot return '" . $return_type->as_string . "' at " . $self->_loc($ast) )
             unless $return_type->kind =~ /\A(?:void|int|float|ptr)\z/;
-
         my @params;
+
         for my $p ( $ast->params->@* ) {
             Carp::croak( "Affix parameter '$p->{name}' cannot be named, defaulted, or a reference at " . $self->_loc($ast) )
                 if $p->{named} || $p->{default} || $p->{ref};
@@ -3029,11 +3021,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 unless $type->kind =~ /\A(?:int|float|ptr)\z/;
             push @params, Brocken::Lindsay::IR::Value->new( type => $type, name => '%' . $p->{name} );
         }
-
-        my $symbol  = defined $affix->{arg} && length $affix->{arg} ? $affix->{arg} : $ast->name;
+        my $symbol  = defined $affix->{arg}     && length $affix->{arg}     ? $affix->{arg}     : $ast->name;
         my $library = defined $affix->{library} && length $affix->{library} ? $affix->{library} : 'libc';
-        Carp::croak( "An :affix symbol or library cannot contain a NUL byte at " . $self->_loc($ast) )
-            if $symbol =~ /\0/ || $library =~ /\0/;
+        Carp::croak( "An :affix symbol or library cannot contain a NUL byte at " . $self->_loc($ast) ) if $symbol =~ /\0/ || $library =~ /\0/;
         my $fn = Brocken::Lindsay::IR::Function->new(
             name            => $symbol,
             return_type     => $return_type,
@@ -3061,7 +3051,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $function_tuple_returns->{$name}    = $tuple_types;
             $function_tuple_type_names->{$name} = $tuple_names;
             $function_return_class->{$name}     = undef;
-            $ret_type = Brocken::Lindsay::IR::Type::void();
+            $ret_type                           = Brocken::Lindsay::IR::Type::void();
         }
         else {
             my ( $ret_class, $ir_ret_name ) = $self->_resolve_return_type( $ret_type_name, $ast );
@@ -3091,7 +3081,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             }
         }
         for my $p ( $ast->params->@* ) {
-            push @params, Brocken::Lindsay::IR::Value->new( type => $self->type_from_name( $self->_param_ir_type_name($p) ), name => '%' . $p->{name} );
+            push @params,
+                Brocken::Lindsay::IR::Value->new( type => $self->type_from_name( $self->_param_ir_type_name($p) ), name => '%' . $p->{name} );
         }
 
         # A tuple's result slots come last so every existing hidden and user parameter keeps its position. The caller
@@ -3125,8 +3116,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _resolve_tuple_return_types( $type_names, $ast ) {
         my ( @types, @names );
         for my $type_name ( $type_names->@* ) {
-            my ( undef, $ir_name ) = $ast ? $self->_resolve_return_type( $type_name, $ast ) :
-                ( $classes->{$type_name} ? ( $type_name, 'ptr' ) : ( undef, $type_name ) );
+            my ( undef, $ir_name )
+                = $ast ? $self->_resolve_return_type( $type_name, $ast ) : ( $classes->{$type_name} ? ( $type_name, 'ptr' ) : ( undef, $type_name ) );
             push @types, $self->type_from_name($ir_name);
             push @names, $type_name;
         }
@@ -3161,25 +3152,26 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method register_function_raw( $name, $return_type_name, $params_ast, $variadic = 0 ) {
         my $ret_type;
         if ( ref $return_type_name ) {
-            Carp::croak( "A tuple return needs at least two types at $name" ) if $return_type_name->@* < 2;
+            Carp::croak("A tuple return needs at least two types at $name") if $return_type_name->@* < 2;
             my ( $tuple_types, $tuple_names ) = $self->_resolve_tuple_return_types( $return_type_name, undef );
             $function_tuple_returns->{$name}    = $tuple_types;
             $function_tuple_type_names->{$name} = $tuple_names;
             $function_return_class->{$name}     = undef;
-            $ret_type = Brocken::Lindsay::IR::Type::void();
+            $ret_type                           = Brocken::Lindsay::IR::Type::void();
         }
         else {
             my $ir_ret_type_name = $classes->{$return_type_name} ? 'ptr' : $return_type_name;
             $function_return_class->{$name} = $classes->{$return_type_name} ? $return_type_name : undef;
             $ret_type = $self->type_from_name($ir_ret_type_name);
         }
-        my @params   = (
+        my @params = (
             Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::ptr(), name => '%__heap_base' ),
             Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::i64(), name => '%__want' ),
             Brocken::Lindsay::IR::Value->new( type => Brocken::Lindsay::IR::Type::ptr(), name => '%self' )
         );
         for my $p ( $params_ast->@* ) {
-            push @params, Brocken::Lindsay::IR::Value->new( type => $self->type_from_name( $self->_param_ir_type_name($p) ), name => '%' . $p->{name} );
+            push @params,
+                Brocken::Lindsay::IR::Value->new( type => $self->type_from_name( $self->_param_ir_type_name($p) ), name => '%' . $p->{name} );
         }
         $self->_record_named_params( $name, $params_ast );
         $self->_record_param_ref_shapes( $name, $params_ast );
@@ -3214,10 +3206,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # void return follows. `_BROCKEN_ENTRY` never takes an implicit return, because its value is the process exit code
     # and a top-level statement must not set it by accident.
     method _lower_function_body($body) {
-        my $implicit   = $self->_implicit_return_expr($body);
-        my $is_tuple   = $self->_tuple_return_types( $current_func->name ) ? 1 : 0;
+        my $implicit = $self->_implicit_return_expr($body);
+        my $is_tuple = $self->_tuple_return_types( $current_func->name ) ? 1 : 0;
         my $returns_value
-            = defined $implicit                     &&
+            = defined $implicit &&
             $current_func->name ne '_BROCKEN_ENTRY' &&
             ( $is_tuple || ( $current_func->return_type && $current_func->return_type->kind ne 'void' ) );
         if ( !$returns_value ) {
@@ -3253,20 +3245,20 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         # A function's dynamic saves cannot outlive its body. Clearing here also keeps a stale entry from a terminated
         # branch in one function from being visible while the next function is lowered.
-        $_try_cleanup_stack = [];
-        $_local_active_flags = {};
-        $_local_unwind_records = [];
-        $_local_unwind_handler = 0;
+        $_try_cleanup_stack          = [];
+        $_local_active_flags         = {};
+        $_local_unwind_records       = [];
+        $_local_unwind_handler       = 0;
         $_local_unwind_landing_block = undef;
-        $_active_lock_depth = 0;
-        $_mutex_lowered_handles = {};
-        $_rwlock_lowered_handles = {};
-        $_active_lock_handles = [];
-        $_lock_order_edges    = {};
-        $_lock_order_labels   = {};
-        $_cancel_tokens       = [];
-        $_thread_consumers    = {};
-        $_thread_aliases      = {};
+        $_active_lock_depth          = 0;
+        $_mutex_lowered_handles      = {};
+        $_rwlock_lowered_handles     = {};
+        $_active_lock_handles        = [];
+        $_lock_order_edges           = {};
+        $_lock_order_labels          = {};
+        $_cancel_tokens              = [];
+        $_thread_consumers           = {};
+        $_thread_aliases             = {};
         my $name = $self->_qualify( $ast->name, $ast->package );
         $current_package = $ast->package;
 
@@ -3295,7 +3287,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # than stack slots (see `lower_var_decl`) and their scope-exit release is suppressed (see `_emit_rc_release`),
         # because the cell, not the frame, owns the value.
         $captured_cell = { %{ $closure_cells->{$name} || {} } };
-        $promote_any      = $self->_scan_promotions( $ast->body, { map { $_->{name} => ( $_->{ref} ? 'ptr' : ( $_->{type} // 'Any' ) ) } $ast->params->@* } );
+        $promote_any
+            = $self->_scan_promotions( $ast->body, { map { $_->{name} => ( $_->{ref} ? 'ptr' : ( $_->{type} // 'Any' ) ) } $ast->params->@* } );
         $self->_scan_escapes( $ast->body );
         $current_func->set_blocks( [] );
         my $entry = $current_func->append_block('entry');
@@ -3307,28 +3300,24 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my @local_decl_nodes;
         $self->_collect_local_decl_nodes( $ast->body, \@local_decl_nodes );
         for my $node (@local_decl_nodes) {
-            my $flag = $builder->build_alloca(
-                Brocken::Lindsay::IR::Type::i64(),
-                $self->unique_value_name('%local.active'),
-                undef, 0, 0
-            );
-            $builder->build_store(
-                Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 ),
-                $flag
-            );
+            my $flag = $builder->build_alloca( Brocken::Lindsay::IR::Type::i64(), $self->unique_value_name('%local.active'), undef, 0, 0 );
+            $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 ), $flag );
             $_local_active_flags->{ refaddr($node) } = $flag;
         }
-
         my $has_hidden_heap_base = $current_func->params->@* && $current_func->params->[0]->name eq '%__heap_base';
         my $has_hidden_want = $current_func->params->@* >= 2 && defined $current_func->params->[1] && $current_func->params->[1]->name eq '%__want';
         my $has_hidden_env
-            = $has_hidden_heap_base && $current_func->params->@* >= 3 && defined $current_func->params->[2] && $current_func->params->[2]->name eq '%__env';
+            = $has_hidden_heap_base            &&
+            $current_func->params->@* >= 3     &&
+            defined $current_func->params->[2] &&
+            $current_func->params->[2]->name eq '%__env';
 
         # A variadic sub's hidden argument-array pointer is the last hidden parameter (variadic and a declared parameter
         # list are exclusive, so no user parameters follow it).
         my $hidden_before_args = ( $has_hidden_heap_base ? 1 : 0 ) + ( $has_hidden_want ? 1 : 0 ) + ( $has_hidden_env ? 1 : 0 );
         my $has_hidden_args
-            = $current_func->params->@* > $hidden_before_args && defined $current_func->params->[$hidden_before_args] &&
+            = $current_func->params->@* > $hidden_before_args &&
+            defined $current_func->params->[$hidden_before_args] &&
             $current_func->params->[$hidden_before_args]->name eq '%__args';
         my $hidden_count = $hidden_before_args + ( $has_hidden_args ? 1 : 0 );
         {
@@ -3388,8 +3377,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $shared_addr = $builder->build_add( $hb_shared, $shared_off );
             my $zero        = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
             $builder->build_store( $zero, $shared_addr );
-
-            my $_init_fn  = $functions->{'Brocken::Runtime::_init'};
+            my $_init_fn = $functions->{'Brocken::Runtime::_init'};
             if ($_init_fn) {
                 my $heap_size = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => Brocken::ICB::HEAP_SIZE );
                 $builder->build_call( $_init_fn, [ $heap_base, $heap_size ], undef );
@@ -3433,9 +3421,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $self->_capture_windows_process_state($heap_base) if $uses_process_state;
         }
         for my $i ( 0 .. $ast->params->@* - 1 ) {
-            my $p      = $current_func->params->[ $i + $hidden_count ];
-            my $pname  = $ast->params->[$i]{name};
-            my $ptype  = $self->_param_ir_type_name( $ast->params->[$i] ) // 'Any';
+            my $p     = $current_func->params->[ $i + $hidden_count ];
+            my $pname = $ast->params->[$i]{name};
+            my $ptype = $self->_param_ir_type_name( $ast->params->[$i] ) // 'Any';
             $source_types->{$pname} = $ptype;
             if ( $captured_cell->{$pname} ) {
 
@@ -3455,16 +3443,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $borrowed_params->{$pname} = 1 if $ptype eq 'Any';
                 next;
             }
+
             # A parameter the promotion scan found to be handed a value its declared kind cannot hold is stored in a
             # boxed slot from entry, exactly like a promoted local: the caller still passes the declared type, but the
             # callee boxes that value once so a later widening assignment does not truncate it to the declared width.
-            my $promoted  = $promote_any->{$pname} && $p->type->kind ne 'dynamic' ? 1 : 0;
-            my $slot_type = $promoted ? Brocken::Lindsay::IR::Type::dynamic() : $p->type;
+            my $promoted  = $promote_any->{$pname} && $p->type->kind ne 'dynamic' ? 1                                     : 0;
+            my $slot_type = $promoted                                             ? Brocken::Lindsay::IR::Type::dynamic() : $p->type;
             my $alloca    = $builder->build_alloca( $slot_type, '%' . $pname . '.addr', undef, 0, 0, $pname, $ptype );
             my $initial   = $promoted ? $self->maybe_convert_type( $p, $slot_type, 0, 0 ) : $p;
             $builder->build_store( $initial, $alloca );
             $symbols->{$pname} = $alloca;
             $self->_note_rc($pname) if $promoted;
+
             if ( $ptype eq 'Any' ) {
 
                 # Caller-Borrows: an Any argument is not incref'd by the caller, so the callee must not decref it on
@@ -3484,13 +3474,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $symbols->{'__heap_base'} = $symbols->{ $p0->{name} };
             }
         }
+
         # The isolate's state table is shared across calls, but a function caches its address in a stack slot for the
         # duration of one call so the lazy allocation check only has to be emitted once per declaration site. The slot
         # starts null on every call; a non-null ICB field makes the next call take the ready path immediately.
         if ($state_slot_count) {
             $state_table_slot = $builder->build_alloca( Brocken::Lindsay::IR::Type::ptr(), '%__state_table.addr' );
-            $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 ),
-                $state_table_slot );
+            $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 ), $state_table_slot );
         }
         my $body_block = $current_func->append_block( $self->unique_block_name('entry_body') );
         if ($has_hidden_heap_base) {
@@ -3519,7 +3509,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $builder->position_at_end($body_block);
         $current_block = $body_block;
         my $local_guard_start = $body_block;
-        if ( %$_local_active_flags ) {
+        if (%$_local_active_flags) {
             $local_guard_start = $self->_setup_local_unwind_handler( $body_block, $ast->line, $ast->col );
         }
         my $function_local_base = scalar @$_try_cleanup_stack;
@@ -3554,7 +3544,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $builder->build_ret($zero);
             }
         }
-        if ( %$_local_active_flags ) {
+        if (%$_local_active_flags) {
             $self->_emit_local_unwind_landing( $ast, \@local_unwind_body_blocks );
         }
         if ( defined $fuel_exit_block ) {
@@ -3610,10 +3600,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $ptr  = Brocken::Lindsay::IR::Type::ptr();
         my $slot = $builder->build_alloca( $ptr, '%@_.addr' );
         $builder->build_store( $args_param, $slot );
-        $symbols->{'@_'}                = $slot;
-        $growable_arrays->{'@_'}        = 'Any';
-        $array_owned_elem->{'@_'}       = 1;
-        $array_elem_types->{'@_'}       = Brocken::Lindsay::IR::Type::dynamic();
+        $symbols->{'@_'}          = $slot;
+        $growable_arrays->{'@_'}  = 'Any';
+        $array_owned_elem->{'@_'} = 1;
+        $array_elem_types->{'@_'} = Brocken::Lindsay::IR::Type::dynamic();
         $self->_note_rc('@_');
         return;
     }
@@ -3734,7 +3724,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Variables declared as `Any` inside the block are decref'd at block exit, not at function exit.  Early return,
     # last, or next from inside the block bypasses this cleanup; those paths rely on the function-scoped decref loop.
     method lower_block($block_ast) {
-        my @saved_keys = sort keys %$needs_rc;
+        my @saved_keys   = sort keys %$needs_rc;
         my $cleanup_base = scalar @$_try_cleanup_stack;
         $self->lower_block_body($block_ast);
 
@@ -3762,9 +3752,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Remove and return the `local` restoration entries added after `$base`, innermost last. The caller decides which
     # control-flow paths emit them; a single source-level `local` may have both a normal and an exception path.
     method _take_local_cleanups($base) {
-        my @indexes = grep {
-            $_ >= $base && $_ < @$_try_cleanup_stack && ( $_try_cleanup_stack->[$_]->{kind} // '' ) eq 'local';
-        } 0 .. $#$_try_cleanup_stack;
+        my @indexes
+            = grep { $_ >= $base && $_ < @$_try_cleanup_stack && ( $_try_cleanup_stack->[$_]->{kind} // '' ) eq 'local'; } 0 .. $#$_try_cleanup_stack;
         my @entries;
         for my $idx ( reverse @indexes ) {
             unshift @entries, splice @$_try_cleanup_stack, $idx, 1;
@@ -3836,27 +3825,27 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             Carp::croak( "Assignment as expression not supported at " . $self->_loc($stmt) );
         }
         if ( $stmt->isa('Brocken::Katsuro::AST::Expr::BinOp') ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::UnOp')        ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::Var')         ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::Const')       ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::Paren')       ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::FieldAccess') ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::ArrayIndex')  ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::ArraySlice')  ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::HashIndex')   ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::Exists')      ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::Defined')     ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::Delete')      ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::HashKeys')    ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::Each')        ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::Undef')       ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::UndefOp')     ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::ArrayOp')     ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::MethodCall')  ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::UnOp')         ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::Var')          ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::Const')        ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::Paren')        ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::FieldAccess')  ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::ArrayIndex')   ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::ArraySlice')   ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::HashIndex')    ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::Exists')       ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::Defined')      ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::Delete')       ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::HashKeys')     ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::Each')         ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::Undef')        ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::UndefOp')      ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::ArrayOp')      ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::MethodCall')   ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::IndirectCall') ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::List')        ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::ListOp')      ||
-            $stmt->isa('Brocken::Katsuro::AST::Expr::Hash')        ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::List')         ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::ListOp')       ||
+            $stmt->isa('Brocken::Katsuro::AST::Expr::Hash')         ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::Ternary')      ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::Match')        ||
             $stmt->isa('Brocken::Katsuro::AST::Expr::Substitution') ) {
@@ -3876,11 +3865,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $hb  = $self->_hash_heap_base( $line, $col );
         my $fn  = $self->_reflect_runtime( 'cell_alloc', undef, $line, $col );
         my $ptr = $builder->build_call( $fn, [$hb], undef, $line, $col );
-        return Brocken::Lindsay::IR::CellRef->new(
-            type           => Brocken::Lindsay::IR::Type::ptr(),
-            name           => $ptr->name,
-            allocated_type => $payload_type
-        );
+        return Brocken::Lindsay::IR::CellRef->new( type => Brocken::Lindsay::IR::Type::ptr(), name => $ptr->name, allocated_type => $payload_type );
     }
 
     # The IR type a captured variable's cell holds. A pointer-like value (`String`, a class, a raw `ptr`) stays a raw
@@ -3903,21 +3888,20 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # address into the slot before branching to the shared ready block.
     method _emit_state_table_ptr( $line, $col ) {
         Carp::croak( "No state slots are declared at " . ( $line ? "line $line, col $col" : '' ) ) unless $state_slot_count;
-        Carp::croak( "No state-table cache slot at " . ( $line ? "line $line, col $col" : '' ) ) unless $state_table_slot;
-        my $ptr_t = Brocken::Lindsay::IR::Type::ptr();
-        my $i64_t = Brocken::Lindsay::IR::Type::i64();
-        my $hb    = $self->_hash_heap_base( $line, $col );
-        my $off   = Brocken::Lindsay::IR::Constant->new( type => $i64_t, value => Brocken::ICB::STATE_TABLE );
+        Carp::croak( "No state-table cache slot at " . ( $line   ? "line $line, col $col" : '' ) ) unless $state_table_slot;
+        my $ptr_t      = Brocken::Lindsay::IR::Type::ptr();
+        my $i64_t      = Brocken::Lindsay::IR::Type::i64();
+        my $hb         = $self->_hash_heap_base( $line, $col );
+        my $off        = Brocken::Lindsay::IR::Constant->new( type => $i64_t, value => Brocken::ICB::STATE_TABLE );
         my $table_addr = $builder->build_add( $hb, $off, undef, $line, $col );
         my $null       = Brocken::Lindsay::IR::Constant->new( type => $ptr_t, value => 0 );
 
         # A non-null cache means an earlier declaration in this very call already resolved the table.
-        my $cached  = $builder->build_load( $ptr_t, $state_table_slot, undef, $line, $col );
-        my $unseen  = $builder->build_icmp( 'eq', $cached, $null, undef, $line, $col );
+        my $cached   = $builder->build_load( $ptr_t, $state_table_slot, undef, $line, $col );
+        my $unseen   = $builder->build_icmp( 'eq', $cached, $null, undef, $line, $col );
         my $lookup_b = $current_func->append_block( $self->unique_block_name('state_table_lookup') );
         my $ready_b  = $current_func->append_block( $self->unique_block_name('state_table_ready') );
         $builder->build_cond_br( $unseen, $lookup_b, $ready_b, $line, $col );
-
         $builder->position_at_end($lookup_b);
         $current_block = $lookup_b;
         my $existing = $builder->build_load( $ptr_t, $table_addr, undef, $line, $col );
@@ -3925,18 +3909,17 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $found_b  = $current_func->append_block( $self->unique_block_name('state_table_found') );
         my $alloc_b  = $current_func->append_block( $self->unique_block_name('state_table_alloc') );
         $builder->build_cond_br( $missing, $alloc_b, $found_b, $line, $col );
-
         $builder->position_at_end($found_b);
         $current_block = $found_b;
         $builder->build_store( $existing, $state_table_slot, $line, $col );
         $builder->build_br( $ready_b, $line, $col );
-
         $builder->position_at_end($alloc_b);
         $current_block = $alloc_b;
-        my $bump = $functions->{'Brocken::Runtime::bump_alloc'}
-            or Carp::croak("Runtime function bump_alloc not found while allocating state storage at line $line, col $col");
+        my $bump = $functions->{'Brocken::Runtime::bump_alloc'} or
+            Carp::croak("Runtime function bump_alloc not found while allocating state storage at line $line, col $col");
         my $size  = $self->_const_i64( 16 * $state_slot_count );
         my $table = $builder->build_call( $bump, [ $hb, $size ], undef, $line, $col );
+
         for my $slot ( sort { $a <=> $b } keys %$state_decls ) {
             my $guard = $builder->build_add( $table, $self->_const_i64( 16 * $slot ), undef, $line, $col );
             $builder->build_store( $self->_const_i64(0), $guard, $line, $col );
@@ -3944,10 +3927,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $type  = $self->type_from_name( $state_decls->{$slot}{type} );
             $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => $type, value => 0 ), $value, $line, $col );
         }
-        $builder->build_store( $table, $table_addr, $line, $col );
+        $builder->build_store( $table, $table_addr,       $line, $col );
         $builder->build_store( $table, $state_table_slot, $line, $col );
         $builder->build_br( $ready_b, $line, $col );
-
         $builder->position_at_end($ready_b);
         $current_block = $ready_b;
         return $builder->build_load( $ptr_t, $state_table_slot, undef, $line, $col );
@@ -3959,31 +3941,22 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # a read handle packs its raw input-buffer pointer into the error word's upper bits so the mode word stays a plain
     # integer and the existing output IR shape is unchanged.
     method _emit_io_handle_skeleton( $mode_word, $error_word, $line, $col ) {
-        my $hb = $self->_hash_heap_base( $line, $col );
-        my $bump = $functions->{'Brocken::Runtime::bump_alloc'}
-            or Carp::croak("Runtime function bump_alloc not found while creating an I/O handle at line $line, col $col");
+        my $hb   = $self->_hash_heap_base( $line, $col );
+        my $bump = $functions->{'Brocken::Runtime::bump_alloc'} or
+            Carp::croak("Runtime function bump_alloc not found while creating an I/O handle at line $line, col $col");
         $self->_emit_fuel_check( $line, $col );
-        my $obj = $builder->build_call( $bump, [ $hb, $self->_const_i64(32) ], undef, $line, $col );
-
+        my $obj    = $builder->build_call( $bump, [ $hb, $self->_const_i64(32) ], undef, $line, $col );
         my $header = 1 | ( 4 << 16 ) | ( 4 << 24 );
         $builder->build_store( $self->_const_i64($header), $obj, $line, $col );
-        $builder->build_store(
-            $self->_const_i64(0), $builder->build_add( $obj, $self->_const_i64(8), undef, $line, $col ), $line, $col
-        );
-        $builder->build_store(
-            $mode_word, $builder->build_add( $obj, $self->_const_i64(16), undef, $line, $col ), $line, $col
-        );
-        $builder->build_store(
-            $error_word, $builder->build_add( $obj, $self->_const_i64(24), undef, $line, $col ), $line, $col
-        );
+        $builder->build_store( $self->_const_i64(0),       $builder->build_add( $obj, $self->_const_i64(8),  undef, $line, $col ), $line, $col );
+        $builder->build_store( $mode_word,                 $builder->build_add( $obj, $self->_const_i64(16), undef, $line, $col ), $line, $col );
+        $builder->build_store( $error_word,                $builder->build_add( $obj, $self->_const_i64(24), undef, $line, $col ), $line, $col );
         return $obj;
     }
 
     method _emit_io_handle_object( $native, $mode_word, $error_word, $line, $col ) {
         my $obj = $self->_emit_io_handle_skeleton( $mode_word, $error_word, $line, $col );
-        $builder->build_store(
-            $native, $builder->build_add( $obj, $self->_const_i64(8), undef, $line, $col ), $line, $col
-        );
+        $builder->build_store( $native, $builder->build_add( $obj, $self->_const_i64(8), undef, $line, $col ), $line, $col );
         return $obj;
     }
 
@@ -4001,45 +3974,40 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # it. `close` releases the whole block through the pointer stored in the descriptor's error word.
     method _emit_io_input_state( $line, $col ) {
         my $i64 = Brocken::Lindsay::IR::Type::i64();
+
         # The runtime helpers already import `malloc` with an i64 return, so keep that signature and widen the bits to
         # a pointer where the side record is addressed. The raw i64 is what gets packed into the error word.
         my $malloc = $self->_ensure_extern( 'malloc', $i64, [$i64] );
         $self->_emit_fuel_check( $line, $col );
-        my $raw = $builder->build_call( $malloc, [ $self->_const_i64( $IO_STATE_HEADER + $IO_BUFFER_SIZE ) ], undef, $line, $col );
-        my $state = $self->_io_raw_to_ptr( $raw, $line, $col );
+        my $raw    = $builder->build_call( $malloc, [ $self->_const_i64( $IO_STATE_HEADER + $IO_BUFFER_SIZE ) ], undef, $line, $col );
+        my $state  = $self->_io_raw_to_ptr( $raw, $line, $col );
         my $buffer = $builder->build_add( $state, $self->_const_i64($IO_STATE_HEADER), undef, $line, $col );
-
         $builder->build_store( $buffer, $state, $line, $col );
         $builder->build_store(
             $self->_const_i64($IO_BUFFER_SIZE),
-            $builder->build_add( $state, $self->_const_i64(8), undef, $line, $col ), $line, $col
+            $builder->build_add( $state, $self->_const_i64(8), undef, $line, $col ),
+            $line, $col
         );
+
         for my $offset ( 16, 24, 32 ) {
-            $builder->build_store(
-                $self->_const_i64(0),
-                $builder->build_add( $state, $self->_const_i64($offset), undef, $line, $col ), $line, $col
-            );
+            $builder->build_store( $self->_const_i64(0), $builder->build_add( $state, $self->_const_i64($offset), undef, $line, $col ), $line, $col );
         }
         return $raw;
     }
 
     # Split the descriptor's error word back into the raw input-buffer pointer and the latched error bit.
     method _io_input_state_ptr( $handle, $line, $col ) {
-        my $i64  = Brocken::Lindsay::IR::Type::i64();
-        my $word = $builder->build_load(
-            $i64, $builder->build_add( $handle, $self->_const_i64(24), undef, $line, $col ), undef, $line, $col
-        );
+        my $i64     = Brocken::Lindsay::IR::Type::i64();
+        my $word    = $builder->build_load( $i64, $builder->build_add( $handle, $self->_const_i64(24), undef, $line, $col ), undef, $line, $col );
         my $shifted = $builder->build_and( $word, $self->_const_i64(-256), undef, $line, $col );
-        my $raw = $builder->build_lshr( $shifted, $self->_const_i64($IO_STATE_SHIFT), undef, $line, $col );
+        my $raw     = $builder->build_lshr( $shifted, $self->_const_i64($IO_STATE_SHIFT), undef, $line, $col );
         return $self->_io_raw_to_ptr( $raw, $line, $col );
     }
 
     # Reinterpret the i64 malloc/word bits as a native pointer. The runtime helpers use the same alloca-and-reload
     # pattern because the IR has no ptrtoint/inttoptr op for these 64-bit targets; codegen moves the bits verbatim.
     method _io_raw_to_ptr( $raw, $line, $col ) {
-        my $slot = $builder->build_alloca(
-            Brocken::Lindsay::IR::Type::ptr(), $self->unique_value_name('%io_ptr.bits'), undef, $line, $col
-        );
+        my $slot = $builder->build_alloca( Brocken::Lindsay::IR::Type::ptr(), $self->unique_value_name('%io_ptr.bits'), undef, $line, $col );
         $builder->build_store( $raw, $slot, $line, $col );
         return $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $slot, undef, $line, $col );
     }
@@ -4047,9 +4015,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Addresses of the five side-buffer fields. They are re-loaded on every use so branches and loops always see the
     # current values without needing phi nodes.
     method _io_input_fields( $state, $line, $col ) {
-        return map {
-            $builder->build_add( $state, $self->_const_i64($_), undef, $line, $col )
-        } ( 0, 8, 16, 24, 32 );
+        return map { $builder->build_add( $state, $self->_const_i64($_), undef, $line, $col ) } ( 0, 8, 16, 24, 32 );
     }
 
     # Materialise a standard-handle singleton. The object is a 32-byte leaf box:
@@ -4063,24 +4029,20 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # uses of the same bareword share one object. Tag 4/aux 0 needs no new GC dispatch: the collector already treats it
     # as a boxed pointer with no children. This emits no functions, so the 307-function expectation is unchanged.
     method _emit_handle_ptr( $handle, $line, $col ) {
-        my $layout = $IO_HANDLE_LAYOUT{$handle}
-            or Carp::croak( "Brocken I/O: unknown standard handle '$handle' at " . ( $line ? "line $line, col $col" : '' ) );
+        my $layout = $IO_HANDLE_LAYOUT{$handle} or
+            Carp::croak( "Brocken I/O: unknown standard handle '$handle' at " . ( $line ? "line $line, col $col" : '' ) );
         my $slot = $io_handle_slots->{$handle};
-        Carp::croak( "Brocken I/O: no state slot for '$handle' at " . ( $line ? "line $line, col $col" : '' ) )
-            unless defined $slot;
-
-        my $ptr_t = Brocken::Lindsay::IR::Type::ptr();
-        my $i64_t = Brocken::Lindsay::IR::Type::i64();
-        my $table = $self->_emit_state_table_ptr( $line, $col );
-        my $guard = $builder->build_add( $table, $self->_const_i64( 16 * $slot ), undef, $line, $col );
-        my $value = $builder->build_add( $table, $self->_const_i64( 16 * $slot + 8 ), undef, $line, $col );
-
-        my $init_b  = $current_func->append_block( $self->unique_block_name('io_handle_init') );
-        my $ready_b = $current_func->append_block( $self->unique_block_name('io_handle_ready') );
+        Carp::croak( "Brocken I/O: no state slot for '$handle' at " . ( $line ? "line $line, col $col" : '' ) ) unless defined $slot;
+        my $ptr_t     = Brocken::Lindsay::IR::Type::ptr();
+        my $i64_t     = Brocken::Lindsay::IR::Type::i64();
+        my $table     = $self->_emit_state_table_ptr( $line, $col );
+        my $guard     = $builder->build_add( $table, $self->_const_i64( 16 * $slot ),     undef, $line, $col );
+        my $value     = $builder->build_add( $table, $self->_const_i64( 16 * $slot + 8 ), undef, $line, $col );
+        my $init_b    = $current_func->append_block( $self->unique_block_name('io_handle_init') );
+        my $ready_b   = $current_func->append_block( $self->unique_block_name('io_handle_ready') );
         my $guard_val = $builder->build_load( $i64_t, $guard, undef, $line, $col );
-        my $unseen = $builder->build_icmp( 'eq', $guard_val, $self->_const_i64(0), undef, $line, $col );
+        my $unseen    = $builder->build_icmp( 'eq', $guard_val, $self->_const_i64(0), undef, $line, $col );
         $builder->build_cond_br( $unseen, $init_b, $ready_b, $line, $col );
-
         $builder->position_at_end($init_b);
         $current_block = $init_b;
         my $obj = $self->_emit_io_handle_object(
@@ -4089,10 +4051,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $self->_io_error_word( $layout->{mode}, $line, $col ),
             $line, $col
         );
-        $builder->build_store( $obj, $value, $line, $col );
+        $builder->build_store( $obj,                 $value, $line, $col );
         $builder->build_store( $self->_const_i64(1), $guard, $line, $col );
         $builder->build_br( $ready_b, $line, $col );
-
         $builder->position_at_end($ready_b);
         $current_block = $ready_b;
         return $builder->build_load( $ptr_t, $value, undef, $line, $col );
@@ -4102,8 +4063,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # `regex_match` allocates the record on the first match that needs it. A program that only reads match variables
     # gets a null record, which `match_var` renders as the empty string.
     method _emit_match_state_cell( $line, $col ) {
-        Carp::croak( "Brocken match variables: no hidden state slot at " . ( $line ? "line $line, col $col" : '' ) )
-            unless defined $match_state_slot;
+        Carp::croak( "Brocken match variables: no hidden state slot at " . ( $line ? "line $line, col $col" : '' ) ) unless defined $match_state_slot;
         my $table = $self->_emit_state_table_ptr( $line, $col );
         return $builder->build_add( $table, $self->_const_i64( 16 * $match_state_slot + 8 ), undef, $line, $col );
     }
@@ -4122,19 +4082,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # per-function state-table cache makes the cell address available without passing it explicitly.
     method _bind_global_symbol( $name, $line = 0, $col = 0 ) {
         return 1 if $symbols->{$name};
-        my $key = $self->_global_key_for($name) or return 0;
-        my $slot = $global_slots->{$key};
-        my $decl = $state_decls->{$slot} or return 0;
+        my $key   = $self->_global_key_for($name) or return 0;
+        my $slot  = $global_slots->{$key};
+        my $decl  = $state_decls->{$slot} or return 0;
         my $table = $self->_emit_state_table_ptr( $line, $col );
         my $value = $builder->build_add( $table, $self->_const_i64( 16 * $slot + 8 ), undef, $line, $col );
         my $type  = eval { $self->type_from_name( $decl->{type} // 'Any' ) } // Brocken::Lindsay::IR::Type::dynamic();
-        my $cell  = Brocken::Lindsay::IR::CellRef->new(
-            type           => Brocken::Lindsay::IR::Type::ptr(),
-            name           => $value->name,
-            allocated_type => $type
-        );
-        $symbols->{$name} = $cell;
-        $symbols->{$key}  = $cell if $key ne $name;
+        my $cell  = Brocken::Lindsay::IR::CellRef->new( type => Brocken::Lindsay::IR::Type::ptr(), name => $value->name, allocated_type => $type );
+        $symbols->{$name}   = $cell;
+        $symbols->{$key}    = $cell if $key ne $name;
         $state_var->{$name} = 1;
         $state_var->{$key}  = 1;
         $self->_note_rc($name) if $type->kind eq 'dynamic';
@@ -4192,81 +4148,51 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # unwind out of this frame; it checks the active flag below so a save that was never executed is left alone.
     method lower_local_decl($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
-        Carp::croak( "'local' currently supports scalar variables only at " . $self->_loc($ast) ) if $ast->sigil ne '$';
+        Carp::croak( "'local' currently supports scalar variables only at " . $self->_loc($ast) )            if $ast->sigil ne '$';
         Carp::croak( "postfix modifiers on 'local' declarations are not supported at " . $self->_loc($ast) ) if $ast->postfix;
         Carp::croak( "compound initializer operators on 'local' are not supported at " . $self->_loc($ast) )
             if defined $ast->init_op && $ast->init_op ne '=';
         for my $a ( $ast->attrs->@* ) {
             Carp::croak( "Variable attribute ':" . $a->{name} . "' is not supported on 'local' at " . $self->_loc($ast) );
         }
-
-        my $key = $self->_global_key_for( $ast->name )
-            or Carp::croak( "'local \$" . $ast->name . "' requires a declared 'our' package global at " . $self->_loc($ast) );
-        my $slot = $global_slots->{$key};
-        my $decl = $state_decls->{$slot}
-            or Carp::croak( "Unknown package slot for '\$$key' at " . $self->_loc($ast) );
+        my $key = $self->_global_key_for( $ast->name ) or
+            Carp::croak( "'local \$" . $ast->name . "' requires a declared 'our' package global at " . $self->_loc($ast) );
+        my $slot           = $global_slots->{$key};
+        my $decl           = $state_decls->{$slot} or Carp::croak( "Unknown package slot for '\$$key' at " . $self->_loc($ast) );
         my $decl_type_name = $decl->{type} // 'Any';
         if ( defined $ast->type && $ast->type ne 'Any' && $ast->type ne $decl_type_name ) {
             Carp::croak(
-                "'local \$" . $ast->name . "' is declared '" . $ast->type
-                    . "' but the package global is '$decl_type_name' at " . $self->_loc($ast)
-            );
+                "'local \$" . $ast->name . "' is declared '" . $ast->type . "' but the package global is '$decl_type_name' at " . $self->_loc($ast) );
         }
-
-        my $type = eval { $self->type_from_name($decl_type_name) } // Brocken::Lindsay::IR::Type::dynamic();
+        my $type  = eval { $self->type_from_name($decl_type_name) } // Brocken::Lindsay::IR::Type::dynamic();
         my $table = $self->_emit_state_table_ptr( $line, $col );
         my $value = $builder->build_add( $table, $self->_const_i64( 16 * $slot + 8 ), undef, $line, $col );
-        my $cell = Brocken::Lindsay::IR::CellRef->new(
-            type           => Brocken::Lindsay::IR::Type::ptr(),
-            name           => $value->name,
-            allocated_type => $type
-        );
-
+        my $cell  = Brocken::Lindsay::IR::CellRef->new( type => Brocken::Lindsay::IR::Type::ptr(), name => $value->name, allocated_type => $type );
         if ( my $existing = $symbols->{ $ast->name } ) {
-            my $same_global = ref($existing)
-                && $existing->isa('Brocken::Lindsay::IR::CellRef')
-                && !$captured_cell->{ $ast->name };
-            Carp::croak( "Cannot localize lexical variable '\$" . $ast->name . "' at " . $self->_loc($ast) )
-                unless $same_global;
+            my $same_global = ref($existing) && $existing->isa('Brocken::Lindsay::IR::CellRef') && !$captured_cell->{ $ast->name };
+            Carp::croak( "Cannot localize lexical variable '\$" . $ast->name . "' at " . $self->_loc($ast) ) unless $same_global;
         }
-        $symbols->{ $ast->name } = $cell;
-        $symbols->{$key}         = $cell;
+        $symbols->{ $ast->name }   = $cell;
+        $symbols->{$key}           = $cell;
         $state_var->{ $ast->name } = 1;
         $state_var->{$key}         = 1;
         $self->_note_rc( $ast->name ) if $type->kind eq 'dynamic';
-
         my $saved = $builder->build_alloca( $type, $self->unique_value_name( '%local.' . $ast->name . '.saved' ), undef, $line, $col );
         my $old   = $builder->build_load( $type, $cell, undef, $line, $col );
         $self->_build_incref( $old, $line, $col ) if $type->kind eq 'dynamic';
         $builder->build_store( $old, $saved, $line, $col );
-
         my $flag = $_local_active_flags->{ refaddr($ast) };
+
         if ($flag) {
-            $builder->build_store(
-                Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 1 ),
-                $flag, $line, $col
-            );
+            $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 1 ), $flag, $line, $col );
         }
 
         # Register the restoration before evaluating the initializer: a throw from the initializer must still put the
         # saved value back when this frame's try/catch unwinds. The same record feeds the hidden cross-frame landing.
         my $restore = sub { $self->_emit_local_restore( $cell, $saved, $type, $line, $col, $flag ) };
-        push $_local_unwind_records->@*, {
-            cell    => $cell,
-            saved   => $saved,
-            type    => $type,
-            line    => $line,
-            col     => $col,
-            flag    => $flag,
-            restore => $restore,
-        };
-        push $_try_cleanup_stack->@*, {
-            kind    => 'local',
-            line    => $line,
-            col     => $col,
-            restore => $restore,
-        };
-
+        push $_local_unwind_records->@*,
+            { cell => $cell, saved => $saved, type => $type, line => $line, col => $col, flag => $flag, restore => $restore };
+        push $_try_cleanup_stack->@*, { kind => 'local', line => $line, col => $col, restore => $restore };
         if ( defined $ast->init ) {
             my $raw = $self->lower_expression( $ast->init );
             my $val = $self->maybe_convert_type( $raw, $type, $line, $col, 1 );
@@ -4274,8 +4200,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $self->_emit_owned_store( $val, $cell, $type, $line, $col );
             }
             else {
-                $self->_emit_native_store_guard( $raw, $type->kind, $ast->name, $decl_type_name, $line, $col )
-                    if $raw->type->kind eq 'dynamic';
+                $self->_emit_native_store_guard( $raw, $type->kind, $ast->name, $decl_type_name, $line, $col ) if $raw->type->kind eq 'dynamic';
                 $builder->build_store( $val, $cell, $line, $col );
             }
         }
@@ -4288,7 +4213,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $builder->build_store( $zero, $cell, $line, $col );
             }
         }
-
         return;
     }
 
@@ -4301,22 +4225,22 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $done_block;
         if ($flag) {
             my $active = $builder->build_load( Brocken::Lindsay::IR::Type::i64(), $flag, undef, $line, $col );
-            my $zero = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
-            my $live = $builder->build_icmp( 'ne', $active, $zero, undef, $line, $col );
+            my $zero   = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
+            my $live   = $builder->build_icmp( 'ne', $active, $zero, undef, $line, $col );
             $active_block = $current_func->append_block( $self->unique_block_name('local_restore_active') );
             $done_block   = $current_func->append_block( $self->unique_block_name('local_restore_done') );
             $builder->build_cond_br( $live, $active_block, $done_block, $line, $col );
             $builder->position_at_end($active_block);
             $current_block = $active_block;
         }
-
         my $saved_val = $builder->build_load( $type, $saved, undef, $line, $col );
         if ( $type->kind eq 'dynamic' ) {
             my $current = $builder->build_load( $type, $cell, undef, $line, $col );
             $builder->build_store( $saved_val, $cell, $line, $col );
-            my $hb = $symbols->{'__heap_base'}
-                ? $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col )
-                : undef;
+            my $hb
+                = $symbols->{'__heap_base'} ?
+                $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col ) :
+                undef;
             $builder->build_decref( $current, $line, $col, $hb ) if $hb;
             $builder->build_decref( $current, $line, $col ) unless $hb;
         }
@@ -4324,10 +4248,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $builder->build_store( $saved_val, $cell, $line, $col );
         }
         if ($flag) {
-            $builder->build_store(
-                Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 ),
-                $flag, $line, $col
-            );
+            $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 ), $flag, $line, $col );
             $builder->build_br( $done_block, $line, $col ) unless $current_block->terminator;
             $builder->position_at_end($done_block);
             $current_block = $done_block;
@@ -4348,13 +4269,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $slot = $ast->state_slot;
         Carp::croak( "A state declaration has no slot at " . $self->_loc($ast) ) unless defined $slot;
-        Carp::croak( "Unknown state slot $slot at " . $self->_loc($ast) ) unless $state_decls->{$slot};
+        Carp::croak( "Unknown state slot $slot at " . $self->_loc($ast) )        unless $state_decls->{$slot};
         for my $a ( $ast->attrs->@* ) {
             Carp::croak( "Unknown variable attribute ':" . $a->{name} . "' at " . $self->_loc($ast) ) unless $a->{name} eq 'weak';
         }
         my $is_weak = $self->has_attr( $ast->attrs, 'weak' ) ? 1 : 0;
         $weak_var->{ $ast->name } = 1 if $is_weak;
-        my $op = $ast->init_op // '=';
+        my $op       = $ast->init_op // '=';
         my $promoted = $promote_any->{ $ast->name } ? 1 : 0;
         if ($promoted) {
             warn sprintf( "Brocken: '%s' is declared '%s' but is assigned a value that type cannot hold; promoting it to Any at %s\n",
@@ -4368,22 +4289,17 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $ir_type = $self->_cell_payload_type( $ast->type );
         }
         my $table = $self->_emit_state_table_ptr( $line, $col );
-        my $guard   = $builder->build_add( $table, $self->_const_i64( 16 * $slot ), undef, $line, $col );
-        my $value   = $builder->build_add( $table, $self->_const_i64( 16 * $slot + 8 ), undef, $line, $col );
-        my $cell = Brocken::Lindsay::IR::CellRef->new(
-            type           => Brocken::Lindsay::IR::Type::ptr(),
-            name           => $value->name,
-            allocated_type => $ir_type
-        );
+        my $guard = $builder->build_add( $table, $self->_const_i64( 16 * $slot ),     undef, $line, $col );
+        my $value = $builder->build_add( $table, $self->_const_i64( 16 * $slot + 8 ), undef, $line, $col );
+        my $cell  = Brocken::Lindsay::IR::CellRef->new( type => Brocken::Lindsay::IR::Type::ptr(), name => $value->name, allocated_type => $ir_type );
         $symbols->{ $ast->name } = $cell;
         if ( $state_decls->{$slot}{global_key} ) {
             my $key = $state_decls->{$slot}{global_key};
-            $symbols->{$key} = $cell if $key ne $ast->name;
+            $symbols->{$key}   = $cell if $key ne $ast->name;
             $state_var->{$key} = 1;
         }
         $state_var->{ $ast->name } = 1;
         $self->_note_rc( $ast->name ) if $ir_type->kind eq 'dynamic' && !$is_weak;
-
         $self->_lower_conditional_init(
             $ast,
             sub {
@@ -4399,13 +4315,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     my $should   = $self->_orassign_should_store( $existing, $ir_type, $op, $line, $col );
                     $builder->build_cond_br( $should, $init_b, $ready_b, $line, $col );
                 }
-
                 $builder->position_at_end($init_b);
                 $current_block = $init_b;
                 $self->_emit_state_initial_value( $ast, $ir_type, $value, $op, $line, $col );
                 $builder->position_at_end($current_block) if $builder->insert_block != $current_block;
                 $builder->build_br( $ready_b, $line, $col );
-
                 $builder->position_at_end($ready_b);
                 $current_block = $ready_b;
                 $builder->build_store( $self->_const_i64(1), $guard, $line, $col );
@@ -4446,17 +4360,19 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $alloca = $self->_emit_cell_alloc( $ir_type, $line, $col );
         }
         else {
-            $alloca = $builder->build_alloca( $ir_type, $self->unique_value_name( '%' . $ast->name . '.addr' ), undef, $line, $col, $ast->name, $ast->type );
+            $alloca = $builder->build_alloca( $ir_type, $self->unique_value_name( '%' . $ast->name . '.addr' ), undef, $line, $col, $ast->name,
+                $ast->type );
         }
-        $symbols->{ $ast->name } = $alloca;
+        $symbols->{ $ast->name }      = $alloca;
         $source_types->{ $ast->name } = $ast->type // 'Any';
         my $thread_key = refaddr($alloca);
         delete $_thread_consumers->{$thread_key};
         $self->_thread_clear_alias_group($thread_key);
         my $init_ast = $ast->init;
-        if ( $init_ast && $init_ast->isa('Brocken::Katsuro::AST::Expr::Var')
-            && ( $source_types->{ $init_ast->name } // '' ) eq 'thread'
-            && $symbols->{ $init_ast->name } ) {
+        if ( $init_ast &&
+            $init_ast->isa('Brocken::Katsuro::AST::Expr::Var') &&
+            ( $source_types->{ $init_ast->name } // '' ) eq 'thread' &&
+            $symbols->{ $init_ast->name } ) {
             $self->_thread_alias_handles( $thread_key, refaddr( $symbols->{ $init_ast->name } ) );
         }
         $self->_note_regex_descriptor_slot( $ast->name, $ast->postfix ? undef : $ast->init, $alloca );
@@ -4468,10 +4384,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( ( $ast->type eq 'Any' || $promoted || ( $captured && $ir_type->kind eq 'dynamic' ) ) && !$is_weak ) {
             $self->_note_rc( $ast->name );
         }
-        if (
-            ( !defined $ast->init || $ast->postfix ) &&
-            ( $ir_type->kind eq 'dynamic' || $ir_type->kind eq 'ptr' || $ast->postfix )
-        ) {
+        if ( ( !defined $ast->init || $ast->postfix ) && ( $ir_type->kind eq 'dynamic' || $ir_type->kind eq 'ptr' || $ast->postfix ) ) {
 
             # A pointer-shaped slot starts out null, mirroring the Any box. That is what lets `//=`, `||=`, and the `//`
             # operator see an uninitialized `String` (or other ptr) as "undefined" instead of the garbage the fresh
@@ -4503,8 +4416,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     # constructor already wrote, exactly like an inlined `Class->new`: record the class so later
                     # field/method access on the local resolves, and let the scope-exit release finalize it.
                     $var_class->{ $ast->name } = $owned_class;
-                    $fresh_class = $owned_class
-                        if $ir_type->kind eq 'ptr' || $owned_class eq '__BrockenFiberRecord';
+                    $fresh_class = $owned_class if $ir_type->kind eq 'ptr' || $owned_class eq '__BrockenFiberRecord';
                 }
                 elsif ( $ast->init->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $ast->init->name eq 'fiber_create' ) {
 
@@ -4521,9 +4433,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     $var_class->{ $ast->name } = $field_class if defined $field_class;
                 }
                 my $raw_val = $self->lower_expression( $ast->init );
-                $self->_shared_require_unmanaged( $ast->init, $raw_val )
-                    if $self->_is_shared_source_type( $ast->type // '' );
-                my $val     = $self->maybe_convert_type( $raw_val, $ir_type, $line, $col, 1 );
+                $self->_shared_require_unmanaged( $ast->init, $raw_val ) if $self->_is_shared_source_type( $ast->type // '' );
+                my $val = $self->maybe_convert_type( $raw_val, $ir_type, $line, $col, 1 );
 
                 # A native slot handed a value whose static type is unknown (`Any`, a call, an element read) keeps its
                 # fast unboxed storage; if the box turns out to hold something the slot cannot represent, warn at
@@ -4704,12 +4615,17 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # A reference carries the pointee's static shape (element type, kind) on its AST node, so record which Ref a
         # `$` variable holds; a later postderef on that variable reads it back to interpret the raw pointer.
         $ref_info->{ $target->name } = $ast->expr
-            if $ast->op eq '=' && $ast->expr->isa('Brocken::Katsuro::AST::Expr::Ref') &&
-            $target->isa('Brocken::Katsuro::AST::Expr::Var') && $target->sigil eq '$';
+            if $ast->op eq '='                                  &&
+            $ast->expr->isa('Brocken::Katsuro::AST::Expr::Ref') &&
+            $target->isa('Brocken::Katsuro::AST::Expr::Var')    &&
+            $target->sigil eq '$';
         $ref_info->{ $target->name } = $ref_info->{ $ast->expr->name }
-            if $ast->op eq '=' && $ast->expr->isa('Brocken::Katsuro::AST::Expr::Var') &&
-            $ast->expr->sigil eq '$' && $ref_info->{ $ast->expr->name } &&
-            $target->isa('Brocken::Katsuro::AST::Expr::Var') && $target->sigil eq '$';
+            if $ast->op eq '='                                  &&
+            $ast->expr->isa('Brocken::Katsuro::AST::Expr::Var') &&
+            $ast->expr->sigil eq '$'                            &&
+            $ref_info->{ $ast->expr->name }                     &&
+            $target->isa('Brocken::Katsuro::AST::Expr::Var')    &&
+            $target->sigil eq '$';
 
         # `@a[...] = ...` is an array slice store. A one-element subscript is the element `$a[i]`, so it reuses the
         # ordinary element assignment below (which also carries `+=`, `||=`, ...); a genuine slice takes its values in
@@ -4805,7 +4721,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $raw_val;
         if ( $ast->op eq '=' || $ast->op eq '//=' || $ast->op eq '||=' ) {
             $raw_val = $self->lower_expression( $ast->expr );
-            if ( $target->isa('Brocken::Katsuro::AST::Expr::Var') && $target->sigil eq '$' &&
+            if ( $target->isa('Brocken::Katsuro::AST::Expr::Var') &&
+                $target->sigil eq '$' &&
                 $self->_is_shared_source_type( $source_types->{ $target->name } // '' ) ) {
                 $self->_shared_require_unmanaged( $ast->expr, $raw_val );
             }
@@ -4820,15 +4737,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         # A plain assignment installs a new handle in a typed thread slot, so the slot's consumption history starts over.
         # A self-assignment does not: it would otherwise launder a consumed handle back into an unconsumed one.
-        if ( $ast->op eq '=' && $target->isa('Brocken::Katsuro::AST::Expr::Var') && $target->sigil eq '$'
-            && ( $source_types->{ $target->name } // '' ) eq 'thread' ) {
+        if ( $ast->op eq '=' &&
+            $target->isa('Brocken::Katsuro::AST::Expr::Var') &&
+            $target->sigil eq '$' &&
+            ( $source_types->{ $target->name } // '' ) eq 'thread' ) {
             my $key     = refaddr($addr);
             my $rhs_ast = $ast->expr;
-            my $rhs_key = $rhs_ast->isa('Brocken::Katsuro::AST::Expr::Var')
-                && ( $source_types->{ $rhs_ast->name } // '' ) eq 'thread'
-                && $symbols->{ $rhs_ast->name }
-                ? refaddr( $symbols->{ $rhs_ast->name } )
-                : undef;
+            my $rhs_key
+                = $rhs_ast->isa('Brocken::Katsuro::AST::Expr::Var') &&
+                ( $source_types->{ $rhs_ast->name } // '' ) eq 'thread' &&
+                $symbols->{ $rhs_ast->name } ? refaddr( $symbols->{ $rhs_ast->name } ) : undef;
             unless ( defined $rhs_key && $rhs_key == $key ) {
                 delete $_thread_consumers->{$key};
                 $self->_thread_clear_alias_group($key);
@@ -4985,14 +4903,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $active_count--;
             my @stack_before = @$_try_cleanup_stack;
             @$_try_cleanup_stack = @saved_stack[ 0 .. $active_count - 1 ];
-            $_try_handler_depth = $handler_depth;
+            $_try_handler_depth  = $handler_depth;
             if ( $entry->{finally} ) {
                 $self->lower_block_body( $entry->{finally} );
             }
             else {
                 $entry->{restore}->();
             }
-            $_try_handler_depth = $handler_depth_before;
+            $_try_handler_depth  = $handler_depth_before;
             @$_try_cleanup_stack = @stack_before;
             $next->() unless $current_block->terminator;
         };
@@ -5018,7 +4936,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $expr = $expr->expr if $expr && $expr->isa('Brocken::Katsuro::AST::Expr::Paren');
             Carp::croak( "A tuple-returning sub must return exactly $count values at " . $self->_loc($ast) )
                 unless $expr && $expr->isa('Brocken::Katsuro::AST::Expr::List') && $expr->elements->@* == $count;
-
             my @vals;
             for my $i ( 0 .. $count - 1 ) {
                 my $raw = $self->lower_expression( $expr->elements->[$i] );
@@ -5027,7 +4944,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 }
                 push @vals, $self->maybe_convert_type( $raw, $tuple_types->[$i], $line, $col, 1 );
             }
-
             my @rc_names = sort keys %$needs_rc;
             if (@rc_names) {
                 my $hb = $symbols->{'__heap_base'} ? $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'} ) : undef;
@@ -5037,14 +4953,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # A finalizer called on the way out may clobber registers, so park each tuple element in a frame slot first.
             my @slots;
             for my $i ( 0 .. $count - 1 ) {
-                my $slot = $builder->build_alloca( $vals[$i]->type, $self->unique_value_name('%ret.tuple.' . $i), undef, $line, $col );
+                my $slot = $builder->build_alloca( $vals[$i]->type, $self->unique_value_name( '%ret.tuple.' . $i ), undef, $line, $col );
                 $builder->build_store( $vals[$i], $slot, $line, $col );
                 push @slots, $slot;
             }
             $self->_emit_handler_pops( $_try_handler_depth, $line, $col );
             my $slot_base = $current_func->params->@* - $count;
             $self->_emit_cleanup_chain(
-                scalar @$_try_cleanup_stack, $line, $col,
+                scalar @$_try_cleanup_stack,
+                $line, $col,
                 sub {
                     for my $i ( 0 .. $count - 1 ) {
                         my $v = $builder->build_load( $vals[$i]->type, $slots[$i], undef, $line, $col );
@@ -5056,7 +4973,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             );
             return;
         }
-
         if ( defined $ast->expr ) {
             my $ret_type = $current_func->return_type;
             my $val      = $self->lower_expression( $ast->expr );
@@ -5098,12 +5014,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             if ($val) {
                 my $cleanup_count = scalar @$_try_cleanup_stack;
                 if ($cleanup_count) {
+
                     # Park the return value before any finalizer runs; the cleanup chain may end in a new block whose
                     # incoming registers are not the ones holding $val.
                     my $ret_slot = $builder->build_alloca( $val->type, $self->unique_value_name('%ret.value'), undef, $line, $col );
                     $builder->build_store( $val, $ret_slot, $line, $col );
                     $self->_emit_cleanup_chain(
-                        $cleanup_count, $line, $col,
+                        $cleanup_count,
+                        $line, $col,
                         sub {
                             my $out = $builder->build_load( $val->type, $ret_slot, undef, $line, $col );
                             $builder->build_ret( $out, $line, $col );
@@ -5118,11 +5036,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 }
             }
             else {
-                $self->_emit_cleanup_chain(
-                    scalar @$_try_cleanup_stack, $line, $col,
-                    sub { $builder->build_ret( undef, $line, $col ) },
-                    0
-                );
+                $self->_emit_cleanup_chain( scalar @$_try_cleanup_stack, $line, $col, sub { $builder->build_ret( undef, $line, $col ) }, 0 );
             }
         }
         else {
@@ -5136,7 +5050,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             }
             $self->_emit_handler_pops( $_try_handler_depth, $line, $col );
             $self->_emit_cleanup_chain(
-                scalar @$_try_cleanup_stack, $line, $col,
+                scalar @$_try_cleanup_stack,
+                $line, $col,
                 sub {
                     if ( $current_func->return_type && $current_func->return_type->kind ne 'void' ) {
                         my $ret_type = $current_func->return_type;
@@ -5170,6 +5085,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $current_block = $then_block;
         $body->();
         $builder->position_at_end($current_block) if $builder->insert_block != $current_block;
+
         unless ( $current_block->terminator ) {
             $builder->build_br( $merge, $line, $col );
         }
@@ -5249,7 +5165,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_thread_state_merge( $thread_merged, $thread_elsif );
         $self->_thread_state_merge( $thread_merged, $self->_thread_state_snapshot() );
         $self->_thread_state_restore($thread_merged);
-
         $builder->position_at_end($merge_block);
         $current_block = $merge_block;
     }
@@ -5264,11 +5179,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # Each elsif link owns its own state path, just like the top-level if arm.
         my $thread_entry  = $self->_thread_state_snapshot();
         my $thread_merged = $self->_thread_state_snapshot();
-        my $body = $pair->[1];
-        my $func = $current_func;
-        my $then = $func->append_block( $self->unique_block_name('elsif_then') );
+        my $body          = $pair->[1];
+        my $func          = $current_func;
+        my $then          = $func->append_block( $self->unique_block_name('elsif_then') );
         my $next;
         my $next_idx = $idx + 1;
+
         if ( $next_idx < $all_pairs->@* ) {
             $next = $func->append_block( $self->unique_block_name('elsif_n') );
             $builder->position_at_end($current_block);
@@ -5307,7 +5223,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         push $_loop_header_blocks->@*,  $header;
         push $_loop_check_blocks->@*,   $check;
         push $_loop_exit_blocks->@*,    $exit;
-        push $_loop_handler_depths->@*, $_try_handler_depth;    # `last`/`next` pop only what a `try` inside this body pushed
+        push $_loop_handler_depths->@*, $_try_handler_depth;           # `last`/`next` pop only what a `try` inside this body pushed
         push $_loop_cleanup_depths->@*, scalar @$_try_cleanup_stack;
         $builder->build_br( $header, $line, $col );
         $builder->position_at_end($header);
@@ -5424,7 +5340,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         push $_loop_header_blocks->@*,  $incr;
         push $_loop_check_blocks->@*,   $check;
         push $_loop_exit_blocks->@*,    $exit;
-        push $_loop_handler_depths->@*, $_try_handler_depth;    # `last`/`next` pop only what a `try` inside this body pushed
+        push $_loop_handler_depths->@*, $_try_handler_depth;           # `last`/`next` pop only what a `try` inside this body pushed
         push $_loop_cleanup_depths->@*, scalar @$_try_cleanup_stack;
         my $k_slot = $builder->build_alloca( $i64_type, $self->unique_value_name('%for.k'), undef, $line, $col );
         my $zero   = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 );
@@ -5662,7 +5578,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         push $_loop_header_blocks->@*,  $incr;
         push $_loop_check_blocks->@*,   $check;
         push $_loop_exit_blocks->@*,    $exit;
-        push $_loop_handler_depths->@*, $_try_handler_depth;    # `last`/`next` pop only what a `try` inside this body pushed
+        push $_loop_handler_depths->@*, $_try_handler_depth;           # `last`/`next` pop only what a `try` inside this body pushed
         push $_loop_cleanup_depths->@*, scalar @$_try_cleanup_stack;
         $builder->build_br( $cond, $line, $col );
         $builder->position_at_end($cond);
@@ -5832,20 +5748,17 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $body_block unless keys %$_local_active_flags;
         my $hb_alloca = $symbols->{'__heap_base'} or return $body_block;
         $self->_ensure_setjmp();
-        my $hb = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
+        my $hb      = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
         my $rt_push = $self->_reflect_runtime( 'rt_push_handler', undef, $line, $col );
         my $jmp_buf = $builder->build_call( $rt_push, [$hb], undef, $line, $col );
 
         # Clear the node's has_catch word so an otherwise unhandled throw does not jump into this cleanup frame.
-        my $head_addr = $builder->build_add(
-            $hb, $self->_const_i64( Brocken::ICB::EXCEPTION_HANDLER_STACK ), undef, $line, $col
-        );
-        my $head = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $head_addr, undef, $line, $col );
+        my $head_addr = $builder->build_add( $hb, $self->_const_i64(Brocken::ICB::EXCEPTION_HANDLER_STACK), undef, $line, $col );
+        my $head      = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $head_addr, undef, $line, $col );
         my $kind_addr = $builder->build_add( $head, $self->_const_i64(16), undef, $line, $col );
         $builder->build_store( $self->_const_i64(0), $kind_addr, $line, $col );
-
-        my $sj_ret = $builder->build_call( $functions->{'setjmp'}, [$jmp_buf], undef, $line, $col );
-        my $landing = $current_func->append_block( $self->unique_block_name('local_unwind_landing') );
+        my $sj_ret     = $builder->build_call( $functions->{'setjmp'}, [$jmp_buf], undef, $line, $col );
+        my $landing    = $current_func->append_block( $self->unique_block_name('local_unwind_landing') );
         my $body_start = $current_func->append_block( $self->unique_block_name('local_unwind_body') );
         $_local_unwind_landing_block = $landing;
         my $is_exc = $builder->build_icmp( 'ne', $sj_ret, $self->_const_i64(0), undef, $line, $col );
@@ -5860,28 +5773,27 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _emit_local_handler_pop( $line, $col ) {
         return unless $_local_unwind_handler;
         my $hb_alloca = $symbols->{'__heap_base'} or return;
-        my $hb = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
-        my $rt_pop = $self->_reflect_runtime( 'rt_pop_handler', undef, $line, $col );
+        my $hb        = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
+        my $rt_pop    = $self->_reflect_runtime( 'rt_pop_handler', undef, $line, $col );
         $builder->build_call( $rt_pop, [$hb], undef, $line, $col );
         return;
     }
 
     method _emit_local_unwind_landing( $ast, $guard_body_blocks ) {
         return unless keys %$_local_active_flags;
+
         # Wasm uses the SJLJ lowering but its backend has no working longjmp path; ordinary try/catch is already
         # unavailable there, so a local program must keep the same-frame-only behavior instead of emitting a dead
         # landing with an unresolved longjmp import.
         return if $target_is_wasm && !$self->_native_eh_active;
         my ( $line, $col ) = ( $ast->line, $ast->col );
-        my $func = $current_func;
-        my $native = $self->_native_eh_active;
+        my $func    = $current_func;
+        my $native  = $self->_native_eh_active;
         my $landing = $_local_unwind_landing_block // $func->append_block( $self->unique_block_name('local_unwind_landing') );
         $builder->position_at_end($landing);
         $current_block = $landing;
-
-        my $hb_alloca = $symbols->{'__heap_base'}
-            or Carp::croak( "local cleanup requires __heap_base in " . $func->name );
-        my $hb = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
+        my $hb_alloca = $symbols->{'__heap_base'} or Carp::croak( "local cleanup requires __heap_base in " . $func->name );
+        my $hb        = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
 
         # Both dispatchers can clobber caller-saved registers, and restoring a boxed global may call into the runtime,
         # so park the exception object in a frame slot before any restore code runs.
@@ -5889,10 +5801,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ($native) {
             my $exc = $builder->build_load(
                 Brocken::Lindsay::IR::Type::ptr(),
-                $builder->build_add( $hb, $self->_const_i64( Brocken::ICB::UNWIND_EXCEPTION ), undef, $line, $col ),
+                $builder->build_add( $hb, $self->_const_i64(Brocken::ICB::UNWIND_EXCEPTION), undef, $line, $col ),
                 undef, $line, $col
             );
-            $exception_slot = $builder->build_alloca( Brocken::Lindsay::IR::Type::ptr(), $self->unique_value_name('%local.eh.exc'), undef, $line, $col );
+            $exception_slot
+                = $builder->build_alloca( Brocken::Lindsay::IR::Type::ptr(), $self->unique_value_name('%local.eh.exc'), undef, $line, $col );
             $builder->build_store( $exc, $exception_slot, $line, $col );
         }
         else {
@@ -5910,24 +5823,23 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $builder->position_at_end($skip);
             $current_block = $skip;
         }
-
         my $cont = $func->append_block( $self->unique_block_name('local_unwind_cont') );
         if ($native) {
-            my $exc = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $exception_slot, undef, $line, $col );
+            my $exc    = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $exception_slot, undef, $line, $col );
             my $resume = $self->_reflect_runtime( $self->_native_resume_helper, undef, $line, $col );
             $builder->build_call( $resume, [$exc], undef, $line, $col );
         }
         else {
-            my $head_addr = $builder->build_add(
-                $hb, $self->_const_i64( Brocken::ICB::EXCEPTION_HANDLER_STACK ), undef, $line, $col
-            );
-            my $head = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $head_addr, undef, $line, $col );
-            my $jmp_buf = $builder->build_load(
-                Brocken::Lindsay::IR::Type::ptr(), $builder->build_add( $head, $self->_const_i64(8), undef, $line, $col ),
+            my $head_addr = $builder->build_add( $hb, $self->_const_i64(Brocken::ICB::EXCEPTION_HANDLER_STACK), undef, $line, $col );
+            my $head      = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $head_addr, undef, $line, $col );
+            my $jmp_buf   = $builder->build_load(
+                Brocken::Lindsay::IR::Type::ptr(),
+                $builder->build_add( $head, $self->_const_i64(8), undef, $line, $col ),
                 undef, $line, $col
             );
             my $longjmp = $self->_ensure_extern(
-                'longjmp', Brocken::Lindsay::IR::Type::i64(),
+                'longjmp',
+                Brocken::Lindsay::IR::Type::i64(),
                 [ Brocken::Lindsay::IR::Type::ptr(), Brocken::Lindsay::IR::Type::i64() ]
             );
             $builder->build_call( $longjmp, [ $jmp_buf, $self->_const_i64(1) ], undef, $line, $col );
@@ -5937,24 +5849,20 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $current_block = $cont;
         my $ret_type = $func->return_type;
         if ( $ret_type && $ret_type->kind ne 'void' ) {
-            $builder->build_ret(
-                Brocken::Lindsay::IR::Constant->new( type => $ret_type, value => 0 ), $line, $col
-            );
+            $builder->build_ret( Brocken::Lindsay::IR::Constant->new( type => $ret_type, value => 0 ), $line, $col );
         }
         else {
             $builder->build_ret( undef, $line, $col );
         }
-
-        if ($native && @$guard_body_blocks) {
+        if ( $native && @$guard_body_blocks ) {
             $func->add_unwind_region(
-                {
-                body_blocks => $guard_body_blocks,
-                landing     => $landing->name,
-                merge       => $cont->name,
-                has_catch   => 0,
-                has_finally => 1,
-                line        => $line,
-                col         => $col,
+                {   body_blocks => $guard_body_blocks,
+                    landing     => $landing->name,
+                    merge       => $cont->name,
+                    has_catch   => 0,
+                    has_finally => 1,
+                    line        => $line,
+                    col         => $col
                 }
             );
         }
@@ -5974,6 +5882,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $hb_alloca = $symbols->{'__heap_base'} or Carp::croak( "try/catch requires __heap_base at " . $self->_loc($ast) );
         my $hb        = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_alloca, undef, $line, $col );
         my $native    = $self->_native_eh_active;
+
         # Native EH has no jmp_buf to longjmp into, but every `try` still pushes a marker node on the ICB handler stack.
         # `rt_native_throw` uses it to tell an active user unwind scope (catch or finally) from the hidden cleanup-only
         # regions installed by frames that localized a package global. Without that distinction a bare unhandled throw
@@ -5991,6 +5900,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         # --- setup block ---
         if ($native) {
+
             # The personality owns dispatch and the linker's LSDA maps the body's code range to $landing_block. The
             # marker is still pushed so a bare `throw` in a program with no active `try` falls through instead of being
             # consumed by a hidden local-cleanup landing. A finally-only `try` counts here too: on SEH it keeps its
@@ -6031,12 +5941,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # so a `return`/`last`/`next` that leaves the body must pop it (F4). A finalizer is active for non-local exits in
         # both modes, so record it while lowering the body.
         my %blocks_before_body = map { $_->name => 1 } $func->blocks->@*;
-        my $local_base = scalar @$_try_cleanup_stack;
-        $_try_handler_depth++ if !$native || $native_handler_marker;
+        my $local_base         = scalar @$_try_cleanup_stack;
+        $_try_handler_depth++                                           if !$native || $native_handler_marker;
         push $_try_cleanup_stack->@*, { finally => $ast->finally_body } if $finally_block;
         $self->lower_block_body( $ast->try_body );
         my @body_local_cleanups = $self->_take_local_cleanups($local_base);
-        $_try_handler_depth-- if !$native || $native_handler_marker;
+        $_try_handler_depth--       if !$native || $native_handler_marker;
         pop $_try_cleanup_stack->@* if $finally_block && !$catch_block;
 
         # Capture the blocks created by the body by identity, not by index: lowering can insert helper blocks ahead of
@@ -6075,24 +5985,26 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # A `local` declared in the try body is out of scope before the catch/finally body runs, so restore it on the
         # exception path too. Locals from enclosing scopes are restored by those scopes' own unwinding paths.
         $self->_emit_local_cleanups( $line, $col, @body_local_cleanups );
-
         my ( $catch_name, $saved_catch_sym );
         if ($native) {
+
             # The personality publishes the chosen action and exception object in the ICB before _Unwind_SetIP hands
             # control here. Park the exception pointer in a frame slot because the finalizer may call anything.
-            my $i64_ty  = Brocken::Lindsay::IR::Type::i64();
-            my $action  = $builder->build_load(
+            my $i64_ty = Brocken::Lindsay::IR::Type::i64();
+            my $action = $builder->build_load(
                 $i64_ty,
-                $builder->build_add( $hb,
-                    Brocken::Lindsay::IR::Constant->new( type => $i64_ty, value => Brocken::ICB::UNWIND_ACTION ),
-                    undef, $line, $col ),
+                $builder->build_add(
+                    $hb,   Brocken::Lindsay::IR::Constant->new( type => $i64_ty, value => Brocken::ICB::UNWIND_ACTION ),
+                    undef, $line, $col
+                ),
                 undef, $line, $col
             );
             my $exc_ptr = $builder->build_load(
                 Brocken::Lindsay::IR::Type::ptr(),
-                $builder->build_add( $hb,
-                    Brocken::Lindsay::IR::Constant->new( type => $i64_ty, value => Brocken::ICB::UNWIND_EXCEPTION ),
-                    undef, $line, $col ),
+                $builder->build_add(
+                    $hb,   Brocken::Lindsay::IR::Constant->new( type => $i64_ty, value => Brocken::ICB::UNWIND_EXCEPTION ),
+                    undef, $line, $col
+                ),
                 undef, $line, $col
             );
             $exception_slot = $builder->build_alloca( Brocken::Lindsay::IR::Type::ptr(), $self->unique_value_name('%eh.exc'), undef, $line, $col );
@@ -6111,15 +6023,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 else {
                     $builder->build_br( $cleanup_block, $line, $col );
                 }
-
                 $builder->position_at_end($cleanup_block);
                 $current_block = $cleanup_block;
                 my $cleanup_local_base = scalar @$_try_cleanup_stack;
                 $self->lower_block_body( $ast->finally_body );
                 my @cleanup_local_cleanups = $self->_take_local_cleanups($cleanup_local_base);
-                my $exc    = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $exception_slot, undef, $line, $col );
-                my $resume = $self->_reflect_runtime( $self->_native_resume_helper, $ast, $line, $col );
-                my $cont   = $func->append_block( $self->unique_block_name('eh_resume_cont') );
+                my $exc                    = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $exception_slot, undef, $line, $col );
+                my $resume                 = $self->_reflect_runtime( $self->_native_resume_helper, $ast, $line, $col );
+                my $cont                   = $func->append_block( $self->unique_block_name('eh_resume_cont') );
+
                 unless ( $current_block->terminator ) {
                     $self->_emit_local_cleanups( $line, $col, @cleanup_local_cleanups );
                     $builder->build_call( $resume, [$exc], undef, $line, $col );
@@ -6144,10 +6056,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
                 # A native raise does not return on the success path, so the raise helper has no chance to delete its
                 # wrapper. The ICB's thrown_value box is independent of it, so free the wrapper here before binding $e.
-                my $exc = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $exception_slot, undef, $line, $col );
+                my $exc     = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $exception_slot, undef, $line, $col );
                 my $cleanup = $self->_reflect_runtime( $self->_native_cleanup_helper, $ast, $line, $col );
-                my $zero = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
-                $builder->build_call( $cleanup, [$zero, $exc], undef, $line, $col );
+                my $zero    = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
+                $builder->build_call( $cleanup, [ $zero, $exc ], undef, $line, $col );
             }
         }
 
@@ -6180,8 +6092,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $self->_build_incref( $thrown_val, $line, $col );
             $builder->build_store( $thrown_val, $alloca, $line, $col );
         }
-
         if ( !$native || $native_handler_marker ) {
+
             # Pop the SJLJ handler or native dispatch marker from ICB. The heap base was reloaded above because a longjmp
             # clobbers registers; on the native path the reload also keeps the marker pop independent of caller-saved
             # state the unwinder may have repurposed.
@@ -6250,14 +6162,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # Static EH facts for the later table-driven path. The current SJLJ lowering still owns control flow, but codegen
         # and the linker can now resolve each protected body and its landing block to machine-code offsets.
         $func->add_unwind_region(
-            {
-            body_blocks => \@body_blocks,
-            landing     => $landing_block->name,
-            merge       => $merge_block->name,
-            has_catch   => $catch_block ? 1 : 0,
-            has_finally => $finally_block ? 1 : 0,
-            line        => $line,
-            col         => $col,
+            {   body_blocks => \@body_blocks,
+                landing     => $landing_block->name,
+                merge       => $merge_block->name,
+                has_catch   => $catch_block   ? 1 : 0,
+                has_finally => $finally_block ? 1 : 0,
+                line        => $line,
+                col         => $col
             }
         );
     }
@@ -6311,7 +6222,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ($native) {
             $self->_build_incref( $boxed, $line, $col );
             $raise_status = $builder->build_call( $rt_throw, [ $hb, $boxed ], undef, $line, $col );
-            my $zero = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
+            my $zero      = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
             my $unhandled = $builder->build_icmp( 'ne', $raise_status, $zero, undef, $line, $col );
             $builder->build_cond_br( $unhandled, $unhandled_block, $cont_block, $line, $col );
             $builder->position_at_end($do_throw_block);
@@ -6323,7 +6234,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # catch-capable handler exists, which is also the unhandled path here.
             $self->_build_incref( $boxed, $line, $col );
             $raise_status = $builder->build_call( $rt_throw, [ $hb, $boxed ], undef, $line, $col );
-            my $zero = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
+            my $zero      = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
             my $unhandled = $builder->build_icmp( 'eq', $raise_status, $zero, undef, $line, $col );
             $builder->build_cond_br( $unhandled, $do_throw_block, $unhandled_block, $line, $col );
 
@@ -6403,16 +6314,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Write one buffer through the fd stored in a handle descriptor. This is shared by standard streams and file handles
     # returned by `open`, so both stay on the same small fd-backed I/O layer. A failed write latches the error word.
     method _emit_fd_write_call( $handle_ptr, $buf, $len, $line, $col ) {
-        my $ptr = Brocken::Lindsay::IR::Type::ptr();
-        my $i64 = Brocken::Lindsay::IR::Type::i64();
-        my $fd = $builder->build_load(
-            $i64, $builder->build_add( $handle_ptr, $self->_const_i64(8), undef, $line, $col ), undef, $line, $col
-        );
+        my $ptr   = Brocken::Lindsay::IR::Type::ptr();
+        my $i64   = Brocken::Lindsay::IR::Type::i64();
+        my $fd    = $builder->build_load( $i64, $builder->build_add( $handle_ptr, $self->_const_i64(8), undef, $line, $col ), undef, $line, $col );
         my $write = $self->_ensure_extern( $self->_crt_name('write'), $i64, [ $i64, $ptr, $i64 ] );
         $self->_emit_fuel_check( $line, $col );
         my $written = $builder->build_call( $write, [ $fd, $buf, $len ], undef, $line, $col );
-        my $zero = $self->_const_i64(0);
-        my $failed = $builder->build_icmp( 'slt', $written, $zero, undef, $line, $col );
+        my $zero    = $self->_const_i64(0);
+        my $failed  = $builder->build_icmp( 'slt', $written, $zero, undef, $line, $col );
         $self->_record_handle_error( $handle_ptr, $failed, $line, $col );
         my $false = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i1(), value => 0 );
         return $builder->build_icmp( 'eq', $failed, $false, undef, $line, $col );
@@ -6421,8 +6330,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # `open(mode, path)` returns an opaque fd-backed descriptor. The mode is a compile-time literal so its access bits
     # and libc flags can both be folded without runtime string work. Wasm has no file IO imports yet.
     method _lower_io_open( $ast, $line, $col ) {
-        Carp::croak( "Brocken I/O: file-backed handles are not supported on Wasm yet at " . $self->_loc($ast) )
-            if $target_is_wasm;
+        Carp::croak( "Brocken I/O: file-backed handles are not supported on Wasm yet at " . $self->_loc($ast) ) if $target_is_wasm;
         my $args = $ast->args;
         Carp::croak( "Brocken I/O: open expects (mode, path) at " . $self->_loc($ast) ) unless @$args == 2;
         my $mode_arg = $args->[0];
@@ -6432,35 +6340,28 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # Flags are the common POSIX/CRT values: RDONLY 0, WRONLY 1, RDWR 2, CREAT 0x40, EXCL 0x80, TRUNC 0x200,
         # APPEND 0x400. The descriptor's mode word keeps the simpler read/write bits for output validation.
         my $mode_str = $mode_arg->value;
-        my ( $flags, $mode_bits ) = $mode_str eq 'r'   ? ( 0x000, 1 ) :
-                                    $mode_str eq 'r+'  ? ( 0x002, 3 ) :
-                                    $mode_str eq 'w'   ? ( 0x241, 2 ) :
-                                    $mode_str eq 'w+'  ? ( 0x242, 3 ) :
-                                    $mode_str eq 'a'   ? ( 0x441, 2 ) :
-                                    $mode_str eq 'a+'  ? ( 0x442, 3 ) :
-                                    $mode_str eq 'x'   ? ( 0x0c1, 2 ) :
-                                    $mode_str eq 'x+'  ? ( 0x0c2, 3 ) :
-                                    Carp::croak( "Brocken I/O: unsupported open mode '$mode_str' at " . $self->_loc($mode_arg) );
-
+        my ( $flags, $mode_bits )
+            = $mode_str eq 'r' ? ( 0x000, 1 ) :
+            $mode_str eq 'r+'  ? ( 0x002, 3 ) :
+            $mode_str eq 'w'   ? ( 0x241, 2 ) :
+            $mode_str eq 'w+'  ? ( 0x242, 3 ) :
+            $mode_str eq 'a'   ? ( 0x441, 2 ) :
+            $mode_str eq 'a+'  ? ( 0x442, 3 ) :
+            $mode_str eq 'x'   ? ( 0x0c1, 2 ) :
+            $mode_str eq 'x+'  ? ( 0x0c2, 3 ) :
+            Carp::croak( "Brocken I/O: unsupported open mode '$mode_str' at " . $self->_loc($mode_arg) );
         my $i64  = Brocken::Lindsay::IR::Type::i64();
-        my $path = $self->_stringify_value( $self->_lower_in_list_context($args->[1]), $ast, $line, $col );
-        my $obj  = $self->_emit_io_handle_skeleton(
-            $self->_const_i64($mode_bits),
-            $self->_io_error_word( $mode_bits, $line, $col ),
-            $line, $col
-        );
+        my $path = $self->_stringify_value( $self->_lower_in_list_context( $args->[1] ), $ast, $line, $col );
+        my $obj  = $self->_emit_io_handle_skeleton( $self->_const_i64($mode_bits), $self->_io_error_word( $mode_bits, $line, $col ), $line, $col );
         my $open = $self->_ensure_extern( $self->_crt_name('open'), $i64, [ $i64, $i64, $i64 ] );
         $self->_emit_fuel_check( $line, $col );
-        my $fd = $builder->build_call(
-            $open, [ $path, $self->_const_i64($flags), $self->_const_i64(0666) ], undef, $line, $col
-        );
+        my $fd = $builder->build_call( $open, [ $path, $self->_const_i64($flags), $self->_const_i64(0666) ], undef, $line, $col );
+
         # CRT `open` returns a 32-bit int; a failed call can leave the high half of RAX zero, so test the low word
         # rather than the full i64 value before latching the descriptor error.
         my $fd32 = $builder->build_and( $fd, $self->_const_i64(0xffffffff), undef, $line, $col );
         $self->_record_handle_error( $obj, $builder->build_icmp( 'eq', $fd32, $self->_const_i64(0xffffffff), undef, $line, $col ), $line, $col );
-        $builder->build_store(
-            $fd, $builder->build_add( $obj, $self->_const_i64(8), undef, $line, $col ), $line, $col
-        );
+        $builder->build_store( $fd, $builder->build_add( $obj, $self->_const_i64(8), undef, $line, $col ), $line, $col );
         return $obj;
     }
 
@@ -6468,45 +6369,36 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # accepted in this slice; standard handles are process-owned and must not be closed by generated code. A read
     # handle's side buffer is released here through the pointer packed into its error word.
     method _lower_io_close( $ast, $line, $col ) {
-        Carp::croak( "Brocken I/O: file-backed handles are not supported on Wasm yet at " . $self->_loc($ast) )
-            if $target_is_wasm;
+        Carp::croak( "Brocken I/O: file-backed handles are not supported on Wasm yet at " . $self->_loc($ast) ) if $target_is_wasm;
         my $args = $ast->args;
         Carp::croak( "Brocken I/O: close expects one handle at " . $self->_loc($ast) ) unless @$args == 1;
         my $h = $self->lower_expression( $args->[0] );
-        Carp::croak( "Brocken I/O: close expects a ptr handle at " . $self->_loc($args->[0]) )
-            unless $h->type->kind eq 'ptr';
-        my $i64 = Brocken::Lindsay::IR::Type::i64();
-        my $fd  = $builder->build_load(
-            $i64, $builder->build_add( $h, $self->_const_i64(8), undef, $line, $col ), undef, $line, $col
-        );
+        Carp::croak( "Brocken I/O: close expects a ptr handle at " . $self->_loc( $args->[0] ) ) unless $h->type->kind eq 'ptr';
+        my $i64   = Brocken::Lindsay::IR::Type::i64();
+        my $fd    = $builder->build_load( $i64, $builder->build_add( $h, $self->_const_i64(8), undef, $line, $col ), undef, $line, $col );
         my $close = $self->_ensure_extern( $self->_crt_name('close'), $i64, [$i64] );
         $self->_emit_fuel_check( $line, $col );
         my $result = $builder->build_call( $close, [$fd], undef, $line, $col );
         $self->_record_handle_error( $h, $builder->build_icmp( 'ne', $result, $self->_const_i64(0), undef, $line, $col ), $line, $col );
-        my $ok = $builder->build_icmp( 'eq', $result, $self->_const_i64(0), undef, $line, $col );
-
-        my $state = $self->_io_input_state_ptr( $h, $line, $col );
-        my $null = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 );
+        my $ok        = $builder->build_icmp( 'eq', $result, $self->_const_i64(0), undef, $line, $col );
+        my $state     = $self->_io_input_state_ptr( $h, $line, $col );
+        my $null      = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 );
         my $has_state = $builder->build_icmp( 'ne', $state, $null, undef, $line, $col );
-        my $free_b  = $current_func->append_block( $self->unique_block_name('io_close_free') );
-        my $done_b  = $current_func->append_block( $self->unique_block_name('io_close_done') );
+        my $free_b    = $current_func->append_block( $self->unique_block_name('io_close_free') );
+        my $done_b    = $current_func->append_block( $self->unique_block_name('io_close_done') );
         $builder->build_cond_br( $has_state, $free_b, $done_b, $line, $col );
-
         $builder->position_at_end($free_b);
         $current_block = $free_b;
         my $free = $self->_ensure_extern( 'free', Brocken::Lindsay::IR::Type::i64(), [ Brocken::Lindsay::IR::Type::ptr() ] );
         $self->_emit_fuel_check( $line, $col );
         $builder->build_call( $free, [$state], undef, $line, $col );
+
         # The error word still carries the stale pointer, so clear the packed bits to avoid a double free if a source
         # program closes the same descriptor twice. The low error bit stays intact.
         my $err_slot = $builder->build_add( $h, $self->_const_i64(24), undef, $line, $col );
         my $err_word = $builder->build_load( $i64, $err_slot, undef, $line, $col );
-        $builder->build_store(
-            $builder->build_and( $err_word, $self->_const_i64($IO_MODE_MASK), undef, $line, $col ),
-            $err_slot, $line, $col
-        );
+        $builder->build_store( $builder->build_and( $err_word, $self->_const_i64($IO_MODE_MASK), undef, $line, $col ), $err_slot, $line, $col );
         $builder->build_br( $done_b, $line, $col );
-
         $builder->position_at_end($done_b);
         $current_block = $done_b;
         return $ok;
@@ -6515,10 +6407,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Latch an I/O failure into the handle's error word without losing an earlier error or a packed input-buffer
     # pointer. The select keeps the branch-free path: success keeps the old low byte, failure sets its error bit.
     method _record_handle_error( $handle_ptr, $failed, $line, $col ) {
-        my $i64_t    = Brocken::Lindsay::IR::Type::i64();
-        my $err_slot = $builder->build_add( $handle_ptr, $self->_const_i64(24), undef, $line, $col );
-        my $previous = $builder->build_load( $i64_t, $err_slot, undef, $line, $col );
-        my $pointer_bits = $builder->build_and( $previous, $self->_const_i64(-256), undef, $line, $col );
+        my $i64_t        = Brocken::Lindsay::IR::Type::i64();
+        my $err_slot     = $builder->build_add( $handle_ptr, $self->_const_i64(24), undef, $line, $col );
+        my $previous     = $builder->build_load( $i64_t, $err_slot, undef, $line, $col );
+        my $pointer_bits = $builder->build_and( $previous, $self->_const_i64(-256),          undef, $line, $col );
         my $old_error    = $builder->build_and( $previous, $self->_const_i64($IO_MODE_MASK), undef, $line, $col );
         my $new_error    = $builder->build_select( $failed, $self->_const_i64(1), $old_error, undef, $line, $col );
         my $updated      = $builder->build_or( $pointer_bits, $new_error, undef, $line, $col );
@@ -6531,63 +6423,48 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $handle_expr = $ast->handle_expr;
         if ($handle_expr) {
             my $h = $self->lower_expression($handle_expr);
-            Carp::croak( "Brocken I/O: $name expects a ptr handle at " . $self->_loc($handle_expr) )
-                unless $h->type->kind eq 'ptr';
+            Carp::croak( "Brocken I/O: $name expects a ptr handle at " . $self->_loc($handle_expr) ) unless $h->type->kind eq 'ptr';
             return $h;
         }
-
         if ( my $handle = $ast->handle ) {
-            my $layout = $IO_HANDLE_LAYOUT{$handle}
-                or Carp::croak( "Brocken I/O: unknown input handle '$handle' at " . $self->_loc($ast) );
-            Carp::croak( "Brocken I/O: '$handle' is not an input handle at " . $self->_loc($ast) )
-                unless $layout->{mode} & 1;
+            my $layout = $IO_HANDLE_LAYOUT{$handle} or Carp::croak( "Brocken I/O: unknown input handle '$handle' at " . $self->_loc($ast) );
+            Carp::croak( "Brocken I/O: '$handle' is not an input handle at " . $self->_loc($ast) ) unless $layout->{mode} & 1;
             return $self->_emit_handle_ptr( $handle, $line, $col );
         }
-
         my @args = $ast->args->@*;
         Carp::croak( "Brocken I/O: $name expects at most one handle at " . $self->_loc($ast) ) if @args > 1;
         return $self->_emit_handle_ptr( 'STDIN', $line, $col ) unless @args;
-
         my $arg = $args[0];
         if ( $arg->isa('Brocken::Katsuro::AST::Expr::Ident') && $IO_HANDLE_LAYOUT{ $arg->name } ) {
             return $self->_io_resolve_input_handle(
-                Brocken::Katsuro::AST::Expr::Call->new(
-                    $self->_pos_token($arg), func_name => $name, handle => $arg->name, builtin_io => 1
-                ),
-                $name, $line, $col
-            );
+                Brocken::Katsuro::AST::Expr::Call->new( $self->_pos_token($arg), func_name => $name, handle => $arg->name, builtin_io => 1 ),
+                $name, $line, $col );
         }
         my $h = $self->lower_expression($arg);
-        Carp::croak( "Brocken I/O: $name expects a ptr handle at " . $self->_loc($arg) )
-            unless $h->type->kind eq 'ptr';
+        Carp::croak( "Brocken I/O: $name expects a ptr handle at " . $self->_loc($arg) ) unless $h->type->kind eq 'ptr';
         return $h;
     }
 
     # Refill the raw read-ahead buffer from the descriptor's fd. A failed or empty read is EOF for these purposes and
     # latches the error word on failure; a successful read leaves the whole chunk unconsumed.
     method _io_fill_input_buffer( $handle, $buffer_slot, $cap_slot, $start_slot, $end_slot, $eof_slot, $line, $col ) {
-        my $ptr = Brocken::Lindsay::IR::Type::ptr();
-        my $i64 = Brocken::Lindsay::IR::Type::i64();
-        my $fd  = $builder->build_load(
-            $i64, $builder->build_add( $handle, $self->_const_i64(8), undef, $line, $col ), undef, $line, $col
-        );
-        my $buf = $builder->build_load( $ptr, $buffer_slot, undef, $line, $col );
-        my $cap = $builder->build_load( $i64, $cap_slot, undef, $line, $col );
+        my $ptr  = Brocken::Lindsay::IR::Type::ptr();
+        my $i64  = Brocken::Lindsay::IR::Type::i64();
+        my $fd   = $builder->build_load( $i64, $builder->build_add( $handle, $self->_const_i64(8), undef, $line, $col ), undef, $line, $col );
+        my $buf  = $builder->build_load( $ptr, $buffer_slot,                                                             undef, $line, $col );
+        my $cap  = $builder->build_load( $i64, $cap_slot,                                                                undef, $line, $col );
         my $read = $self->_ensure_extern( $self->_crt_name('read'), $i64, [ $i64, $ptr, $i64 ] );
         $self->_emit_fuel_check( $line, $col );
         my $n = $builder->build_call( $read, [ $fd, $buf, $cap ], undef, $line, $col );
-
         $builder->build_store( $self->_const_i64(0), $start_slot, $line, $col );
-        $builder->build_store( $self->_const_i64(0), $end_slot, $line, $col );
+        $builder->build_store( $self->_const_i64(0), $end_slot,   $line, $col );
         my $failed = $builder->build_icmp( 'slt', $n, $self->_const_i64(0), undef, $line, $col );
         $self->_record_handle_error( $handle, $failed, $line, $col );
         my $count = $builder->build_select( $failed, $self->_const_i64(0), $n, undef, $line, $col );
         $builder->build_store( $count, $end_slot, $line, $col );
         my $at_eof = $builder->build_icmp( 'sle', $n, $self->_const_i64(0), undef, $line, $col );
-        $builder->build_store(
-            $builder->build_select( $at_eof, $self->_const_i64(1), $self->_const_i64(0), undef, $line, $col ),
-            $eof_slot, $line, $col
-        );
+        $builder->build_store( $builder->build_select( $at_eof, $self->_const_i64(1), $self->_const_i64(0), undef, $line, $col ),
+            $eof_slot, $line, $col );
         return $n;
     }
 
@@ -6596,42 +6473,35 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _io_byte_string( $src, $len, $hb, $line, $col ) {
         my $i64  = Brocken::Lindsay::IR::Type::i64();
         my $i8   = Brocken::Lindsay::IR::Type::i8();
-        my $bump = $functions->{'Brocken::Runtime::bump_alloc'}
-            or Carp::croak("Runtime function bump_alloc not found while reading a line at line $line, col $col");
+        my $bump = $functions->{'Brocken::Runtime::bump_alloc'} or
+            Carp::croak("Runtime function bump_alloc not found while reading a line at line $line, col $col");
         $self->_emit_fuel_check( $line, $col );
-        my $dest = $builder->build_call(
-            $bump, [ $hb, $builder->build_add( $len, $self->_const_i64(1), undef, $line, $col ) ], undef, $line, $col
-        );
-
+        my $dest = $builder->build_call( $bump, [ $hb, $builder->build_add( $len, $self->_const_i64(1), undef, $line, $col ) ], undef, $line, $col );
         my $i_slot = $builder->build_alloca( $i64, $self->unique_value_name('%io_line.i'), undef, $line, $col );
         $builder->build_store( $self->_const_i64(0), $i_slot, $line, $col );
         my $cond_b = $current_func->append_block( $self->unique_block_name('io_line_copy_cond') );
         my $body_b = $current_func->append_block( $self->unique_block_name('io_line_copy_body') );
         my $done_b = $current_func->append_block( $self->unique_block_name('io_line_copy_done') );
         $builder->build_br( $cond_b, $line, $col );
-
         $builder->position_at_end($cond_b);
         $current_block = $cond_b;
         my $i        = $builder->build_load( $i64, $i_slot, undef, $line, $col );
         my $has_byte = $builder->build_icmp( 'slt', $i, $len, undef, $line, $col );
         $builder->build_cond_br( $has_byte, $body_b, $done_b, $line, $col );
-
         $builder->position_at_end($body_b);
         $current_block = $body_b;
-        my $src_addr = $builder->build_add( $src, $i, undef, $line, $col );
+        my $src_addr = $builder->build_add( $src,  $i, undef, $line, $col );
         my $dst_addr = $builder->build_add( $dest, $i, undef, $line, $col );
-        my $byte = $builder->build_load( $i8, $src_addr, undef, $line, $col );
+        my $byte     = $builder->build_load( $i8, $src_addr, undef, $line, $col );
         $builder->build_store( $byte, $dst_addr, $line, $col, $i8 );
-        $builder->build_store(
-            $builder->build_add( $i, $self->_const_i64(1), undef, $line, $col ), $i_slot, $line, $col
-        );
+        $builder->build_store( $builder->build_add( $i, $self->_const_i64(1), undef, $line, $col ), $i_slot, $line, $col );
         $builder->build_br( $cond_b, $line, $col );
-
         $builder->position_at_end($done_b);
         $current_block = $done_b;
         $builder->build_store(
             Brocken::Lindsay::IR::Constant->new( type => $i8, value => 0 ),
-            $builder->build_add( $dest, $len, undef, $line, $col ), $line, $col, $i8
+            $builder->build_add( $dest, $len, undef, $line, $col ),
+            $line, $col, $i8
         );
         return $dest;
     }
@@ -6640,200 +6510,157 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # The raw buffer's start cursor advances past every consumed byte, so `eof` sees buffered data as not-yet-EOF like
     # Perl. Long lines are accumulated through the managed `str_concat` helper across as many raw refills as needed.
     method _lower_io_readline( $ast, $line, $col ) {
-        Carp::croak( "Brocken I/O: file-backed handles are not supported on Wasm yet at " . $self->_loc($ast) )
-            if $target_is_wasm;
+        Carp::croak( "Brocken I/O: file-backed handles are not supported on Wasm yet at " . $self->_loc($ast) ) if $target_is_wasm;
         my $h     = $self->_io_resolve_input_handle( $ast, 'readline', $line, $col );
         my $state = $self->_io_input_state_ptr( $h, $line, $col );
         my ( $buffer_slot, $cap_slot, $start_slot, $end_slot, $eof_slot ) = $self->_io_input_fields( $state, $line, $col );
-
-        my $ptr  = Brocken::Lindsay::IR::Type::ptr();
-        my $dyn  = Brocken::Lindsay::IR::Type::dynamic();
-        my $i64  = Brocken::Lindsay::IR::Type::i64();
-        my $null = Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 );
-        my $null_any = Brocken::Lindsay::IR::Constant->new( type => $dyn, value => 0 );
-        my $hb   = $self->_hash_heap_base( $line, $col );
-        my $concat = $self->_reflect_runtime( 'str_concat', $ast, $line, $col );
-
-        my $acc_slot    = $builder->build_alloca( $ptr, $self->unique_value_name('%io_line.acc'), undef, $line, $col );
-        my $result_slot = $builder->build_alloca( $ptr, $self->unique_value_name('%io_line.result'), undef, $line, $col );
-        my $any_result_slot = $builder->build_alloca( $dyn, $self->unique_value_name('%io_line.value'), undef, $line, $col );
-        my $any_slot    = $builder->build_alloca( $i64, $self->unique_value_name('%io_line.any'), undef, $line, $col );
-        my $i_slot      = $builder->build_alloca( $i64, $self->unique_value_name('%io_line.scan'), undef, $line, $col );
-        my $found_slot  = $builder->build_alloca( $i64, $self->unique_value_name('%io_line.found'), undef, $line, $col );
-        $builder->build_store( $self->_reflect_rodata(''), $acc_slot, $line, $col );
-        $builder->build_store( $null, $result_slot, $line, $col );
-        $builder->build_store( $null_any, $any_result_slot, $line, $col );
-        $builder->build_store( $self->_const_i64(0), $any_slot, $line, $col );
-
-        my $no_state_b = $current_func->append_block( $self->unique_block_name('io_readline_no_state') );
-        my $scan_b     = $current_func->append_block( $self->unique_block_name('io_readline_scan') );
-        my $scan_loop_b= $current_func->append_block( $self->unique_block_name('io_readline_loop') );
-        my $scan_cond_b= $current_func->append_block( $self->unique_block_name('io_readline_cond') );
-        my $scan_char_b= $current_func->append_block( $self->unique_block_name('io_readline_char') );
-        my $scan_next_b= $current_func->append_block( $self->unique_block_name('io_readline_next') );
-        my $found_b    = $current_func->append_block( $self->unique_block_name('io_readline_found') );
-        my $emit_b     = $current_func->append_block( $self->unique_block_name('io_readline_emit') );
-        my $miss_b     = $current_func->append_block( $self->unique_block_name('io_readline_miss') );
-        my $drain_b    = $current_func->append_block( $self->unique_block_name('io_readline_drain') );
-        my $choose_b   = $current_func->append_block( $self->unique_block_name('io_readline_choose') );
-        my $fill_b     = $current_func->append_block( $self->unique_block_name('io_readline_fill') );
-        my $save_b     = $current_func->append_block( $self->unique_block_name('io_readline_save') );
-        my $do_fill_b  = $current_func->append_block( $self->unique_block_name('io_readline_refill') );
-        my $done_b     = $current_func->append_block( $self->unique_block_name('io_readline_done') );
-        my $null_b     = $current_func->append_block( $self->unique_block_name('io_readline_null') );
-        my $final_b    = $current_func->append_block( $self->unique_block_name('io_readline_final') );
-        my $box_b      = $current_func->append_block( $self->unique_block_name('io_readline_box') );
-        my $undef_b    = $current_func->append_block( $self->unique_block_name('io_readline_undef') );
-        my $value_b    = $current_func->append_block( $self->unique_block_name('io_readline_value') );
-
-        my $has_state = $builder->build_icmp( 'ne', $state, $null, undef, $line, $col );
+        my $ptr             = Brocken::Lindsay::IR::Type::ptr();
+        my $dyn             = Brocken::Lindsay::IR::Type::dynamic();
+        my $i64             = Brocken::Lindsay::IR::Type::i64();
+        my $null            = Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 );
+        my $null_any        = Brocken::Lindsay::IR::Constant->new( type => $dyn, value => 0 );
+        my $hb              = $self->_hash_heap_base( $line, $col );
+        my $concat          = $self->_reflect_runtime( 'str_concat', $ast, $line, $col );
+        my $acc_slot        = $builder->build_alloca( $ptr, $self->unique_value_name('%io_line.acc'),    undef, $line, $col );
+        my $result_slot     = $builder->build_alloca( $ptr, $self->unique_value_name('%io_line.result'), undef, $line, $col );
+        my $any_result_slot = $builder->build_alloca( $dyn, $self->unique_value_name('%io_line.value'),  undef, $line, $col );
+        my $any_slot        = $builder->build_alloca( $i64, $self->unique_value_name('%io_line.any'),    undef, $line, $col );
+        my $i_slot          = $builder->build_alloca( $i64, $self->unique_value_name('%io_line.scan'),   undef, $line, $col );
+        my $found_slot      = $builder->build_alloca( $i64, $self->unique_value_name('%io_line.found'),  undef, $line, $col );
+        $builder->build_store( $self->_reflect_rodata(''), $acc_slot,        $line, $col );
+        $builder->build_store( $null,                      $result_slot,     $line, $col );
+        $builder->build_store( $null_any,                  $any_result_slot, $line, $col );
+        $builder->build_store( $self->_const_i64(0),       $any_slot,        $line, $col );
+        my $no_state_b  = $current_func->append_block( $self->unique_block_name('io_readline_no_state') );
+        my $scan_b      = $current_func->append_block( $self->unique_block_name('io_readline_scan') );
+        my $scan_loop_b = $current_func->append_block( $self->unique_block_name('io_readline_loop') );
+        my $scan_cond_b = $current_func->append_block( $self->unique_block_name('io_readline_cond') );
+        my $scan_char_b = $current_func->append_block( $self->unique_block_name('io_readline_char') );
+        my $scan_next_b = $current_func->append_block( $self->unique_block_name('io_readline_next') );
+        my $found_b     = $current_func->append_block( $self->unique_block_name('io_readline_found') );
+        my $emit_b      = $current_func->append_block( $self->unique_block_name('io_readline_emit') );
+        my $miss_b      = $current_func->append_block( $self->unique_block_name('io_readline_miss') );
+        my $drain_b     = $current_func->append_block( $self->unique_block_name('io_readline_drain') );
+        my $choose_b    = $current_func->append_block( $self->unique_block_name('io_readline_choose') );
+        my $fill_b      = $current_func->append_block( $self->unique_block_name('io_readline_fill') );
+        my $save_b      = $current_func->append_block( $self->unique_block_name('io_readline_save') );
+        my $do_fill_b   = $current_func->append_block( $self->unique_block_name('io_readline_refill') );
+        my $done_b      = $current_func->append_block( $self->unique_block_name('io_readline_done') );
+        my $null_b      = $current_func->append_block( $self->unique_block_name('io_readline_null') );
+        my $final_b     = $current_func->append_block( $self->unique_block_name('io_readline_final') );
+        my $box_b       = $current_func->append_block( $self->unique_block_name('io_readline_box') );
+        my $undef_b     = $current_func->append_block( $self->unique_block_name('io_readline_undef') );
+        my $value_b     = $current_func->append_block( $self->unique_block_name('io_readline_value') );
+        my $has_state   = $builder->build_icmp( 'ne', $state, $null, undef, $line, $col );
         $builder->build_cond_br( $has_state, $scan_b, $no_state_b, $line, $col );
-
         $builder->position_at_end($no_state_b);
         $current_block = $no_state_b;
         $builder->build_br( $final_b, $line, $col );
-
         $builder->position_at_end($scan_b);
         $current_block = $scan_b;
-        my $start = $builder->build_load( $i64, $start_slot, undef, $line, $col );
-        my $end   = $builder->build_load( $i64, $end_slot, undef, $line, $col );
+        my $start    = $builder->build_load( $i64, $start_slot, undef, $line, $col );
+        my $end      = $builder->build_load( $i64, $end_slot,   undef, $line, $col );
         my $buffered = $builder->build_icmp( 'slt', $start, $end, undef, $line, $col );
         $builder->build_cond_br( $buffered, $scan_loop_b, $miss_b, $line, $col );
-
         $builder->position_at_end($scan_loop_b);
         $current_block = $scan_loop_b;
         $builder->build_store( $start, $i_slot, $line, $col );
         $builder->build_br( $scan_cond_b, $line, $col );
-
         $builder->position_at_end($scan_cond_b);
         $current_block = $scan_cond_b;
-        my $i = $builder->build_load( $i64, $i_slot, undef, $line, $col );
+        my $i       = $builder->build_load( $i64, $i_slot,   undef, $line, $col );
         my $end_now = $builder->build_load( $i64, $end_slot, undef, $line, $col );
-        my $more = $builder->build_icmp( 'slt', $i, $end_now, undef, $line, $col );
+        my $more    = $builder->build_icmp( 'slt', $i, $end_now, undef, $line, $col );
         $builder->build_cond_br( $more, $scan_char_b, $miss_b, $line, $col );
-
         $builder->position_at_end($scan_char_b);
         $current_block = $scan_char_b;
-        my $buf = $builder->build_load( $ptr, $buffer_slot, undef, $line, $col );
-        my $byte = $builder->build_load(
-            Brocken::Lindsay::IR::Type::i8(), $builder->build_add( $buf, $i, undef, $line, $col ), undef, $line, $col
-        );
-        my $is_newline = $builder->build_icmp(
-            'eq', $byte, Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i8(), value => 10 ),
-            undef, $line, $col
-        );
+        my $buf  = $builder->build_load( $ptr,                             $buffer_slot,                                        undef, $line, $col );
+        my $byte = $builder->build_load( Brocken::Lindsay::IR::Type::i8(), $builder->build_add( $buf, $i, undef, $line, $col ), undef, $line, $col );
+        my $is_newline
+            = $builder->build_icmp( 'eq', $byte, Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i8(), value => 10 ),
+            undef, $line, $col );
         $builder->build_cond_br( $is_newline, $found_b, $scan_next_b, $line, $col );
-
         $builder->position_at_end($scan_next_b);
         $current_block = $scan_next_b;
         $builder->build_store( $builder->build_add( $i, $self->_const_i64(1), undef, $line, $col ), $i_slot, $line, $col );
         $builder->build_br( $scan_cond_b, $line, $col );
-
         $builder->position_at_end($found_b);
         $current_block = $found_b;
         $builder->build_store( $i, $found_slot, $line, $col );
         $builder->build_br( $emit_b, $line, $col );
-
         $builder->position_at_end($emit_b);
         $current_block = $emit_b;
-        my $found_at = $builder->build_load( $i64, $found_slot, undef, $line, $col );
-        my $from = $builder->build_load( $i64, $start_slot, undef, $line, $col );
-        my $len = $builder->build_add(
-            $builder->build_sub( $found_at, $from, undef, $line, $col ), $self->_const_i64(1), undef, $line, $col
-        );
+        my $found_at  = $builder->build_load( $i64, $found_slot, undef, $line, $col );
+        my $from      = $builder->build_load( $i64, $start_slot, undef, $line, $col );
+        my $len       = $builder->build_add( $builder->build_sub( $found_at, $from, undef, $line, $col ), $self->_const_i64(1), undef, $line, $col );
         my $chunk_buf = $builder->build_load( $ptr, $buffer_slot, undef, $line, $col );
-        my $chunk = $self->_io_byte_string(
-            $builder->build_add( $chunk_buf, $from, undef, $line, $col ), $len, $hb, $line, $col
-        );
-        my $acc = $builder->build_load( $ptr, $acc_slot, undef, $line, $col );
-        $builder->build_store( $builder->build_call( $concat, [ $hb, $acc, $chunk ], undef, $line, $col ), $acc_slot, $line, $col );
-        $builder->build_store( $self->_const_i64(1), $any_slot, $line, $col );
-        $builder->build_store(
-            $builder->build_add( $found_at, $self->_const_i64(1), undef, $line, $col ), $start_slot, $line, $col
-        );
+        my $chunk     = $self->_io_byte_string( $builder->build_add( $chunk_buf, $from, undef, $line, $col ), $len, $hb, $line, $col );
+        my $acc       = $builder->build_load( $ptr, $acc_slot, undef, $line, $col );
+        $builder->build_store( $builder->build_call( $concat, [ $hb, $acc, $chunk ], undef, $line, $col ), $acc_slot,   $line, $col );
+        $builder->build_store( $self->_const_i64(1),                                                       $any_slot,   $line, $col );
+        $builder->build_store( $builder->build_add( $found_at, $self->_const_i64(1), undef, $line, $col ), $start_slot, $line, $col );
         $builder->build_br( $done_b, $line, $col );
-
         $builder->position_at_end($miss_b);
         $current_block = $miss_b;
         my $at_eof = $builder->build_load( $i64, $eof_slot, undef, $line, $col );
-        $builder->build_cond_br(
-            $builder->build_icmp( 'ne', $at_eof, $self->_const_i64(0), undef, $line, $col ), $choose_b, $fill_b, $line, $col
-        );
-
+        $builder->build_cond_br( $builder->build_icmp( 'ne', $at_eof, $self->_const_i64(0), undef, $line, $col ), $choose_b, $fill_b, $line, $col );
         $builder->position_at_end($drain_b);
         $current_block = $drain_b;
         my $d_start = $builder->build_load( $i64, $start_slot, undef, $line, $col );
-        my $d_end   = $builder->build_load( $i64, $end_slot, undef, $line, $col );
+        my $d_end   = $builder->build_load( $i64, $end_slot,   undef, $line, $col );
         my $d_len   = $builder->build_sub( $d_end, $d_start, undef, $line, $col );
-        my $d_buf = $builder->build_load( $ptr, $buffer_slot, undef, $line, $col );
-        my $d_chunk = $self->_io_byte_string(
-            $builder->build_add( $d_buf, $d_start, undef, $line, $col ), $d_len, $hb, $line, $col
-        );
+        my $d_buf   = $builder->build_load( $ptr, $buffer_slot, undef, $line, $col );
+        my $d_chunk = $self->_io_byte_string( $builder->build_add( $d_buf, $d_start, undef, $line, $col ), $d_len, $hb, $line, $col );
         my $d_acc   = $builder->build_load( $ptr, $acc_slot, undef, $line, $col );
-        $builder->build_store( $builder->build_call( $concat, [ $hb, $d_acc, $d_chunk ], undef, $line, $col ), $acc_slot, $line, $col );
-        $builder->build_store( $self->_const_i64(1), $any_slot, $line, $col );
-        $builder->build_store( $d_end, $start_slot, $line, $col );
+        $builder->build_store( $builder->build_call( $concat, [ $hb, $d_acc, $d_chunk ], undef, $line, $col ), $acc_slot,   $line, $col );
+        $builder->build_store( $self->_const_i64(1),                                                           $any_slot,   $line, $col );
+        $builder->build_store( $d_end,                                                                         $start_slot, $line, $col );
         $builder->build_br( $done_b, $line, $col );
-
         $builder->position_at_end($choose_b);
         $current_block = $choose_b;
         my $any = $builder->build_load( $i64, $any_slot, undef, $line, $col );
-        $builder->build_cond_br(
-            $builder->build_icmp( 'ne', $any, $self->_const_i64(0), undef, $line, $col ), $done_b, $null_b, $line, $col
-        );
-
+        $builder->build_cond_br( $builder->build_icmp( 'ne', $any, $self->_const_i64(0), undef, $line, $col ), $done_b, $null_b, $line, $col );
         $builder->position_at_end($fill_b);
         $current_block = $fill_b;
         my $f_start = $builder->build_load( $i64, $start_slot, undef, $line, $col );
-        my $f_end   = $builder->build_load( $i64, $end_slot, undef, $line, $col );
+        my $f_end   = $builder->build_load( $i64, $end_slot,   undef, $line, $col );
         my $f_len   = $builder->build_sub( $f_end, $f_start, undef, $line, $col );
-        $builder->build_cond_br(
-            $builder->build_icmp( 'sgt', $f_len, $self->_const_i64(0), undef, $line, $col ), $save_b, $do_fill_b, $line, $col
-        );
-
+        $builder->build_cond_br( $builder->build_icmp( 'sgt', $f_len, $self->_const_i64(0), undef, $line, $col ), $save_b, $do_fill_b, $line, $col );
         $builder->position_at_end($save_b);
         $current_block = $save_b;
-        my $s_buf = $builder->build_load( $ptr, $buffer_slot, undef, $line, $col );
-        my $s_chunk = $self->_io_byte_string(
-            $builder->build_add( $s_buf, $f_start, undef, $line, $col ), $f_len, $hb, $line, $col
-        );
-        my $s_acc = $builder->build_load( $ptr, $acc_slot, undef, $line, $col );
+        my $s_buf   = $builder->build_load( $ptr, $buffer_slot, undef, $line, $col );
+        my $s_chunk = $self->_io_byte_string( $builder->build_add( $s_buf, $f_start, undef, $line, $col ), $f_len, $hb, $line, $col );
+        my $s_acc   = $builder->build_load( $ptr, $acc_slot, undef, $line, $col );
         $builder->build_store( $builder->build_call( $concat, [ $hb, $s_acc, $s_chunk ], undef, $line, $col ), $acc_slot, $line, $col );
-        $builder->build_store( $self->_const_i64(1), $any_slot, $line, $col );
+        $builder->build_store( $self->_const_i64(1),                                                           $any_slot, $line, $col );
         $builder->build_br( $do_fill_b, $line, $col );
-
         $builder->position_at_end($do_fill_b);
         $current_block = $do_fill_b;
         $self->_io_fill_input_buffer( $h, $buffer_slot, $cap_slot, $start_slot, $end_slot, $eof_slot, $line, $col );
         $builder->build_br( $scan_b, $line, $col );
-
         $builder->position_at_end($done_b);
         $current_block = $done_b;
         $builder->build_store( $builder->build_load( $ptr, $acc_slot, undef, $line, $col ), $result_slot, $line, $col );
         $builder->build_br( $final_b, $line, $col );
-
         $builder->position_at_end($null_b);
         $current_block = $null_b;
         $builder->build_br( $final_b, $line, $col );
-
         $builder->position_at_end($final_b);
         $current_block = $final_b;
         my $line_ptr = $builder->build_load( $ptr, $result_slot, undef, $line, $col );
         my $got_line = $builder->build_icmp( 'ne', $line_ptr, $null, undef, $line, $col );
         $builder->build_cond_br( $got_line, $box_b, $undef_b, $line, $col );
-
         $builder->position_at_end($box_b);
         $current_block = $box_b;
+
         # Raw line bytes are the payload of a tag-4 String box. Box only on the non-EOF path so the null box itself is
         # the undef value that `defined` checks for; an untyped `my $line = <$fh>` stores this value directly.
         $builder->build_store( $builder->build_box( $line_ptr, undef, $line, $col, $hb ), $any_result_slot, $line, $col );
         $builder->build_br( $value_b, $line, $col );
-
         $builder->position_at_end($undef_b);
         $current_block = $undef_b;
         $builder->build_store( $null_any, $any_result_slot, $line, $col );
         $builder->build_br( $value_b, $line, $col );
-
         $builder->position_at_end($value_b);
         $current_block = $value_b;
         return $builder->build_load( $dyn, $any_result_slot, undef, $line, $col );
@@ -6842,60 +6669,49 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # `eof($fh)` reports true only after every buffered byte has been consumed and a refill has returned no data. It
     # shares the descriptor's side buffer with `readline`, so a final line without a trailing newline is not hidden.
     method _lower_io_eof( $ast, $line, $col ) {
-        Carp::croak( "Brocken I/O: file-backed handles are not supported on Wasm yet at " . $self->_loc($ast) )
-            if $target_is_wasm;
+        Carp::croak( "Brocken I/O: file-backed handles are not supported on Wasm yet at " . $self->_loc($ast) ) if $target_is_wasm;
         my $h     = $self->_io_resolve_input_handle( $ast, 'eof', $line, $col );
         my $state = $self->_io_input_state_ptr( $h, $line, $col );
         my ( $buffer_slot, $cap_slot, $start_slot, $end_slot, $eof_slot ) = $self->_io_input_fields( $state, $line, $col );
-
-        my $i64  = Brocken::Lindsay::IR::Type::i64();
-        my $i1   = Brocken::Lindsay::IR::Type::i1();
-        my $true = Brocken::Lindsay::IR::Constant->new( type => $i1, value => 1 );
-        my $false= Brocken::Lindsay::IR::Constant->new( type => $i1, value => 0 );
-
-        my $check_b = $current_func->append_block( $self->unique_block_name('io_eof_check') );
-        my $fill_b  = $current_func->append_block( $self->unique_block_name('io_eof_fill') );
-        my $true_b  = $current_func->append_block( $self->unique_block_name('io_eof_true') );
-        my $false_b = $current_func->append_block( $self->unique_block_name('io_eof_false') );
-        my $final_b = $current_func->append_block( $self->unique_block_name('io_eof_final') );
+        my $i64         = Brocken::Lindsay::IR::Type::i64();
+        my $i1          = Brocken::Lindsay::IR::Type::i1();
+        my $true        = Brocken::Lindsay::IR::Constant->new( type => $i1, value => 1 );
+        my $false       = Brocken::Lindsay::IR::Constant->new( type => $i1, value => 0 );
+        my $check_b     = $current_func->append_block( $self->unique_block_name('io_eof_check') );
+        my $fill_b      = $current_func->append_block( $self->unique_block_name('io_eof_fill') );
+        my $true_b      = $current_func->append_block( $self->unique_block_name('io_eof_true') );
+        my $false_b     = $current_func->append_block( $self->unique_block_name('io_eof_false') );
+        my $final_b     = $current_func->append_block( $self->unique_block_name('io_eof_final') );
         my $result_slot = $builder->build_alloca( $i1, $self->unique_value_name('%io_eof.result'), undef, $line, $col );
         $builder->build_store( $false, $result_slot, $line, $col );
-        my $null = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 );
+        my $null      = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 );
         my $has_state = $builder->build_icmp( 'ne', $state, $null, undef, $line, $col );
         $builder->build_cond_br( $has_state, $check_b, $true_b, $line, $col );
-
         $builder->position_at_end($check_b);
         $current_block = $check_b;
-        my $start = $builder->build_load( $i64, $start_slot, undef, $line, $col );
-        my $end   = $builder->build_load( $i64, $end_slot, undef, $line, $col );
+        my $start    = $builder->build_load( $i64, $start_slot, undef, $line, $col );
+        my $end      = $builder->build_load( $i64, $end_slot,   undef, $line, $col );
         my $buffered = $builder->build_icmp( 'slt', $start, $end, undef, $line, $col );
         $builder->build_cond_br( $buffered, $false_b, $fill_b, $line, $col );
-
         $builder->position_at_end($fill_b);
         $current_block = $fill_b;
-        my $eof = $builder->build_load( $i64, $eof_slot, undef, $line, $col );
-        my $seen_eof = $builder->build_icmp( 'ne', $eof, $self->_const_i64(0), undef, $line, $col );
+        my $eof        = $builder->build_load( $i64, $eof_slot, undef, $line, $col );
+        my $seen_eof   = $builder->build_icmp( 'ne', $eof, $self->_const_i64(0), undef, $line, $col );
         my $after_fill = $current_func->append_block( $self->unique_block_name('io_eof_after_fill') );
         $builder->build_cond_br( $seen_eof, $true_b, $after_fill, $line, $col );
-
         $builder->position_at_end($after_fill);
         $current_block = $after_fill;
         $self->_io_fill_input_buffer( $h, $buffer_slot, $cap_slot, $start_slot, $end_slot, $eof_slot, $line, $col );
         my $now_eof = $builder->build_load( $i64, $eof_slot, undef, $line, $col );
-        $builder->build_cond_br(
-            $builder->build_icmp( 'ne', $now_eof, $self->_const_i64(0), undef, $line, $col ), $true_b, $false_b, $line, $col
-        );
-
+        $builder->build_cond_br( $builder->build_icmp( 'ne', $now_eof, $self->_const_i64(0), undef, $line, $col ), $true_b, $false_b, $line, $col );
         $builder->position_at_end($false_b);
         $current_block = $false_b;
         $builder->build_store( $false, $result_slot, $line, $col );
         $builder->build_br( $final_b, $line, $col );
-
         $builder->position_at_end($true_b);
         $current_block = $true_b;
         $builder->build_store( $true, $result_slot, $line, $col );
         $builder->build_br( $final_b, $line, $col );
-
         $builder->position_at_end($final_b);
         $current_block = $final_b;
         return $builder->build_load( $i1, $result_slot, undef, $line, $col );
@@ -6916,27 +6732,21 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # A filehandle from `open` stores its fd in the same descriptor layout as the standard streams. Wasm has no
         # file IO imports yet, so reject it at compile time instead of emitting an unresolved libc call.
         if ( my $handle_expr = $ast->handle_expr ) {
-            Carp::croak( "Brocken I/O: file-backed handles are not supported on Wasm yet at " . $self->_loc($ast) )
-                if $target_is_wasm;
+            Carp::croak( "Brocken I/O: file-backed handles are not supported on Wasm yet at " . $self->_loc($ast) ) if $target_is_wasm;
             my $h = $self->lower_expression($handle_expr);
-            Carp::croak( "Brocken I/O: print expects a ptr handle at " . $self->_loc($handle_expr) )
-                unless $h->type->kind eq 'ptr';
+            Carp::croak( "Brocken I/O: print expects a ptr handle at " . $self->_loc($handle_expr) ) unless $h->type->kind eq 'ptr';
             my $ok    = $self->_emit_fd_write_call( $h, $msg, $self->_stringified_length( $msg, $ast, $line, $col ), $line, $col );
-            my $nl_ok = $self->_emit_fd_write_call( $h, $nl, $one, $line, $col );
+            my $nl_ok = $self->_emit_fd_write_call( $h, $nl,  $one,                                                  $line, $col );
             return $builder->build_select( $ok, $nl_ok, $ok, undef, $line, $col );
         }
-
         my $layout = $IO_HANDLE_LAYOUT{$handle};
-        Carp::croak( "Brocken I/O: '$handle' is not an output handle at " . $self->_loc($ast) )
-            unless $layout && ( $layout->{mode} & 2 );
-        my $h  = $self->_emit_handle_ptr( $handle, $line, $col );
-        my $fd = $builder->build_load(
-            $i64, $builder->build_add( $h, $self->_const_i64(8), undef, $line, $col ), undef, $line, $col
-        );
+        Carp::croak( "Brocken I/O: '$handle' is not an output handle at " . $self->_loc($ast) ) unless $layout && ( $layout->{mode} & 2 );
+        my $h     = $self->_emit_handle_ptr( $handle, $line, $col );
+        my $fd    = $builder->build_load( $i64, $builder->build_add( $h, $self->_const_i64(8), undef, $line, $col ), undef, $line, $col );
         my $false = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i1(), value => 0 );
-
         my ( $ok, $nl_ok );
         if ($target_is_wasm) {
+
             # Keep the runtime writer: the Wasm link has no libc strlen/fflush imports. `str_len` is already part of
             # the core snapshot, so the byte count stays inside the module.
             my $len    = $builder->build_call( $self->_reflect_runtime( 'str_len', $ast, $line, $col ), [$msg], undef, $line, $col );
@@ -6952,21 +6762,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $fflush = $self->_ensure_extern( 'fflush', $i64, [$ptr] );
             my $null   = Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 );
             $builder->build_call( $fflush, [$null], undef, $line, $col );
-            my $len = $self->_stringified_length( $msg, $ast, $line, $col );
-
+            my $len   = $self->_stringified_length( $msg, $ast, $line, $col );
             my $write = $self->_ensure_extern( $self->_crt_name('write'), $i64, [ $i64, $ptr, $i64 ] );
             $self->_emit_fuel_check( $line, $col );
-            my $n1 = $builder->build_call( $write, [ $fd, $msg, $len ], undef, $line, $col );
+            my $n1   = $builder->build_call( $write, [ $fd, $msg, $len ], undef, $line, $col );
             my $zero = $self->_const_i64(0);
             $ok = $builder->build_icmp( 'sge', $n1, $zero, undef, $line, $col );
             $self->_record_handle_error( $h, $builder->build_icmp( 'slt', $n1, $zero, undef, $line, $col ), $line, $col );
-
             $self->_emit_fuel_check( $line, $col );
             my $n2 = $builder->build_call( $write, [ $fd, $nl, $one ], undef, $line, $col );
             $nl_ok = $builder->build_icmp( 'sge', $n2, $zero, undef, $line, $col );
             $self->_record_handle_error( $h, $builder->build_icmp( 'slt', $n2, $zero, undef, $line, $col ), $line, $col );
         }
-
         return $builder->build_select( $ok, $nl_ok, $ok, undef, $line, $col );
     }
 
@@ -6975,7 +6782,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ($target_is_wasm) {
             return $builder->build_call( $self->_reflect_runtime( 'str_len', $ast, $line, $col ), [$msg], undef, $line, $col );
         }
-        my $strlen = $self->_ensure_extern( $self->_crt_name('strlen'), Brocken::Lindsay::IR::Type::i64(), [Brocken::Lindsay::IR::Type::ptr()] );
+        my $strlen = $self->_ensure_extern( $self->_crt_name('strlen'), Brocken::Lindsay::IR::Type::i64(), [ Brocken::Lindsay::IR::Type::ptr() ] );
         return $builder->build_call( $strlen, [$msg], undef, $line, $col );
     }
 
@@ -6993,8 +6800,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # keep the same pointer, length, and byte order as before. Wasm never takes this native stderr path.
         my $tag_fn = $functions->{'Brocken::Runtime::_thread_tag'};
         if ( !$target_is_wasm && $tag_fn && $symbols->{'__heap_base'} ) {
-            my $hb  = $builder->build_load( $ptr, $symbols->{'__heap_base'}, undef, $line, $col );
-            $msg    = $builder->build_call( $tag_fn, [ $hb, $msg ], undef, $line, $col );
+            my $hb = $builder->build_load( $ptr, $symbols->{'__heap_base'}, undef, $line, $col );
+            $msg = $builder->build_call( $tag_fn, [ $hb, $msg ], undef, $line, $col );
         }
         my $strlen = $self->_ensure_extern( $self->_crt_name('strlen'), $i64, [$ptr] );
         my $len    = $builder->build_call( $strlen, [$msg], undef, $line, $col );
@@ -7138,7 +6945,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $cleanup_count = scalar(@$_try_cleanup_stack) - ( $_loop_cleanup_depths->[-1] // 0 );
         $self->_emit_handler_pops( $handler_count, $line, $col );
         $self->_emit_cleanup_chain(
-            $cleanup_count, $line, $col,
+            $cleanup_count,
+            $line, $col,
             sub {
                 $self->_emit_loop_cleanup();
                 $builder->build_br( $exit, $line, $col );
@@ -7156,7 +6964,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $cleanup_count = scalar(@$_try_cleanup_stack) - ( $_loop_cleanup_depths->[-1] // 0 );
         $self->_emit_handler_pops( $handler_count, $line, $col );
         $self->_emit_cleanup_chain(
-            $cleanup_count, $line, $col,
+            $cleanup_count,
+            $line, $col,
             sub {
                 $self->_emit_loop_cleanup();
                 $builder->build_br( $header, $line, $col );
@@ -7209,9 +7018,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # directly in that position. Any other node -- an operator, a ternary, a list constructor -- gives its own
         # operands their own context, so the override is dropped before we descend into it. `Paren` is transparent.
         if ( defined $_want_override &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::Call')            &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::MethodCall')      &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall')   &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::Call')          &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::MethodCall')    &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') &&
             !$expr->isa('Brocken::Katsuro::AST::Expr::Paren') ) {
             $_want_override = undef;
         }
@@ -7223,12 +7032,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # local array is the other node that reads the flag: in list context it stays its base pointer, and in scalar
         # context it lowers to its element count (see `lower_array_length`).
         if ( $_list_ctx &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::Paren')          &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::Call')           &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::MethodCall')     &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall')  &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice')     &&
-            !$expr->isa('Brocken::Katsuro::AST::Expr::PostDeref')   &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::Paren')         &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::Call')          &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::MethodCall')    &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice')    &&
+            !$expr->isa('Brocken::Katsuro::AST::Expr::PostDeref')     &&
             !$self->_is_local_array($expr) ) {
             $_list_ctx = 0;
         }
@@ -7242,14 +7051,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $self->_lower_pod_table_expr($expr);
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Var') ) {
-            return $self->lower_special_var($expr) if $expr->sigil eq '$' && $expr->name eq '@';
-            return $self->lower_match_special_var($expr)
-                if $expr->sigil eq '$' && $self->_is_match_special_name( $expr->name );
-            return $self->lower_process_special($expr)
-                if $expr->sigil eq '$' && ( $expr->name eq '$' || $expr->name eq '!' );
+            return $self->lower_special_var($expr)       if $expr->sigil eq '$' && $expr->name eq '@';
+            return $self->lower_match_special_var($expr) if $expr->sigil eq '$' && $self->_is_match_special_name( $expr->name );
+            return $self->lower_process_special($expr)   if $expr->sigil eq '$' && ( $expr->name eq '$' || $expr->name eq '!' );
             return $self->lower_process_argv_expr($expr) if $expr->sigil eq '@' && $expr->name eq 'ARGV';
-            return $self->lower_process_env_expr($expr) if $expr->sigil eq '%' && $expr->name eq 'ENV';
-            return $self->lower_array_length($expr) if $expr->sigil eq '@' && !$_list_ctx && $self->_is_local_array($expr);
+            return $self->lower_process_env_expr($expr)  if $expr->sigil eq '%' && $expr->name eq 'ENV';
+            return $self->lower_array_length($expr)      if $expr->sigil eq '@' && !$_list_ctx && $self->_is_local_array($expr);
             return $self->lower_var_ref($expr);
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::BinOp') ) {
@@ -7259,8 +7066,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $self->lower_match($expr);
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::Substitution') ) {
-            Carp::croak( 'A substitution literal must be used with =~ at ' . $self->_loc($expr) )
-                unless defined $expr->target;
+            Carp::croak( 'A substitution literal must be used with =~ at ' . $self->_loc($expr) ) unless defined $expr->target;
             return $self->lower_substitution($expr);
         }
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::CompiledRegex') ) {
@@ -7394,26 +7200,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _lower_pod_read( $name, $ast, $line, $col ) {
         Carp::croak( "$name() needs an opt-in Pod6 document at " . $self->_loc($ast) ) unless $pod_document;
         my $args = $ast->args;
-        Carp::croak( "$name() expects exactly one literal argument at " . $self->_loc($ast) )
-            unless @$args == 1;
+        Carp::croak( "$name() expects exactly one literal argument at " . $self->_loc($ast) ) unless @$args == 1;
         my $arg = $args->[0];
         Carp::croak( "$name() expects a string literal argument at " . $self->_loc($ast) )
             unless $arg->isa('Brocken::Katsuro::AST::Expr::Const') && $arg->type eq 'String';
-
         my $key   = $arg->value;
         my $block = $name eq 'pod_data' ? $pod_document->data($key) : $pod_document->for_symbol($key);
         Carp::croak( "No Pod6 " . ( $name eq 'pod_data' ? 'data block' : 'documented symbol' ) . " named '$key' at " . $self->_loc($ast) )
             unless $block;
-
         return $self->lower_const(
-            Brocken::Katsuro::AST::Expr::Const->new(
-                file  => $ast->file,
-                line  => $line,
-                col   => $col,
-                value => $block->text,
-                type  => 'String',
-            )
-        );
+            Brocken::Katsuro::AST::Expr::Const->new( file => $ast->file, line => $line, col => $col, value => $block->text, type => 'String' ) );
     }
 
     # Lazily serialize the opt-in Pod6 document into one content-derived rodata label. The blob is emitted only after a
@@ -7425,11 +7221,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $pod_table_value if $pod_table_value;
         my $bytes = Brocken::Katsuro::PodTable::build_bytes($pod_document);
         my ($label) = $self->_intern_rodata_prefixed( '__pod6_', $bytes );
-        $pod_table_value = Brocken::Lindsay::IR::RodataRef->new(
-            label => $label,
-            bytes => $bytes,
-            type  => Brocken::Lindsay::IR::Type::ptr(),
-        );
+        $pod_table_value = Brocken::Lindsay::IR::RodataRef->new( label => $label, bytes => $bytes, type => Brocken::Lindsay::IR::Type::ptr() );
         return $pod_table_value;
     }
 
@@ -7476,8 +7268,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         else {
             $key = $self->_stringify( $raw, $line, $col );
         }
-        my $mode  = $name eq 'pod_data' ? 1 : 2;
-        my $fn    = $self->_reflect_runtime( 'pod_table_find_text', $ast, $line, $col );
+        my $mode = $name eq 'pod_data' ? 1 : 2;
+        my $fn   = $self->_reflect_runtime( 'pod_table_find_text', $ast, $line, $col );
         $self->_emit_fuel_check( $line, $col );
         my $result = $builder->build_call( $fn, [ $table, $self->_const_i64($mode), $key ], undef, $line, $col );
         $self->_release_owned_call_temp( $raw, $line, $col );
@@ -7493,13 +7285,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # concatenation, comparison, and the print helpers all read as a C string.
     method lower_special_var($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
-        my $hb_alloca = $symbols->{'__heap_base'}
-            or Carp::croak( "The special variable '\$@' needs the runtime heap at " . $self->_loc($ast) );
-        my $ptr_type = Brocken::Lindsay::IR::Type::ptr();
-        my $hb       = $builder->build_load( $ptr_type, $hb_alloca, undef, $line, $col );
-        my $box      = $builder->build_call( $self->_reflect_runtime( 'coerce_thrown_box', $ast, $line, $col ), [$hb], undef, $line, $col );
-        my $zero     = Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
-        my $no_error = $builder->build_icmp( 'eq', $box, $zero, undef, $line, $col );
+        my $hb_alloca = $symbols->{'__heap_base'} or Carp::croak( "The special variable '\$@' needs the runtime heap at " . $self->_loc($ast) );
+        my $ptr_type  = Brocken::Lindsay::IR::Type::ptr();
+        my $hb        = $builder->build_load( $ptr_type, $hb_alloca, undef, $line, $col );
+        my $box       = $builder->build_call( $self->_reflect_runtime( 'coerce_thrown_box', $ast, $line, $col ), [$hb], undef, $line, $col );
+        my $zero      = Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
+        my $no_error  = $builder->build_icmp( 'eq', $box, $zero, undef, $line, $col );
 
         # The stringifier dereferences its box, so "no failure yet" takes its own path and answers the empty string; the
         # two paths merge on one result slot. Only the error path evaluates the stringifier, so a null box is never read.
@@ -7508,18 +7299,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $error_blk = $current_func->append_block( $self->unique_block_name('special_some') );
         my $merge_blk = $current_func->append_block( $self->unique_block_name('special_merge') );
         $builder->build_cond_br( $no_error, $empty_blk, $error_blk, $line, $col );
-
         $builder->position_at_end($empty_blk);
         $current_block = $empty_blk;
         $builder->build_store( $self->_reflect_rodata(''), $res_slot, $line, $col );
         $builder->build_br( $merge_blk, $line, $col );
-
         $builder->position_at_end($error_blk);
         $current_block = $error_blk;
         my $dyn = $self->_reinterpret_dynamic( $box, $line, $col );
         $builder->build_store( $self->_stringify_value( $dyn, $ast, $line, $col ), $res_slot, $line, $col );
         $builder->build_br( $merge_blk, $line, $col );
-
         $builder->position_at_end($merge_blk);
         $current_block = $merge_blk;
         return $builder->build_load( $ptr_type, $res_slot, undef, $line, $col );
@@ -7530,21 +7318,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # into the IR. A program that reads a match variable without ever matching gets the same empty-string answer.
     method lower_match_special_var($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
-        my $name = $ast->name;
-        my $which = $name =~ /^[1-9]$/ ? 0 + $name :
-            $name eq '&' ? 0 :
-            $name eq '`' ? -1 :
-            $name eq q{'} ? -2 : -3;    # `$+`
+        my $name     = $ast->name;
+        my $which    = $name =~ /^[1-9]$/ ? 0 + $name : $name eq '&' ? 0 : $name eq '`' ? -1 : $name eq q{'} ? -2 : -3;                 # `$+`
         my $ptr_type = Brocken::Lindsay::IR::Type::ptr();
         my $i64_type = Brocken::Lindsay::IR::Type::i64();
-        my $hb = $symbols->{'__heap_base'}
-            ? $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col )
-            : Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
+        my $hb       = $symbols->{'__heap_base'} ? $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col ) :
+            Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
         my $cell  = $self->_emit_match_state_cell( $line, $col );
         my $index = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => $which );
-        return $builder->build_call(
-            $self->_reflect_runtime( 'match_var', $ast, $line, $col ), [ $hb, $cell, $index ], undef, $line, $col
-        );
+        return $builder->build_call( $self->_reflect_runtime( 'match_var', $ast, $line, $col ), [ $hb, $cell, $index ], undef, $line, $col );
     }
 
     # `$$`/`$PID` and `$!`/`$ERRNO` (spec 2.3) read process state rather than a lexical binding, so they never enter
@@ -7554,9 +7336,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method lower_process_special($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $i64_type = Brocken::Lindsay::IR::Type::i64();
-        if ( $target_is_wasm ) {
+        if ($target_is_wasm) {
             return Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 );
         }
+
         # `Brocken::compile` deliberately leaves the lowerer's platform unset for a host build; resolve the real host
         # here so these globals still read OS state in the ordinary `answers()` path.
         require Brocken::Katsuro::Platform;
@@ -7569,23 +7352,21 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             }
             else {
                 my $num = $proc_platform->syscall('getpid');
-                Carp::croak( "No getpid syscall for " . $proc_platform->friendly . " at " . $self->_loc($ast) )
-                    unless defined $num;
-                $value = $builder->build_syscall(
-                    [ Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => $num ) ], undef, $line, $col );
+                Carp::croak( "No getpid syscall for " . $proc_platform->friendly . " at " . $self->_loc($ast) ) unless defined $num;
+                $value = $builder->build_syscall( [ Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => $num ) ], undef, $line, $col );
             }
         }
         else {
             if ( $proc_platform->is_windows ) {
                 my $fn  = $self->_ensure_extern( '_errno', Brocken::Lindsay::IR::Type::ptr(), [] );
                 my $loc = $builder->build_call( $fn, [], undef, $line, $col );
-                $value  = $builder->build_load( Brocken::Lindsay::IR::Type::i32(), $loc, undef, $line, $col );
+                $value = $builder->build_load( Brocken::Lindsay::IR::Type::i32(), $loc, undef, $line, $col );
             }
             else {
                 my $loc_name = $proc_platform->errno_location_name;
                 my $fn       = $self->_ensure_extern( $loc_name, Brocken::Lindsay::IR::Type::ptr(), [] );
                 my $loc      = $builder->build_call( $fn, [], undef, $line, $col );
-                $value       = $builder->build_load( Brocken::Lindsay::IR::Type::i32(), $loc, undef, $line, $col );
+                $value = $builder->build_load( Brocken::Lindsay::IR::Type::i32(), $loc, undef, $line, $col );
             }
         }
         return $self->maybe_convert_type( $value, $i64_type, $line, $col, 0 );
@@ -7599,7 +7380,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         require Brocken::Katsuro::Platform;
         my $proc_platform = $target_platform // $platform // Brocken::Katsuro::Platform::parse();
         return unless $proc_platform->is_windows;
-
         my $i32_type = Brocken::Lindsay::IR::Type::i32();
         my $i64_type = Brocken::Lindsay::IR::Type::i64();
         my $ptr_type = Brocken::Lindsay::IR::Type::ptr();
@@ -7611,25 +7391,17 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $envp_slot = $builder->build_alloca( $ptr_type, '%__main_envp' );
         my $info_slot = $builder->build_alloca( $i32_type, '%__main_startinfo' );
         $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => $i32_type, value => 0 ), $info_slot, $line, $col );
-
         my $getmainargs = $self->_ensure_extern( '__getmainargs', $i32_type, [ $ptr_type, $ptr_type, $ptr_type, $i64_type, $ptr_type ] );
-        $builder->build_call(
-            $getmainargs,
-            [ $argc_slot, $argv_slot, $envp_slot,
-              Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 ), $info_slot ],
-            undef, $line, $col
-        );
-
-        my $argc = $builder->build_zext( $builder->build_load( $i32_type, $argc_slot, undef, $line, $col ), $i64_type, undef, $line, $col );
-        my $argv = $builder->build_load( $ptr_type, $argv_slot, undef, $line, $col );
-        my $envp = $builder->build_load( $ptr_type, $envp_slot, undef, $line, $col );
+        $builder->build_call( $getmainargs,
+            [ $argc_slot, $argv_slot, $envp_slot, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 ), $info_slot ],
+            undef, $line, $col );
+        my $argc   = $builder->build_zext( $builder->build_load( $i32_type, $argc_slot, undef, $line, $col ), $i64_type, undef, $line, $col );
+        my $argv   = $builder->build_load( $ptr_type, $argv_slot, undef, $line, $col );
+        my $envp   = $builder->build_load( $ptr_type, $envp_slot, undef, $line, $col );
         my $setter = $functions->{'Brocken::Runtime::set_process_state'};
-        $builder->build_call(
-            $setter,
-            [ $heap_base, $argc, $argv,
-              Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 ), $envp ],
-            undef, $line, $col
-        ) if $setter;
+        $builder->build_call( $setter, [ $heap_base, $argc, $argv, Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 0 ), $envp ],
+            undef, $line, $col )
+            if $setter;
         return;
     }
 
@@ -7639,7 +7411,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # the WASI imports these values need without changing modules that never mention them.
     method _process_container_ptr( $helper, $line, $col ) {
         my $hb = $self->_hash_heap_base( $line, $col );
-        return $builder->build_call( $self->_reflect_runtime( $helper ), [$hb], undef, $line, $col );
+        return $builder->build_call( $self->_reflect_runtime($helper), [$hb], undef, $line, $col );
     }
 
     method lower_process_argv_expr($ast) {
@@ -7647,7 +7419,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $uses_process_state = 1;
         my $arr = $self->_process_container_ptr( 'get_process_argv_value', $line, $col );
         return $arr if $_list_ctx;
-        return $builder->build_call( $self->_reflect_runtime( 'array_len' ), [$arr], undef, $line, $col );
+        return $builder->build_call( $self->_reflect_runtime('array_len'), [$arr], undef, $line, $col );
     }
 
     method lower_process_env_expr($ast) {
@@ -7729,7 +7501,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $ast->name eq 'ARGV' ) {
             $uses_process_state = 1;
             my $arr = $self->_process_container_ptr( 'get_process_argv_value', $line, $col );
-            return $builder->build_call( $self->_reflect_runtime( 'array_len' ), [$arr], undef, $line, $col );
+            return $builder->build_call( $self->_reflect_runtime('array_len'), [$arr], undef, $line, $col );
         }
         my $key = '@' . $ast->name;
         my $sym = $symbols->{$key};
@@ -7904,8 +7676,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # declaration walks -- so there is nothing to box or unbox. The operand must be a local hash variable.
     method lower_hash_keys($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
-        my $op  = $ast->op;
-        my $arg = $ast->expr;
+        my $op          = $ast->op;
+        my $arg         = $ast->expr;
         my $is_hash_ref = $arg->isa('Brocken::Katsuro::AST::Expr::PostDeref') && $arg->form eq '%*';
         Carp::croak( "$op expects a hash variable like %h at " . $self->_loc($ast) )
             unless ( $arg->isa('Brocken::Katsuro::AST::Expr::Var') && $arg->sigil eq '%' ) || $is_hash_ref;
@@ -7920,7 +7692,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # (`my ($k, $v) = each %h;`) or a `for` (which the loop lowering special-cases; see `lower_for_each`).
     method lower_hash_each($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
-        my $arg = $ast->expr;
+        my $arg         = $ast->expr;
         my $is_hash_ref = $arg->isa('Brocken::Katsuro::AST::Expr::PostDeref') && $arg->form eq '%*';
         Carp::croak( "each expects a hash variable like %h at " . $self->_loc($ast) )
             unless ( $arg->isa('Brocken::Katsuro::AST::Expr::Var') && $arg->sigil eq '%' ) || $is_hash_ref;
@@ -8013,12 +7785,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # garbage as its tag and route an ordinary string compare through the C `sprintf` stringifier.
     method lower_hash_index($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
-        my $h   = $self->lower_expression( $ast->hash );
-        my $key = $self->_lower_hash_key( $ast->key, $line, $col );
-        my $val = $builder->build_call( $self->_reflect_runtime( 'hash_get', $ast, $line, $col ), [ $h, $key ], undef, $line, $col );
+        my $h    = $self->lower_expression( $ast->hash );
+        my $key  = $self->_lower_hash_key( $ast->key, $line, $col );
+        my $val  = $builder->build_call( $self->_reflect_runtime( 'hash_get', $ast, $line, $col ), [ $h, $key ], undef, $line, $col );
         my $hash = $ast->hash;
-        return $val
-            if $hash->isa('Brocken::Katsuro::AST::Expr::Var') && $hash->sigil eq '%' && $hash->name eq 'ENV';
+        return $val if $hash->isa('Brocken::Katsuro::AST::Expr::Var') && $hash->sigil eq '%' && $hash->name eq 'ENV';
         return $self->_reinterpret_dynamic( $val, $line, $col );
     }
 
@@ -8029,8 +7800,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $operand = $hash_expr->operand;
             return $symbols->{ $operand->name } if $operand->isa('Brocken::Katsuro::AST::Expr::Var') && $symbols->{ $operand->name };
         }
-        return $symbols->{ '%' . $hash_expr->name } // $symbols->{ $hash_expr->name }
-            if $hash_expr->isa('Brocken::Katsuro::AST::Expr::Var');
+        return $symbols->{ '%' . $hash_expr->name } // $symbols->{ $hash_expr->name } if $hash_expr->isa('Brocken::Katsuro::AST::Expr::Var');
         return undef;
     }
 
@@ -8270,9 +8040,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $op eq 'push' || $op eq 'unshift' ) {
             my $grow = $self->_reflect_runtime( $op eq 'push' ? 'array_push_i64' : 'array_unshift_i64', $ast, $line, $col );
             my @vals
-                = $managed
-                ? map { $self->_box_owned_value( $self->lower_expression($_), $line, $col ) } $ast->args->@*
-                : map { $self->maybe_convert_type( $self->lower_expression($_), $i64, $line, $col, 1 ) } $ast->args->@*;
+                = $managed ?
+                map { $self->_box_owned_value( $self->lower_expression($_), $line, $col ) } $ast->args->@* :
+                map { $self->maybe_convert_type( $self->lower_expression($_), $i64, $line, $col, 1 ) } $ast->args->@*;
 
             # `unshift @a, 1, 2` yields (1, 2, @a): insert from the last value back so each one lands ahead of the
             # previous, matching Perl's argument order.
@@ -8332,7 +8102,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # identical (a box pointer is a pointer-sized value in the integer return register), and it is what marks the
             # call as an owned dynamic return to the reference counting.
             my $rt = $self->_reflect_runtime( $rt_name, $ast, $line, $col );
-            my $fn = Brocken::Lindsay::IR::Function->new( name => $rt->name, return_type => Brocken::Lindsay::IR::Type::dynamic(), params => $rt->params );
+            my $fn = Brocken::Lindsay::IR::Function->new( name => $rt->name, return_type => Brocken::Lindsay::IR::Type::dynamic(),
+                params => $rt->params );
             $returns_owned->{ $fn->name } = 1;
             return $builder->build_call( $fn, [$base], undef, $line, $col );
         }
@@ -8350,8 +8121,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return 1 if $expr->isa('Brocken::Katsuro::AST::Expr::HashKeys');
         return 1 if $expr->isa('Brocken::Katsuro::AST::Expr::HashSlice');
         return 1 if $expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice');
-        return 1 if $expr->isa('Brocken::Katsuro::AST::Expr::PostDeref')
-            && ( $expr->form eq '@*' || $expr->form eq '@[]' || $expr->form eq '@{}' );
+        return 1 if $expr->isa('Brocken::Katsuro::AST::Expr::PostDeref') && ( $expr->form eq '@*' || $expr->form eq '@[]' || $expr->form eq '@{}' );
         return 1 if $expr->isa('Brocken::Katsuro::AST::Expr::List');
         return $self->_list_op_list_operand( $expr->list ) if $expr->isa('Brocken::Katsuro::AST::Expr::ListOp');
         return 0;
@@ -8370,7 +8140,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $op   = $ast->op;
         my $list = $ast->list;
-
         if ( $self->_list_op_list_operand($list) ) {
 
             # The operand sits in list context: an array slice there yields its whole tag-7 list, not its last
@@ -8384,27 +8153,24 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $rt      = $self->_reflect_runtime( $op eq 'map' ? 'list_map' : $op eq 'grep' ? 'list_grep' : 'list_sort', $ast, $line, $col );
             return $builder->build_call( $rt, [ $hb, $base, $closure ], undef, $line, $col );
         }
-
-        my $ptr  = Brocken::Lindsay::IR::Type::ptr();
+        my $ptr = Brocken::Lindsay::IR::Type::ptr();
         my $base;
         if ( $list->isa('Brocken::Katsuro::AST::Expr::Var') && $list->sigil eq '@' ) {
             my $key  = '@' . $list->name;
             my $slot = $symbols->{$key};
             Carp::croak( "Unknown array variable '$key' at " . $self->_loc($ast) ) unless $slot;
             my $elem_type = $growable_arrays->{$key};
-            Carp::croak( "$op needs a growable array; declare $key without a compile-time element count (e.g. `my [i64] $key;`) at "
-                    . $self->_loc($ast) )
+            Carp::croak(
+                "$op needs a growable array; declare $key without a compile-time element count (e.g. `my [i64] $key;`) at " . $self->_loc($ast) )
                 unless defined $elem_type;
             Carp::croak( "$op currently supports only i64 element arrays, but $key holds $elem_type at " . $self->_loc($ast) )
                 unless $elem_type eq 'i64';
             $base = $builder->build_load( $ptr, $slot, undef, $line, $col );
         }
         else {
-
             # A nested `map`/`grep` (or any expression that yields a tag-9 array) feeds the next stage directly.
             $base = $self->lower_expression($list);
         }
-
         my $hb      = $self->_hash_heap_base( $line, $col );
         my $closure = $self->lower_expression( $ast->block );
         my $fn      = $self->_reflect_runtime( $op eq 'map' ? 'array_map' : $op eq 'grep' ? 'array_grep' : 'array_sort', $ast, $line, $col );
@@ -8517,7 +8283,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             }
             push @slots, [ $t, $ir_type, $alloca ];
         }
-
         $self->_lower_conditional_init(
             $ast,
             sub {
@@ -8595,14 +8360,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
 
     method lower_array_addr($ast) {
-        my ( $line, $col ) = ( $ast->line, $ast->col );
+        my ( $line,       $col )       = ( $ast->line, $ast->col );
         my ( $array_base, $elem_type ) = $self->_lower_array_element_base( $ast->array, $line, $col );
         my $index_val = $self->lower_expression( $ast->index );
 
         # An `Any` index (a boxed element read, `@a[@idx]` with an `[Any]` index array) is unboxed to its integer
         # payload before it scales the element address; a box pointer used as an index would step by the box's address.
-        $index_val = $self->maybe_convert_type( $index_val, Brocken::Lindsay::IR::Type::i64(), $line, $col )
-            if $index_val->type->kind eq 'dynamic';
+        $index_val = $self->maybe_convert_type( $index_val, Brocken::Lindsay::IR::Type::i64(), $line, $col ) if $index_val->type->kind eq 'dynamic';
         return $builder->build_gep( $elem_type, $array_base, [$index_val], '%idx.addr', $line, $col );
     }
 
@@ -8619,12 +8383,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # the element area and let the caller's GEP scale by its raw String element type.
         if ( $array_expr->isa('Brocken::Katsuro::AST::Expr::Var') && $array_expr->name eq 'ARGV' ) {
             $uses_process_state = 1;
-            my $arr  = $self->_process_container_ptr( 'get_process_argv_value', $line, $col );
-            my $hdr  = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 24 );
+            my $arr = $self->_process_container_ptr( 'get_process_argv_value', $line, $col );
+            my $hdr = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 24 );
             $array_base = $builder->build_gep( Brocken::Lindsay::IR::Type::i8(), $arr, [$hdr], undef, $line, $col );
             return ( $array_base, Brocken::Lindsay::IR::Type::ptr() );
         }
-
         if ( $array_expr->isa('Brocken::Katsuro::AST::Expr::Var') ) {
             my $key = '@' . $array_expr->name;
             my $sym = $symbols->{$key};
@@ -8697,22 +8460,27 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( !$_list_ctx ) {
             return $self->lower_array_index(
                 Brocken::Katsuro::AST::Expr::ArrayIndex->new(
-                    file => $ast->file, line => $line, col => $col, array => $ast->array, index => $indices[-1]
+                    file  => $ast->file,
+                    line  => $line,
+                    col   => $col,
+                    array => $ast->array,
+                    index => $indices[-1]
                 )
             );
         }
         my $kind = $self->_array_slice_runtime_kind( $ast->array );
         if ( defined $kind ) {
-            my ($base) = $self->_lower_array_element_base( $ast->array, $line, $col );
+            my ($base)     = $self->_lower_array_element_base( $ast->array, $line, $col );
             my $index_list = $self->_lower_index_list( \@indices, $line, $col );
             my $hb         = $self->_hash_heap_base( $line, $col );
-            return $builder->build_call( $self->_reflect_runtime( 'array_slice', $ast, $line, $col ),
-                [ $hb, $base, $self->_const_i64($kind), $index_list ], undef, $line, $col );
+            return $builder->build_call(
+                $self->_reflect_runtime( 'array_slice', $ast, $line, $col ),
+                [ $hb, $base, $self->_const_i64($kind), $index_list ],
+                undef, $line, $col
+            );
         }
         my @elements = map {
-            Brocken::Katsuro::AST::Expr::ArrayIndex->new(
-                file => $ast->file, line => $line, col => $col, array => $ast->array, index => $_
-            )
+            Brocken::Katsuro::AST::Expr::ArrayIndex->new( file => $ast->file, line => $line, col => $col, array => $ast->array, index => $_ )
         } @indices;
         return $self->lower_list_expr(
             Brocken::Katsuro::AST::Expr::List->new( file => $ast->file, line => $line, col => $col, elements => \@elements ) );
@@ -8729,7 +8497,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $sym = $symbols->{$key};
             return undef unless $sym;
             my $is_field_gep = $sym->isa('Brocken::Lindsay::IR::Instruction::GetElementPtr') && $sym->base_type && $sym->base_type->kind eq 'struct';
-            my $fd           = $is_field_gep ? $self->field_array_record( $current_class, $array_expr->name ) : undef;
+            my $fd = $is_field_gep ? $self->field_array_record( $current_class, $array_expr->name ) : undef;
             $elem_type = $fd ? $fd->{elem_ir_type} : $array_elem_types->{$key};
         }
         elsif ( $array_expr->isa('Brocken::Katsuro::AST::Expr::FieldAccess') ) {
@@ -8764,13 +8532,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _expand_array_slice_indices( $ast, $line, $col ) {
         my @indices = $ast->indices->@*;
         if ( @indices == 1 && $indices[0]->isa('Brocken::Katsuro::AST::Expr::Range') ) {
-            my $range         = $indices[0];
+            my $range = $indices[0];
             my ( $from, $to ) = ( $range->from, $range->to );
             Carp::croak( "an array slice range needs constant integer bounds at " . $self->_loc($range) )
-                unless $from->isa('Brocken::Katsuro::AST::Expr::Const')
-                && $to->isa('Brocken::Katsuro::AST::Expr::Const')
-                && $from->type eq 'Int'
-                && $to->type eq 'Int';
+                unless $from->isa('Brocken::Katsuro::AST::Expr::Const') &&
+                $to->isa('Brocken::Katsuro::AST::Expr::Const')          &&
+                $from->type eq 'Int'                                    &&
+                $to->type eq 'Int';
             my @out;
             for my $i ( $from->value .. $to->value ) {
                 push @out, Brocken::Katsuro::AST::Expr::Const->new( file => $ast->file, line => $line, col => $col, value => $i, type => 'Int' );
@@ -8792,7 +8560,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return undef if $only->isa('Brocken::Katsuro::AST::Expr::Range');
         return undef if $self->_is_local_array($only);
         return Brocken::Katsuro::AST::Expr::ArrayIndex->new(
-            file => $ast->file, line => $ast->line, col => $ast->col, array => $ast->array, index => $only );
+            file  => $ast->file,
+            line  => $ast->line,
+            col   => $ast->col,
+            array => $ast->array,
+            index => $only
+        );
     }
 
     # `@a[i0, i1, ...] = RHS` (spec 6.1): a slice store. The whole right-hand side is materialised first -- Perl
@@ -8806,17 +8579,19 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak("An array slice supports only plain assignment at line $line, col $col") unless $op eq '=';
         my @indices = $self->_expand_array_slice_indices( $target, $line, $col );
         return unless @indices;
-
         my $kind = $self->_array_slice_runtime_kind( $target->array );
         if ( defined $kind ) {
-            my ($base) = $self->_lower_array_element_base( $target->array, $line, $col );
+            my ($base)     = $self->_lower_array_element_base( $target->array, $line, $col );
             my $index_list = $self->_lower_index_list( \@indices, $line, $col );
             my @values     = $self->_slice_value_exprs( $rhs_ast, $line, $col );
             my $value_list = $self->lower_list_expr(
                 Brocken::Katsuro::AST::Expr::List->new( file => $target->file, line => $line, col => $col, elements => \@values ) );
             my $hb = $self->_hash_heap_base( $line, $col );
-            $builder->build_call( $self->_reflect_runtime( 'array_slice_set', $target, $line, $col ),
-                [ $hb, $base, $self->_const_i64($kind), $index_list, $value_list ], undef, $line, $col );
+            $builder->build_call(
+                $self->_reflect_runtime( 'array_slice_set', $target, $line, $col ),
+                [ $hb, $base, $self->_const_i64($kind), $index_list, $value_list ],
+                undef, $line, $col
+            );
             return;
         }
 
@@ -8828,7 +8603,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             for my $i ( 0 .. $#values ) {
                 my $name = $self->unique_value_name('__slice');
                 push @targets, { sigil => '$', name => $name, type => 'Any' };
-                push @temps,   $name;
+                push @temps, $name;
             }
             $self->lower_list_var_decl(
                 Brocken::Katsuro::AST::Stmt::ListVarDecl->new(
@@ -8842,16 +8617,20 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         for my $i ( 0 .. $#indices ) {
             my $value_ast
-                = $i < @temps
-                ? Brocken::Katsuro::AST::Expr::Var->new( file => $target->file, line => $line, col => $col, sigil => '$', name => $temps[$i] )
-                : Brocken::Katsuro::AST::Expr::Undef->new( file => $target->file, line => $line, col => $col );
+                = $i < @temps ?
+                Brocken::Katsuro::AST::Expr::Var->new( file => $target->file, line => $line, col => $col, sigil => '$', name => $temps[$i] ) :
+                Brocken::Katsuro::AST::Expr::Undef->new( file => $target->file, line => $line, col => $col );
             $self->lower_assign(
                 Brocken::Katsuro::AST::Stmt::Assign->new(
                     file   => $target->file,
                     line   => $line,
                     col    => $col,
                     target => Brocken::Katsuro::AST::Expr::ArrayIndex->new(
-                        file => $target->file, line => $line, col => $col, array => $target->array, index => $indices[$i]
+                        file  => $target->file,
+                        line  => $line,
+                        col   => $col,
+                        array => $target->array,
+                        index => $indices[$i]
                     ),
                     expr => $value_ast,
                     op   => '='
@@ -8870,12 +8649,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $expr->isa('Brocken::Katsuro::AST::Expr::ArraySlice') ) {
             my @indices = $self->_expand_array_slice_indices( $expr, $line, $col );
             return map {
-                Brocken::Katsuro::AST::Expr::ArrayIndex->new(
-                    file => $expr->file, line => $line, col => $col, array => $expr->array, index => $_ )
+                Brocken::Katsuro::AST::Expr::ArrayIndex->new( file => $expr->file, line => $line, col => $col, array => $expr->array, index => $_ )
             } @indices;
         }
         return $self->_array_element_exprs( $expr, $line, $col ) if $self->_is_local_array($expr);
-        return $expr->elements->@* if $expr->isa('Brocken::Katsuro::AST::Expr::List');
+        return $expr->elements->@*                               if $expr->isa('Brocken::Katsuro::AST::Expr::List');
         return ($expr);
     }
 
@@ -8993,9 +8771,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $rhs_bits     = $2;
             $rhs_unsigned = $1 eq 'u';
         }
-        my $bits     = $lhs_type->bits || 64;
-        $bits        = $rhs_bits if $rhs_bits > $bits;
-        $bits        = 64 if $bits < 64;
+        my $bits = $lhs_type->bits || 64;
+        $bits = $rhs_bits if $rhs_bits > $bits;
+        $bits = 64        if $bits < 64;
         my $unsigned = !$lhs_type->signed || $rhs_unsigned;
         return Brocken::Lindsay::IR::Type->new( kind => 'int', bits => $bits, signed => $unsigned ? 0 : 1 );
     }
@@ -9008,10 +8786,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $type   = $lhs->type;
         my $i64    = Brocken::Lindsay::IR::Type::i64();
         my $count  = $self->maybe_convert_type( $rhs, $i64, $line, $col );
-
-        my $shift = sub {
+        my $shift  = sub {
             my ( $value, $amount ) = @_;
-            return $builder->build_shl( $value, $amount, undef, $line, $col ) if $is_shl;
+            return $builder->build_shl( $value, $amount, undef, $line, $col )  if $is_shl;
             return $builder->build_lshr( $value, $amount, undef, $line, $col ) if $logical || !$type->is_signed;
             return $builder->build_ashr( $value, $amount, undef, $line, $col );
         };
@@ -9019,40 +8796,32 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # A wide shift hands both words and a signed i64 count to one runtime helper. The scalar backends' variable-count
         # path masks the count, which would wrap a count of 64 into an identity shift.
         if ( $type->kind eq 'int' && $type->bits == 128 ) {
-            my $helper  = $self->_reflect_runtime( 'shift_i128_words', $ast, $line, $col );
-            my $lo_src  = $builder->build_i128_word( $lhs, 0, undef, $line, $col );
-            my $hi_src  = $builder->build_i128_word( $lhs, 1, undef, $line, $col );
-            my $lo_slot = $builder->build_alloca( $i64, undef, undef, $line, $col );
-            my $hi_slot = $builder->build_alloca( $i64, undef, undef, $line, $col );
-            my $is_shl_c = Brocken::Lindsay::IR::Constant->new( type => $i64, value => $is_shl ? 1 : 0 );
-            my $is_signed = Brocken::Lindsay::IR::Constant->new(
-                type  => $i64,
-                value => !$is_shl && !$logical && $type->is_signed ? 1 : 0
-            );
-            $builder->build_call(
-                $helper, [ $lo_src, $hi_src, $count, $is_shl_c, $is_signed, $lo_slot, $hi_slot ], undef, $line, $col );
+            my $helper    = $self->_reflect_runtime( 'shift_i128_words', $ast, $line, $col );
+            my $lo_src    = $builder->build_i128_word( $lhs, 0, undef, $line, $col );
+            my $hi_src    = $builder->build_i128_word( $lhs, 1, undef, $line, $col );
+            my $lo_slot   = $builder->build_alloca( $i64, undef, undef, $line, $col );
+            my $hi_slot   = $builder->build_alloca( $i64, undef, undef, $line, $col );
+            my $is_shl_c  = Brocken::Lindsay::IR::Constant->new( type => $i64, value => $is_shl                                   ? 1 : 0 );
+            my $is_signed = Brocken::Lindsay::IR::Constant->new( type => $i64, value => !$is_shl && !$logical && $type->is_signed ? 1 : 0 );
+            $builder->build_call( $helper, [ $lo_src, $hi_src, $count, $is_shl_c, $is_signed, $lo_slot, $hi_slot ], undef, $line, $col );
             my $new_lo = $builder->build_load( $i64, $lo_slot, undef, $line, $col );
             my $new_hi = $builder->build_load( $i64, $hi_slot, undef, $line, $col );
             return $builder->build_i128( $new_lo, $new_hi, $type, undef, $line, $col );
         }
-
         return $shift->( $lhs, $count ) if $type->kind ne 'int' && $type->kind ne 'ptr';
-
         my $bits = $type->bits || 64;
-        if ( $count->isa('Brocken::Lindsay::IR::Constant')
-            && $count->value >= 0
-            && $count->value < $bits ) {
+        if ( $count->isa('Brocken::Lindsay::IR::Constant') && $count->value >= 0 && $count->value < $bits ) {
             return $shift->( $lhs, $count );
         }
-
         my $zero_i64  = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 );
         my $width_i64 = Brocken::Lindsay::IR::Constant->new( type => $i64, value => $bits );
-        my $too_low   = $builder->build_icmp( 'slt', $count, $zero_i64, undef, $line, $col );
+        my $too_low   = $builder->build_icmp( 'slt', $count, $zero_i64,  undef, $line, $col );
         my $too_high  = $builder->build_icmp( 'sge', $count, $width_i64, undef, $line, $col );
         my $out       = $builder->build_or( $too_low, $too_high, undef, $line, $col );
         my $shifted   = $shift->( $lhs, $count );
         my $zero      = Brocken::Lindsay::IR::Constant->new( type => $type, value => 0 );
         my $fill      = $zero;
+
         if ( !$is_shl && !$logical && $type->is_signed ) {
             my $neg  = $builder->build_icmp( 'slt', $lhs, $zero, undef, $line, $col );
             my $ones = Brocken::Lindsay::IR::Constant->new( type => $type, value => -1 );
@@ -9081,8 +8850,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             # word. The two-word unbox preserves the payload (and its signedness key) before the arithmetic.
             my $wide = $lhs->type->kind eq 'dynamic' ? $rhs : $lhs;
             $target = $wide->type if $wide->type->kind eq 'int' && $wide->type->bits >= 128;
-            $lhs = $self->maybe_convert_type( $lhs, $target );
-            $rhs = $self->maybe_convert_type( $rhs, $target );
+            $lhs    = $self->maybe_convert_type( $lhs, $target );
+            $rhs    = $self->maybe_convert_type( $rhs, $target );
         }
         if ($integer_only) {
             my $i64_type = Brocken::Lindsay::IR::Type::i64();
@@ -9231,21 +9000,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # receives from a literal `m//`: six hex digits of program entry, then start anchor, end anchor, and modifier bits.
     # A distinct rodata prefix keeps descriptors from aliasing string literals with identical bytes.
     method _reflect_compiled_regex($regex) {
-        my %bit = ( i => 1, m => 2, s => 4, x => 8 );
+        my %bit  = ( i => 1, m => 2, s => 4, x => 8 );
         my $bits = 0;
         for my $flag ( split //, $regex->flags // '' ) {
-            Carp::croak( "Unsupported regex modifier '$flag' in compiled regex" )
-                unless exists $bit{$flag};
+            Carp::croak("Unsupported regex modifier '$flag' in compiled regex") unless exists $bit{$flag};
             $bits |= $bit{$flag};
         }
-        my $trailer = sprintf '%06X%01X%01X%01X',
-            ( $regex->start // 0 ), ( $regex->anchored_start ? 1 : 0 ),
-            ( $regex->anchored_end ? 1 : 0 ), $bits;
+        my $trailer = sprintf '%06X%01X%01X%01X', ( $regex->start // 0 ), ( $regex->anchored_start ? 1 : 0 ), ( $regex->anchored_end ? 1 : 0 ), $bits;
         my $payload = 'BKR1' . "\0" . ( $regex->program // '' ) . "\0" . $trailer;
         my ( $label, $bytes ) = $self->_intern_rodata_prefixed( '__re_', $payload . "\0" );
-        return Brocken::Lindsay::IR::RodataRef->new(
-            label => $label, bytes => $bytes, type => Brocken::Lindsay::IR::Type::ptr()
-        );
+        return Brocken::Lindsay::IR::RodataRef->new( label => $label, bytes => $bytes, type => Brocken::Lindsay::IR::Type::ptr() );
     }
 
     # Only an expression whose provenance is a `qr//` value may become a pattern source. Slot identity is used rather
@@ -9265,7 +9029,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return unless $addr;
         my $key = refaddr($addr);
         if ( $expr && $self->_expr_is_regex_descriptor($expr) ) { $regex_descriptor_slots->{$key} = 1 }
-        else                                                     { delete $regex_descriptor_slots->{$key} }
+        else                                                    { delete $regex_descriptor_slots->{$key} }
     }
 
     # A compiled descriptor may live in a native `ptr` scalar or be boxed in an untyped `Any` scalar. The boxed form is
@@ -9291,71 +9055,59 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # backtracking never leaks a stale capture. The modifier bitmask and program entry are compile-time constants.
     method lower_match($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
-        my $regex  = $ast->regex;
+        my $regex = $ast->regex;
+
         # The parser admits three RHS shapes: a literal m// pattern, a qr// value, or a scalar holding a descriptor.
         # Only the literal carries compile-time metadata; the other two are lowered below as descriptor pointers.
         my $is_regex_node = $regex->isa('Brocken::Katsuro::AST::Expr::Regex');
-        my $is_compiled = !$is_regex_node;
-        my $pattern = $is_regex_node ? $regex
-            : ( $regex->isa('Brocken::Katsuro::AST::Expr::CompiledRegex') ? $regex->regex : undef );
-        my $flags  = $pattern ? ( $pattern->flags // '' ) : '';
-        my %bit    = ( i => 1, m => 2, s => 4, x => 8 );
-        my $bits   = 0;
+        my $is_compiled   = !$is_regex_node;
+        my $pattern       = $is_regex_node ? $regex : ( $regex->isa('Brocken::Katsuro::AST::Expr::CompiledRegex') ? $regex->regex : undef );
+        my $flags         = $pattern       ? ( $pattern->flags // '' ) : '';
+        my %bit           = ( i => 1, m => 2, s => 4, x => 8 );
+        my $bits          = 0;
         for my $flag ( split //, $flags ) {
-            Carp::croak( "Unsupported regex modifier '$flag' at " . $self->_loc($ast) )
-                unless exists $bit{$flag};
+            Carp::croak( "Unsupported regex modifier '$flag' at " . $self->_loc($ast) ) unless exists $bit{$flag};
             $bits |= $bit{$flag};
         }
-
         my $raw      = $self->lower_expression( $ast->expr );
         my $haystack = $self->_stringify_value( $raw, $ast, $line, $col );
         my $zero_i64 = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 );
         $self->_emit_fuel_check( $line, $col );
-
         my $found;
         my $needs_state = $uses_match_state ? 1 : 0;
         if ($is_compiled) {
+
             # A descriptor is runtime data, so it always goes through the compiled-pattern helper rather than the
             # literal fast path. The parser/pre-pass reserves the hidden cell at the `qr//` site, so captures and match
             # variables work at every later use of the descriptor.
             $needs_state = 1;
-            my $descriptor = $self->_lower_regex_descriptor(
-                $regex, $ast, $line, $col,
-                "The right operand of " . $ast->op
-            );
+            my $descriptor = $self->_lower_regex_descriptor( $regex, $ast, $line, $col, "The right operand of " . $ast->op );
             my $ptr_type   = Brocken::Lindsay::IR::Type::ptr();
             my $hb         = $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col );
             my $state_cell = $self->_emit_match_state_cell( $line, $col );
-            my $matched = $builder->build_call(
+            my $matched    = $builder->build_call(
                 $self->_reflect_runtime( 'regex_match_compiled', $ast, $line, $col ),
-                [ $hb, $haystack, $descriptor, $state_cell ], undef, $line, $col
+                [ $hb, $haystack, $descriptor, $state_cell ],
+                undef, $line, $col
             );
             $found = $builder->build_icmp( 'ne', $matched, $zero_i64, undef, $line, $col );
         }
         elsif ( $pattern->needs_matcher || $needs_state ) {
-            my $program   = $self->_reflect_rodata( $pattern->program );
-            my $start_anchor = Brocken::Lindsay::IR::Constant->new(
-                type => Brocken::Lindsay::IR::Type::i64(), value => ( $pattern->anchored_start ? 1 : 0 )
-            );
-            my $end_anchor = Brocken::Lindsay::IR::Constant->new(
-                type => Brocken::Lindsay::IR::Type::i64(), value => ( $pattern->anchored_end ? 1 : 0 )
-            );
+            my $program = $self->_reflect_rodata( $pattern->program );
+            my $start_anchor
+                = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => ( $pattern->anchored_start ? 1 : 0 ) );
+            my $end_anchor
+                = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => ( $pattern->anchored_end ? 1 : 0 ) );
             my $minus_one = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => -1 );
-            my $entry = Brocken::Lindsay::IR::Constant->new(
-                type => Brocken::Lindsay::IR::Type::i64(), value => ( $pattern->start // 0 )
-            );
-            my $modifiers = Brocken::Lindsay::IR::Constant->new(
-                type => Brocken::Lindsay::IR::Type::i64(), value => $bits
-            );
-            my $ptr_type = Brocken::Lindsay::IR::Type::ptr();
-            my $hb = $needs_state
-                ? $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col )
-                : Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
-            my $state_cell = $needs_state
-                ? $self->_emit_match_state_cell( $line, $col )
-                : Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
+            my $entry     = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => ( $pattern->start // 0 ) );
+            my $modifiers = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $bits );
+            my $ptr_type  = Brocken::Lindsay::IR::Type::ptr();
+            my $hb        = $needs_state ? $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col ) :
+                Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
+            my $state_cell
+                = $needs_state ? $self->_emit_match_state_cell( $line, $col ) : Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
             my $null_ptr = Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
-            my $matched = $builder->build_call(
+            my $matched  = $builder->build_call(
                 $self->_reflect_runtime( 'regex_match', $ast, $line, $col ),
                 [ $hb, $haystack, $program, $state_cell, $null_ptr, $start_anchor, $end_anchor, $minus_one, $minus_one, $entry, $modifiers ],
                 undef, $line, $col
@@ -9365,38 +9117,37 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         else {
             my $needle = $self->_reflect_rodata( $pattern->pattern );
             if ( $pattern->anchored_start && $pattern->anchored_end ) {
-                my $cmp = $builder->build_call(
-                    $self->_reflect_runtime( 'str_cmp', $ast, $line, $col ),
-                    [ $haystack, $needle ], undef, $line, $col
-                );
+                my $cmp = $builder->build_call( $self->_reflect_runtime( 'str_cmp', $ast, $line, $col ), [ $haystack, $needle ], undef, $line, $col );
                 $found = $builder->build_icmp( 'eq', $cmp, $zero_i64, undef, $line, $col );
             }
             elsif ( $pattern->anchored_start ) {
                 my $index = $builder->build_call(
                     $self->_reflect_runtime( 'str_index', $ast, $line, $col ),
-                    [ $haystack, $needle, $zero_i64 ], undef, $line, $col
+                    [ $haystack, $needle, $zero_i64 ],
+                    undef, $line, $col
                 );
                 $found = $builder->build_icmp( 'eq', $index, $zero_i64, undef, $line, $col );
             }
             elsif ( $pattern->anchored_end ) {
-                my $hlen     = $builder->build_call( $self->_reflect_runtime( 'str_len', $ast, $line, $col ), [$haystack], undef, $line, $col );
-                my $nlen     = $builder->build_call( $self->_reflect_runtime( 'str_len', $ast, $line, $col ), [$needle],   undef, $line, $col );
-                my $last     = $builder->build_call( $self->_reflect_runtime( 'str_rindex_end', $ast, $line, $col ), [ $haystack, $needle ], undef, $line, $col );
-                my $expected = $builder->build_sub( $hlen, $nlen, undef, $line, $col );
+                my $hlen = $builder->build_call( $self->_reflect_runtime( 'str_len', $ast, $line, $col ), [$haystack], undef, $line, $col );
+                my $nlen = $builder->build_call( $self->_reflect_runtime( 'str_len', $ast, $line, $col ), [$needle],   undef, $line, $col );
+                my $last = $builder->build_call( $self->_reflect_runtime( 'str_rindex_end', $ast, $line, $col ), [ $haystack, $needle ], undef, $line,
+                    $col );
+                my $expected    = $builder->build_sub( $hlen, $nlen, undef, $line, $col );
                 my $nonnegative = $builder->build_icmp( 'sge', $last, $zero_i64, undef, $line, $col );
-                my $at_end      = $builder->build_icmp( 'eq', $last, $expected, undef, $line, $col );
+                my $at_end      = $builder->build_icmp( 'eq',  $last, $expected, undef, $line, $col );
                 $found = $builder->build_and( $nonnegative, $at_end, undef, $line, $col );
             }
             else {
                 my $index = $builder->build_call(
                     $self->_reflect_runtime( 'str_index', $ast, $line, $col ),
-                    [ $haystack, $needle, $zero_i64 ], undef, $line, $col
+                    [ $haystack, $needle, $zero_i64 ],
+                    undef, $line, $col
                 );
                 $found = $builder->build_icmp( 'sge', $index, $zero_i64, undef, $line, $col );
             }
         }
         $self->_release_owned_call_temp( $raw, $line, $col );
-
         if ( $ast->op eq '!~' ) {
             my $false_i1 = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i1(), value => 0 );
             return $builder->build_icmp( 'eq', $found, $false_i1, undef, $line, $col );
@@ -9417,37 +9168,32 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Substitution must be bound to a scalar target at " . $self->_loc($ast) )
             unless $target && $target->isa('Brocken::Katsuro::AST::Expr::Var') && $target->sigil eq '$';
         Carp::croak( "s/// cannot be used with !~ at " . $self->_loc($ast) ) if ( $ast->op // '' ) eq '!~';
-
-        my $pattern = $ast->regex;
+        my $pattern    = $ast->regex;
         my $is_literal = $pattern->isa('Brocken::Katsuro::AST::Expr::Regex');
-        my %bit   = ( i => 1, m => 2, s => 4, x => 8 );
-        my $bits  = 0;
+        my %bit        = ( i => 1, m => 2, s => 4, x => 8 );
+        my $bits       = 0;
+
         if ($is_literal) {
             for my $flag ( split //, $pattern->flags // '' ) {
-                Carp::croak( "Unsupported regex modifier '$flag' at " . $self->_loc($ast) )
-                    unless exists $bit{$flag};
+                Carp::croak( "Unsupported regex modifier '$flag' at " . $self->_loc($ast) ) unless exists $bit{$flag};
                 $bits |= $bit{$flag};
             }
         }
-
-        my $raw     = $self->lower_expression($target);
-        my $kind    = $raw->type ? $raw->type->kind : '';
+        my $raw  = $self->lower_expression($target);
+        my $kind = $raw->type ? $raw->type->kind : '';
         Carp::croak( "The left operand of s/// must be a string or untyped scalar at " . $self->_loc($ast) )
             unless $kind eq 'ptr' || $kind eq 'dynamic';
         my $subject = $self->_stringify_value( $raw, $ast, $line, $col );
         $self->_emit_fuel_check( $line, $col );
-
         my $ptr_type   = Brocken::Lindsay::IR::Type::ptr();
         my $hb         = $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col );
         my $state_cell = $self->_emit_match_state_cell( $line, $col );
         my $updated;
+
         if ($is_literal) {
-            my $trailer = sprintf '%06X%01X%01X%01X',
-                ( $pattern->start // 0 ), ( $pattern->anchored_start ? 1 : 0 ),
+            my $trailer = sprintf '%06X%01X%01X%01X', ( $pattern->start // 0 ), ( $pattern->anchored_start ? 1 : 0 ),
                 ( $pattern->anchored_end ? 1 : 0 ), $bits;
-            my $payload = $self->_reflect_rodata(
-                ( $pattern->program // '' ) . "\0" . ( $ast->replacement // '' ) . "\0" . $trailer
-            );
+            my $payload = $self->_reflect_rodata( ( $pattern->program // '' ) . "\0" . ( $ast->replacement // '' ) . "\0" . $trailer );
             $updated = $builder->build_call(
                 $self->_reflect_runtime( 'regex_substitute', $ast, $line, $col ),
                 [ $hb, $subject, $payload, $state_cell ],
@@ -9455,9 +9201,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             );
         }
         else {
-            my $descriptor = $self->_lower_regex_descriptor(
-                $pattern, $ast, $line, $col, 'The pattern of s///'
-            );
+            my $descriptor  = $self->_lower_regex_descriptor( $pattern, $ast, $line, $col, 'The pattern of s///' );
             my $replacement = $self->_reflect_rodata( $ast->replacement // '' );
             $updated = $builder->build_call(
                 $self->_reflect_runtime( 'regex_substitute_compiled', $ast, $line, $col ),
@@ -9465,15 +9209,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 undef, $line, $col
             );
         }
-        my $null_ptr = Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
-        my $ok = $builder->build_icmp( 'ne', $updated, $null_ptr, undef, $line, $col );
-        my $stored = $builder->build_select( $ok, $updated, $subject, undef, $line, $col );
-
+        my $null_ptr   = Brocken::Lindsay::IR::Constant->new( type => $ptr_type, value => 0 );
+        my $ok         = $builder->build_icmp( 'ne', $updated, $null_ptr, undef, $line, $col );
+        my $stored     = $builder->build_select( $ok, $updated, $subject, undef, $line, $col );
         my $write_back = Brocken::Katsuro::AST::Stmt::Assign->new(
-            line => $line, col => $col, op => '=', target => $target,
-            expr => Brocken::Katsuro::AST::Expr::LoweredValue->new(
-                line => $line, col => $col, value => $stored
-            )
+            line   => $line,
+            col    => $col,
+            op     => '=',
+            target => $target,
+            expr   => Brocken::Katsuro::AST::Expr::LoweredValue->new( line => $line, col => $col, value => $stored )
         );
         $self->lower_assign($write_back);
         $self->_release_owned_call_temp( $raw, $line, $col );
@@ -9533,6 +9277,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col ) :
                 undef;
             if ( $fn && $hb ) {
+
                 # The helper returns a fresh pointer at the ABI level, just like `hash_incdec` and `str_inc_bytes`. Use the
                 # owned-call wrapper so the caller's IR sees `dynamic`, consumes the +1 reference, and does not retain or
                 # release it twice. Reinterpreting the pointer through a local would hide the call from that ownership
@@ -9581,8 +9326,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             if ( ref($v) && $v->isa('Math::BigInt') ) {
                 require Math::BigInt;
                 my $max_i64 = Math::BigInt->new('9223372036854775807');
-                return Brocken::Lindsay::IR::Constant->new( type => $operand->type, value => $v->copy->bneg )
-                    if $v->bcmp($max_i64) > 0;
+                return Brocken::Lindsay::IR::Constant->new( type => $operand->type, value => $v->copy->bneg ) if $v->bcmp($max_i64) > 0;
             }
         }
         return $builder->build_neg( $operand, undef, $line, $col ) if $op eq '-';
@@ -9659,9 +9403,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $key      = $self->_lower_hash_key( $operand->key, $line, $col );
             my $hb       = $self->_hash_heap_base( $line, $col );
             my $op_const = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $op eq '++' ? 0 : 1 );
+
             if ($discard) {
-                $builder->build_call( $self->_reflect_runtime( 'hash_incdec_discard', $ast, $line, $col ), [ $hb, $slot, $key, $op_const ], undef,
-                    $line, $col );
+                $builder->build_call(
+                    $self->_reflect_runtime( 'hash_incdec_discard', $ast, $line, $col ),
+                    [ $hb, $slot, $key, $op_const ],
+                    undef, $line, $col
+                );
                 return;
             }
             my $postfix_const = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $prefix ? 0 : 1 );
@@ -9755,14 +9503,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # The environment record is `[code, cell0, cell1, ...]`. It is immortal, exactly like the cells it points at.
         my $ncells = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => scalar @caps );
         my $env    = $builder->build_call( $self->_reflect_runtime( 'closure_alloc', $ast, $line, $col ), [ $hb, $ncells ], undef, $line, $col );
-
-        my $fnptr = $builder->build_func_addr( $hidden, undef, $line, $col );
+        my $fnptr  = $builder->build_func_addr( $hidden, undef, $line, $col );
         $builder->build_store( $fnptr, $env, $line, $col );
-
         my $i = 0;
         for my $cap (@caps) {
             my $sym = $symbols->{ $cap->{name} };
-            Carp::croak( "Cannot capture '" . $cap->{name} . "': it is not stored in a heap cell (capturing a for-range or catch variable is not yet supported) at " . $self->_loc($ast) )
+            Carp::croak( "Cannot capture '" .
+                    $cap->{name} .
+                    "': it is not stored in a heap cell (capturing a for-range or catch variable is not yet supported) at " .
+                    $self->_loc($ast) )
                 unless $sym && $sym->isa('Brocken::Lindsay::IR::CellRef');
             my $off  = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 8 * ( $i + 1 ) );
             my $slot = $builder->build_add( $env, $off, undef, $line, $col );
@@ -9791,10 +9540,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # which is the environment pointer.
         my $env   = $self->maybe_convert_type( $callee_box, Brocken::Lindsay::IR::Type::ptr(), $line, $col, 1 );
         my $fnptr = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $env, undef, $line, $col );
-
         my @args;
         push @args, $self->_hash_heap_base( $line, $col );
-
         my $want_val;
         if ( defined $_want_override ) {
             $want_val = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $_want_override );
@@ -9807,13 +9554,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         push @args, $want_val;
         push @args, $env;
-
         my $dyn = Brocken::Lindsay::IR::Type::dynamic();
         for my $arg_ast ( $ast->args->@* ) {
             my $raw = $self->_lower_in_list_context($arg_ast);
             push @args, $self->maybe_convert_type( $raw, $dyn, $line, $col );
         }
-
         $self->_emit_fuel_check( $line, $col );
         return $builder->build_call_indirect( $fnptr, \@args, $dyn, undef, $line, $col );
     }
@@ -9826,7 +9571,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method lower_ref($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $operand = $ast->operand;
-
         if ( $operand->isa('Brocken::Katsuro::AST::Expr::Var') ) {
             my $sigil = $operand->sigil;
             my $name  = $operand->name;
@@ -9842,10 +9586,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 my $key     = '@' . $name;
                 my $is_heap = $needs_rc->{$key} ? 1 : 0;
                 my $kind    = $elem_type->kind eq 'float' ? 1 : $elem_type->kind eq 'dynamic' ? 2 : 0;
-                $ast->set_meta( {
-                    sigil => '@', name => $name, elem_type => $elem_type, kind => $kind,
-                    count => $is_heap ? undef : $array_counts->{$key}, is_heap => $is_heap,
-                } );
+                $ast->set_meta(
+                    {   sigil     => '@',
+                        name      => $name,
+                        elem_type => $elem_type,
+                        kind      => $kind,
+                        count     => $is_heap ? undef : $array_counts->{$key},
+                        is_heap   => $is_heap
+                    }
+                );
                 return $base;
             }
             if ( $sigil eq '%' ) {
@@ -9854,7 +9603,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 return $h;
             }
         }
-
         if ( $operand->isa('Brocken::Katsuro::AST::Expr::Const') && $operand->type eq 'String' ) {
             my $str  = $self->lower_expression($operand);
             my $cell = $self->_emit_cell_alloc( Brocken::Lindsay::IR::Type::ptr(), $line, $col );
@@ -9862,7 +9610,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $ast->set_meta( { sigil => '$', ir_type => Brocken::Lindsay::IR::Type::ptr(), anonymous => 1 } );
             return $cell;
         }
-
         if ( $operand->isa('Brocken::Katsuro::AST::Expr::Hash') ) {
             my $h = $self->lower_hash_expr($operand);
             $ast->set_meta( { sigil => '%', anonymous => 1 } );
@@ -9873,23 +9620,21 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # Every element is boxed with a reference the immortal array owns, so `->@*` and `->@[...]` can read it with the
         # existing kind-2 paths. As for `\@a`, the pointer handed out is the element-0 base, not the tag-9 header.
         if ( $operand->isa('Brocken::Katsuro::AST::Expr::List') ) {
-            my @elements = map {
-                $self->_box_owned_value( $self->_lower_in_list_context($_), $line, $col )
-            } $operand->elements->@*;
-            my $count = scalar @elements;
-            my $arr   = $builder->build_call( $self->_reflect_runtime( 'alloc_array', undef, $line, $col ),
+            my @elements = map { $self->_box_owned_value( $self->_lower_in_list_context($_), $line, $col ) } $operand->elements->@*;
+            my $count    = scalar @elements;
+            my $arr      = $builder->build_call(
+                $self->_reflect_runtime( 'alloc_array', undef, $line, $col ),
                 [ $self->_hash_heap_base( $line, $col ), $self->_const_i64($count), $self->_const_i64(8) ],
-                undef, $line, $col );
+                undef, $line, $col
+            );
             for my $i ( 0 .. $#elements ) {
                 my $offset    = $self->_const_i64( 24 + $i * 8 );
                 my $elem_addr = $builder->build_add( $arr, $offset, undef, $line, $col );
                 $builder->build_store( $elements[$i], $elem_addr, $line, $col );
             }
             my $base = $builder->build_add( $arr, $self->_const_i64(24), undef, $line, $col );
-            $ast->set_meta( {
-                sigil => '@', elem_type => Brocken::Lindsay::IR::Type::dynamic(), kind => 2,
-                count => undef, is_heap => 1, anonymous => 1,
-            } );
+            $ast->set_meta(
+                { sigil => '@', elem_type => Brocken::Lindsay::IR::Type::dynamic(), kind => 2, count => undef, is_heap => 1, anonymous => 1 } );
             return $base;
         }
 
@@ -9898,12 +9643,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $box  = $self->_box_owned_value( $self->lower_anon_sub($operand), $line, $col );
             my $cell = $self->_emit_cell_alloc( Brocken::Lindsay::IR::Type::dynamic(), $line, $col );
             $builder->build_store( $box, $cell, $line, $col );
-            $ast->set_meta( {
-                sigil => '$', ir_type => Brocken::Lindsay::IR::Type::dynamic(), anonymous => 1, code => 1,
-            } );
+            $ast->set_meta( { sigil => '$', ir_type => Brocken::Lindsay::IR::Type::dynamic(), anonymous => 1, code => 1 } );
             return $cell;
         }
-
         Carp::croak( "A reference needs a variable, string literal, list, hash literal, or anonymous sub at " . $self->_loc($ast) );
     }
 
@@ -9913,8 +9655,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $operand = $ast->operand;
         Carp::croak( "Postderef needs a variable holding a reference at " . $self->_loc($ast) )
             unless $operand->isa('Brocken::Katsuro::AST::Expr::Var') && $operand->sigil eq '$';
-        my $ref = $ref_info->{ $operand->name }
-            // Carp::croak( "'\$" . $operand->name . "' does not hold a reference at " . $self->_loc($ast) );
+        my $ref  = $ref_info->{ $operand->name } // Carp::croak( "'\$" . $operand->name . "' does not hold a reference at " . $self->_loc($ast) );
         my $meta = ( ref($ref) eq 'HASH' && $ref->{sigil} ) ? $ref : $ref->meta;
         Carp::croak( "Reference metadata is unavailable at " . $self->_loc($ast) ) unless $meta;
         return $meta;
@@ -9945,8 +9686,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $want->{sigil} eq '@' ) {
             return 0 unless $self->_ref_types_compatible( $want->{elem_type}, $got->{elem_type} );
             return 0 unless !!$want->{is_heap} == !!$got->{is_heap};
-            return 0 if defined($want->{count}) != defined($got->{count});
-            return 0 if defined($want->{count}) && $want->{count} != $got->{count};
+            return 0 if defined( $want->{count} ) != defined( $got->{count} );
+            return 0 if defined( $want->{count} ) && $want->{count} != $got->{count};
             return 1;
         }
         return 1;    # every hash reference has the same shape
@@ -9960,13 +9701,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $pname =~ s/^%//;
         my $want = $shapes->[$di];
         my $got  = $self->_ref_meta_from_expr($arg_ast);
-        Carp::croak( "Argument for reference parameter '\$$pname' of '$call_name' must be a reference at $loc" )
-            unless $got && $got->{sigil};
-        Carp::croak( "Reference argument for '\$$pname' of '$call_name' has the wrong shape at $loc" )
+        Carp::croak("Argument for reference parameter '\$$pname' of '$call_name' must be a reference at $loc") unless $got && $got->{sigil};
+        Carp::croak("Reference argument for '\$$pname' of '$call_name' has the wrong shape at $loc")
             unless $self->_ref_shapes_compatible( $want, $got );
     }
 
-    method _postderef_index_values($ast, $meta, $line, $col) {
+    method _postderef_index_values( $ast, $meta, $line, $col ) {
         my @values;
         for my $sub ( $ast->subscripts->@* ) {
             if ( $sub->isa('Brocken::Katsuro::AST::Expr::Range') ) {
@@ -9974,14 +9714,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 my $to   = $self->lower_expression( $sub->to );
                 Carp::croak( 'A postderef range needs constant bounds at ' . $self->_loc($ast) )
                     unless $from->isa('Brocken::Lindsay::IR::Constant') && $to->isa('Brocken::Lindsay::IR::Constant');
-                push @values, map {
-                    Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $_ )
-                } $from->value .. $to->value;
+                push @values,
+                    map { Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $_ ) } $from->value .. $to->value;
             }
             else {
                 my $value = $self->lower_expression($sub);
-                $value = $self->maybe_convert_type( $value, Brocken::Lindsay::IR::Type::i64(), $line, $col )
-                    if $value->type->kind eq 'dynamic';
+                $value = $self->maybe_convert_type( $value, Brocken::Lindsay::IR::Type::i64(), $line, $col ) if $value->type->kind eq 'dynamic';
                 push @values, $value;
             }
         }
@@ -9991,13 +9729,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Postfix dereference of a reference held in a `$` variable: `$r->$*`, `$r->@*`, `$r->%*`, `$r->@[...]`, `$r->@{...}`.
     method lower_postderef($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
+
         # Capture the context before lowering the operand: lowering a plain variable clears `_list_ctx`, which would
         # otherwise make a postderef slice look scalar by the time its form is handled below.
         my $list_ctx = $_list_ctx;
-        my $meta = $self->_ref_meta_for($ast);
-        my $ptr  = $self->lower_expression( $ast->operand );
-        my $form = $ast->form;
-
+        my $meta     = $self->_ref_meta_for($ast);
+        my $ptr      = $self->lower_expression( $ast->operand );
+        my $form     = $ast->form;
         if ( $form eq '$*' ) {
             Carp::croak( "Only a scalar reference supports ->\$* at " . $self->_loc($ast) ) unless $meta->{sigil} eq '$';
             return $builder->build_load( $meta->{ir_type}, $ptr, undef, $line, $col );
@@ -10017,64 +9755,71 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $list = $self->_lower_ptr_list( $indices, $line, $col );
             return $builder->build_call(
                 $self->_reflect_runtime( 'array_slice', $ast, $line, $col ),
-                [ $self->_hash_heap_base( $line, $col ), $ptr,
-                  Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $meta->{kind} ),
-                  $list ], undef, $line, $col );
+                [   $self->_hash_heap_base( $line, $col ),                                                                    $ptr,
+                    Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $meta->{kind} ), $list
+                ],
+                undef, $line, $col
+            );
         }
         if ( $form eq '@{}' ) {
             Carp::croak( "Only a hash reference supports ->\@{} at " . $self->_loc($ast) ) unless $meta->{sigil} eq '%';
             my @keys = map { $self->_lower_hash_key( $_, $line, $col ) } $ast->subscripts->@*;
             if ( !$list_ctx ) {
                 return $self->lower_undef($ast) unless @keys;
-                my $val = $builder->build_call( $self->_reflect_runtime( 'hash_get', $ast, $line, $col ),
-                    [ $ptr, $keys[-1] ], undef, $line, $col );
+                my $val = $builder->build_call( $self->_reflect_runtime( 'hash_get', $ast, $line, $col ), [ $ptr, $keys[-1] ], undef, $line, $col );
                 return $self->_reinterpret_dynamic( $val, $line, $col );
             }
             my $list = $self->_lower_ptr_list( \@keys, $line, $col );
             return $builder->build_call(
                 $self->_reflect_runtime( 'hash_slice', $ast, $line, $col ),
-                [ $self->_hash_heap_base( $line, $col ), $ptr, $list ], undef, $line, $col );
+                [ $self->_hash_heap_base( $line, $col ), $ptr, $list ],
+                undef, $line, $col
+            );
         }
         if ( $form eq '@*' ) {
             Carp::croak( "Only an array reference supports ->\@* at " . $self->_loc($ast) ) unless $meta->{sigil} eq '@';
             if ( !$list_ctx ) {
                 if ( $meta->{is_heap} ) {
                     my $heap = $builder->build_gep(
-                        Brocken::Lindsay::IR::Type::i8(), $ptr,
-                        [ Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => -24 ) ],
-                        undef, $line, $col );
+                        Brocken::Lindsay::IR::Type::i8(),
+                        $ptr,  [ Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => -24 ) ],
+                        undef, $line, $col
+                    );
                     return $builder->build_call( $self->_reflect_runtime( 'array_len', $ast, $line, $col ), [$heap], undef, $line, $col );
                 }
                 return Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $meta->{count} // 0 );
             }
             if ( $meta->{is_heap} ) {
                 my $elem = $meta->{elem_type};
-                my $kind =
-                      $elem->kind eq 'int' && $elem->bits == 64 && $elem->signed ? 0
-                    : $elem->kind eq 'float' && $elem->bits == 64                ? 1
-                    : $elem->kind eq 'dynamic'                                   ? 2
-                    :                                                              undef;
-                Carp::croak( "->\@* does not support this array element kind at " . $self->_loc($ast) )
-                    unless defined $kind;
+                my $kind
+                    = $elem->kind eq 'int' &&
+                    $elem->bits == 64 &&
+                    $elem->signed ? 0 : $elem->kind eq 'float' &&
+                    $elem->bits == 64 ? 1 : $elem->kind eq 'dynamic' ? 2 : undef;
+                Carp::croak( "->\@* does not support this array element kind at " . $self->_loc($ast) ) unless defined $kind;
                 my $heap = $builder->build_gep(
-                    Brocken::Lindsay::IR::Type::i8(), $ptr,
-                    [ Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => -24 ) ],
-                    undef, $line, $col );
+                    Brocken::Lindsay::IR::Type::i8(),
+                    $ptr,  [ Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => -24 ) ],
+                    undef, $line, $col
+                );
                 return $builder->build_call(
                     $self->_reflect_runtime( 'array_to_list', $ast, $line, $col ),
-                    [ $self->_hash_heap_base( $line, $col ), $heap,
-                      Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $kind ) ],
-                    undef, $line, $col );
+                    [   $self->_hash_heap_base( $line, $col ),
+                        $heap, Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $kind )
+                    ],
+                    undef, $line, $col
+                );
             }
-            my @indices = map {
-                Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $_ )
-            } 0 .. ( $meta->{count} // 0 ) - 1;
+            my @indices = map { Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $_ ) }
+                0 .. ( $meta->{count} // 0 ) - 1;
             my $list = $self->_lower_ptr_list( \@indices, $line, $col );
             return $builder->build_call(
                 $self->_reflect_runtime( 'array_slice', $ast, $line, $col ),
-                [ $self->_hash_heap_base( $line, $col ), $ptr,
-                  Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $meta->{kind} ),
-                  $list ], undef, $line, $col );
+                [   $self->_hash_heap_base( $line, $col ),                                                                    $ptr,
+                    Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $meta->{kind} ), $list
+                ],
+                undef, $line, $col
+            );
         }
         Carp::croak( "Unknown postderef form '$form' at " . $self->_loc($ast) );
     }
@@ -10155,7 +9900,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # a single scalar. The override covers only the argument's own outermost call; lower_expression drops it before
     # descending into any operator, which imposes its own (scalar) context.
     method _lower_in_list_context($expr) {
-        my $saved         = $_want_override;
+        my $saved          = $_want_override;
         my $saved_list_ctx = $_list_ctx;
         $_want_override = 2;
         $_list_ctx      = 1;
@@ -10192,8 +9937,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             push @elements, $self->_box_owned_value( $self->_lower_in_list_context($arg), $line, $col );
         }
         my $count = scalar @elements;
-        my $arr   = $builder->build_call( $self->_reflect_runtime( 'alloc_array', undef, $line, $col ),
-            [ $hb, $self->_const_i64($count), $self->_const_i64(8) ], undef, $line, $col );
+        my $arr   = $builder->build_call(
+            $self->_reflect_runtime( 'alloc_array', undef, $line, $col ),
+            [ $hb, $self->_const_i64($count), $self->_const_i64(8) ],
+            undef, $line, $col
+        );
         for my $i ( 0 .. $#elements ) {
             my $offset    = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 24 + $i * 8 );
             my $elem_addr = $builder->build_add( $arr, $offset, undef, $line, $col );
@@ -10223,7 +9971,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my @positional = @raw;
         Carp::croak( "Too many arguments to '$name': $user_params expected, got " . @positional . " at " . $self->_loc($ast) )
             if @positional > $user_params;
-
         my @slot;    # user-parameter index -> lowered IR value
         my @saved;
 
@@ -10240,12 +9987,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $convert = sub ( $val, $di ) {
             return $self->maybe_convert_type( $val, $callee->params->[ $base + $di ]->type, $line, $col, $convert_flag );
         };
-
         for my $di ( 0 .. $#positional ) {
             my $arg = $positional[$di];
             my $val = $self->_lower_in_list_context($arg);
-            $self->_shared_require_unmanaged( $arg, $val )
-                if $self->_is_shared_source_type( ( $function_param_types->{$name} // [] )->[$di] // '' );
+            $self->_shared_require_unmanaged( $arg, $val ) if $self->_is_shared_source_type( ( $function_param_types->{$name} // [] )->[$di] // '' );
             $self->_check_ref_arg_slot( $shapes, $di, $arg, $callee->params->[ $base + $di ], $name, $self->_loc($ast) );
             $val = $convert->( $val, $di );
             $slot[$di] = $val;
@@ -10260,14 +10005,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 unless $key_node->isa('Brocken::Katsuro::AST::Expr::Const') && $key_node->type eq 'String';
             my $key = $key_node->value;
             my $di  = $named_map->{$key};
-            Carp::croak( "Unknown named parameter '$key' in a call to '$name' at " . $self->_loc($ast) )
-                unless defined $di;
-            Carp::croak( "Parameter '$key' is already set in a call to '$name' at " . $self->_loc($ast) )
-                if defined $slot[$di];
+            Carp::croak( "Unknown named parameter '$key' in a call to '$name' at " . $self->_loc($ast) ) unless defined $di;
+            Carp::croak( "Parameter '$key' is already set in a call to '$name' at " . $self->_loc($ast) ) if defined $slot[$di];
             my $arg = $pair->{value};
             my $val = $self->_lower_in_list_context($arg);
-            $self->_shared_require_unmanaged( $arg, $val )
-                if $self->_is_shared_source_type( ( $function_param_types->{$name} // [] )->[$di] // '' );
+            $self->_shared_require_unmanaged( $arg, $val ) if $self->_is_shared_source_type( ( $function_param_types->{$name} // [] )->[$di] // '' );
             $self->_check_ref_arg_slot( $shapes, $di, $arg, $callee->params->[ $base + $di ], $name, $self->_loc($ast) );
             $val = $convert->( $val, $di );
             $slot[$di] = $val;
@@ -10288,7 +10030,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 Carp::croak( "Missing required argument $missing of '$name' (its parameter has no default) at " . $self->_loc($ast) );
             }
         }
-
         $symbols->{ $_->[0] } = $_->[1] for @saved;
         return [ map { $slot[$_] } 0 .. $user_params - 1 ];
     }
@@ -10296,20 +10037,17 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Allocate the caller-side cells a tuple callee writes into. They are ordinary stack allocas of the result types;
     # only their addresses cross the call boundary, so no native backend has to grow a multi-result ABI.
     method _build_tuple_return_slots( $tuple_types, $line, $col ) {
-        return [ map {
-            $builder->build_alloca( $tuple_types->[$_], $self->unique_value_name( '%tuple.ret' . $_ ), undef, $line, $col )
-        } 0 .. $#$tuple_types ];
+        return [ map { $builder->build_alloca( $tuple_types->[$_], $self->unique_value_name( '%tuple.ret' . $_ ), undef, $line, $col ) }
+                0 .. $#$tuple_types ];
     }
 
     method _tuple_slots_to_list_ptr( $tuple_types, $slots, $line, $col ) {
-        my @values = map {
-            $builder->build_load( $tuple_types->[$_], $slots->[$_], undef, $line, $col )
-        } 0 .. $#$tuple_types;
+        my @values = map { $builder->build_load( $tuple_types->[$_], $slots->[$_], undef, $line, $col ) } 0 .. $#$tuple_types;
         return $self->_build_list_ptr_from_values( \@values, $line, $col );
     }
 
     method lower_call_expr($ast) {
-        my $name     = $ast->func_name;
+        my $name = $ast->func_name;
         my ( $line, $col ) = ( $ast->line, $ast->col );
         if ($pod_document) {
             return $self->_lower_pod_table_count( $ast, $line, $col ) if $name eq 'pod_blocks';
@@ -10317,10 +10055,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $self->_lower_pod_block_text( $ast, $line, $col )  if $name eq 'pod_block_text';
         }
         if ( $name eq 'pod_data' || $name eq 'WHY' || $name eq 'pod_for' ) {
-            my $args = $ast->args;
+            my $args    = $ast->args;
             my $literal = @$args == 1 && $args->[0]->isa('Brocken::Katsuro::AST::Expr::Const') && $args->[0]->type eq 'String';
-            return $self->_lower_pod_read( $name, $ast, $line, $col ) if $pod_document && $literal;
+            return $self->_lower_pod_read( $name, $ast, $line, $col )   if $pod_document && $literal;
             return $self->_lower_pod_lookup( $name, $ast, $line, $col ) if $pod_document && $pod_table_requested;
+
             # Preserve the old literal-only diagnostic when a Pod6 document exists but no table was requested.
             return $self->_lower_pod_read( $name, $ast, $line, $col ) if $pod_document && $name ne 'pod_for';
         }
@@ -10338,11 +10077,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # handle expression (`print $fh ...`) goes through the same fd/writer selection as `STDERR`.
         if ( $name eq 'say' || $name eq 'print' ) {
             my $handle = $ast->handle // '';
-            $self->_emit_handle_ptr( $handle, $line, $col ) if $handle eq 'STDOUT';
-            return $self->_lower_io_print( $name, $ast, $line, $col )
-                if $handle eq 'STDERR' || $ast->handle_expr;
+            $self->_emit_handle_ptr( $handle, $line, $col )           if $handle eq 'STDOUT';
+            return $self->_lower_io_print( $name, $ast, $line, $col ) if $handle eq 'STDERR' || $ast->handle_expr;
         }
-
         my $callee   = $functions->{$name};
         my $resolved = $name;
         if ( !$callee && defined $current_package && length $current_package ) {
@@ -10385,10 +10122,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $target_is_wasm && $callee->is_foreign && ( $callee->foreign_library // '' ) =~ /\A(?:libc|libm)\z/ ) {
             my $type = $callee->return_type;
             return if $type->kind eq 'void';
-            return Brocken::Lindsay::IR::Constant->new(
-                type  => $type,
-                value => $type->kind eq 'float' ? 0.0 : 0
-            );
+            return Brocken::Lindsay::IR::Constant->new( type => $type, value => $type->kind eq 'float' ? 0.0 : 0 );
         }
 
         # `say`/`print` hand their argument to `puts(ptr)`, so a non-string value is stringified first: an int or float
@@ -10399,8 +10133,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $ret_count      = $tuple_types ? scalar @$tuple_types : 0;
         my @args;
         my $callee_has_heap_base = $callee->params->@* && defined $callee->params->[0]->name && $callee->params->[0]->name eq '%__heap_base';
-        my $is_foreign           = $callee->is_foreign ? 1 : 0;
+        my $is_foreign           = $callee->is_foreign                      ? 1 : 0;
         my $unbox_ptr            = ( $callee_has_heap_base || $is_foreign ) ? 1 : 0;
+
         if ($callee_has_heap_base) {
             my $hb = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col );
             push @args, $hb;
@@ -10452,8 +10187,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             push @args, $self->_build_args_array( $ast->args, $line, $col );
         }
         elsif ($named_map) {
-            push @args,
-                $self->_lower_named_args( $callee, $ast, $resolved, $hidden_prefix, $callee_has_heap_base ? 1 : 0, $user_params )->@*;
+            push @args, $self->_lower_named_args( $callee, $ast, $resolved, $hidden_prefix, $callee_has_heap_base ? 1 : 0, $user_params )->@*;
         }
         else {
             # A default for one omitted trailing argument may reference an earlier one, so each value that lands in a
@@ -10464,8 +10198,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 my $di  = $param_idx - $hidden_prefix;
                 $self->_shared_require_unmanaged( $arg, $val )
                     if $self->_is_shared_source_type( ( $function_param_types->{$resolved} // [] )->[$di] // '' );
-                $self->_check_ref_arg_slot( $shapes, $di, $arg, $callee->params->[$param_idx], $resolved,
-                    $self->_loc($ast) );
+                $self->_check_ref_arg_slot( $shapes, $di, $arg, $callee->params->[$param_idx], $resolved, $self->_loc($ast) );
                 if ( $param_idx < $callee->params->@* ) {
 
                     # A user parameter whose Brocken type maps to `ptr` (`String`, a class, a raw `ptr`) wants the box's
@@ -10524,8 +10257,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # destructuring paths (`my ($a, $b) = f()`, `for (f())`, ...). In scalar context there is no sensible value to
         # hand back, so fail clearly instead of leaking a list pointer into an expression that expects a scalar.
         if ($tuple_types) {
-            Carp::croak( "A call to '$name' returns a tuple and must be used in list context at " . $self->_loc($ast) )
-                unless $list_ctx;
+            Carp::croak( "A call to '$name' returns a tuple and must be used in list context at " . $self->_loc($ast) ) unless $list_ctx;
             return $self->_tuple_slots_to_list_ptr( $tuple_types, $tuple_slots, $line, $col );
         }
 
@@ -10628,32 +10360,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $fcb   = Brocken::Katsuro::AST::Expr::Var->new( sigil => '$', name => 'fcb' );
         my $block = Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
             name => 'ptr_sub',
-            args => [
-                $fcb,
-                Brocken::Katsuro::AST::Expr::Const->new( value => 65536, type => 'Int' ),
-            ]
+            args => [ $fcb, Brocken::Katsuro::AST::Expr::Const->new( value => 65536, type => 'Int' ) ]
         );
-        my $free = Brocken::Katsuro::AST::Expr::Call->new(
-            func_name => 'Brocken::Runtime::ffi_free',
-            args      => [ $block ]
-        );
-        my $destroy = Brocken::Katsuro::AST::Stmt::Adjust->new(
-            body => Brocken::Katsuro::AST::Stmt::Block->new( statements => [ $free ] )
-        );
-        my $field = Brocken::Katsuro::AST::Stmt::FieldDecl->new( type => 'ptr', name => 'fcb' );
-        return Brocken::Katsuro::AST::Stmt::ClassDecl->new(
-            name     => '__BrockenFiberRecord',
-            fields   => [ $field ],
-            destroys => [ $destroy ]
-        );
+        my $free    = Brocken::Katsuro::AST::Expr::Call->new( func_name => 'Brocken::Runtime::ffi_free', args => [$block] );
+        my $destroy = Brocken::Katsuro::AST::Stmt::Adjust->new( body => Brocken::Katsuro::AST::Stmt::Block->new( statements => [$free] ) );
+        my $field   = Brocken::Katsuro::AST::Stmt::FieldDecl->new( type => 'ptr', name => 'fcb' );
+        return Brocken::Katsuro::AST::Stmt::ClassDecl->new( name => '__BrockenFiberRecord', fields => [$field], destroys => [$destroy] );
     }
 
     # The anonymous-sub expression behind `fiber_create`, accepting both `sub { ... }` and `\(sub { ... })`.
     method _fiber_body_anon($expr) {
-        return $expr if $expr->isa('Brocken::Katsuro::AST::Expr::AnonSub');
-        return $expr->operand
-            if $expr->isa('Brocken::Katsuro::AST::Expr::Ref')
-            && $expr->operand->isa('Brocken::Katsuro::AST::Expr::AnonSub');
+        return $expr          if $expr->isa('Brocken::Katsuro::AST::Expr::AnonSub');
+        return $expr->operand if $expr->isa('Brocken::Katsuro::AST::Expr::Ref') && $expr->operand->isa('Brocken::Katsuro::AST::Expr::AnonSub');
         return undef;
     }
 
@@ -10669,22 +10387,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _lower_fiber_create($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_fiber_require_native($ast);
-
         my $arg_ast = $ast->args;
-        Carp::croak( "Brocken::fiber_create expects one anonymous sub at " . $self->_loc($ast) )
-            unless $arg_ast->@* == 1;
+        Carp::croak( "Brocken::fiber_create expects one anonymous sub at " . $self->_loc($ast) ) unless $arg_ast->@* == 1;
         my $anon = $self->_fiber_body_anon( $arg_ast->[0] );
-        Carp::croak( "Brocken::fiber_create expects an inline 'sub { ... }' body at " . $self->_loc($ast) )
-            unless $anon;
-        Carp::croak( "Captured variables in a fiber body are not supported yet at " . $self->_loc($ast) )
-            if @{ $anon->captures // [] };
-        Carp::croak( "Fiber body parameters are not supported yet at " . $self->_loc($ast) )
-            if @{ $anon->params // [] };
+        Carp::croak( "Brocken::fiber_create expects an inline 'sub { ... }' body at " . $self->_loc($ast) ) unless $anon;
+        Carp::croak( "Captured variables in a fiber body are not supported yet at " . $self->_loc($ast) ) if @{ $anon->captures // [] };
+        Carp::croak( "Fiber body parameters are not supported yet at " . $self->_loc($ast) )              if @{ $anon->params   // [] };
         my $hidden = $anon->hidden_name;
         Carp::croak( "Fiber body was not hoisted at " . $self->_loc($ast) ) unless defined $hidden;
         my $callee = $functions->{$hidden};
         Carp::croak( "Unknown fiber body '$hidden' at " . $self->_loc($ast) ) unless $callee;
-
         my $wrapper_name = '__fiber_' . $fiber_wrapper_id++;
         my $ptr          = Brocken::Lindsay::IR::Type::ptr();
         my $i64          = Brocken::Lindsay::IR::Type::i64();
@@ -10692,16 +10404,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my @params       = (
             Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__heap_base' ),
             Brocken::Lindsay::IR::Value->new( type => $i64, name => '%__want' ),
-            Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__env' ),
+            Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__env' )
         );
-        my $wrapper = Brocken::Lindsay::IR::Function->new(
-            name        => $wrapper_name,
-            return_type => $dyn,
-            params      => \@params
-        );
+        my $wrapper = Brocken::Lindsay::IR::Function->new( name => $wrapper_name, return_type => $dyn, params => \@params );
         $module->add_function($wrapper);
         $functions->{$wrapper_name} = $wrapper;
-
         my $wb    = Brocken::Lindsay::IR::Builder->new();
         my $entry = $wrapper->append_block('entry');
         $wb->position_at_end($entry);
@@ -10709,63 +10416,49 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $result = $wb->build_call( $callee, [ $hb, $want, $env ], undef, $line, $col );
         $wb->build_incref( $result, $line, $col, $hb ) unless $returns_owned->{$hidden};
         $wb->build_fiber_return( $result, '%fiber.return', $line, $col );
-
         my $done_block = $wrapper->append_block('fiber.done');
         $wb->build_br( $done_block, $line, $col );
         $wb->position_at_end($done_block);
         my $undef = Brocken::Lindsay::IR::Constant->new( type => $dyn, value => 0 );
         $wb->build_fiber_yield( $undef, '%fiber.done.yield', $line, $col );
         $wb->build_br( $done_block, $line, $col );
-
-        my $fcb = $builder->build_fiber_create(
-            $wrapper,
-            [
-                Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ),
-                Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 ),
-            ],
-            undef, $line, $col
-        );
+        my $fcb
+            = $builder->build_fiber_create( $wrapper,
+            [ Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ), Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 ) ],
+            undef, $line, $col );
 
         # The backend hands back the raw FCB. Box it exactly as before, then retag the 16-byte box as an instance of
         # the hidden class: the payload slot at +8 is the class's only field and still holds the FCB. GC and refcount
         # release therefore see a real class instance with a destructor, while `fiber_call`/`fiber_await` keep using
         # the same single payload load as before.
-        my $cd = $classes->{'__BrockenFiberRecord'}
-            or Carp::croak( "Fiber record class was not registered at " . $self->_loc($ast) );
-        my $hb_sym = $symbols->{'__heap_base'}
-            or Carp::croak( "Fiber create needs a heap base at " . $self->_loc($ast) );
-        my $heap_base = $builder->build_load( $ptr, $hb_sym, undef, $line, $col );
-        my $handle = $builder->build_box( $fcb, undef, $line, $col, $heap_base );
+        my $cd          = $classes->{'__BrockenFiberRecord'} or Carp::croak( "Fiber record class was not registered at " . $self->_loc($ast) );
+        my $hb_sym      = $symbols->{'__heap_base'}          or Carp::croak( "Fiber create needs a heap base at " . $self->_loc($ast) );
+        my $heap_base   = $builder->build_load( $ptr, $hb_sym, undef, $line, $col );
+        my $handle      = $builder->build_box( $fcb, undef, $line, $col, $heap_base );
         my $class_id    = $cd->{id} // 0;
         my $has_dynamic = scalar grep { $self->_field_is_owned_ref($_) } $cd->{fields}->@*;
         my $gc_flags    = $has_dynamic ? 0 : 4;
         my $header_val  = 1 | ( $gc_flags << 16 ) | ( 4 << 24 ) | ( $class_id << 32 );
-        $builder->build_store(
-            Brocken::Lindsay::IR::Constant->new( type => $i64, value => $header_val ),
-            $handle, $line, $col
-        );
+        $builder->build_store( Brocken::Lindsay::IR::Constant->new( type => $i64, value => $header_val ), $handle, $line, $col );
         return $handle;
     }
 
     # A suspended fiber keeps its stack while other fibers run, so v1 forbids suspending inside any scope that owns a
     # platform synchronization resource. The lock message stays byte-identical for existing callers; once and permit
     # get their own diagnostics so a failing program names the scope that actually blocks resumption.
-    method _fiber_require_no_blocking($op, $ast) {
-        Carp::croak( "$op cannot suspend while a mutex or rwlock lock is active at " . $self->_loc($ast) )
-            if $_active_lock_depth > 0;
-        Carp::croak( "$op cannot suspend while a once initialization is active at " . $self->_loc($ast) )
-            if $_once_blocking_depth > 0;
-        Carp::croak( "$op cannot suspend while a semaphore permit is active at " . $self->_loc($ast) )
-            if $_permit_blocking_depth > 0;
+    method _fiber_require_no_blocking( $op, $ast ) {
+        Carp::croak( "$op cannot suspend while a mutex or rwlock lock is active at " . $self->_loc($ast) ) if $_active_lock_depth > 0;
+        Carp::croak( "$op cannot suspend while a once initialization is active at " . $self->_loc($ast) )  if $_once_blocking_depth > 0;
+        Carp::croak( "$op cannot suspend while a semaphore permit is active at " . $self->_loc($ast) )     if $_permit_blocking_depth > 0;
         return;
     }
 
-    method _lower_fiber_call($ast, $args) {
+    method _lower_fiber_call( $ast, $args ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_fiber_require_no_blocking( 'fiber_call', $ast );
         $self->_fiber_require_native($ast);
-        Carp::croak( "Brocken::fiber_call expects a fiber and a value at " . $self->_loc($ast) )
-            unless @$args == 2;
+        Carp::croak( "Brocken::fiber_call expects a fiber and a value at " . $self->_loc($ast) ) unless @$args == 2;
+
         # A handle is a managed record whose first field is the raw FCB. An `Any` handle therefore needs one payload
         # load; a `ptr` slot already holds that FCB because assigning the handle to one unboxing-loads it.
         my $fiber = $self->maybe_convert_type( $args->[0], Brocken::Lindsay::IR::Type::ptr(), $line, $col, 1 );
@@ -10773,38 +10466,32 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_fiber_transfer( $fiber, $value, undef, $line, $col );
     }
 
-    method _lower_fiber_yield($ast, $args) {
+    method _lower_fiber_yield( $ast, $args ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_fiber_require_no_blocking( 'fiber_yield', $ast );
         $self->_fiber_require_native($ast);
-        Carp::croak( "Brocken::fiber_yield expects one value at " . $self->_loc($ast) )
-            unless @$args == 1;
+        Carp::croak( "Brocken::fiber_yield expects one value at " . $self->_loc($ast) ) unless @$args == 1;
         my $value = $self->_box_owned_value( $args->[0], $line, $col );
         return $builder->build_fiber_yield( $value, undef, $line, $col );
     }
 
-    method _lower_fiber_await($ast, $args) {
+    method _lower_fiber_await( $ast, $args ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_fiber_require_no_blocking( 'fiber_await', $ast );
         $self->_fiber_require_native($ast);
-        Carp::croak( "Brocken::fiber_await expects one fiber at " . $self->_loc($ast) )
-            unless @$args == 1;
-        my $fiber = $self->maybe_convert_type( $args->[0], Brocken::Lindsay::IR::Type::ptr(), $line, $col, 1 );
-        my $undef = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::dynamic(), value => 0 );
-
+        Carp::croak( "Brocken::fiber_await expects one fiber at " . $self->_loc($ast) ) unless @$args == 1;
+        my $fiber        = $self->maybe_convert_type( $args->[0], Brocken::Lindsay::IR::Type::ptr(), $line, $col, 1 );
+        my $undef        = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::dynamic(), value => 0 );
         my $resume_block = $current_func->append_block( $self->unique_block_name('fiber.await.resume') );
         my $check_block  = $current_func->append_block( $self->unique_block_name('fiber.await.check') );
         my $done_block   = $current_func->append_block( $self->unique_block_name('fiber.await.done') );
-
         $builder->build_br( $resume_block, $line, $col );
         $builder->position_at_end($resume_block);
         my $value = $builder->build_fiber_transfer( $fiber, $undef, undef, $line, $col );
         $builder->build_br( $check_block, $line, $col );
-
         $builder->position_at_end($check_block);
         my $done = $builder->build_fiber_done( $fiber, undef, $line, $col );
         $builder->build_cond_br( $done, $done_block, $resume_block, $line, $col );
-
         $builder->position_at_end($done_block);
         $current_block = $done_block;
         return $value;
@@ -10818,8 +10505,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # The source-domain type of an isolate argument. Keeping this separate from the lowered IR type lets inline worker
     # captures reject an ordinary pointer even though it has the same machine shape as a typed chan handle.
     method _isolate_source_type($ast) {
-        return 'chan' if $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall')
-            && ( $ast->name eq 'chan_create' || $ast->name eq 'chan_create_shared' );
+        return 'chan'
+            if $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && ( $ast->name eq 'chan_create' || $ast->name eq 'chan_create_shared' );
         return $source_types->{ $ast->name } if $ast->isa('Brocken::Katsuro::AST::Expr::Var');
         return undef;
     }
@@ -10834,17 +10521,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $arg_asts = $ast->args;
         Carp::croak( "Brocken::isolate_create expects a sub name and up to 5 arguments at " . $self->_loc($ast) )
             unless $arg_asts->@* >= 1 && $arg_asts->@* <= 6;
-
         my $name_ast = $arg_asts->[0];
         my $name;
         my $worker_label;
         my $inline_worker = 0;
+
         if ( $name_ast->isa('Brocken::Katsuro::AST::Expr::AnonSub') ) {
-            my $meta = $worker_bodies->{ refaddr($name_ast) }
-                or Carp::croak( "Inline isolate worker was not hoisted at " . $self->_loc($name_ast) );
+            my $meta = $worker_bodies->{ refaddr($name_ast) } or Carp::croak( "Inline isolate worker was not hoisted at " . $self->_loc($name_ast) );
             $name = $name_ast->hidden_name;
-            Carp::croak( "Inline isolate worker was not hoisted at " . $self->_loc($name_ast) )
-                unless defined $name && length $name;
+            Carp::croak( "Inline isolate worker was not hoisted at " . $self->_loc($name_ast) ) unless defined $name && length $name;
             $worker_label  = 'inline isolate worker';
             $inline_worker = 1;
         }
@@ -10852,6 +10537,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $name = $name_ast->name;
         }
         elsif ( $name_ast->isa('Brocken::Katsuro::AST::Expr::Call') && !$name_ast->args->@* ) {
+
             # A known sub followed by `,` parses as a zero-argument parenless call. Here that is the sub name, not an
             # invocation whose result becomes the worker.
             $name = $name_ast->func_name;
@@ -10864,47 +10550,37 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         }
         $worker_label //= "Isolate worker '$name'";
         my $unknown_label = $inline_worker ? $worker_label : "isolate worker '$name'";
-        my $callee = $self->_resolve_callee_function($name);
+        my $callee        = $self->_resolve_callee_function($name);
         Carp::croak( "Unknown $unknown_label at " . $self->_loc($ast) ) unless $callee;
-
-        my (@args, @arg_srcs);
+        my ( @args, @arg_srcs );
         for my $i ( 1 .. $#$arg_asts ) {
-            push @args, $self->lower_expression( $arg_asts->[$i] );
+            push @args,     $self->lower_expression( $arg_asts->[$i] );
             push @arg_srcs, $self->_isolate_source_type( $arg_asts->[$i] );
         }
         my $i64 = Brocken::Lindsay::IR::Type::i64();
         my $ptr = Brocken::Lindsay::IR::Type::ptr();
         for my $i ( 0 .. $#args ) {
-            my $arg = $args[$i];
-            my $ty = $arg->type;
+            my $arg        = $args[$i];
+            my $ty         = $arg->type;
             my $is_integer = $ty && $ty->kind eq 'int' && $ty->bits <= 64;
             my $is_channel = $ty && $ty->kind eq 'ptr' && $ty->bits <= 64;
-            Carp::croak( "Isolate arguments must be 64-bit-or-narrow integer scalars or typed chan handles at "
-                . $self->_loc($ast) )
+            Carp::croak( "Isolate arguments must be 64-bit-or-narrow integer scalars or typed chan handles at " . $self->_loc($ast) )
                 unless $is_integer || $is_channel;
             if ($inline_worker) {
-                my $src = $arg_srcs[$i];
-                my $src_integer = defined $src && $TYPE_MAP{$src}
-                    && $TYPE_MAP{$src}->kind eq 'int' && $TYPE_MAP{$src}->bits <= 64;
-                Carp::croak( "Isolate capture $i must be a narrow integer scalar or typed chan handle at "
-                    . $self->_loc($ast) )
+                my $src         = $arg_srcs[$i];
+                my $src_integer = defined $src && $TYPE_MAP{$src} && $TYPE_MAP{$src}->kind eq 'int' && $TYPE_MAP{$src}->bits <= 64;
+                Carp::croak( "Isolate capture $i must be a narrow integer scalar or typed chan handle at " . $self->_loc($ast) )
                     unless defined $src && ( $src eq 'chan' || $src_integer );
             }
         }
-
         my @params = ( Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%__icb' ) );
         for my $i ( 0 .. $#args ) {
             push @params, Brocken::Lindsay::IR::Value->new( type => $args[$i]->type, name => '%arg' . $i );
         }
         my $wrapper_name = '__isolate_' . $isolate_wrapper_id++;
-        my $wrapper = Brocken::Lindsay::IR::Function->new(
-            name        => $wrapper_name,
-            return_type => $i64,
-            params      => \@params
-        );
+        my $wrapper      = Brocken::Lindsay::IR::Function->new( name => $wrapper_name, return_type => $i64, params => \@params );
         $module->add_function($wrapper);
         $functions->{$wrapper_name} = $wrapper;
-
         my @callee_params = $callee->params->@*;
         my @call_args;
         if ( @callee_params && $callee_params[0]->name eq '%__heap_base' ) {
@@ -10915,15 +10591,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 shift @callee_params;
             }
             for my $p (@callee_params) {
-                Carp::croak( "$worker_label must not be variadic, closure-based, or tuple-returning at "
-                    . $self->_loc($ast) )
+                Carp::croak( "$worker_label must not be variadic, closure-based, or tuple-returning at " . $self->_loc($ast) )
                     if $p->name eq '%__args' || $p->name eq '%__env' || $p->name =~ /^%__ret\d+$/;
             }
         }
-        Carp::croak( "$worker_label expects " . scalar(@callee_params) . " argument(s), got " . scalar(@args)
-            . " at " . $self->_loc($ast) )
+        Carp::croak( "$worker_label expects " . scalar(@callee_params) . " argument(s), got " . scalar(@args) . " at " . $self->_loc($ast) )
             unless @callee_params == @args;
-
         my $wb    = Brocken::Lindsay::IR::Builder->new();
         my $entry = $wrapper->append_block('entry');
         $wb->position_at_end($entry);
@@ -10932,58 +10605,54 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # instructions defined in the caller's block; emitting them here left the wrapper referring to an undefined
         # register, so a channel handle (or any variable-backed argument) arrived as arbitrary bits in the worker.
         for my $i ( 0 .. $#args ) {
-            my $src     = $params[ $i + 1 ];
-            my $dst     = $callee_params[$i];
-            my $src_ty  = $src->type;
-            my $dst_ty  = $dst->type;
+            my $src    = $params[ $i + 1 ];
+            my $dst    = $callee_params[$i];
+            my $src_ty = $src->type;
+            my $dst_ty = $dst->type;
             if ( $src_ty->kind eq $dst_ty->kind && $src_ty->bits == $dst_ty->bits ) {
                 push @call_args, $src;
                 next;
             }
 
             # Pointers and 64-bit integers share the machine ABI on every target here; the bits move verbatim.
-            if ( $src_ty->bits == 64 && $dst_ty->bits == 64 &&
-                ( ( $src_ty->kind eq 'ptr' && $dst_ty->kind eq 'int' ) ||
-                  ( $src_ty->kind eq 'int' && $dst_ty->kind eq 'ptr' ) ) ) {
+            if ( $src_ty->bits == 64 &&
+                $dst_ty->bits == 64 &&
+                ( ( $src_ty->kind eq 'ptr' && $dst_ty->kind eq 'int' ) || ( $src_ty->kind eq 'int' && $dst_ty->kind eq 'ptr' ) ) ) {
                 push @call_args, $src;
                 next;
             }
-
             if ( $src_ty->kind eq 'int' && $dst_ty->kind eq 'int' ) {
                 if ( $src_ty->bits < $dst_ty->bits ) {
-                    my $wide = ( $src_ty->is_signed && $src_ty->bits > 1 ) ?
-                        $wb->build_sext( $src, $dst_ty, undef, $line, $col ) :
+                    my $wide = ( $src_ty->is_signed && $src_ty->bits > 1 ) ? $wb->build_sext( $src, $dst_ty, undef, $line, $col ) :
                         $wb->build_zext( $src, $dst_ty, undef, $line, $col );
                     push @call_args, $wide;
                     next;
                 }
                 if ( $src_ty->bits > $dst_ty->bits ) {
-                    my $mask = ( 1 << $dst_ty->bits ) - 1;
+                    my $mask     = ( 1 << $dst_ty->bits ) - 1;
                     my $mask_val = Brocken::Lindsay::IR::Constant->new( type => $src_ty, value => $mask );
                     push @call_args, $wb->build_and( $src, $mask_val, undef, $line, $col, $dst_ty );
                     next;
                 }
             }
-
-            Carp::croak( "Isolate argument $i cannot be converted from " . $src_ty->as_string . " to "
-                . $dst_ty->as_string . " at " . $self->_loc($ast) );
+            Carp::croak(
+                "Isolate argument $i cannot be converted from " . $src_ty->as_string . " to " . $dst_ty->as_string . " at " . $self->_loc($ast) );
         }
 
         # The private arena arrives zeroed. A compiled Brocken worker starts with fuel/capability checks against its
         # heap base, so seed the same policy words the main entry uses before entering it; otherwise the worker's first
         # check sees zero fuel and returns 0 without running the body.
         for my $policy (
-            [ Brocken::ICB::FUEL(),          $fuel ],
-            [ Brocken::ICB::MEMORY_LIMIT(),  $mem_limit ],
+            [ Brocken::ICB::FUEL(), $fuel ], [ Brocken::ICB::MEMORY_LIMIT(), $mem_limit ],
+
             # A share-nothing isolate never inherits any shared capability: no threads, no shared handles, no atomics.
-            [ Brocken::ICB::CAPABILITIES(),  $capabilities & ~$Brocken::CAP_SHARED_CAPABILITIES ],
+            [ Brocken::ICB::CAPABILITIES(), $capabilities & ~$Brocken::CAP_SHARED_CAPABILITIES ]
         ) {
             my ( $offset, $value ) = $policy->@*;
             my $addr = $wb->build_add( $params[0], Brocken::Lindsay::IR::Constant->new( type => $i64, value => $offset ) );
             $wb->build_store( Brocken::Lindsay::IR::Constant->new( type => $i64, value => $value ), $addr );
         }
-
-        my $result = $wb->build_call( $callee, \@call_args, undef, $line, $col );
+        my $result   = $wb->build_call( $callee, \@call_args, undef, $line, $col );
         my $ret_type = $callee->return_type // Brocken::Lindsay::IR::Type::void();
         my $ret;
         if ( $ret_type->kind eq 'void' ) {
@@ -10994,25 +10663,21 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $ret = $result;
             }
             else {
-                $ret = $result->type->is_signed ?
-                    $wb->build_sext( $result, $i64, undef, $line, $col ) :
+                $ret = $result->type->is_signed ? $wb->build_sext( $result, $i64, undef, $line, $col ) :
                     $wb->build_zext( $result, $i64, undef, $line, $col );
             }
         }
         else {
-            Carp::croak( "$worker_label must return an integer scalar compatible with i64 at "
-                . $self->_loc($ast) );
+            Carp::croak( "$worker_label must return an integer scalar compatible with i64 at " . $self->_loc($ast) );
         }
         $wb->build_ret($ret);
-
         return $builder->build_isolate_create( $wrapper, \@args, undef, $line, $col );
     }
 
-    method _lower_isolate_join($ast, $args) {
+    method _lower_isolate_join( $ast, $args ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_isolate_require_native($ast);
-        Carp::croak( "Brocken::isolate_join expects one isolate handle at " . $self->_loc($ast) )
-            unless @$args == 1;
+        Carp::croak( "Brocken::isolate_join expects one isolate handle at " . $self->_loc($ast) ) unless @$args == 1;
         my $handle = $self->maybe_convert_type( $args->[0], Brocken::Lindsay::IR::Type::i64(), $line, $col, 1 );
         return $builder->build_isolate_join( $handle, undef, $line, $col );
     }
@@ -11020,24 +10685,23 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # v1 forbids shared cycles. A typed `shared` slot is a raw pointer to process-owned storage or an immediate scalar
     # cell, never a Brocken box, class instance, aggregate, or closure. All of those lower to plain pointer bits, so the
     # ownership decision has to be made here from the AST and the source-type metadata before the value is stored.
-    method _shared_value_is_managed($ast, $value) {
+    method _shared_value_is_managed( $ast, $value ) {
         return 1 if defined $value && $value->type && $value->type->kind eq 'dynamic';
         return 0 unless defined $ast && ref $ast;
-
         if ( $ast->isa('Brocken::Katsuro::AST::Expr::Paren') ) {
             return $self->_shared_value_is_managed( $ast->expr, $value );
         }
-        return 1 if $ast->isa('Brocken::Katsuro::AST::Expr::AnonSub')
-            || $ast->isa('Brocken::Katsuro::AST::Expr::Ref')
-            || $ast->isa('Brocken::Katsuro::AST::Expr::List')
-            || $ast->isa('Brocken::Katsuro::AST::Expr::ListOp')
-            || $ast->isa('Brocken::Katsuro::AST::Expr::Hash')
-            || $ast->isa('Brocken::Katsuro::AST::Expr::ArrayIndex')
-            || $ast->isa('Brocken::Katsuro::AST::Expr::ArraySlice')
-            || $ast->isa('Brocken::Katsuro::AST::Expr::HashIndex')
-            || $ast->isa('Brocken::Katsuro::AST::Expr::HashSlice')
-            || $ast->isa('Brocken::Katsuro::AST::Expr::FieldAccess');
-
+        return 1
+            if $ast->isa('Brocken::Katsuro::AST::Expr::AnonSub') ||
+            $ast->isa('Brocken::Katsuro::AST::Expr::Ref')        ||
+            $ast->isa('Brocken::Katsuro::AST::Expr::List')       ||
+            $ast->isa('Brocken::Katsuro::AST::Expr::ListOp')     ||
+            $ast->isa('Brocken::Katsuro::AST::Expr::Hash')       ||
+            $ast->isa('Brocken::Katsuro::AST::Expr::ArrayIndex') ||
+            $ast->isa('Brocken::Katsuro::AST::Expr::ArraySlice') ||
+            $ast->isa('Brocken::Katsuro::AST::Expr::HashIndex')  ||
+            $ast->isa('Brocken::Katsuro::AST::Expr::HashSlice')  ||
+            $ast->isa('Brocken::Katsuro::AST::Expr::FieldAccess');
         if ( $ast->isa('Brocken::Katsuro::AST::Expr::Var') ) {
             my $name = $ast->name;
             return 1 if $ast->sigil ne '$';
@@ -11048,39 +10712,36 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return 1 if $self->is_class_type_name($src);
             return 0;
         }
-
         if ( $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') ) {
             return 1 if $ast->name eq 'fiber_create' || $ast->name eq 'thread_join_result';
             return 0;
         }
-
         if ( $ast->isa('Brocken::Katsuro::AST::Expr::MethodCall') ) {
             my $class = eval { $self->_expr_class($ast) };
-            return 1 if defined $class && $classes->{$class};
+            return 1 if defined $class        && $classes->{$class};
             return 1 if $ast->method eq 'new' && $ast->obj->isa('Brocken::Katsuro::AST::Expr::Ident');
             return 0;
         }
-
         if ( $ast->isa('Brocken::Katsuro::AST::Expr::Call') ) {
             my $name = $ast->func_name;
-            my $full = exists $function_return_class->{$name} ? $name :
-                ( defined $current_package && exists $function_return_class->{ $current_package . '::' . $name }
-                    ? $current_package . '::' . $name : undef );
+            my $full
+                = exists $function_return_class->{$name} ? $name :
+                ( defined $current_package &&
+                    exists $function_return_class->{ $current_package . '::' . $name } ? $current_package . '::' . $name : undef );
             my $class = defined $full ? $function_return_class->{$full} : undef;
             return 1 if defined $class && $classes->{$class};
             return 0;
         }
-
         return 0;
     }
 
-    method _shared_require_unmanaged($ast, $value) {
+    method _shared_require_unmanaged( $ast, $value ) {
         Carp::croak( "Brocken::shared storage cannot hold a managed box, object, or aggregate at " . $self->_loc($ast) )
-            if $self->_shared_value_is_managed($ast, $value);
+            if $self->_shared_value_is_managed( $ast, $value );
         return $value;
     }
 
-    method _thread_require_feature($name, $ast) {
+    method _thread_require_feature( $name, $ast ) {
         Carp::croak( "Brocken::$name requires use feature 'brocken_shared_threads' at " . $self->_loc($ast) )
             unless $features->{'brocken_shared_threads'};
         return;
@@ -11092,7 +10753,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
 
     method _thread_source_type($ast) {
-        return 'thread' if $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $ast->name eq 'thread_create';
+        return 'thread'                      if $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $ast->name eq 'thread_create';
         return $source_types->{ $ast->name } if $ast->isa('Brocken::Katsuro::AST::Expr::Var');
         return undef;
     }
@@ -11102,7 +10763,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # identity. The set records the consuming source node, not just a boolean, because a synthesized finally body is
     # lowered on both its cleanup and normal-exit paths and must not reject its own second lowering. Typed copies share
     # one handle, so aliases are resolved transitively before checking or recording consumption.
-    method _thread_handle_key($ast, $lowered) {
+    method _thread_handle_key( $ast, $lowered ) {
         if ( $ast->isa('Brocken::Katsuro::AST::Expr::Var') && defined $symbols->{ $ast->name } ) {
             return refaddr( $symbols->{ $ast->name } );
         }
@@ -11110,7 +10771,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
 
     method _thread_handle_keys($key) {
-        my %keys = ( $key => 1 );
+        my %keys  = ( $key => 1 );
         my @queue = ($key);
         while (@queue) {
             my $current = shift @queue;
@@ -11130,7 +10791,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return;
     }
 
-    method _thread_alias_handles($target_key, $source_key) {
+    method _thread_alias_handles( $target_key, $source_key ) {
         return if !defined $source_key || $source_key == $target_key;
         $self->_thread_clear_alias_group($target_key);
         my %group = ( $source_key => 1, $target_key => 1 );
@@ -11167,7 +10828,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return;
     }
 
-    method _thread_state_merge($into, $from) {
+    method _thread_state_merge( $into, $from ) {
         for my $key ( keys %{ $from->{consumers} } ) {
             $into->{consumers}{$key} //= {};
             for my $consumer ( keys %{ $from->{consumers}{$key} } ) {
@@ -11183,7 +10844,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return;
     }
 
-    method _thread_require_unconsumed($ast, $key, $op) {
+    method _thread_require_unconsumed( $ast, $key, $op ) {
         my $self_consumer = refaddr($ast);
         for my $handle_key ( $self->_thread_handle_keys($key) ) {
             for my $consumer ( keys %{ $_thread_consumers->{$handle_key} // {} } ) {
@@ -11194,8 +10855,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return;
     }
 
-    method _thread_note_consumed($ast, $lowered, $op) {
-        my $key = $self->_thread_handle_key( $ast, $lowered );
+    method _thread_note_consumed( $ast, $lowered, $op ) {
+        my $key      = $self->_thread_handle_key( $ast, $lowered );
         my $consumer = refaddr($ast);
         for my $handle_key ( $self->_thread_handle_keys($key) ) {
             $_thread_consumers->{$handle_key}{$consumer} = $op;
@@ -11203,10 +10864,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return;
     }
 
-    method _thread_require_handle($ast, $lowered, $op, $consume = 0) {
+    method _thread_require_handle( $ast, $lowered, $op, $consume = 0 ) {
         my $src = $self->_thread_source_type($ast);
-        Carp::croak( "Brocken::$op expects a typed thread handle at " . $self->_loc($ast) )
-            unless defined $src && $src eq 'thread';
+        Carp::croak( "Brocken::$op expects a typed thread handle at " . $self->_loc($ast) ) unless defined $src && $src eq 'thread';
         my $key = $self->_thread_handle_key( $ast, $lowered );
         $self->_thread_require_unconsumed( $ast, $key, $op );
         $self->_thread_note_consumed( $ast, $lowered, $op ) if $consume;
@@ -11226,14 +10886,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return undef;
     }
 
-    method _mutex_require_handle($ast, $lowered, $op) {
+    method _mutex_require_handle( $ast, $lowered, $op ) {
         my $src = $self->_mutex_source_type($ast);
-        Carp::croak( "Brocken::$op expects a typed mutex handle at " . $self->_loc($ast) )
-            unless defined $src && $src eq 'mutex';
+        Carp::croak( "Brocken::$op expects a typed mutex handle at " . $self->_loc($ast) ) unless defined $src && $src eq 'mutex';
         return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(), $ast->line, $ast->col, 1 );
     }
 
-    method _mutex_require_feature($name, $ast) {
+    method _mutex_require_feature( $name, $ast ) {
         Carp::croak( "Brocken::$name requires use feature 'brocken_shared_threads' at " . $self->_loc($ast) )
             unless $features->{'brocken_shared_threads'};
         return;
@@ -11248,16 +10907,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_mutex_create( undef, $line, $col );
     }
 
-    method _lower_mutex_op($ast, $args, $op) {
+    method _lower_mutex_op( $ast, $args, $op ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_mutex_require_feature( $op, $ast );
         $self->_thread_require_native($ast);
         Carp::croak( "Brocken::$op expects one mutex handle at " . $self->_loc($ast) ) unless @$args == 1;
         my $handle = $self->_mutex_require_handle( $ast->args->[0], $args->[0], $op );
         $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
-        return $op eq 'mutex_acquire'
-            ? $builder->build_mutex_acquire( $handle, $line, $col )
-            : $builder->build_mutex_release( $handle, $line, $col );
+        return $op eq 'mutex_acquire' ? $builder->build_mutex_acquire( $handle, $line, $col ) : $builder->build_mutex_release( $handle, $line, $col );
     }
 
     # Condition variables use the same source-type discipline as mutexes: pointer-shaped IR is not enough, because an
@@ -11265,19 +10922,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # the matching `lock` to be statically active, so the active-lock stack carries the source expression and the exact
     # lowered handle captured by that lock.
     method _condvar_source_type($ast) {
-        return 'condvar' if $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $ast->name eq 'condvar_create';
+        return 'condvar'                     if $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $ast->name eq 'condvar_create';
         return $source_types->{ $ast->name } if $ast->isa('Brocken::Katsuro::AST::Expr::Var');
         return undef;
     }
 
-    method _condvar_require_handle($ast, $lowered, $op) {
+    method _condvar_require_handle( $ast, $lowered, $op ) {
         my $src = $self->_condvar_source_type($ast);
-        Carp::croak( "Brocken::$op expects a typed condvar handle at " . $self->_loc($ast) )
-            unless defined $src && $src eq 'condvar';
+        Carp::croak( "Brocken::$op expects a typed condvar handle at " . $self->_loc($ast) ) unless defined $src && $src eq 'condvar';
         return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(), $ast->line, $ast->col, 1 );
     }
 
-    method _condvar_require_feature($name, $ast) {
+    method _condvar_require_feature( $name, $ast ) {
         Carp::croak( "Brocken::$name requires use feature 'brocken_shared_threads' at " . $self->_loc($ast) )
             unless $features->{'brocken_shared_threads'};
         return;
@@ -11292,43 +10948,37 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_condvar_create( undef, $line, $col );
     }
 
-    method _lower_condvar_op($ast, $args, $op) {
+    method _lower_condvar_op( $ast, $args, $op ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_condvar_require_feature( $op, $ast );
         $self->_thread_require_native($ast);
         Carp::croak( "Brocken::$op expects one condvar handle at " . $self->_loc($ast) ) unless @$args == 1;
         my $handle = $self->_condvar_require_handle( $ast->args->[0], $args->[0], $op );
         $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
-        return $op eq 'condvar_signal'
-            ? $builder->build_condvar_signal( $handle, $line, $col )
-            : $builder->build_condvar_broadcast( $handle, $line, $col );
+        return $op eq 'condvar_signal' ? $builder->build_condvar_signal( $handle, $line, $col ) :
+            $builder->build_condvar_broadcast( $handle, $line, $col );
     }
 
-    method _lower_condvar_wait($ast, $args) {
+    method _lower_condvar_wait( $ast, $args ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_condvar_require_feature( 'condvar_wait', $ast );
         $self->_thread_require_native($ast);
-        Carp::croak( "Brocken::condvar_wait expects a condvar handle and a mutex handle at " . $self->_loc($ast) )
-            unless @$args == 2;
+        Carp::croak( "Brocken::condvar_wait expects a condvar handle and a mutex handle at " . $self->_loc($ast) ) unless @$args == 2;
         my $condvar = $self->_condvar_require_handle( $ast->args->[0], $args->[0], 'condvar_wait' );
         my $mutex   = $self->_mutex_require_handle( $ast->args->[1], $args->[1], 'condvar_wait' );
-        my $active  = $_active_lock_handles->[-1]
-            or Carp::croak( "Brocken::condvar_wait requires an active lock scope at " . $self->_loc($ast) );
-        Carp::croak( "Brocken::condvar_wait requires a mutex lock scope at " . $self->_loc($ast) )
-            unless ( $active->{kind} // 'mutex' ) eq 'mutex';
-
+        my $active  = $_active_lock_handles->[-1] or Carp::croak( "Brocken::condvar_wait requires an active lock scope at " . $self->_loc($ast) );
+        Carp::croak( "Brocken::condvar_wait requires a mutex lock scope at " . $self->_loc($ast) ) unless ( $active->{kind} // 'mutex' ) eq 'mutex';
         my $mutex_ast = $ast->args->[1];
         my $lock_ast  = $active->{ast};
-        my $matches = 0;
-        if ( $mutex_ast->isa('Brocken::Katsuro::AST::Expr::Var')
-            && $lock_ast->isa('Brocken::Katsuro::AST::Expr::Var')
-            && $mutex_ast->name eq $lock_ast->name ) {
+        my $matches   = 0;
+
+        if ( $mutex_ast->isa('Brocken::Katsuro::AST::Expr::Var') &&
+            $lock_ast->isa('Brocken::Katsuro::AST::Expr::Var') &&
+            $mutex_ast->name eq $lock_ast->name ) {
             $matches = 1;
         }
         $matches = 1 if !$matches && refaddr($mutex) == refaddr( $active->{handle} );
-        Carp::croak( "Brocken::condvar_wait mutex must be the active lock handle at " . $self->_loc($ast) )
-            unless $matches;
-
+        Carp::croak( "Brocken::condvar_wait mutex must be the active lock handle at " . $self->_loc($ast) ) unless $matches;
         $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $builder->build_condvar_wait( $condvar, $active->{handle}, $line, $col );
     }
@@ -11346,14 +10996,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return undef;
     }
 
-    method _rwlock_require_handle($ast, $lowered, $op) {
+    method _rwlock_require_handle( $ast, $lowered, $op ) {
         my $src = $self->_rwlock_source_type($ast);
-        Carp::croak( "Brocken::$op expects a typed rwlock handle at " . $self->_loc($ast) )
-            unless defined $src && $src eq 'rwlock';
+        Carp::croak( "Brocken::$op expects a typed rwlock handle at " . $self->_loc($ast) ) unless defined $src && $src eq 'rwlock';
         return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(), $ast->line, $ast->col, 1 );
     }
 
-    method _rwlock_require_feature($name, $ast) {
+    method _rwlock_require_feature( $name, $ast ) {
         Carp::croak( "Brocken::$name requires use feature 'brocken_shared_threads' at " . $self->_loc($ast) )
             unless $features->{'brocken_shared_threads'};
         return;
@@ -11368,7 +11017,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_rwlock_create( undef, $line, $col );
     }
 
-    method _lower_rwlock_op($ast, $args, $op) {
+    method _lower_rwlock_op( $ast, $args, $op ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_rwlock_require_feature( $op, $ast );
         $self->_thread_require_native($ast);
@@ -11385,30 +11034,27 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # not enough, because an untyped `ptr` or `shared` cell must not be passed to a barrier wait. Counts are ordinary
     # narrow integers, but they are validated here rather than left to the platform primitive.
     method _barrier_source_type($ast) {
-        return 'barrier' if $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $ast->name eq 'barrier_create';
+        return 'barrier'                     if $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && $ast->name eq 'barrier_create';
         return $source_types->{ $ast->name } if $ast->isa('Brocken::Katsuro::AST::Expr::Var');
         return undef;
     }
 
-    method _barrier_require_handle($ast, $lowered, $op) {
+    method _barrier_require_handle( $ast, $lowered, $op ) {
         my $src = $self->_barrier_source_type($ast);
-        Carp::croak( "Brocken::$op expects a typed barrier handle at " . $self->_loc($ast) )
-            unless defined $src && $src eq 'barrier';
+        Carp::croak( "Brocken::$op expects a typed barrier handle at " . $self->_loc($ast) ) unless defined $src && $src eq 'barrier';
         return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(), $ast->line, $ast->col, 1 );
     }
 
-    method _barrier_require_count($ast, $lowered, $op) {
+    method _barrier_require_count( $ast, $lowered, $op ) {
         Carp::croak( "Brocken::$op expects a 64-bit-or-narrow integer count at " . $self->_loc($ast) )
             unless $lowered->type && $lowered->type->kind eq 'int' && $lowered->type->bits <= 64;
-        if ( $ast->isa('Brocken::Katsuro::AST::Expr::Const')
-            && $ast->type =~ /\A(?:Int|int|i\d+|u\d+)\z/
-            && 0 + $ast->value <= 0 ) {
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::Const') && $ast->type =~ /\A(?:Int|int|i\d+|u\d+)\z/ && 0 + $ast->value <= 0 ) {
             Carp::croak( "Brocken::$op count must be positive at " . $self->_loc($ast) );
         }
         return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::i64(), $ast->line, $ast->col, 1 );
     }
 
-    method _barrier_require_feature($name, $ast) {
+    method _barrier_require_feature( $name, $ast ) {
         Carp::croak( "Brocken::$name requires use feature 'brocken_shared_threads' at " . $self->_loc($ast) )
             unless $features->{'brocken_shared_threads'};
         return;
@@ -11418,20 +11064,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_barrier_require_feature( 'barrier_create', $ast );
         $self->_thread_require_native($ast);
-        Carp::croak( "Brocken::barrier_create expects one count at " . $self->_loc($ast) )
-            unless $ast->args->@* == 1;
+        Carp::croak( "Brocken::barrier_create expects one count at " . $self->_loc($ast) ) unless $ast->args->@* == 1;
         my $count_ast = $ast->args->[0];
-        my $count = $self->_barrier_require_count( $count_ast, $self->lower_expression($count_ast), 'barrier_create' );
+        my $count     = $self->_barrier_require_count( $count_ast, $self->lower_expression($count_ast), 'barrier_create' );
         $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $builder->build_barrier_create( $count, undef, $line, $col );
     }
 
-    method _lower_barrier_wait($ast, $args) {
+    method _lower_barrier_wait( $ast, $args ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_barrier_require_feature( 'barrier_wait', $ast );
         $self->_thread_require_native($ast);
-        Carp::croak( "Brocken::barrier_wait expects one barrier handle at " . $self->_loc($ast) )
-            unless @$args == 1;
+        Carp::croak( "Brocken::barrier_wait expects one barrier handle at " . $self->_loc($ast) ) unless @$args == 1;
         my $barrier = $self->_barrier_require_handle( $ast->args->[0], $args->[0], 'barrier_wait' );
         $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $builder->build_barrier_wait( $barrier, $line, $col );
@@ -11443,26 +11087,19 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # leaking their generated variable name. Nothing here emits IR or changes release-mode lowering.
     method _lock_order_identity($ast) {
         if ( $ast->isa('Brocken::Katsuro::AST::Expr::Var') ) {
-            my $raw = $ast->sigil . $ast->name;
+            my $raw   = $ast->sigil . $ast->name;
             my $label = $raw;
             $label = "guard lock #$1" if $ast->name =~ /^__bkn_guard_lock_(\d+)\z/;
             return { key => "var:$raw", label => $label };
         }
         if ( $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') ) {
-            return {
-                key   => 'call:' . join( ':', $ast->name, $ast->line, $ast->col ),
-                label => $ast->name . '() at ' . $ast->line . ':' . $ast->col,
-            };
+            return { key => 'call:' . join( ':', $ast->name, $ast->line, $ast->col ), label => $ast->name . '() at ' . $ast->line . ':' . $ast->col };
         }
-        return {
-            key   => 'expr:' . join( ':', ref($ast), $ast->line, $ast->col ),
-            label => 'lock at ' . $ast->line . ':' . $ast->col,
-        };
+        return { key => 'expr:' . join( ':', ref($ast), $ast->line, $ast->col ), label => 'lock at ' . $ast->line . ':' . $ast->col };
     }
-
     method _lock_order_label($key) { $_lock_order_labels->{$key} // $key }
 
-    method _lock_order_path($start, $target) {
+    method _lock_order_path( $start, $target ) {
         my @queue = ( [$start] );
         my %seen  = ( $start => 1 );
         while (@queue) {
@@ -11477,21 +11114,19 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return undef;
     }
 
-    method _add_lock_order_edge($from, $to, $ast) {
+    method _add_lock_order_edge( $from, $to, $ast ) {
         $_lock_order_labels->{ $from->{key} } //= $from->{label};
         $_lock_order_labels->{ $to->{key} }   //= $to->{label};
         $_lock_order_edges->{ $from->{key} }  //= {};
         return if $_lock_order_edges->{ $from->{key} }{ $to->{key} };
         $_lock_order_edges->{ $from->{key} }{ $to->{key} } = 1;
-
-        my $path = $self->_lock_order_path( $to->{key}, $from->{key} ) or return;
+        my $path  = $self->_lock_order_path( $to->{key}, $from->{key} ) or return;
         my @cycle = ( $from->{key}, @$path );
-        Carp::croak( "Brocken tooling: deterministic lock-order cycle: "
-            . join( ' -> ', map { $self->_lock_order_label($_) } @cycle )
-            . " at " . $self->_loc($ast) );
+        Carp::croak( "Brocken tooling: deterministic lock-order cycle: " .
+                join( ' -> ', map { $self->_lock_order_label($_) } @cycle ) . " at " . $self->_loc($ast) );
     }
 
-    method _track_lock_order($identity, $active, $ast) {
+    method _track_lock_order( $identity, $active, $ast ) {
         return unless $tooling_build;
         for my $outer (@$active) {
             my $from = $outer->{lock_order} or next;
@@ -11506,14 +11141,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # already-lowered value so a side-effecting lock expression is never evaluated a second time during cleanup.
     method lower_lock($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
-        my $mode = $ast->mode // 'mutex';
-        my $is_rw = $mode ne 'mutex';
-        my $keyword = $mode eq 'read' ? 'read_lock' : $mode eq 'write' ? 'write_lock' : 'lock';
-        my $acquire_op = $mode eq 'read' ? 'rwlock_read_lock'
-            : $mode eq 'write' ? 'rwlock_write_lock' : 'mutex_acquire';
-        my $release_op = $mode eq 'read' ? 'rwlock_read_unlock'
-            : $mode eq 'write' ? 'rwlock_write_unlock' : 'mutex_release';
-
+        my $mode       = $ast->mode // 'mutex';
+        my $is_rw      = $mode ne 'mutex';
+        my $keyword    = $mode eq 'read' ? 'read_lock'          : $mode eq 'write' ? 'write_lock'          : 'lock';
+        my $acquire_op = $mode eq 'read' ? 'rwlock_read_lock'   : $mode eq 'write' ? 'rwlock_write_lock'   : 'mutex_acquire';
+        my $release_op = $mode eq 'read' ? 'rwlock_read_unlock' : $mode eq 'write' ? 'rwlock_write_unlock' : 'mutex_release';
         if ($is_rw) {
             $self->_rwlock_require_feature( $keyword, $ast );
         }
@@ -11521,7 +11153,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $self->_mutex_require_feature( $keyword, $ast );
         }
         $self->_thread_require_native($ast);
-
         my $handle = $self->lower_expression( $ast->expr );
         if ($is_rw) {
             $handle = $self->_rwlock_require_handle( $ast->expr, $handle, $keyword );
@@ -11531,23 +11162,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $handle = $self->_mutex_require_handle( $ast->expr, $handle, $keyword );
             $_mutex_lowered_handles->{ refaddr($handle) } = 1;
         }
-
         my $lock_identity = $self->_lock_order_identity( $ast->expr );
         $self->_track_lock_order( $lock_identity, $_active_lock_handles, $ast );
-
-        my $handle_expr = Brocken::Katsuro::AST::Expr::LoweredValue->new(
-            line => $line, col => $col, value => $handle
-        );
-        $self->lower_intrinsic( Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-            line => $line, col => $col, name => $acquire_op, args => [$handle_expr]
-        ) );
-
-        my $release = Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-            line => $line, col => $col, name => $release_op, args => [$handle_expr]
-        );
-        my $finally = Brocken::Katsuro::AST::Stmt::Block->new(
-            line => $line, col => $col, statements => [$release]
-        );
+        my $handle_expr = Brocken::Katsuro::AST::Expr::LoweredValue->new( line => $line, col => $col, value => $handle );
+        $self->lower_intrinsic(
+            Brocken::Katsuro::AST::Expr::IntrinsicCall->new( line => $line, col => $col, name => $acquire_op, args => [$handle_expr] ) );
+        my $release    = Brocken::Katsuro::AST::Expr::IntrinsicCall->new( line => $line, col => $col, name => $release_op, args => [$handle_expr] );
+        my $finally    = Brocken::Katsuro::AST::Stmt::Block->new( line => $line, col => $col, statements => [$release] );
         my $hidden_try = Brocken::Katsuro::AST::Stmt::TryCatch->new(
             line         => $line,
             col          => $col,
@@ -11556,16 +11177,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             catch_body   => undef,
             finally_body => $finally
         );
-
-        my $depth_before = $_active_lock_depth;
+        my $depth_before   = $_active_lock_depth;
         my $handles_before = scalar $_active_lock_handles->@*;
         $_active_lock_depth = $depth_before + 1;
-        push $_active_lock_handles->@*, {
-            ast        => $ast->expr,
-            handle     => $handle,
-            kind       => $mode,
-            lock_order => $lock_identity,
-        };
+        push $_active_lock_handles->@*, { ast => $ast->expr, handle => $handle, kind => $mode, lock_order => $lock_identity };
         $self->lower_statement($hidden_try);
         $_active_lock_depth = $depth_before;
         splice @$_active_lock_handles, $handles_before;
@@ -11585,10 +11200,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return undef;
     }
 
-    method _once_require_handle($ast, $lowered, $op) {
+    method _once_require_handle( $ast, $lowered, $op ) {
         my $src = $self->_once_source_type($ast);
-        Carp::croak( "Brocken::$op expects a typed once handle at " . $self->_loc($ast) )
-            unless defined $src && $src eq 'once';
+        Carp::croak( "Brocken::$op expects a typed once handle at " . $self->_loc($ast) ) unless defined $src && $src eq 'once';
         return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(), $ast->line, $ast->col, 1 );
     }
 
@@ -11602,10 +11216,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return undef;
     }
 
-    method _semaphore_require_handle($ast, $lowered, $op) {
+    method _semaphore_require_handle( $ast, $lowered, $op ) {
         my $src = $self->_semaphore_source_type($ast);
-        Carp::croak( "Brocken::$op expects a typed semaphore handle at " . $self->_loc($ast) )
-            unless defined $src && $src eq 'semaphore';
+        Carp::croak( "Brocken::$op expects a typed semaphore handle at " . $self->_loc($ast) ) unless defined $src && $src eq 'semaphore';
         return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(), $ast->line, $ast->col, 1 );
     }
 
@@ -11618,16 +11231,16 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_once_create( undef, $line, $col );
     }
 
-    method _lower_once_op($ast, $args, $op) {
+    method _lower_once_op( $ast, $args, $op ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_thread_require_feature( $op, $ast );
         $self->_thread_require_native($ast);
-        my $expected = $op eq 'once_finish' ? 2 : 1;
-        my $what     = $expected == 1 ? 'one once handle' : '2 arguments';
-        Carp::croak( "Brocken::$op expects $what at " . $self->_loc($ast) )
-            unless @$args == $expected;
+        my $expected = $op eq 'once_finish' ? 2                 : 1;
+        my $what     = $expected == 1       ? 'one once handle' : '2 arguments';
+        Carp::croak( "Brocken::$op expects $what at " . $self->_loc($ast) ) unless @$args == $expected;
         my $once = $self->_once_require_handle( $ast->args->[0], $args->[0], $op );
         my $status;
+
         if ( $op eq 'once_finish' ) {
             $status = $args->[1];
             Carp::croak( "Brocken::once_finish status must be a 64-bit-or-narrow integer at " . $self->_loc($ast) )
@@ -11639,28 +11252,27 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_once_finish( $once, $status, $line, $col );
     }
 
-    method _semaphore_require_count($ast, $lowered, $op) {
+    method _semaphore_require_count( $ast, $lowered, $op ) {
         Carp::croak( "Brocken::$op expects a 64-bit-or-narrow integer count at " . $self->_loc($ast) )
             unless $lowered->type && $lowered->type->kind eq 'int' && $lowered->type->bits <= 64;
+
         # The lexer keeps the minus as a unary node, and a small literal stays a runtime `neg` rather than folding to a
         # negative IR constant. Recognise both shapes so a literal count is checked while a genuinely dynamic count is
         # left alone (the emitter stores whatever integer it is given).
         my $constant_count;
-        if ( $ast->isa('Brocken::Katsuro::AST::Expr::Const')
-            && $ast->type =~ /\A(?:Int|int|i\d+|u\d+)\z/ ) {
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::Const') && $ast->type =~ /\A(?:Int|int|i\d+|u\d+)\z/ ) {
             $constant_count = 0 + $ast->value;
         }
-        elsif ( $ast->isa('Brocken::Katsuro::AST::Expr::UnOp')
-            && $ast->op eq '-'
-            && $ast->expr->isa('Brocken::Katsuro::AST::Expr::Const')
-            && $ast->expr->type =~ /\A(?:Int|int|i\d+|u\d+)\z/ ) {
+        elsif ( $ast->isa('Brocken::Katsuro::AST::Expr::UnOp') &&
+            $ast->op eq '-' &&
+            $ast->expr->isa('Brocken::Katsuro::AST::Expr::Const') &&
+            $ast->expr->type =~ /\A(?:Int|int|i\d+|u\d+)\z/ ) {
             $constant_count = -( 0 + $ast->expr->value );
         }
         elsif ( $lowered->isa('Brocken::Lindsay::IR::Constant') && defined $lowered->value ) {
             $constant_count = 0 + $lowered->value;
         }
-        Carp::croak( "Brocken::$op initial permits cannot be negative at " . $self->_loc($ast) )
-            if defined $constant_count && $constant_count < 0;
+        Carp::croak( "Brocken::$op initial permits cannot be negative at " . $self->_loc($ast) ) if defined $constant_count && $constant_count < 0;
         return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::i64(), $ast->line, $ast->col, 1 );
     }
 
@@ -11668,21 +11280,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_thread_require_feature( 'semaphore_create', $ast );
         $self->_thread_require_native($ast);
-        Carp::croak( "Brocken::semaphore_create expects one count at " . $self->_loc($ast) )
-            unless $ast->args->@* == 1;
+        Carp::croak( "Brocken::semaphore_create expects one count at " . $self->_loc($ast) ) unless $ast->args->@* == 1;
         my $count_ast = $ast->args->[0];
-        my $count = $self->_semaphore_require_count(
-            $count_ast, $self->lower_expression($count_ast), 'semaphore_create' );
+        my $count     = $self->_semaphore_require_count( $count_ast, $self->lower_expression($count_ast), 'semaphore_create' );
         $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $builder->build_semaphore_create( $count, undef, $line, $col );
     }
 
-    method _lower_semaphore_op($ast, $args, $op) {
+    method _lower_semaphore_op( $ast, $args, $op ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_thread_require_feature( $op, $ast );
         $self->_thread_require_native($ast);
-        Carp::croak( "Brocken::$op expects one semaphore handle at " . $self->_loc($ast) )
-            unless @$args == 1;
+        Carp::croak( "Brocken::$op expects one semaphore handle at " . $self->_loc($ast) ) unless @$args == 1;
         my $sem = $self->_semaphore_require_handle( $ast->args->[0], $args->[0], $op );
         $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         return $builder->build_semaphore_wait( $sem, $line, $col ) if $op eq 'semaphore_wait';
@@ -11697,106 +11306,102 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_thread_require_feature( 'once', $ast );
         $self->_thread_require_native($ast);
-
         my $handle = $self->lower_expression( $ast->expr );
         $handle = $self->_once_require_handle( $ast->expr, $handle, 'once' );
         $_once_lowered_handles->{ refaddr($handle) } = 1;
-        my $handle_expr = Brocken::Katsuro::AST::Expr::LoweredValue->new(
-            line => $line, col => $col, value => $handle
-        );
-        my $status = $self->lower_intrinsic( Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-            line => $line, col => $col, name => 'once_enter', args => [$handle_expr]
-        ) );
-        my $id            = $_once_scope_id++;
-        my $status_name   = '__bkn_once_status_' . $id;
-        my $failed_name   = '__bkn_once_failed_' . $id;
-        my $error_name    = '__bkn_once_error_' . $id;
-        my $catch_name    = '__bkn_once_catch_' . $id;
+        my $handle_expr = Brocken::Katsuro::AST::Expr::LoweredValue->new( line => $line, col => $col, value => $handle );
+        my $status      = $self->lower_intrinsic(
+            Brocken::Katsuro::AST::Expr::IntrinsicCall->new( line => $line, col => $col, name => 'once_enter', args => [$handle_expr] ) );
+        my $id          = $_once_scope_id++;
+        my $status_name = '__bkn_once_status_' . $id;
+        my $failed_name = '__bkn_once_failed_' . $id;
+        my $error_name  = '__bkn_once_error_' . $id;
+        my $catch_name  = '__bkn_once_catch_' . $id;
         my $status_decl = Brocken::Katsuro::AST::Stmt::VarDecl->new(
-            line => $line, col => $col, sigil => '$', name => $status_name,
-            type => 'i64', init => Brocken::Katsuro::AST::Expr::LoweredValue->new(
-                line => $line, col => $col, value => $status
-            )
+            line  => $line,
+            col   => $col,
+            sigil => '$',
+            name  => $status_name,
+            type  => 'i64',
+            init  => Brocken::Katsuro::AST::Expr::LoweredValue->new( line => $line, col => $col, value => $status )
         );
-        my $status_var = Brocken::Katsuro::AST::Expr::Var->new(
-            line => $line, col => $col, sigil => '$', name => $status_name
-        );
+        my $status_var  = Brocken::Katsuro::AST::Expr::Var->new( line => $line, col => $col, sigil => '$', name => $status_name );
         my $failed_decl = Brocken::Katsuro::AST::Stmt::VarDecl->new(
-            line => $line, col => $col, sigil => '$', name => $failed_name,
-            type => 'i64', init => Brocken::Katsuro::AST::Expr::Const->new(
-                line => $line, col => $col, value => 0, type => 'i64'
-            )
+            line  => $line,
+            col   => $col,
+            sigil => '$',
+            name  => $failed_name,
+            type  => 'i64',
+            init  => Brocken::Katsuro::AST::Expr::Const->new( line => $line, col => $col, value => 0, type => 'i64' )
         );
-        my $failed_var = Brocken::Katsuro::AST::Expr::Var->new(
-            line => $line, col => $col, sigil => '$', name => $failed_name
-        );
-        my $error_decl = Brocken::Katsuro::AST::Stmt::VarDecl->new(
-            line => $line, col => $col, sigil => '$', name => $error_name, type => 'Any'
-        );
-        my $error_var = Brocken::Katsuro::AST::Expr::Var->new(
-            line => $line, col => $col, sigil => '$', name => $error_name
-        );
-        my $catch_var = Brocken::Katsuro::AST::Expr::Var->new(
-            line => $line, col => $col, sigil => '$', name => $catch_name
-        );
+        my $failed_var = Brocken::Katsuro::AST::Expr::Var->new( line => $line, col => $col, sigil => '$', name => $failed_name );
+        my $error_decl = Brocken::Katsuro::AST::Stmt::VarDecl->new( line => $line, col => $col, sigil => '$', name => $error_name, type => 'Any' );
+        my $error_var  = Brocken::Katsuro::AST::Expr::Var->new( line => $line, col => $col, sigil => '$', name => $error_name );
+        my $catch_var  = Brocken::Katsuro::AST::Expr::Var->new( line => $line, col => $col, sigil => '$', name => $catch_name );
         my $catch_body = Brocken::Katsuro::AST::Stmt::Block->new(
-            line => $line, col => $col, statements => [
+            line       => $line,
+            col        => $col,
+            statements => [
+                Brocken::Katsuro::AST::Stmt::Assign->new( line => $line, col => $col, target => $error_var, expr => $catch_var ),
                 Brocken::Katsuro::AST::Stmt::Assign->new(
-                    line => $line, col => $col, target => $error_var, expr => $catch_var
+                    line   => $line,
+                    col    => $col,
+                    target => $status_var,
+                    expr   => Brocken::Katsuro::AST::Expr::Const->new( line => $line, col => $col, value => 3, type => 'i64' )
                 ),
                 Brocken::Katsuro::AST::Stmt::Assign->new(
-                    line => $line, col => $col, target => $status_var,
-                    expr => Brocken::Katsuro::AST::Expr::Const->new(
-                        line => $line, col => $col, value => 3, type => 'i64'
-                    )
-                ),
-                Brocken::Katsuro::AST::Stmt::Assign->new(
-                    line => $line, col => $col, target => $failed_var,
-                    expr => Brocken::Katsuro::AST::Expr::Const->new(
-                        line => $line, col => $col, value => 1, type => 'i64'
-                    )
+                    line   => $line,
+                    col    => $col,
+                    target => $failed_var,
+                    expr   => Brocken::Katsuro::AST::Expr::Const->new( line => $line, col => $col, value => 1, type => 'i64' )
                 )
             ]
         );
         my $finally_body = Brocken::Katsuro::AST::Stmt::Block->new(
-            line => $line, col => $col, statements => [
+            line       => $line,
+            col        => $col,
+            statements => [
                 Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-                    line => $line, col => $col, name => 'once_finish',
+                    line => $line,
+                    col  => $col,
+                    name => 'once_finish',
                     args => [ $handle_expr, $status_var ]
                 )
             ]
         );
         my $hidden_try = Brocken::Katsuro::AST::Stmt::TryCatch->new(
-            line => $line, col => $col,
+            line         => $line,
+            col          => $col,
             try_body     => $ast->body,
             catch_var    => $catch_name,
             catch_body   => $catch_body,
             finally_body => $finally_body
         );
         my $wrapper = Brocken::Katsuro::AST::Stmt::Block->new(
-            line => $line, col => $col, statements => [
+            line       => $line,
+            col        => $col,
+            statements => [
                 $status_decl,
                 $failed_decl,
                 $error_decl,
                 Brocken::Katsuro::AST::Stmt::If->new(
-                    line => $line, col => $col, cond => $status_var,
-                    then => Brocken::Katsuro::AST::Stmt::Block->new(
-                        line => $line, col => $col, statements => [ $hidden_try ]
-                    )
+                    line => $line,
+                    col  => $col,
+                    cond => $status_var,
+                    then => Brocken::Katsuro::AST::Stmt::Block->new( line => $line, col => $col, statements => [$hidden_try] )
                 ),
                 Brocken::Katsuro::AST::Stmt::If->new(
-                    line => $line, col => $col, cond => $failed_var,
+                    line => $line,
+                    col  => $col,
+                    cond => $failed_var,
                     then => Brocken::Katsuro::AST::Stmt::Block->new(
-                        line => $line, col => $col, statements => [
-                            Brocken::Katsuro::AST::Stmt::Throw->new(
-                                line => $line, col => $col, expr => $error_var
-                            )
-                        ]
+                        line       => $line,
+                        col        => $col,
+                        statements => [ Brocken::Katsuro::AST::Stmt::Throw->new( line => $line, col => $col, expr => $error_var ) ]
                     )
                 )
             ]
         );
-
         my $depth_before = $_once_blocking_depth;
         $_once_blocking_depth = $depth_before + 1;
         $self->lower_statement($wrapper);
@@ -11810,30 +11415,21 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_thread_require_feature( 'permit', $ast );
         $self->_thread_require_native($ast);
-
         my $handle = $self->lower_expression( $ast->expr );
         $handle = $self->_semaphore_require_handle( $ast->expr, $handle, 'permit' );
         $_semaphore_lowered_handles->{ refaddr($handle) } = 1;
-        my $handle_expr = Brocken::Katsuro::AST::Expr::LoweredValue->new(
-            line => $line, col => $col, value => $handle
-        );
-        $self->lower_intrinsic( Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-            line => $line, col => $col, name => 'semaphore_wait', args => [$handle_expr]
-        ) );
-        my $post = Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
-            line => $line, col => $col, name => 'semaphore_post', args => [$handle_expr]
-        );
+        my $handle_expr = Brocken::Katsuro::AST::Expr::LoweredValue->new( line => $line, col => $col, value => $handle );
+        $self->lower_intrinsic(
+            Brocken::Katsuro::AST::Expr::IntrinsicCall->new( line => $line, col => $col, name => 'semaphore_wait', args => [$handle_expr] ) );
+        my $post = Brocken::Katsuro::AST::Expr::IntrinsicCall->new( line => $line, col => $col, name => 'semaphore_post', args => [$handle_expr] );
         my $hidden_try = Brocken::Katsuro::AST::Stmt::TryCatch->new(
             line         => $line,
             col          => $col,
             try_body     => $ast->body,
             catch_var    => undef,
             catch_body   => undef,
-            finally_body => Brocken::Katsuro::AST::Stmt::Block->new(
-                line => $line, col => $col, statements => [$post]
-            )
+            finally_body => Brocken::Katsuro::AST::Stmt::Block->new( line => $line, col => $col, statements => [$post] )
         );
-
         my $depth_before = $_permit_blocking_depth;
         $_permit_blocking_depth = $depth_before + 1;
         $self->lower_statement($hidden_try);
@@ -11849,16 +11445,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $arg_asts = $ast->args;
         Carp::croak( "Brocken::thread_create expects a sub name and up to 5 arguments at " . $self->_loc($ast) )
             unless $arg_asts->@* >= 1 && $arg_asts->@* <= 6;
-
         my $name_ast = $arg_asts->[0];
         my $name;
         my $worker_label;
+
         if ( $name_ast->isa('Brocken::Katsuro::AST::Expr::AnonSub') ) {
-            my $meta = $worker_bodies->{ refaddr($name_ast) }
-                or Carp::croak( "Inline thread worker was not hoisted at " . $self->_loc($name_ast) );
+            my $meta = $worker_bodies->{ refaddr($name_ast) } or Carp::croak( "Inline thread worker was not hoisted at " . $self->_loc($name_ast) );
             $name = $name_ast->hidden_name;
-            Carp::croak( "Inline thread worker was not hoisted at " . $self->_loc($name_ast) )
-                unless defined $name && length $name;
+            Carp::croak( "Inline thread worker was not hoisted at " . $self->_loc($name_ast) ) unless defined $name && length $name;
             $worker_label = 'inline thread worker';
         }
         elsif ( $name_ast->isa('Brocken::Katsuro::AST::Expr::Ident') ) {
@@ -11874,29 +11468,25 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             Carp::croak( "First argument to Brocken::thread_create must be a sub name at " . $self->_loc($ast) );
         }
         $worker_label //= "Thread worker '$name'";
-        my $unknown_label = $name_ast->isa('Brocken::Katsuro::AST::Expr::AnonSub')
-            ? $worker_label : "thread worker '$name'";
-        my $callee = $self->_resolve_callee_function($name);
+        my $unknown_label = $name_ast->isa('Brocken::Katsuro::AST::Expr::AnonSub') ? $worker_label : "thread worker '$name'";
+        my $callee        = $self->_resolve_callee_function($name);
         Carp::croak( "Unknown $unknown_label at " . $self->_loc($ast) ) unless $callee;
-
-        my (@args, @arg_srcs);
+        my ( @args, @arg_srcs );
         for my $i ( 1 .. $#$arg_asts ) {
             my $value = $self->lower_expression( $arg_asts->[$i] );
             my $src   = $self->_thread_source_type( $arg_asts->[$i] );
-            $self->_shared_require_unmanaged( $arg_asts->[$i], $value )
-                if defined $src && $self->_is_shared_source_type($src);
-            push @args, $value;
+            $self->_shared_require_unmanaged( $arg_asts->[$i], $value ) if defined $src && $self->_is_shared_source_type($src);
+            push @args,     $value;
             push @arg_srcs, $src;
         }
         my $i64 = Brocken::Lindsay::IR::Type::i64();
         my $ptr = Brocken::Lindsay::IR::Type::ptr();
         for my $i ( 0 .. $#args ) {
-            my $ty  = $args[$i]->type;
-            my $src = $arg_srcs[$i];
+            my $ty         = $args[$i]->type;
+            my $src        = $arg_srcs[$i];
             my $is_integer = $ty && $ty->kind eq 'int' && $ty->bits <= 64;
             my $is_shared  = defined $src && $self->_is_shared_source_type($src) && $ty && $ty->kind eq 'ptr';
-            Carp::croak( "Thread arguments must be 64-bit-or-narrow integer scalars or typed shared handles at "
-                . $self->_loc($ast) )
+            Carp::croak( "Thread arguments must be 64-bit-or-narrow integer scalars or typed shared handles at " . $self->_loc($ast) )
                 unless $is_integer || $is_shared;
         }
 
@@ -11908,24 +11498,19 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             push @params, Brocken::Lindsay::IR::Value->new( type => $args[$i]->type, name => '%arg' . $i );
         }
         my $wrapper_name = '__thread_' . $thread_wrapper_id++;
-        my $wrapper = Brocken::Lindsay::IR::Function->new(
-            name        => $wrapper_name,
-            return_type => $i64,
-            params      => \@params
-        );
+        my $wrapper      = Brocken::Lindsay::IR::Function->new( name => $wrapper_name, return_type => $i64, params => \@params );
         $module->add_function($wrapper);
         $functions->{$wrapper_name} = $wrapper;
-
         my @callee_params = $callee->params->@*;
         my @call_args;
         my $has_hidden_hb = @callee_params && $callee_params[0]->name eq '%__heap_base' ? 1 : 0;
-
-        my $wb    = Brocken::Lindsay::IR::Builder->new();
-        my $entry = $wrapper->append_block('entry');
+        my $wb            = Brocken::Lindsay::IR::Builder->new();
+        my $entry         = $wrapper->append_block('entry');
         $wb->position_at_end($entry);
-        my $record = $params[0];
+        my $record   = $params[0];
         my $icb_addr = $wb->build_add( $record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 8 ), undef, $line, $col );
         my $icb      = $wb->build_load( $ptr, $icb_addr, undef, $line, $col );
+
         if ($has_hidden_hb) {
             push @call_args, $icb;
             shift @callee_params;
@@ -11934,56 +11519,49 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 shift @callee_params;
             }
             for my $p (@callee_params) {
-                Carp::croak( "$worker_label must not be variadic, closure-based, or tuple-returning at "
-                    . $self->_loc($ast) )
+                Carp::croak( "$worker_label must not be variadic, closure-based, or tuple-returning at " . $self->_loc($ast) )
                     if $p->name eq '%__args' || $p->name eq '%__env' || $p->name =~ /^%__ret\d+$/;
             }
         }
-        Carp::croak( "$worker_label expects " . scalar(@callee_params) . " argument(s), got " . scalar(@args)
-            . " at " . $self->_loc($ast) )
+        Carp::croak( "$worker_label expects " . scalar(@callee_params) . " argument(s), got " . scalar(@args) . " at " . $self->_loc($ast) )
             unless @callee_params == @args;
-
         for my $i ( 0 .. $#args ) {
-            my $src     = $params[ $i + 1 ];
-            my $dst     = $callee_params[$i];
-            my $src_ty  = $src->type;
-            my $dst_ty  = $dst->type;
+            my $src    = $params[ $i + 1 ];
+            my $dst    = $callee_params[$i];
+            my $src_ty = $src->type;
+            my $dst_ty = $dst->type;
             if ( $src_ty->kind eq $dst_ty->kind && $src_ty->bits == $dst_ty->bits ) {
                 push @call_args, $src;
                 next;
             }
-            if ( $src_ty->bits == 64 && $dst_ty->bits == 64 &&
-                ( ( $src_ty->kind eq 'ptr' && $dst_ty->kind eq 'int' ) ||
-                  ( $src_ty->kind eq 'int' && $dst_ty->kind eq 'ptr' ) ) ) {
+            if ( $src_ty->bits == 64 &&
+                $dst_ty->bits == 64 &&
+                ( ( $src_ty->kind eq 'ptr' && $dst_ty->kind eq 'int' ) || ( $src_ty->kind eq 'int' && $dst_ty->kind eq 'ptr' ) ) ) {
                 push @call_args, $src;
                 next;
             }
             if ( $src_ty->kind eq 'int' && $dst_ty->kind eq 'int' ) {
                 if ( $src_ty->bits < $dst_ty->bits ) {
-                    my $wide = ( $src_ty->is_signed && $src_ty->bits > 1 ) ?
-                        $wb->build_sext( $src, $dst_ty, undef, $line, $col ) :
+                    my $wide = ( $src_ty->is_signed && $src_ty->bits > 1 ) ? $wb->build_sext( $src, $dst_ty, undef, $line, $col ) :
                         $wb->build_zext( $src, $dst_ty, undef, $line, $col );
                     push @call_args, $wide;
                     next;
                 }
                 if ( $src_ty->bits > $dst_ty->bits ) {
-                    my $mask = ( 1 << $dst_ty->bits ) - 1;
+                    my $mask     = ( 1 << $dst_ty->bits ) - 1;
                     my $mask_val = Brocken::Lindsay::IR::Constant->new( type => $src_ty, value => $mask );
                     push @call_args, $wb->build_and( $src, $mask_val, undef, $line, $col, $dst_ty );
                     next;
                 }
             }
-            Carp::croak( "Thread argument $i cannot be converted from " . $src_ty->as_string . " to "
-                . $dst_ty->as_string . " at " . $self->_loc($ast) );
+            Carp::croak(
+                "Thread argument $i cannot be converted from " . $src_ty->as_string . " to " . $dst_ty->as_string . " at " . $self->_loc($ast) );
         }
 
         # A shared worker keeps private control words; allocator state is redirected by the SHARED_HEAP field the
         # backend seeds from the process-owned block returned by thread_shared_state_init.
-        for my $policy (
-            [ Brocken::ICB::FUEL(),          $fuel ],
-            [ Brocken::ICB::MEMORY_LIMIT(),  $mem_limit ],
-            [ Brocken::ICB::CAPABILITIES(),  $capabilities ],
-        ) {
+        for my $policy ( [ Brocken::ICB::FUEL(), $fuel ], [ Brocken::ICB::MEMORY_LIMIT(), $mem_limit ],
+            [ Brocken::ICB::CAPABILITIES(), $capabilities ] ) {
             my ( $offset, $value ) = $policy->@*;
             my $addr = $wb->build_add( $icb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => $offset ) );
             $wb->build_store( Brocken::Lindsay::IR::Constant->new( type => $i64, value => $value ), $addr );
@@ -11992,10 +11570,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # Publish this worker's platform id on its private ICB view. The main and isolate ICBs leave THREAD_ID at zero,
         # so the new diagnostics tag appears only inside shared-memory workers and never alters single-thread output.
         my $worker_tid = $wb->build_thread_id( undef, $line, $col );
-        my $tid_addr = $wb->build_add(
-            $icb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => Brocken::ICB::THREAD_ID() ),
-            undef, $line, $col
-        );
+        my $tid_addr
+            = $wb->build_add( $icb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => Brocken::ICB::THREAD_ID() ), undef, $line, $col );
         $wb->build_store( $worker_tid, $tid_addr, $line, $col );
 
         # Exception containment happens in the synthesized wrapper, not at join. The worker pushes a catch-capable
@@ -12003,47 +11579,41 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # the boxed thrown value into the record for an explicit checked join. The node lives on the worker stack:
         # rt_push_handler would allocate it from the process-shared heap, which a detached parent can exit before the
         # worker returns. Join never touches the joining thread's ICB thrown_value or handler chain.
-        my $native_eh = $self->_native_eh_active;
-        my $coerce_box   = $self->_reflect_runtime( 'coerce_thrown_box', undef, $line, $col );
-        my $set_thrown   = $self->_reflect_runtime( 'set_thrown_value', undef, $line, $col );
-        my $native_cleanup = $native_eh
-            ? $self->_reflect_runtime( $self->_native_cleanup_helper, undef, $line, $col ) : undef;
+        my $native_eh      = $self->_native_eh_active;
+        my $coerce_box     = $self->_reflect_runtime( 'coerce_thrown_box', undef, $line, $col );
+        my $set_thrown     = $self->_reflect_runtime( 'set_thrown_value',  undef, $line, $col );
+        my $native_cleanup = $native_eh ? $self->_reflect_runtime( $self->_native_cleanup_helper, undef, $line, $col ) : undef;
         $self->_ensure_setjmp() unless $native_eh;
-
-        my $zero_i64 = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 );
-        my $one_i64  = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 );
-        my $zero_ptr = Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 );
-        my $handler_offset = Brocken::Lindsay::IR::Constant->new(
-            type => $i64, value => Brocken::ICB::EXCEPTION_HANDLER_STACK()
-        );
-        my $call_block    = $wrapper->append_block( 'thread_worker_call' );
-        my $landing_block = $wrapper->append_block( 'thread_worker_landing' );
-        my $finish_block  = $wrapper->append_block( 'thread_worker_finish' );
+        my $zero_i64       = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 );
+        my $one_i64        = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 );
+        my $zero_ptr       = Brocken::Lindsay::IR::Constant->new( type => $ptr, value => 0 );
+        my $handler_offset = Brocken::Lindsay::IR::Constant->new( type => $i64, value => Brocken::ICB::EXCEPTION_HANDLER_STACK() );
+        my $call_block     = $wrapper->append_block('thread_worker_call');
+        my $landing_block  = $wrapper->append_block('thread_worker_landing');
+        my $finish_block   = $wrapper->append_block('thread_worker_finish');
 
         # The record pointer, handler node, jmp_buf, and raw result/state words live in allocas: longjmp invalidates
         # values computed after setjmp, and a native unwind may repurpose caller-saved registers before the landing runs.
         my $record_slot = $wb->build_alloca( $ptr, $self->unique_value_name('%__thread_record.addr'), undef, $line, $col );
-        my $ret_slot    = $wb->build_alloca( $i64, $self->unique_value_name('%__thread_ret.addr'), undef, $line, $col );
-        my $state_slot  = $wb->build_alloca( $i64, $self->unique_value_name('%__thread_state.addr'), undef, $line, $col );
+        my $ret_slot    = $wb->build_alloca( $i64, $self->unique_value_name('%__thread_ret.addr'),    undef, $line, $col );
+        my $state_slot  = $wb->build_alloca( $i64, $self->unique_value_name('%__thread_state.addr'),  undef, $line, $col );
         $wb->build_store( $record, $record_slot, $line, $col );
 
         # A handler node is { next ptr, jmp_buf ptr, has_catch i64 }; rt_native_throw only reads has_catch, while the
         # SJLJ path also needs the 256-byte buffer. Both are stack storage owned by this call frame.
-        my $handler = $wb->build_alloca( $i64, $self->unique_value_name('%__thread_handler'), 3, $line, $col );
+        my $handler   = $wb->build_alloca( $i64, $self->unique_value_name('%__thread_handler'), 3, $line, $col );
         my $head_addr = $wb->build_add( $icb, $handler_offset, undef, $line, $col );
         my $prev_head = $wb->build_load( $ptr, $head_addr, undef, $line, $col );
         $wb->build_store( $prev_head, $handler, $line, $col );
-        my $jmp_buf = $native_eh
-            ? undef
-            : $wb->build_alloca( $i64, $self->unique_value_name('%__thread_jmp_buf'), 32, $line, $col );
-        $wb->build_store( $jmp_buf // $zero_ptr,
+        my $jmp_buf = $native_eh ? undef : $wb->build_alloca( $i64, $self->unique_value_name('%__thread_jmp_buf'), 32, $line, $col );
+        $wb->build_store(
+            $jmp_buf // $zero_ptr,
             $wb->build_add( $handler, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 8 ), undef, $line, $col ),
-            $line, $col );
-        $wb->build_store( $one_i64,
-            $wb->build_add( $handler, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 16 ), undef, $line, $col ),
+            $line, $col
+        );
+        $wb->build_store( $one_i64, $wb->build_add( $handler, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 16 ), undef, $line, $col ),
             $line, $col );
         $wb->build_store( $handler, $head_addr, $line, $col );
-
         my $pop_handler = sub ($hb) {
             my $addr = $wb->build_add( $hb, $handler_offset, undef, $line, $col );
             my $head = $wb->build_load( $ptr, $addr, undef, $line, $col );
@@ -12051,87 +11621,76 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $wb->build_store( $next, $addr, $line, $col );
             return;
         };
-
         if ($native_eh) {
             $wb->build_br( $call_block, $line, $col );
         }
         else {
-            my $sj_ret  = $wb->build_call( $functions->{'setjmp'}, [$jmp_buf], undef, $line, $col );
-            my $is_exc  = $wb->build_icmp( 'ne', $sj_ret, $zero_i64, undef, $line, $col );
+            my $sj_ret = $wb->build_call( $functions->{'setjmp'}, [$jmp_buf], undef, $line, $col );
+            my $is_exc = $wb->build_icmp( 'ne', $sj_ret, $zero_i64, undef, $line, $col );
             $wb->build_cond_br( $is_exc, $landing_block, $call_block, $line, $col );
         }
 
         # --- normal worker exit ---
         $wb->position_at_end($call_block);
-        my $result = $wb->build_call( $callee, \@call_args, undef, $line, $col );
+        my $result   = $wb->build_call( $callee, \@call_args, undef, $line, $col );
         my $ret_type = $callee->return_type // Brocken::Lindsay::IR::Type::void();
         my $ret;
         if ( $ret_type->kind eq 'void' ) {
             $ret = $zero_i64;
         }
         elsif ( $ret_type->kind eq 'int' && $ret_type->bits <= 64 ) {
-            $ret = $ret_type->bits == 64 ? $result :
-                ( $result->type->is_signed ?
-                    $wb->build_sext( $result, $i64, undef, $line, $col ) :
+            $ret
+                = $ret_type->bits == 64 ? $result :
+                ( $result->type->is_signed ? $wb->build_sext( $result, $i64, undef, $line, $col ) :
                     $wb->build_zext( $result, $i64, undef, $line, $col ) );
         }
         else {
-            Carp::croak( "$worker_label must return an integer scalar compatible with i64 at "
-                . $self->_loc($ast) );
+            Carp::croak( "$worker_label must return an integer scalar compatible with i64 at " . $self->_loc($ast) );
         }
-
-        my $result_addr = $wb->build_add(
-            $record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 56 ), undef, $line, $col
-        );
+        my $result_addr = $wb->build_add( $record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 56 ), undef, $line, $col );
         $wb->build_store( $ret, $result_addr, $line, $col );
-        $wb->build_store( $ret, $ret_slot, $line, $col );
+        $wb->build_store( $ret, $ret_slot,    $line, $col );
         $pop_handler->($icb);
         $wb->build_br( $finish_block, $line, $col );
 
         # --- exception landing ---
         $wb->position_at_end($landing_block);
-        my $landing_record = $wb->build_load( $ptr, $record_slot, undef, $line, $col );
-        my $landing_icb_addr = $wb->build_add(
-            $landing_record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 8 ), undef, $line, $col
-        );
-        my $landing_icb = $wb->build_load( $ptr, $landing_icb_addr, undef, $line, $col );
+        my $landing_record   = $wb->build_load( $ptr, $record_slot, undef, $line, $col );
+        my $landing_icb_addr = $wb->build_add( $landing_record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 8 ), undef, $line, $col );
+        my $landing_icb      = $wb->build_load( $ptr, $landing_icb_addr, undef, $line, $col );
         if ($native_eh) {
+
             # The personality publishes the native exception object in the ICB; free the wrapper before reusing the
             # boxed payload that the throw site parked in thrown_value.
-            my $exc_addr = $wb->build_add(
-                $landing_icb,
-                Brocken::Lindsay::IR::Constant->new( type => $i64, value => Brocken::ICB::UNWIND_EXCEPTION ),
-                undef, $line, $col
-            );
+            my $exc_addr = $wb->build_add( $landing_icb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => Brocken::ICB::UNWIND_EXCEPTION ),
+                undef, $line, $col );
             my $exc = $wb->build_load( $ptr, $exc_addr, undef, $line, $col );
             $wb->build_call( $native_cleanup, [ $zero_i64, $exc ], undef, $line, $col );
         }
         my $thrown_box = $wb->build_call( $coerce_box, [$landing_icb], undef, $line, $col );
         $pop_handler->($landing_icb);
+
         # Transfer the ICB's thrown-box reference into the record: op 4 hands it to a checked join and op 2 drops it
         # for an unconsumed join. Clearing without decref is intentional because the record now owns that reference.
         $wb->build_call( $set_thrown, [ $landing_icb, $zero_i64 ], undef, $line, $col );
-        my $landing_result_addr = $wb->build_add(
-            $landing_record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 56 ), undef, $line, $col
-        );
-        my $landing_exception_addr = $wb->build_add(
-            $landing_record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 64 ), undef, $line, $col
-        );
-        $wb->build_store( $zero_i64, $landing_result_addr, $line, $col );
+        my $landing_result_addr
+            = $wb->build_add( $landing_record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 56 ), undef, $line, $col );
+        my $landing_exception_addr
+            = $wb->build_add( $landing_record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 64 ), undef, $line, $col );
+        $wb->build_store( $zero_i64,   $landing_result_addr,    $line, $col );
         $wb->build_store( $thrown_box, $landing_exception_addr, $line, $col );
-        $wb->build_store( $zero_i64, $ret_slot, $line, $col );
+        $wb->build_store( $zero_i64,   $ret_slot,               $line, $col );
         $wb->build_br( $finish_block, $line, $col );
 
         if ($native_eh) {
             $wrapper->add_unwind_region(
-                {
-                    body_blocks => [ $call_block->name ],
+                {   body_blocks => [ $call_block->name ],
                     landing     => $landing_block->name,
                     merge       => $finish_block->name,
                     has_catch   => 1,
                     has_finally => 0,
                     line        => $line,
-                    col         => $col,
+                    col         => $col
                 }
             );
         }
@@ -12139,10 +11698,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # --- shared release path ---
         $wb->position_at_end($finish_block);
         my $finish_record = $wb->build_load( $ptr, $record_slot, undef, $line, $col );
-        my $finish_ret    = $wb->build_load( $i64, $ret_slot, undef, $line, $col );
-        my $finish_state_addr = $wb->build_add(
-            $finish_record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 48 ), undef, $line, $col
-        );
+        my $finish_ret    = $wb->build_load( $i64, $ret_slot,    undef, $line, $col );
+        my $finish_state_addr
+            = $wb->build_add( $finish_record, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 48 ), undef, $line, $col );
         my $state_before = $wb->build_load( $i64, $finish_state_addr, undef, $line, $col );
         $wb->build_store( $state_before, $state_slot, $line, $col );
 
@@ -12150,33 +11708,28 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # register and, for a detached worker, free the record). A joined worker returns its result for
         # pthread_join/GetExitCodeThread. A detached worker returns 0: the raw PE entry stub turns the last exiting
         # thread's status into the process status, so returning a user value could overwrite the program's exit code.
-        my $release = $functions->{'Brocken::Runtime::thread_record_release'}
-            or Carp::croak( "thread_create requires the shared-heap runtime at " . $self->_loc($ast) );
+        my $release = $functions->{'Brocken::Runtime::thread_record_release'} or
+            Carp::croak( "thread_create requires the shared-heap runtime at " . $self->_loc($ast) );
         $wb->build_call( $release, [ $finish_record, $zero_i64 ], undef, $line, $col );
         $finish_ret = $wb->build_load( $i64, $ret_slot, undef, $line, $col );
         my $state    = $wb->build_load( $i64, $state_slot, undef, $line, $col );
-        my $detached = $wb->build_icmp(
-            'eq', $state, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ), undef, $line, $col
-        );
+        my $detached = $wb->build_icmp( 'eq', $state, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ), undef, $line, $col );
         $finish_ret = $wb->build_select( $detached, $zero_i64, $finish_ret, undef, $line, $col );
         $wb->build_ret($finish_ret);
-
         $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
-        my $init = $functions->{'Brocken::Runtime::thread_shared_state_init'}
-            or Carp::croak( "thread_create requires the shared-heap runtime at " . $self->_loc($ast) );
-        my $hb_sym = $symbols->{'__heap_base'}
-            or Carp::croak( "thread_create requires a heap base at " . $self->_loc($ast) );
-        my $hb = $builder->build_load( $ptr, $hb_sym, undef, $line, $col );
+        my $init = $functions->{'Brocken::Runtime::thread_shared_state_init'} or
+            Carp::croak( "thread_create requires the shared-heap runtime at " . $self->_loc($ast) );
+        my $hb_sym = $symbols->{'__heap_base'} or Carp::croak( "thread_create requires a heap base at " . $self->_loc($ast) );
+        my $hb     = $builder->build_load( $ptr, $hb_sym, undef, $line, $col );
         my $shared = $builder->build_call( $init, [$hb], undef, $line, $col );
         return $builder->build_thread_create( $wrapper, [ $shared, @args ], undef, $line, $col );
     }
 
-    method _lower_thread_join($ast, $args) {
+    method _lower_thread_join( $ast, $args ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_thread_require_feature( 'thread_join', $ast );
         $self->_thread_require_native($ast);
-        Carp::croak( "Brocken::thread_join expects one thread handle at " . $self->_loc($ast) )
-            unless @$args == 1;
+        Carp::croak( "Brocken::thread_join expects one thread handle at " . $self->_loc($ast) ) unless @$args == 1;
         my $handle = $self->_thread_require_handle( $ast->args->[0], $args->[0], 'thread_join', 1 );
         $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
         return $builder->build_thread_join( $handle, undef, $line, $col );
@@ -12185,22 +11738,19 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Checked join: consume the handle and return a tag-7 list of two boxed `Any` values -- the worker result and an
     # optional exception box (null when the worker exited normally). The list is built here from caller-side slots the
     # native backend fills, so no extra multi-result ABI is needed. Like tuple calls, it has no scalar meaning.
-    method _lower_thread_join_result($ast, $args) {
+    method _lower_thread_join_result( $ast, $args ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_thread_require_feature( 'thread_join_result', $ast );
         $self->_thread_require_native($ast);
-        Carp::croak( "Brocken::thread_join_result expects one thread handle at " . $self->_loc($ast) )
-            unless @$args == 1;
+        Carp::croak( "Brocken::thread_join_result expects one thread handle at " . $self->_loc($ast) ) unless @$args == 1;
         my $handle = $self->_thread_require_handle( $ast->args->[0], $args->[0], 'thread_join_result' );
-        Carp::croak( "Brocken::thread_join_result returns a (value, exception) pair and must be used in list context at "
-            . $self->_loc($ast) )
+        Carp::croak( "Brocken::thread_join_result returns a (value, exception) pair and must be used in list context at " . $self->_loc($ast) )
             unless $_list_ctx;
         $self->_thread_note_consumed( $ast->args->[0], $args->[0], 'thread_join_result' );
         $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
-
-        my $i64_type = Brocken::Lindsay::IR::Type::i64();
-        my $ptr_type = Brocken::Lindsay::IR::Type::ptr();
-        my $value_slot = $builder->build_alloca( $i64_type, $self->unique_value_name('%thread.join.value.addr'), undef, $line, $col );
+        my $i64_type       = Brocken::Lindsay::IR::Type::i64();
+        my $ptr_type       = Brocken::Lindsay::IR::Type::ptr();
+        my $value_slot     = $builder->build_alloca( $i64_type, $self->unique_value_name('%thread.join.value.addr'),     undef, $line, $col );
         my $exception_slot = $builder->build_alloca( $ptr_type, $self->unique_value_name('%thread.join.exception.addr'), undef, $line, $col );
         $builder->build_thread_join_result( $handle, $value_slot, $exception_slot, $line, $col );
 
@@ -12209,26 +11759,23 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # from the record; reinterpret it without taking a second reference, just like a tuple result slot.
         my $raw_value = $builder->build_load( $i64_type, $value_slot, undef, $line, $col );
         my $make_box  = $self->_reflect_runtime( 'make_box_i64', $ast, $line, $col );
-        my $value_box = $builder->build_call( $make_box, [ $self->_hash_heap_base($line, $col), $raw_value ], undef, $line, $col );
-        my $value     = $self->_reinterpret_dynamic( $value_box, $line, $col );
-        my $exception = $self->_reinterpret_dynamic(
-            $builder->build_load( $ptr_type, $exception_slot, undef, $line, $col ), $line, $col
-        );
+        my $value_box = $builder->build_call( $make_box, [ $self->_hash_heap_base( $line, $col ), $raw_value ], undef, $line, $col );
+        my $value     = $self->_reinterpret_dynamic( $value_box,                                                             $line, $col );
+        my $exception = $self->_reinterpret_dynamic( $builder->build_load( $ptr_type, $exception_slot, undef, $line, $col ), $line, $col );
         return $self->_build_list_ptr_from_values( [ $value, $exception ], $line, $col );
     }
 
-    method _lower_thread_detach($ast, $args) {
+    method _lower_thread_detach( $ast, $args ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_thread_require_feature( 'thread_detach', $ast );
         $self->_thread_require_native($ast);
-        Carp::croak( "Brocken::thread_detach expects one thread handle at " . $self->_loc($ast) )
-            unless @$args == 1;
+        Carp::croak( "Brocken::thread_detach expects one thread handle at " . $self->_loc($ast) ) unless @$args == 1;
         my $handle = $self->_thread_require_handle( $ast->args->[0], $args->[0], 'thread_detach', 1 );
         $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
         return $builder->build_thread_detach( $handle, $line, $col );
     }
 
-    method _lower_thread_id($ast, $args) {
+    method _lower_thread_id( $ast, $args ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_thread_require_feature( 'thread_id', $ast );
         $self->_thread_require_native($ast);
@@ -12237,7 +11784,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_thread_id( undef, $line, $col );
     }
 
-    method _lower_thread_yield($ast, $args) {
+    method _lower_thread_yield( $ast, $args ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_thread_require_feature( 'thread_yield', $ast );
         $self->_thread_require_native($ast);
@@ -12246,12 +11793,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_thread_yield( $line, $col );
     }
 
-    method _lower_thread_sleep($ast, $args) {
+    method _lower_thread_sleep( $ast, $args ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_thread_require_feature( 'thread_sleep', $ast );
         $self->_thread_require_native($ast);
-        Carp::croak( "Brocken::thread_sleep expects one duration argument at " . $self->_loc($ast) )
-            unless @$args == 1;
+        Carp::croak( "Brocken::thread_sleep expects one duration argument at " . $self->_loc($ast) ) unless @$args == 1;
         my $ms = $self->_atomic_require_value( $ast->args->[0], $args->[0], 'i64', 'thread_sleep' );
         $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
 
@@ -12266,12 +11812,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_thread_sleep( $clamped, $seconds, $nanos, $line, $col );
     }
 
-    method _lower_thread_is_alive($ast, $args) {
+    method _lower_thread_is_alive( $ast, $args ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_thread_require_feature( 'thread_is_alive', $ast );
         $self->_thread_require_native($ast);
-        Carp::croak( "Brocken::thread_is_alive expects one thread handle at " . $self->_loc($ast) )
-            unless @$args == 1;
+        Carp::croak( "Brocken::thread_is_alive expects one thread handle at " . $self->_loc($ast) ) unless @$args == 1;
         my $handle = $self->_thread_require_handle( $ast->args->[0], $args->[0], 'thread_is_alive' );
         $self->_emit_cap_check( $Brocken::CAP_THREAD_CREATE, $line, $col );
         return $builder->build_thread_is_alive( $handle, undef, $line, $col );
@@ -12279,20 +11824,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     # Atomics carry the published shared state block as an explicit operand so native backends can derive the process
     # mutex without a hidden global. Cancellation uses the same publication path as the typed atomic intrinsics.
-    method _atomic_shared_state($line, $col) {
-        my $init = $functions->{'Brocken::Runtime::thread_shared_state_init'}
-            or Carp::croak( "shared atomics require the shared-heap runtime at $line:$col" );
-        my $hb_sym = $symbols->{'__heap_base'}
-            or Carp::croak( "shared atomics require a heap base at $line:$col" );
-        my $hb = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_sym, undef, $line, $col );
+    method _atomic_shared_state( $line, $col ) {
+        my $init = $functions->{'Brocken::Runtime::thread_shared_state_init'} or
+            Carp::croak("shared atomics require the shared-heap runtime at $line:$col");
+        my $hb_sym = $symbols->{'__heap_base'} or Carp::croak("shared atomics require a heap base at $line:$col");
+        my $hb     = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_sym, undef, $line, $col );
         return $builder->build_call( $init, [$hb], undef, $line, $col );
     }
 
-    method _require_cancel_token($ast_arg, $value, $op) {
-        my $cell = $self->_atomic_require_shared_cell( $ast_arg, $value, $op );
+    method _require_cancel_token( $ast_arg, $value, $op ) {
+        my $cell    = $self->_atomic_require_shared_cell( $ast_arg, $value, $op );
         my $element = $self->_atomic_element_type( $self->_atomic_source_type($ast_arg) );
-        Carp::croak( "$op expects an Atomic<i64> cancellation token at " . $self->_loc($ast_arg) )
-            unless defined $element && $element eq 'i64';
+        Carp::croak( "$op expects an Atomic<i64> cancellation token at " . $self->_loc($ast_arg) ) unless defined $element && $element eq 'i64';
         return $cell;
     }
 
@@ -12300,8 +11843,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_atomic_require_feature( 'cancel_token_create', $ast );
         $self->_thread_require_native($ast);
-        Carp::croak( "__cancel_token_create expects no arguments at " . $self->_loc($ast) )
-            if $ast->args->@*;
+        Carp::croak( "__cancel_token_create expects no arguments at " . $self->_loc($ast) ) if $ast->args->@*;
         $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         my $cell = $self->_emit_cell_alloc( Brocken::Lindsay::IR::Type::i64(), $line, $col );
         $builder->build_store( $self->_const_i64(0), $cell, $line, $col );
@@ -12311,8 +11853,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _lower_cancel_scope_enter($ast) {
         $self->_atomic_require_feature( 'cancel_scope_enter', $ast );
         $self->_thread_require_native($ast);
-        Carp::croak( "__cancel_scope_enter expects one token at " . $self->_loc($ast) )
-            unless $ast->args->@* == 1;
+        Carp::croak( "__cancel_scope_enter expects one token at " . $self->_loc($ast) ) unless $ast->args->@* == 1;
         my $arg   = $ast->args->[0];
         my $value = $self->lower_expression($arg);
         push $_cancel_tokens->@*, $self->_require_cancel_token( $arg, $value, 'cancel_scope_enter' );
@@ -12320,10 +11861,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     }
 
     method _lower_cancel_scope_leave($ast) {
-        Carp::croak( "__cancel_scope_leave expects no arguments at " . $self->_loc($ast) )
-            if $ast->args->@*;
-        Carp::croak( "__cancel_scope_leave has no active cancellation scope at " . $self->_loc($ast) )
-            unless @$_cancel_tokens;
+        Carp::croak( "__cancel_scope_leave expects no arguments at " . $self->_loc($ast) ) if $ast->args->@*;
+        Carp::croak( "__cancel_scope_leave has no active cancellation scope at " . $self->_loc($ast) ) unless @$_cancel_tokens;
         pop $_cancel_tokens->@*;
         return;
     }
@@ -12332,8 +11871,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_atomic_require_feature( 'cancel', $ast );
         $self->_thread_require_native($ast);
-        Carp::croak( "cancel expects one token at " . $self->_loc($ast) )
-            unless $ast->args->@* == 1;
+        Carp::croak( "cancel expects one token at " . $self->_loc($ast) ) unless $ast->args->@* == 1;
         my $arg   = $ast->args->[0];
         my $value = $self->lower_expression($arg);
         my $token = $self->_require_cancel_token( $arg, $value, 'cancel' );
@@ -12347,79 +11885,70 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # outer token from a nested scope still stops the inner work. A request writes ERR_CANCELLED and joins the function's
     # common exit, which already preserves an error code set by the check. Loops, calls, channel operations, and thread
     # creation call this hook only while a cancellation scope is active.
-    method _emit_cancel_check($line, $col) {
+    method _emit_cancel_check( $line, $col ) {
         return unless @$_cancel_tokens && defined $fuel_exit_block && $symbols->{'__heap_base'};
         $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
         my $state = $self->_atomic_shared_state( $line, $col );
         my $asked;
         for my $token ( $_cancel_tokens->@* ) {
-            my $flag  = $builder->build_atomic_load_i64( $state, $token, 'acquire', undef, $line, $col );
-            my $one   = $builder->build_icmp( 'ne', $flag, $self->_const_i64(0), undef, $line, $col );
-            $asked    = defined $asked ? $builder->build_or( $asked, $one, undef, $line, $col ) : $one;
+            my $flag = $builder->build_atomic_load_i64( $state, $token, 'acquire', undef, $line, $col );
+            my $one  = $builder->build_icmp( 'ne', $flag, $self->_const_i64(0), undef, $line, $col );
+            $asked = defined $asked ? $builder->build_or( $asked, $one, undef, $line, $col ) : $one;
         }
         my $cancel_block = $current_func->append_block( $self->unique_block_name('cancel_exit') );
         my $cont_block   = $current_func->append_block( $self->unique_block_name('cancel_cont') );
         $builder->build_cond_br( $asked, $cancel_block, $cont_block, $line, $col );
-
         $builder->position_at_end($cancel_block);
-        my $hb        = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col );
-        my $err_addr  = $builder->build_add( $hb, $self->_const_i64( Brocken::ICB::ERR_CODE ), undef, $line, $col );
-        $builder->build_store( $self->_const_i64( Brocken::ICB::ERR_CANCELLED ), $err_addr, $line, $col );
+        my $hb       = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $symbols->{'__heap_base'}, undef, $line, $col );
+        my $err_addr = $builder->build_add( $hb, $self->_const_i64(Brocken::ICB::ERR_CODE), undef, $line, $col );
+        $builder->build_store( $self->_const_i64(Brocken::ICB::ERR_CANCELLED), $err_addr, $line, $col );
         $builder->build_br( $fuel_exit_block, $line, $col );
-
         $builder->position_at_end($cont_block);
         $current_block = $cont_block;
         return;
     }
 
-    method _atomic_require_feature($name, $ast) {
+    method _atomic_require_feature( $name, $ast ) {
         Carp::croak( "Brocken::$name requires use feature 'brocken_shared_threads' at " . $self->_loc($ast) )
             unless $features->{'brocken_shared_threads'};
         return;
     }
 
-    method _atomic_order($ast, $index, $name, $allowed) {
+    method _atomic_order( $ast, $index, $name, $allowed ) {
         my $node = $ast->args->[$index];
         Carp::croak( "Brocken::$name expects a string literal memory order at " . $self->_loc($ast) )
             unless $node && $node->isa('Brocken::Katsuro::AST::Expr::Const') && $node->type eq 'String';
         my $order = $node->value;
-        Carp::croak( "Unknown memory order '$order' for Brocken::$name at " . $self->_loc($ast) )
-            unless $allowed->{$order};
+        Carp::croak( "Unknown memory order '$order' for Brocken::$name at " . $self->_loc($ast) ) unless $allowed->{$order};
         return $order;
     }
 
     method _atomic_source_type($ast) {
         return undef unless $ast;
         return $source_types->{ $ast->name } if $ast->isa('Brocken::Katsuro::AST::Expr::Var');
+
         # An offset into a shared block remains a shared cell: ptr_add/ptr_sub preserve the source-domain type.
-        if ( $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall')
-            && ( $ast->name eq 'ptr_add' || $ast->name eq 'ptr_sub' )
-            && $ast->args->@* ) {
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') && ( $ast->name eq 'ptr_add' || $ast->name eq 'ptr_sub' ) && $ast->args->@* ) {
             return $self->_atomic_source_type( $ast->args->[0] );
         }
         return undef;
     }
 
-    method _atomic_require_shared_cell($ast_arg, $lowered, $op) {
-        my $src = $self->_atomic_source_type($ast_arg);
-        my $element = $self->_atomic_element_type($src);
-        my $is_generic = $op =~ /^atomic_(?:load|store|exchange|cmpxchg|fetch_add)$/;
-        my $accepts_cell = $is_generic
-            ? defined $element
-            : ( ( defined $src && $src eq 'shared' ) || ( defined $element && $element eq 'i64' ) );
-        my $valid = $lowered->type && $lowered->type->kind eq 'ptr' && $accepts_cell;
+    method _atomic_require_shared_cell( $ast_arg, $lowered, $op ) {
+        my $src          = $self->_atomic_source_type($ast_arg);
+        my $element      = $self->_atomic_element_type($src);
+        my $is_generic   = $op =~ /^atomic_(?:load|store|exchange|cmpxchg|fetch_add)$/;
+        my $accepts_cell = $is_generic ? defined $element : ( ( defined $src && $src eq 'shared' ) || ( defined $element && $element eq 'i64' ) );
+        my $valid        = $lowered->type && $lowered->type->kind eq 'ptr' && $accepts_cell;
         Carp::croak( "Brocken::$op expects a typed shared cell at " . $self->_loc($ast_arg) ) unless $valid;
         $self->_shared_require_unmanaged( $ast_arg, $lowered );
-        return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(),
-            $ast_arg->line, $ast_arg->col, 1 );
+        return $self->maybe_convert_type( $lowered, Brocken::Lindsay::IR::Type::ptr(), $ast_arg->line, $ast_arg->col, 1 );
     }
 
-    method _atomic_require_value($ast_arg, $lowered, $element, $op) {
+    method _atomic_require_value( $ast_arg, $lowered, $element, $op ) {
         my $target = $self->_atomic_ir_type($element);
         if ( $element eq 'ptr' ) {
-            my $ok = $lowered->type
-                && ( $lowered->type->kind eq 'ptr'
-                    || ( $lowered->type->kind eq 'int' && $lowered->type->bits <= 64 ) );
+            my $ok = $lowered->type && ( $lowered->type->kind eq 'ptr' || ( $lowered->type->kind eq 'int' && $lowered->type->bits <= 64 ) );
             Carp::croak( "Brocken::$op expects a pointer value at " . $self->_loc($ast_arg) ) unless $ok;
         }
         else {
@@ -12429,36 +11958,33 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $self->maybe_convert_type( $lowered, $target, $ast_arg->line, $ast_arg->col, 1 );
     }
 
-    method _lower_atomic($ast, $name) {
+    method _lower_atomic( $ast, $name ) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         $self->_atomic_require_feature( $name, $ast );
         $self->_thread_require_native($ast);
-
         my %specs = (
-            atomic_load          => { args => [0],       order => 1, allowed => \%ATOMIC_LOAD_ORDERS },
-            atomic_store         => { args => [0, 1],    order => 2, allowed => \%ATOMIC_STORE_ORDERS },
-            atomic_exchange      => { args => [0, 1],    order => 2, allowed => \%ATOMIC_RMW_ORDERS },
-            atomic_cmpxchg       => { args => [0, 1, 2], order => 3, allowed => \%ATOMIC_RMW_ORDERS },
-            atomic_fetch_add     => { args => [0, 1],    order => 2, allowed => \%ATOMIC_RMW_ORDERS },
-            atomic_load_i64      => { args => [0],       order => 1, allowed => \%ATOMIC_LOAD_ORDERS },
-            atomic_store_i64     => { args => [0, 1],    order => 2, allowed => \%ATOMIC_STORE_ORDERS },
-            atomic_exchange_i64  => { args => [0, 1],    order => 2, allowed => \%ATOMIC_RMW_ORDERS },
-            atomic_cmpxchg_i64   => { args => [0, 1, 2], order => 3, allowed => \%ATOMIC_RMW_ORDERS },
-            atomic_fetch_add_i64 => { args => [0, 1],    order => 2, allowed => \%ATOMIC_RMW_ORDERS },
-            atomic_fence         => { args => [],        order => 0, allowed => \%ATOMIC_RMW_ORDERS },
+            atomic_load          => { args => [0],         order => 1, allowed => \%ATOMIC_LOAD_ORDERS },
+            atomic_store         => { args => [ 0, 1 ],    order => 2, allowed => \%ATOMIC_STORE_ORDERS },
+            atomic_exchange      => { args => [ 0, 1 ],    order => 2, allowed => \%ATOMIC_RMW_ORDERS },
+            atomic_cmpxchg       => { args => [ 0, 1, 2 ], order => 3, allowed => \%ATOMIC_RMW_ORDERS },
+            atomic_fetch_add     => { args => [ 0, 1 ],    order => 2, allowed => \%ATOMIC_RMW_ORDERS },
+            atomic_load_i64      => { args => [0],         order => 1, allowed => \%ATOMIC_LOAD_ORDERS },
+            atomic_store_i64     => { args => [ 0, 1 ],    order => 2, allowed => \%ATOMIC_STORE_ORDERS },
+            atomic_exchange_i64  => { args => [ 0, 1 ],    order => 2, allowed => \%ATOMIC_RMW_ORDERS },
+            atomic_cmpxchg_i64   => { args => [ 0, 1, 2 ], order => 3, allowed => \%ATOMIC_RMW_ORDERS },
+            atomic_fetch_add_i64 => { args => [ 0, 1 ],    order => 2, allowed => \%ATOMIC_RMW_ORDERS },
+            atomic_fence         => { args => [],          order => 0, allowed => \%ATOMIC_RMW_ORDERS }
         );
-        my $spec = $specs{$name};
+        my $spec     = $specs{$name};
         my $arg_asts = $ast->args;
         my $expected = $spec->{order} + 1;
-        Carp::croak( "Brocken::$name expects $expected argument(s) at " . $self->_loc($ast) )
-            unless @$arg_asts == $expected;
-
+        Carp::croak( "Brocken::$name expects $expected argument(s) at " . $self->_loc($ast) ) unless @$arg_asts == $expected;
         my $cell_src = @$arg_asts ? $self->_atomic_source_type( $arg_asts->[0] ) : undef;
         my $element  = $self->_atomic_element_type($cell_src) // 'i64';
+
         if ( $name eq 'atomic_fetch_add' && ( $element eq 'bool' || $element eq 'ptr' ) ) {
             Carp::croak( "Brocken::$name requires an Atomic<i64> or Atomic<u64> cell at " . $self->_loc($ast) );
         }
-
         my $order = $self->_atomic_order( $ast, $spec->{order}, $name, $spec->{allowed} );
         my @values;
         for my $index ( $spec->{args}->@* ) {
@@ -12471,33 +11997,25 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 push @values, $self->_atomic_require_value( $arg_ast, $value, $element, $name );
             }
         }
-
         $self->_emit_cap_check( $Brocken::CAP_SHARED_MEMORY, $line, $col );
 
         # The atomic IR carries the published shared state block rather than a private ICB: native backends derive the
         # process mutex from it. Publishing here makes atomics usable in the main thread before the first thread_create,
         # while workers reuse the same block through their private ICB views.
-        my $init = $functions->{'Brocken::Runtime::thread_shared_state_init'}
-            or Carp::croak( "Brocken::$name requires the shared-heap runtime at " . $self->_loc($ast) );
-        my $hb_sym = $symbols->{'__heap_base'}
-            or Carp::croak( "Brocken::$name requires a heap base at " . $self->_loc($ast) );
-        my $hb    = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_sym, undef, $line, $col );
-        my $state = $builder->build_call( $init, [$hb], undef, $line, $col );
+        my $init = $functions->{'Brocken::Runtime::thread_shared_state_init'} or
+            Carp::croak( "Brocken::$name requires the shared-heap runtime at " . $self->_loc($ast) );
+        my $hb_sym     = $symbols->{'__heap_base'} or Carp::croak( "Brocken::$name requires a heap base at " . $self->_loc($ast) );
+        my $hb         = $builder->build_load( Brocken::Lindsay::IR::Type::ptr(), $hb_sym, undef, $line, $col );
+        my $state      = $builder->build_call( $init, [$hb], undef, $line, $col );
         my $value_type = $self->_atomic_ir_type($element);
-
-        return $builder->build_atomic_load_i64( $state, $values[0], $order, undef, $line, $col ) if $name eq 'atomic_load_i64';
-        return $builder->build_atomic_store_i64( $state, $values[0], $values[1], $order, $line, $col )
-            if $name eq 'atomic_store_i64';
-        return $builder->build_atomic_exchange_i64( $state, $values[0], $values[1], $order, undef, $line, $col )
-            if $name eq 'atomic_exchange_i64';
+        return $builder->build_atomic_load_i64( $state, $values[0], $order, undef, $line, $col )                 if $name eq 'atomic_load_i64';
+        return $builder->build_atomic_store_i64( $state, $values[0], $values[1], $order, $line, $col )           if $name eq 'atomic_store_i64';
+        return $builder->build_atomic_exchange_i64( $state, $values[0], $values[1], $order, undef, $line, $col ) if $name eq 'atomic_exchange_i64';
         return $builder->build_atomic_cmpxchg_i64( $state, $values[0], $values[1], $values[2], $order, undef, $line, $col )
             if $name eq 'atomic_cmpxchg_i64';
-        return $builder->build_atomic_fetch_add_i64( $state, $values[0], $values[1], $order, undef, $line, $col )
-            if $name eq 'atomic_fetch_add_i64';
-        return $builder->build_atomic_load( $state, $values[0], $value_type, $order, undef, $line, $col )
-            if $name eq 'atomic_load';
-        return $builder->build_atomic_store( $state, $values[0], $values[1], $value_type, $order, $line, $col )
-            if $name eq 'atomic_store';
+        return $builder->build_atomic_fetch_add_i64( $state, $values[0], $values[1], $order, undef, $line, $col ) if $name eq 'atomic_fetch_add_i64';
+        return $builder->build_atomic_load( $state, $values[0], $value_type, $order, undef, $line, $col )         if $name eq 'atomic_load';
+        return $builder->build_atomic_store( $state, $values[0], $values[1], $value_type, $order, $line, $col )   if $name eq 'atomic_store';
         return $builder->build_atomic_exchange( $state, $values[0], $values[1], $value_type, $order, undef, $line, $col )
             if $name eq 'atomic_exchange';
         return $builder->build_atomic_cmpxchg( $state, $values[0], $values[1], $values[2], $value_type, $order, undef, $line, $col )
@@ -12513,23 +12031,25 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my @args;
         my ( $line, $col ) = ( $ast->line, $ast->col );
         return $self->lower_builtin( substr( $name, length('builtin::') ), $ast ) if $name =~ /^builtin::/;
-        return $self->_lower_cancel_token_create($ast) if $name eq '__cancel_token_create';
-        return $self->_lower_cancel_scope_enter($ast) if $name eq '__cancel_scope_enter';
-        return $self->_lower_cancel_scope_leave($ast) if $name eq '__cancel_scope_leave';
-        return $self->_lower_cancel_request($ast) if $name eq '__cancel_request';
-        return $self->_lower_fiber_create($ast) if $name eq 'fiber_create';
-        return $self->_lower_isolate_create($ast) if $name eq 'isolate_create';
-        return $self->_lower_thread_create($ast)  if $name eq 'thread_create';
-        return $self->_lower_mutex_create($ast)   if $name eq 'mutex_create';
-        return $self->_lower_condvar_create($ast) if $name eq 'condvar_create';
-        return $self->_lower_rwlock_create($ast)  if $name eq 'rwlock_create';
-        return $self->_lower_barrier_create($ast) if $name eq 'barrier_create';
-        return $self->_lower_once_create($ast)    if $name eq 'once_create';
-        return $self->_lower_semaphore_create($ast) if $name eq 'semaphore_create';
+        return $self->_lower_cancel_token_create($ast)                            if $name eq '__cancel_token_create';
+        return $self->_lower_cancel_scope_enter($ast)                             if $name eq '__cancel_scope_enter';
+        return $self->_lower_cancel_scope_leave($ast)                             if $name eq '__cancel_scope_leave';
+        return $self->_lower_cancel_request($ast)                                 if $name eq '__cancel_request';
+        return $self->_lower_fiber_create($ast)                                   if $name eq 'fiber_create';
+        return $self->_lower_isolate_create($ast)                                 if $name eq 'isolate_create';
+        return $self->_lower_thread_create($ast)                                  if $name eq 'thread_create';
+        return $self->_lower_mutex_create($ast)                                   if $name eq 'mutex_create';
+        return $self->_lower_condvar_create($ast)                                 if $name eq 'condvar_create';
+        return $self->_lower_rwlock_create($ast)                                  if $name eq 'rwlock_create';
+        return $self->_lower_barrier_create($ast)                                 if $name eq 'barrier_create';
+        return $self->_lower_once_create($ast)                                    if $name eq 'once_create';
+        return $self->_lower_semaphore_create($ast)                               if $name eq 'semaphore_create';
+
         # Atomic orders are string constants; dispatch before generic argument lowering so they are not interned as
         # rodata pointers before validation.
         return $self->_lower_atomic( $ast, $name )
             if $name =~ /^atomic_(?:load|store|exchange|cmpxchg|fetch_add|load_i64|store_i64|exchange_i64|cmpxchg_i64|fetch_add_i64|fence)$/;
+
         # A checked join is a list-producing intrinsic, so its own context has to survive lowering the handle argument;
         # lowering a plain variable clears `_list_ctx`. Restore it only for this op so the scalar intrinsics below keep
         # their existing context behavior.
@@ -12541,30 +12061,30 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $_list_ctx = $thread_join_result_ctx;
             return $self->_lower_thread_join_result( $ast, \@args );
         }
-        return $self->_lower_mutex_op( $ast, \@args, 'mutex_acquire' ) if $name eq 'mutex_acquire';
-        return $self->_lower_mutex_op( $ast, \@args, 'mutex_release' ) if $name eq 'mutex_release';
-        return $self->_lower_condvar_wait( $ast, \@args )                if $name eq 'condvar_wait';
-        return $self->_lower_condvar_op( $ast, \@args, 'condvar_signal' ) if $name eq 'condvar_signal';
-        return $self->_lower_condvar_op( $ast, \@args, 'condvar_broadcast' ) if $name eq 'condvar_broadcast';
+        return $self->_lower_mutex_op( $ast, \@args, 'mutex_acquire' )        if $name eq 'mutex_acquire';
+        return $self->_lower_mutex_op( $ast, \@args, 'mutex_release' )        if $name eq 'mutex_release';
+        return $self->_lower_condvar_wait( $ast, \@args )                     if $name eq 'condvar_wait';
+        return $self->_lower_condvar_op( $ast, \@args, 'condvar_signal' )     if $name eq 'condvar_signal';
+        return $self->_lower_condvar_op( $ast, \@args, 'condvar_broadcast' )  if $name eq 'condvar_broadcast';
         return $self->_lower_rwlock_op( $ast, \@args, 'rwlock_read_lock' )    if $name eq 'rwlock_read_lock';
         return $self->_lower_rwlock_op( $ast, \@args, 'rwlock_read_unlock' )  if $name eq 'rwlock_read_unlock';
         return $self->_lower_rwlock_op( $ast, \@args, 'rwlock_write_lock' )   if $name eq 'rwlock_write_lock';
         return $self->_lower_rwlock_op( $ast, \@args, 'rwlock_write_unlock' ) if $name eq 'rwlock_write_unlock';
         return $self->_lower_barrier_wait( $ast, \@args )                     if $name eq 'barrier_wait';
-        return $self->_lower_once_op( $ast, \@args, 'once_enter' )  if $name eq 'once_enter';
-        return $self->_lower_once_op( $ast, \@args, 'once_finish' ) if $name eq 'once_finish';
-        return $self->_lower_semaphore_op( $ast, \@args, 'semaphore_wait' ) if $name eq 'semaphore_wait';
-        return $self->_lower_semaphore_op( $ast, \@args, 'semaphore_post' ) if $name eq 'semaphore_post';
-        return $self->_lower_fiber_call( $ast, \@args )  if $name eq 'fiber_call';
-        return $self->_lower_fiber_yield( $ast, \@args ) if $name eq 'fiber_yield';
-        return $self->_lower_fiber_await( $ast, \@args ) if $name eq 'fiber_await';
-        return $self->_lower_isolate_join( $ast, \@args ) if $name eq 'isolate_join';
-        return $self->_lower_thread_join( $ast, \@args )  if $name eq 'thread_join';
-        return $self->_lower_thread_detach( $ast, \@args ) if $name eq 'thread_detach';
-        return $self->_lower_thread_id( $ast, \@args )     if $name eq 'thread_id';
-        return $self->_lower_thread_yield( $ast, \@args )  if $name eq 'thread_yield';
-        return $self->_lower_thread_sleep( $ast, \@args )  if $name eq 'thread_sleep';
-        return $self->_lower_thread_is_alive( $ast, \@args ) if $name eq 'thread_is_alive';
+        return $self->_lower_once_op( $ast, \@args, 'once_enter' )            if $name eq 'once_enter';
+        return $self->_lower_once_op( $ast, \@args, 'once_finish' )           if $name eq 'once_finish';
+        return $self->_lower_semaphore_op( $ast, \@args, 'semaphore_wait' )   if $name eq 'semaphore_wait';
+        return $self->_lower_semaphore_op( $ast, \@args, 'semaphore_post' )   if $name eq 'semaphore_post';
+        return $self->_lower_fiber_call( $ast, \@args )                       if $name eq 'fiber_call';
+        return $self->_lower_fiber_yield( $ast, \@args )                      if $name eq 'fiber_yield';
+        return $self->_lower_fiber_await( $ast, \@args )                      if $name eq 'fiber_await';
+        return $self->_lower_isolate_join( $ast, \@args )                     if $name eq 'isolate_join';
+        return $self->_lower_thread_join( $ast, \@args )                      if $name eq 'thread_join';
+        return $self->_lower_thread_detach( $ast, \@args )                    if $name eq 'thread_detach';
+        return $self->_lower_thread_id( $ast, \@args )                        if $name eq 'thread_id';
+        return $self->_lower_thread_yield( $ast, \@args )                     if $name eq 'thread_yield';
+        return $self->_lower_thread_sleep( $ast, \@args )                     if $name eq 'thread_sleep';
+        return $self->_lower_thread_is_alive( $ast, \@args )                  if $name eq 'thread_is_alive';
 
         # Pointer arithmetic is typed `ptr` regardless of its operands: the result is an address, not the untagged fat
         # scalar the left operand's `dynamic` type would otherwise make it. Without the explicit result type,
@@ -12583,8 +12103,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # with no boxing. A tag-7 list stores its elements as box pointers, so a runtime helper that hands an element
         # to a closure needs this -- reading it as `i64` and letting the uniform closure ABI box it again would wrap
         # the pointer in a second box.
-        return $builder->build_load( Brocken::Lindsay::IR::Type::dynamic(), $args[0], undef, $line, $col )      if $name eq 'load_dynamic';
-
+        return $builder->build_load( Brocken::Lindsay::IR::Type::dynamic(), $args[0], undef, $line, $col ) if $name eq 'load_dynamic';
         if ( $name eq 'store_i64' ) {
             $builder->build_store( $args[1], $args[0], $line, $col, Brocken::Lindsay::IR::Type::i64() );
             return undef;
@@ -12620,16 +12139,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $builder->build_store( $args[1], $args[0], $line, $col, Brocken::Lindsay::IR::Type::u16() );
             return undef;
         }
-        return $builder->build_add( $args[0], $args[1], undef, $line, $col )  if $name eq 'i64_add';
-        return $builder->build_sub( $args[0], $args[1], undef, $line, $col )  if $name eq 'i64_sub';
-        return $builder->build_and( $args[0], $args[1], undef, $line, $col )  if $name eq 'band';
-        return $builder->build_or( $args[0], $args[1], undef, $line, $col )   if $name eq 'bor';
-        return $builder->build_xor( $args[0], $args[1], undef, $line, $col )  if $name eq 'bxor';
+        return $builder->build_add( $args[0], $args[1], undef, $line, $col ) if $name eq 'i64_add';
+        return $builder->build_sub( $args[0], $args[1], undef, $line, $col ) if $name eq 'i64_sub';
+        return $builder->build_and( $args[0], $args[1], undef, $line, $col ) if $name eq 'band';
+        return $builder->build_or( $args[0], $args[1], undef, $line, $col )  if $name eq 'bor';
+        return $builder->build_xor( $args[0], $args[1], undef, $line, $col ) if $name eq 'bxor';
         if ( $name eq 'shl' || $name eq 'shr' ) {
-            return $self->_emit_shift_ir(
-                $name eq 'shl' ? '<<' : '>>', $args[0], $args[1], $line, $col, $ast, $name eq 'shr' ? 1 : 0 );
+            return $self->_emit_shift_ir( $name eq 'shl' ? '<<' : '>>', $args[0], $args[1], $line, $col, $ast, $name eq 'shr' ? 1 : 0 );
         }
-
         if ( $name eq 'syscall' ) {
             $self->_emit_cap_check( $Brocken::CAP_FFI // 16, $line, $col );
             return $builder->build_syscall( \@args, undef, $line, $col );
@@ -12650,10 +12167,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $builder->build_syscall( \@syscall_args, undef, $line, $col );
         }
         if ( $name eq 'libc' ) {
-            Carp::croak(
-                "Brocken::libc(...) has been replaced by an Affix-style declaration at " . $self->_loc($ast)
-                . "; write `sub name(Type \\\$x) :returns(Type) :affix(libc(), 'symbol');` and call `name(\\\$x)`"
-            );
+            Carp::croak( "Brocken::libc(...) has been replaced by an Affix-style declaration at " .
+                    $self->_loc($ast) . "; write `sub name(Type \\\$x) :returns(Type) :affix(libc(), 'symbol');` and call `name(\\\$x)`" );
         }
         if ( $name eq 'heap_base' ) {
             my $hb = $symbols->{'__heap_base'} or Carp::croak( "heap_base intrinsic requires __heap_base symbol at " . $self->_loc($ast) );
@@ -12769,31 +12284,33 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             return $builder->build_call( $fn, [ $args[0], $args[1] ], undef, $line, $col );
         }
         if ( $name eq 'unwind_resume_frame' ) {
+
             # Both dispatchers keep the saved exception object as the unwind cursor, so no separate IP/FP/frame-size
             # handoff is needed. The extra arguments are accepted for source compatibility but unused on this backend.
             return Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ) unless $self->_native_eh_active;
             my $fn = $self->_reflect_runtime( $self->_native_resume_helper, $ast, $line, $col );
             return $builder->build_call( $fn, [ $args[3] ], undef, $line, $col );
         }
+
         # Synchronisation primitives backing the runtime's bounded channels. These are runtime plumbing rather than
         # user-facing FFI, so they deliberately skip the capability gate. The same source runs on three very different
         # platforms: pthread mutexes/condvars on POSIX, SRWLOCK/CONDITION_VARIABLE on Windows, and no-ops on Wasm
         # (single-threaded). The selectors resolve here, at compile time, so no platform branch survives into the binary.
         if ( $name =~ /^(mutex_init|mutex_lock|mutex_unlock|cond_init|cond_wait|cond_signal|cond_broadcast)$/ ) {
-            my $op = $1;
+            my $op  = $1;
             my $i64 = Brocken::Lindsay::IR::Type::i64();
             return Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ) if $target_is_wasm;
             my @call_args = @args;
             my $fname;
             if ( $target_platform && $target_platform->is_windows ) {
                 $fname = {
-                    mutex_init     => undef,    # an SRWLOCK needs no constructor; the zeroed CCB is already valid
+                    mutex_init     => undef,                           # an SRWLOCK needs no constructor; the zeroed CCB is already valid
                     mutex_lock     => 'AcquireSRWLockExclusive',
                     mutex_unlock   => 'ReleaseSRWLockExclusive',
                     cond_init      => 'InitializeConditionVariable',
                     cond_wait      => 'SleepConditionVariableSRW',
                     cond_signal    => 'WakeConditionVariable',
-                    cond_broadcast => 'WakeAllConditionVariable',
+                    cond_broadcast => 'WakeAllConditionVariable'
                 }->{$op};
                 if ( $op eq 'cond_wait' ) {
                     push @call_args, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0xFFFFFFFF );    # INFINITE
@@ -12808,10 +12325,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                     cond_init      => 'pthread_cond_init',
                     cond_wait      => 'pthread_cond_wait',
                     cond_signal    => 'pthread_cond_signal',
-                    cond_broadcast => 'pthread_cond_broadcast',
+                    cond_broadcast => 'pthread_cond_broadcast'
                 }->{$op};
-                push @call_args, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 )
-                    if $op eq 'mutex_init' || $op eq 'cond_init';
+                push @call_args, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ) if $op eq 'mutex_init' || $op eq 'cond_init';
             }
             return Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ) unless defined $fname;
             my $extern_fn = Brocken::Lindsay::IR::Function->new( name => $fname, return_type => $i64, params => [] );
@@ -12851,7 +12367,6 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         if ( $name eq 'chan_try_recv' ) {
             return $builder->build_chan_try_recv( $args[0], undef, $line, $col );
         }
-
         Carp::croak( "Unknown intrinsic '$name' at " . $self->_loc($ast) );
     }
 
@@ -13298,12 +12813,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Convert the bit pattern of an i64 as an unsigned integer to f64. The backend only has a signed `sitofp`, so a set
     # top bit becomes negative; adding 2**64 when it is set recovers the unsigned magnitude.
     method _unsigned_i64_to_f64( $raw, $line = 0, $col = 0 ) {
-        my $f64  = Brocken::Lindsay::IR::Type::f64();
-        my $i64  = Brocken::Lindsay::IR::Type::i64();
-        my $f    = $builder->build_sitofp( $raw, $f64, undef, $line, $col );
-        my $neg  = $builder->build_icmp( 'slt', $raw, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ),
-            undef, $line, $col );
-        my $bias = Brocken::Lindsay::IR::Constant->new( type => $f64, value => 18446744073709551616.0 );
+        my $f64      = Brocken::Lindsay::IR::Type::f64();
+        my $i64      = Brocken::Lindsay::IR::Type::i64();
+        my $f        = $builder->build_sitofp( $raw, $f64, undef, $line, $col );
+        my $neg      = $builder->build_icmp( 'slt', $raw, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 ), undef, $line, $col );
+        my $bias     = Brocken::Lindsay::IR::Constant->new( type => $f64, value => 18446744073709551616.0 );
         my $adjusted = $builder->build_add( $f, $bias, undef, $line, $col );
         return $builder->build_select( $neg, $adjusted, $f, undef, $line, $col );
     }
@@ -13318,35 +12832,24 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $i64  = Brocken::Lindsay::IR::Type::i64();
         my $base = Brocken::Lindsay::IR::Constant->new( type => $f64, value => 18446744073709551616.0 );
         my $zero = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 0 );
-
         my $lo_f = $self->_unsigned_i64_to_f64( $lo, $line, $col );
         if ( !$is_signed ) {
             my $hi_f = $self->_unsigned_i64_to_f64( $hi, $line, $col );
             return $builder->build_add( $builder->build_mul( $hi_f, $base, undef, $line, $col ), $lo_f, undef, $line, $col );
         }
-
-        my $hi_f    = $builder->build_sitofp( $hi, $f64, undef, $line, $col );
-        my $positive
-            = $builder->build_add( $builder->build_mul( $hi_f, $base, undef, $line, $col ), $lo_f, undef, $line, $col );
-
-        my $hi_adjusted = $builder->build_sitofp(
-            $builder->build_add( $hi, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ), undef, $line, $col ),
-            $f64, undef, $line, $col
-        );
-        my $lo_signed = $builder->build_sitofp( $lo, $f64, undef, $line, $col );
+        my $hi_f     = $builder->build_sitofp( $hi, $f64, undef, $line, $col );
+        my $positive = $builder->build_add( $builder->build_mul( $hi_f, $base, undef, $line, $col ), $lo_f, undef, $line, $col );
+        my $hi_adjusted
+            = $builder->build_sitofp( $builder->build_add( $hi, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ), undef, $line, $col ),
+            $f64, undef, $line, $col );
+        my $lo_signed   = $builder->build_sitofp( $lo, $f64, undef, $line, $col );
         my $lo_adjusted = $builder->build_select(
             $builder->build_icmp( 'slt', $lo, $zero, undef, $line, $col ),
-            $lo_signed,
-            $builder->build_sub( $lo_signed, $base, undef, $line, $col ),
+            $lo_signed, $builder->build_sub( $lo_signed, $base, undef, $line, $col ),
             undef, $line, $col
         );
-        my $negative = $builder->build_add(
-            $builder->build_mul( $hi_adjusted, $base, undef, $line, $col ), $lo_adjusted, undef, $line, $col
-        );
-        return $builder->build_select(
-            $builder->build_icmp( 'slt', $hi, $zero, undef, $line, $col ),
-            $negative, $positive, undef, $line, $col
-        );
+        my $negative = $builder->build_add( $builder->build_mul( $hi_adjusted, $base, undef, $line, $col ), $lo_adjusted, undef, $line, $col );
+        return $builder->build_select( $builder->build_icmp( 'slt', $hi, $zero, undef, $line, $col ), $negative, $positive, undef, $line, $col );
     }
 
     # Truncate an IEEE float constant to an exact integer. `int()` on the NV loses both the sign and every word above
@@ -13359,25 +12862,24 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my ( $exp, $mant, $bias, $fraction );
         if ( $bits == 64 ) {
             my $raw = unpack( 'Q>', pack( 'd>', $abs ) );
-            $exp       = ( $raw >> 52 ) & 0x7ff;
-            $mant      = $raw & ( ( 1 << 52 ) - 1 );
-            $bias      = 1023;
-            $fraction  = 52;
+            $exp      = ( $raw >> 52 ) & 0x7ff;
+            $mant     = $raw & ( ( 1 << 52 ) - 1 );
+            $bias     = 1023;
+            $fraction = 52;
         }
         else {
             my $raw = unpack( 'L>', pack( 'f>', $abs ) );
-            $exp       = ( $raw >> 23 ) & 0xff;
-            $mant      = $raw & 0x007fffff;
-            $bias      = 127;
-            $fraction  = 23;
+            $exp      = ( $raw >> 23 ) & 0xff;
+            $mant     = $raw & 0x007fffff;
+            $bias     = 127;
+            $fraction = 23;
         }
         return Math::BigInt->new( $neg ? '-1' : '1' )->blsft(256) if $exp == ( $bits == 64 ? 0x7ff : 0xff );
         return Math::BigInt->new(0) if $exp == 0;
-
         my $n     = Math::BigInt->new( $mant | ( 1 << $fraction ) );
         my $shift = $exp - $bias - $fraction;
-        if ( $shift > 0 ) { $n->blsft($shift) }
-        else              { $n->brsft( -$shift ) }
+        if   ( $shift > 0 ) { $n->blsft($shift) }
+        else                { $n->brsft( -$shift ) }
         $n->bneg if $neg;
         return $n;
     }
@@ -13389,27 +12891,25 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # that do not fit a signed i64. Out-of-range values saturate to the destination's limits; NaN becomes zero.
     method _float_to_i128_ir( $val, $target_type, $line = 0, $col = 0 ) {
         require Math::BigInt;
-        my $ft  = $val->type;
-        my $i64 = Brocken::Lindsay::IR::Type::i64();
-        my $cf  = sub { Brocken::Lindsay::IR::Constant->new( type => $ft, value => $_[0] ) };
-        my $ci  = sub { Brocken::Lindsay::IR::Constant->new( type => $i64, value => $_[0] ) };
-        my $zero_f  = $cf->(0.0);
-        my $two63_f = $cf->(9223372036854775808.0);
-        my $two64_f = $cf->(18446744073709551616.0);
-        my $zero_i  = $ci->(0);
-        my $one_i   = $ci->(1);
-        my $min_i   = $ci->( Math::BigInt->new('-9223372036854775808') );
-        my $neg_i   = $ci->(-1);
-        my $negf    = sub { $builder->build_sub( $zero_f, $_[0], undef, $line, $col ) };
-        my $negi    = sub { $builder->build_sub( $zero_i, $_[0], undef, $line, $col ) };
-        my $icmp    = sub { $builder->build_icmp( $_[0], $_[1], $_[2], undef, $line, $col ) };
-        my $sel     = sub { $builder->build_select( $_[0], $_[1], $_[2], undef, $line, $col ) };
-        my $f2i     = sub { $builder->build_fptosi( $_[0], $i64, undef, $line, $col ) };
-
-        my $signed    = $target_type->is_signed;
-        my $limit     = Math::BigInt->new(2)->bpow( $signed ? 127 : 128 );
-        my $nan       = $icmp->( 'ne', $val, $val );
-
+        my $ft       = $val->type;
+        my $i64      = Brocken::Lindsay::IR::Type::i64();
+        my $cf       = sub { Brocken::Lindsay::IR::Constant->new( type => $ft,  value => $_[0] ) };
+        my $ci       = sub { Brocken::Lindsay::IR::Constant->new( type => $i64, value => $_[0] ) };
+        my $zero_f   = $cf->(0.0);
+        my $two63_f  = $cf->(9223372036854775808.0);
+        my $two64_f  = $cf->(18446744073709551616.0);
+        my $zero_i   = $ci->(0);
+        my $one_i    = $ci->(1);
+        my $min_i    = $ci->( Math::BigInt->new('-9223372036854775808') );
+        my $neg_i    = $ci->(-1);
+        my $negf     = sub { $builder->build_sub( $zero_f, $_[0], undef, $line, $col ) };
+        my $negi     = sub { $builder->build_sub( $zero_i, $_[0], undef, $line, $col ) };
+        my $icmp     = sub { $builder->build_icmp( $_[0], $_[1], $_[2], undef, $line, $col ) };
+        my $sel      = sub { $builder->build_select( $_[0], $_[1], $_[2], undef, $line, $col ) };
+        my $f2i      = sub { $builder->build_fptosi( $_[0], $i64, undef, $line, $col ) };
+        my $signed   = $target_type->is_signed;
+        my $limit    = Math::BigInt->new(2)->bpow( $signed ? 127 : 128 );
+        my $nan      = $icmp->( 'ne', $val, $val );
         my $hi_f     = $builder->build_mul( $val, $cf->( 2.0**-64 ), undef, $line, $col );
         my $hi_neg   = $icmp->( 'lt', $hi_f, $zero_f );
         my $abs_hi_f = $sel->( $hi_neg, $negf->($hi_f), $hi_f );
@@ -13421,41 +12921,38 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # and for NaN, feed zero to the conversion path instead; the final saturation selects the real answer.
         my $q_too_high = $icmp->( 'ge', $abs_hi_f, $two64_f );
         my $skip_hi    = $builder->build_or( $nan, $q_too_high, undef, $line, $col );
-        $hi_small      = $sel->( $skip_hi, $zero_f, $hi_small );
+        $hi_small = $sel->( $skip_hi, $zero_f, $hi_small );
         my $hi_small_i = $f2i->($hi_small);
-        my $frac       = $builder->build_sub( $hi_small, $builder->build_sitofp( $hi_small_i, $ft, undef, $line, $col ),
-            undef, $line, $col );
-        my $lo_mag_f = $builder->build_mul( $frac, $two64_f, undef, $line, $col );
-        my $lo_f     = $sel->( $hi_neg, $negf->($lo_mag_f), $lo_mag_f );
-        my $abs_hi_i = $sel->( $hi_big, $builder->build_add( $hi_small_i, $min_i, undef, $line, $col ), $hi_small_i );
-        my $hi_i     = $sel->( $hi_neg, $negi->($abs_hi_i), $abs_hi_i );
-
+        my $frac       = $builder->build_sub( $hi_small, $builder->build_sitofp( $hi_small_i, $ft, undef, $line, $col ), undef, $line, $col );
+        my $lo_mag_f   = $builder->build_mul( $frac, $two64_f, undef, $line, $col );
+        my $lo_f       = $sel->( $hi_neg, $negf->($lo_mag_f),                                             $lo_mag_f );
+        my $abs_hi_i   = $sel->( $hi_big, $builder->build_add( $hi_small_i, $min_i, undef, $line, $col ), $hi_small_i );
+        my $hi_i       = $sel->( $hi_neg, $negi->($abs_hi_i),                                             $abs_hi_i );
         my $lo_neg     = $icmp->( 'lt', $lo_f, $zero_f );
         my $abs_lo_f   = $sel->( $lo_neg, $negf->($lo_f), $lo_f );
         my $lo_big     = $icmp->( 'ge', $abs_lo_f, $two63_f );
         my $lo_small   = $sel->( $lo_big, $builder->build_sub( $abs_lo_f, $two63_f, undef, $line, $col ), $abs_lo_f );
         my $lo_ge_max  = $icmp->( 'ge', $abs_lo_f, $two64_f );
         my $skip_lo    = $builder->build_or( $skip_hi, $lo_ge_max, undef, $line, $col );
-        $lo_small      = $sel->( $skip_lo, $zero_f, $lo_small );
-        my $abs_lo_i   = $f2i->($lo_small);
-        $abs_lo_i      = $sel->( $lo_big, $builder->build_add( $abs_lo_i, $min_i, undef, $line, $col ), $abs_lo_i );
+        $lo_small = $sel->( $skip_lo, $zero_f, $lo_small );
+        my $abs_lo_i = $f2i->($lo_small);
+        $abs_lo_i = $sel->( $lo_big, $builder->build_add( $abs_lo_i, $min_i, undef, $line, $col ), $abs_lo_i );
+
         # A negative fractional part needs a borrow from the high word only when its truncated magnitude is nonzero:
         # -0.9 truncates to 0 and must leave the high word alone, while -5 borrows and stores the two's-complement bit
         # pattern in the low word.
         my $borrow      = $builder->build_and( $lo_neg, $icmp->( 'ne', $abs_lo_i, $zero_i ), undef, $line, $col );
-        my $lo_i        = $sel->( $lo_neg, $negi->($abs_lo_i), $abs_lo_i );
+        my $lo_i        = $sel->( $lo_neg, $negi->($abs_lo_i),                                       $abs_lo_i );
         my $hi_adjusted = $sel->( $borrow, $builder->build_sub( $hi_i, $one_i, undef, $line, $col ), $hi_i );
-
-        my $too_high  = $icmp->( 'ge', $val, $cf->( $limit->numify ) );
-        my $too_low   = $icmp->( 'lt', $val, $cf->( $signed ? -$limit->numify : 0.0 ) );
-        my $max_hi    = $signed ? $ci->( Math::BigInt->new(2)->bpow(63)->bdec ) : $neg_i;
-        my $min_hi    = $signed ? $min_i : $zero_i;
-        my $sat_hi    = $sel->( $nan, $zero_i, $sel->( $too_high, $max_hi, $min_hi ) );
-        my $sat_lo    = $sel->( $nan, $zero_i, $sel->( $too_high, $neg_i, $zero_i ) );
-        my $out       = $builder->build_or( $builder->build_or( $nan, $too_high, undef, $line, $col ), $too_low,
-            undef, $line, $col );
-        my $result_hi = $sel->( $out, $sat_hi, $hi_adjusted );
-        my $result_lo = $sel->( $out, $sat_lo, $lo_i );
+        my $too_high    = $icmp->( 'ge', $val, $cf->( $limit->numify ) );
+        my $too_low     = $icmp->( 'lt', $val, $cf->( $signed ? -$limit->numify : 0.0 ) );
+        my $max_hi      = $signed ? $ci->( Math::BigInt->new(2)->bpow(63)->bdec ) : $neg_i;
+        my $min_hi      = $signed ? $min_i                                        : $zero_i;
+        my $sat_hi      = $sel->( $nan, $zero_i, $sel->( $too_high, $max_hi, $min_hi ) );
+        my $sat_lo      = $sel->( $nan, $zero_i, $sel->( $too_high, $neg_i,  $zero_i ) );
+        my $out         = $builder->build_or( $builder->build_or( $nan, $too_high, undef, $line, $col ), $too_low, undef, $line, $col );
+        my $result_hi   = $sel->( $out, $sat_hi, $hi_adjusted );
+        my $result_lo   = $sel->( $out, $sat_lo, $lo_i );
         return $builder->build_i128( $result_lo, $result_hi, $target_type, undef, $line, $col );
     }
 
@@ -13472,6 +12969,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
         # Box: native -> dynamic
         if ( $target_type->kind eq 'dynamic' && $val->type->kind ne 'dynamic' ) {
+
             # A large literal reaches the boxer as an i64-typed Math::BigInt. Letting it through unchanged kept only the
             # low word, so `my $x = 18446744073709551617; say($x);` printed 1. Re-tag it to a native 128-bit type before
             # boxing; that makes the backend emit a 32-byte tag-6 box with both words and the wide stringify helper pick
@@ -13480,13 +12978,15 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 my $cv = $val->value;
                 if ( ref($cv) && $cv->isa('Math::BigInt') ) {
                     require Math::BigInt;
-                    my $i64_max = Math::BigInt->new('9223372036854775807');
-                    my $i64_min = Math::BigInt->new('-9223372036854775808');
+                    my $i64_max  = Math::BigInt->new('9223372036854775807');
+                    my $i64_min  = Math::BigInt->new('-9223372036854775808');
                     my $i128_max = ( Math::BigInt->new(1) << 127 ) - 1;
                     my $u128_max = ( Math::BigInt->new(1) << 128 ) - 1;
                     if ( $cv->bcmp($i64_max) > 0 || $cv->bcmp($i64_min) < 0 ) {
-                        my $wide_type = $cv->bcmp($i128_max) <= 0 ? Brocken::Lindsay::IR::Type::i128() :
-                            $cv->bcmp($u128_max) <= 0 ? Brocken::Lindsay::IR::Type::u128() : undef;
+                        my $wide_type
+                            = $cv->bcmp($i128_max) <= 0 ? Brocken::Lindsay::IR::Type::i128() :
+                            $cv->bcmp($u128_max) <= 0   ? Brocken::Lindsay::IR::Type::u128() :
+                            undef;
                         if ($wide_type) {
                             $val = Brocken::Lindsay::IR::Constant->new( type => $wide_type, value => $cv->copy );
                         }
@@ -13537,18 +13037,18 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             my $line_val = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $line );
             my $col_val  = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $col );
             if ( $kind eq 'int' && $bits == 128 ) {
-                my $lo_fn = $functions->{'Brocken::Runtime::unbox_i64'}    or Carp::croak("Runtime function unbox_i64 not found at line $line, col $col");
-                my $hi_fn = $functions->{'Brocken::Runtime::unbox_i128_hi'} or Carp::croak("Runtime function unbox_i128_hi not found at line $line, col $col");
-                my $lo    = $builder->build_call( $lo_fn, [ $val, $file_val, $line_val, $col_val ], undef, $line, $col );
-                my $unsigned = Brocken::Lindsay::IR::Constant->new(
-                    type  => Brocken::Lindsay::IR::Type::i64(),
-                    value => $target_type->is_signed ? 0 : 1
-                );
+                my $lo_fn = $functions->{'Brocken::Runtime::unbox_i64'} or
+                    Carp::croak("Runtime function unbox_i64 not found at line $line, col $col");
+                my $hi_fn = $functions->{'Brocken::Runtime::unbox_i128_hi'} or
+                    Carp::croak("Runtime function unbox_i128_hi not found at line $line, col $col");
+                my $lo = $builder->build_call( $lo_fn, [ $val, $file_val, $line_val, $col_val ], undef, $line, $col );
+                my $unsigned
+                    = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => $target_type->is_signed ? 0 : 1 );
                 my $hi = $builder->build_call( $hi_fn, [ $val, $unsigned ], undef, $line, $col );
                 return $builder->build_i128( $lo, $hi, $target_type, undef, $line, $col );
             }
             if ( $kind eq 'int' && $bits <= 64 ) {
-                my $fn = $functions->{'Brocken::Runtime::unbox_i64'} or Carp::croak("Runtime function unbox_i64 not found at line $line, col $col");
+                my $fn   = $functions->{'Brocken::Runtime::unbox_i64'} or Carp::croak("Runtime function unbox_i64 not found at line $line, col $col");
                 my $wide = $builder->build_call( $fn, [ $val, $file_val, $line_val, $col_val ], undef, $line, $col );
                 return $bits == 64 ? $wide : $self->maybe_convert_type( $wide, $target_type, $line, $col );
             }
@@ -13628,6 +13128,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 $val = $builder->build_zext( $val, $i64, undef, $line, $col );
             }
             elsif ( $val->type->bits >= 128 ) {
+
                 # A wide SSA value is a `%lo`/`%hi` pair. `sitofp` only sees one register, so converting it directly
                 # silently used the low word: `my i128 $v = 2**64 + 5; my f64 $f = $v;` produced 5.0. Combine the two
                 # words in floating point instead. The low word is always an unsigned magnitude; the high word is signed
@@ -13636,14 +13137,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 my $lo     = $builder->build_i128_word( $val, 0, undef, $line, $col );
                 my $hi     = $builder->build_i128_word( $val, 1, undef, $line, $col );
                 my $result = $self->_i128_words_to_f64( $lo, $hi, $val->type->is_signed, $line, $col );
-                return $target_type->bits == 64 ? $result :
-                    $self->maybe_convert_type( $result, $target_type, $line, $col );
+                return $target_type->bits == 64 ? $result : $self->maybe_convert_type( $result, $target_type, $line, $col );
             }
             elsif ( !$val->type->is_signed && $val->type->bits == 64 ) {
                 my $raw = $builder->build_zext( $val, $i64, undef, $line, $col );
                 my $f   = $self->_unsigned_i64_to_f64( $raw, $line, $col );
-                return $target_type->bits == 64 ? $f :
-                    $self->maybe_convert_type( $f, $target_type, $line, $col );
+                return $target_type->bits == 64 ? $f : $self->maybe_convert_type( $f, $target_type, $line, $col );
             }
             return $builder->build_sitofp( $val, $target_type, undef, $line, $col );
         }
@@ -13660,7 +13159,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 require Math::BigInt;
                 my $n   = $self->_float_trunc_bigint( $val->value, $val->type->bits );
                 my $max = $target_type->is_signed ? ( Math::BigInt->new(1) << 127 ) - 1 : ( Math::BigInt->new(1) << 128 ) - 1;
-                my $min = $target_type->is_signed ? -( Math::BigInt->new(1) << 127 ) : Math::BigInt->new(0);
+                my $min = $target_type->is_signed ? -( Math::BigInt->new(1) << 127 )    : Math::BigInt->new(0);
                 $n = $min if $n < $min;
                 $n = $max if $n > $max;
                 return Brocken::Lindsay::IR::Constant->new( type => $target_type, value => $n );
@@ -13681,11 +13180,11 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
                 }
                 return Brocken::Lindsay::IR::Constant->new( type => $target_type, value => $cv );
             }
-            my $i64 = Brocken::Lindsay::IR::Type::i64();
+            my $i64       = Brocken::Lindsay::IR::Type::i64();
             my $converted = $builder->build_fptosi( $val, $i64, undef, $line, $col );
             return $converted if $bits >= 64;
             require Math::BigInt;
-            my $mask = ( Math::BigInt->new(1) << $bits ) - 1;
+            my $mask     = ( Math::BigInt->new(1) << $bits ) - 1;
             my $mask_val = Brocken::Lindsay::IR::Constant->new( type => $i64, value => $mask );
             return $builder->build_and( $converted, $mask_val, undef, $line, $col, $target_type );
         }
@@ -14029,9 +13528,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         Carp::croak( "Undefined method '" . $method . "' in class '" . $class_name . "' at " . $self->_loc($ast) ) unless $callee;
         my $obj_ptr = $obj_is_class ? Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 ) :
             $self->_lower_object_ptr( $ast->obj, $line, $col );
-        my @args       = ( $hb, $want_val, $obj_ptr );
-        my $param_idx  = 3;
-        my $defaults   = $param_defaults->{$full_name};
+        my @args        = ( $hb, $want_val, $obj_ptr );
+        my $param_idx   = 3;
+        my $defaults    = $param_defaults->{$full_name};
         my $tuple_types = $function_tuple_returns->{$full_name};
         my $ret_count   = $tuple_types ? scalar @$tuple_types : 0;
         my $user_limit  = $callee->params->@* - $ret_count;
@@ -14106,8 +13605,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $self->_emit_fuel_check( $line, $col );
         my $call = $builder->build_call( $callee, \@args, undef, $line, $col );
         if ($tuple_types) {
-            Carp::croak( "A call to '$method' returns a tuple and must be used in list context at " . $self->_loc($ast) )
-                unless $list_ctx;
+            Carp::croak( "A call to '$method' returns a tuple and must be used in list context at " . $self->_loc($ast) ) unless $list_ctx;
             return $self->_tuple_slots_to_list_ptr( $tuple_types, $tuple_slots, $line, $col );
         }
         return $call;
@@ -14121,10 +13619,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     method _ternary_result_type( $a, $b ) {
         my ( $ak, $bk ) = ( $a->kind, $b->kind );
         return Brocken::Lindsay::IR::Type::dynamic() if $ak eq 'dynamic' || $bk eq 'dynamic';
-        return $a if $ak eq 'float' && $bk eq 'float' && $a->bits == $b->bits;
-        return Brocken::Lindsay::IR::Type::f64() if $ak =~ /^(?:int|float)$/ && $bk =~ /^(?:int|float)$/ &&
-            ( $ak eq 'float' || $bk eq 'float' );
-        return Brocken::Lindsay::IR::Type::ptr() if $ak eq 'ptr' && $bk eq 'ptr';
+        return $a                                    if $ak eq 'float'           && $bk eq 'float'           && $a->bits == $b->bits;
+        return Brocken::Lindsay::IR::Type::f64()     if $ak =~ /^(?:int|float)$/ && $bk =~ /^(?:int|float)$/ && ( $ak eq 'float' || $bk eq 'float' );
+        return Brocken::Lindsay::IR::Type::ptr()     if $ak eq 'ptr'             && $bk eq 'ptr';
         if ( $ak eq 'int' && $bk eq 'int' ) {
             my $bits     = $a->bits > $b->bits ? $a->bits : $b->bits;
             my $unsigned = !$a->signed || !$b->signed;
@@ -14136,9 +13633,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     method lower_ternary($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
-        my $cond = $self->as_condition( $self->lower_expression( $ast->cond ), $line, $col );
-        my $then = $self->lower_expression( $ast->then );
-        my $else = $self->lower_expression( $ast->else );
+        my $cond     = $self->as_condition( $self->lower_expression( $ast->cond ), $line, $col );
+        my $then     = $self->lower_expression( $ast->then );
+        my $else     = $self->lower_expression( $ast->else );
         my $res_type = $self->_ternary_result_type( $then->type, $else->type );
         for my $val ( \$then, \$else ) {
             my $t = $$val->type;
@@ -14214,14 +13711,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Build the tag-7 list a list consumer expects from an array of already-boxed values. Tuple calls use this to turn
     # their hidden result slots into the same shape a `return (a, b);` list literal produces.
     method _build_list_ptr_from_values( $values, $line, $col ) {
-        my $i64_type     = Brocken::Lindsay::IR::Type::i64();
-        my $ptr_type     = Brocken::Lindsay::IR::Type::ptr();
-        my $dynamic_type = Brocken::Lindsay::IR::Type::dynamic();
-        my $count        = scalar @$values;
-        my $hb           = $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col );
-        my $total_size   = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 16 + $count * 8 );
+        my $i64_type      = Brocken::Lindsay::IR::Type::i64();
+        my $ptr_type      = Brocken::Lindsay::IR::Type::ptr();
+        my $dynamic_type  = Brocken::Lindsay::IR::Type::dynamic();
+        my $count         = scalar @$values;
+        my $hb            = $builder->build_load( $ptr_type, $symbols->{'__heap_base'}, undef, $line, $col );
+        my $total_size    = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 16 + $count * 8 );
         my $bump_alloc_fn = $functions->{'Brocken::Runtime::bump_alloc'};
-        Carp::croak( "Runtime function bump_alloc not found at line $line, col $col" ) unless $bump_alloc_fn;
+        Carp::croak("Runtime function bump_alloc not found at line $line, col $col") unless $bump_alloc_fn;
         my $list_ptr   = $builder->build_call( $bump_alloc_fn, [ $hb, $total_size ], undef, $line, $col );
         my $header_val = Brocken::Lindsay::IR::Constant->new( type => $i64_type, value => 7 << 24 );
         $builder->build_store( $header_val, $list_ptr, $line, $col );
@@ -14289,7 +13786,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $hash_value_type  = {};
         $ref_info         = {};
         $self->_seed_param_ref_info( $full_name, $method_ast->params );
-        $captured_cell    = { %{ $closure_cells->{$full_name} || {} } };
+        $captured_cell = { %{ $closure_cells->{$full_name} || {} } };
         $current_func->set_blocks( [] );
         my $entry = $current_func->append_block('entry');
         $builder->position_at_end($entry);
@@ -14329,23 +13826,22 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # The promotion scan has to run before explicit parameters are allocated: a parameter widened by a later
         # assignment needs a boxed slot from entry, exactly like a promoted local or a free-sub parameter. The caller
         # still passes the declared type; boxing it here keeps the widening assignment from truncating it to one bit.
-        $promote_any = $self->_scan_promotions(
-            $method_ast->body,
-            { map { $_->{name} => ( $_->{ref} ? 'ptr' : ( $_->{type} // 'Any' ) ) } $method_ast->params->@* }
-        );
+        $promote_any = $self->_scan_promotions( $method_ast->body,
+            { map { $_->{name} => ( $_->{ref} ? 'ptr' : ( $_->{type} // 'Any' ) ) } $method_ast->params->@* } );
 
         # Lower explicit method params (params start at index 3)
         for my $i ( 0 .. $method_ast->params->@* - 1 ) {
-            my $p      = $current_func->params->[ $i + 3 ];
-            my $pname  = $method_ast->params->[$i]{name};
-            my $ptype  = $self->_param_ir_type_name( $method_ast->params->[$i] ) // 'Any';
-            my $promoted  = $promote_any->{$pname} && $p->type->kind ne 'dynamic' ? 1 : 0;
-            my $slot_type = $promoted ? Brocken::Lindsay::IR::Type::dynamic() : $p->type;
+            my $p         = $current_func->params->[ $i + 3 ];
+            my $pname     = $method_ast->params->[$i]{name};
+            my $ptype     = $self->_param_ir_type_name( $method_ast->params->[$i] ) // 'Any';
+            my $promoted  = $promote_any->{$pname} && $p->type->kind ne 'dynamic' ? 1                                     : 0;
+            my $slot_type = $promoted                                             ? Brocken::Lindsay::IR::Type::dynamic() : $p->type;
             my $alloca    = $builder->build_alloca( $slot_type, '%' . $pname . '.addr', undef, 0, 0, $pname, $ptype );
             my $initial   = $promoted ? $self->maybe_convert_type( $p, $slot_type, 0, 0 ) : $p;
             $builder->build_store( $initial, $alloca );
             $symbols->{$pname} = $alloca;
             $self->_note_rc($pname) if $promoted;
+
             if ( $ptype eq 'Any' ) {
 
                 # Caller-Borrows: an Any argument is not incref'd by the caller, so the callee must not decref it on

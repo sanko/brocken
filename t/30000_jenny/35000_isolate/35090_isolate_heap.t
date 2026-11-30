@@ -34,20 +34,17 @@ SKIP: {
         $wb->build_store( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 77 ), $arena );
         my $value = $wb->build_load( $i64, $arena, '%value' );
         $wb->build_ret($value);
-
         my $main = Brocken::Lindsay::IR::Function->new( name => 'main', return_type => $i32 );
         my $mb   = Brocken::Lindsay::IR::Builder->new();
         $mb->position_at_end( $main->append_block('entry') );
         my $iso = $mb->build_isolate_create( $worker, [], '%iso' );
         my $ret = $mb->build_isolate_join( $iso, '%ret' );
         $mb->build_ret($ret);
-
         my $funcs = $brocken->codegen->emit_functions( [ $main, $worker ] );
         my $file  = $brocken->tmpdir . '/isolate_heap' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
         run_exec( $file, expected_exit => 77, name => 'isolate arena store/load exits 77', platform => $host );
     };
-
     subtest 'Each isolate gets a distinct heap' => sub {
         my $worker = Brocken::Lindsay::IR::Function->new(
             name        => 'worker_ptr',
@@ -57,17 +54,15 @@ SKIP: {
         my $wb = Brocken::Lindsay::IR::Builder->new();
         $wb->position_at_end( $worker->append_block('entry') );
         $wb->build_ret( $worker->params->[0] );
-
         my $main = Brocken::Lindsay::IR::Function->new( name => 'main', return_type => $i32 );
         my $mb   = Brocken::Lindsay::IR::Builder->new();
         $mb->position_at_end( $main->append_block('entry') );
-        my $i1 = $mb->build_isolate_create( $worker, [], '%i1' );
-        my $i2 = $mb->build_isolate_create( $worker, [], '%i2' );
-        my $p1 = $mb->build_isolate_join( $i1, '%p1' );
-        my $p2 = $mb->build_isolate_join( $i2, '%p2' );
+        my $i1        = $mb->build_isolate_create( $worker, [], '%i1' );
+        my $i2        = $mb->build_isolate_create( $worker, [], '%i2' );
+        my $p1        = $mb->build_isolate_join( $i1, '%p1' );
+        my $p2        = $mb->build_isolate_join( $i2, '%p2' );
         my $different = $mb->build_icmp( 'ne', $p1, $p2, '%different' );
         $mb->build_ret($different);
-
         my $funcs = $brocken->codegen->emit_functions( [ $main, $worker ] );
         my $file  = $brocken->tmpdir . '/isolate_distinct_heap' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
@@ -78,22 +73,12 @@ SKIP: {
     # with the ICB base, so the first allocation overwrote SHARED_HEAP. Pin the legal shape as well as the runtime result.
     subtest 'isolate heap seeder emits only two-operand adds' => sub {
         my $mb  = Brocken::Jenny::MIR::MachineBasicBlock->new( name => 'iso_create' );
-        my $icb = Brocken::Jenny::MIR::MachineOperand->new(
-            kind  => 'virt_reg',
-            value => '%icb',
-            type  => $ptr,
-        );
-
+        my $icb = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => '%icb', type => $ptr );
         Brocken::Jenny::IsolateHeap::emit_create( $mb, $host, $icb, 'iso' );
-
         my @adds = grep { $_->opcode eq 'add' } $mb->instructions->@*;
         is( scalar @adds, 4, 'four isolate pointer additions' );
-        ok(
-            !grep( { $_->operands->@* != 2 || $_->operands->[1]->kind ne 'imm' } @adds ),
-            'every isolate add is dst,imm'
-        );
+        ok( !grep( { $_->operands->@* != 2 || $_->operands->[1]->kind ne 'imm' } @adds ), 'every isolate add is dst,imm' );
     };
-
     subtest 'isolate string allocations do not corrupt SHARED_HEAP' => sub {
         answers(
             <<'BROCKEN',
@@ -108,9 +93,7 @@ my i64 $h = Brocken::isolate_create(str_worker, 6);
 my i64 $r = Brocken::isolate_join($h);
 exit($r == 6 ? 0 : 1);
 BROCKEN
-            0,
-            'worker string allocations do not crash the isolate',
-            targets => [ [ 'host', undef ] ],
+            0, 'worker string allocations do not crash the isolate', targets => [ [ 'host', undef ] ]
         );
     };
 }
