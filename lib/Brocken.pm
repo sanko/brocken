@@ -74,6 +74,7 @@ class Brocken v0.0.1 {
     field $runtime       : reader : param = __CLASS__->DEFAULT_RUNTIME;
     field $pod6          : reader : param = 0;    # opt-in Pod6 documentation/metadata parsing
     field $pod6_meta     : reader : param = 0;    # opt-in validation of Pod6 meta annotations
+    field $tooling_build : reader : param = 0;    # opt-in tooling-only diagnostics; no effect on emitted code
     field $output        : reader : param = {};   # output-shaping flags; see Brocken::Jenny::Codegen
     #
     ADJUST {
@@ -195,6 +196,7 @@ class Brocken v0.0.1 {
             fuel                => $fuel,
             mem_limit           => $mem_limit,
             capabilities        => $capabilities,
+            tooling_build       => $tooling_build,
             target_is_wasm      => $target_is_wasm,
             target_platform     => $self->platform,
             uses_process_state  => $snapshot ? $snapshot->{uses_process_state} : 0,

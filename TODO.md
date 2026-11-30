@@ -453,7 +453,7 @@ Goal: add explicit, race-free OS threads without importing Perl ithreads' implic
 
 - [ ] **Cancellation and failure**
   - [x] Cooperative cancellation tokens checked at safepoints (loop back-edges, calls, channel operations, and thread creation) with safe-tier `cancellation`/`cancel` sugar, typed `Atomic<i64>` tokens, `ERR_CANCELLED` (7), and no forced thread kill.
-  - [ ] Deadlock diagnostics with deterministic lock-order tracking in tooling builds.
+  - [x] Deadlock diagnostics with a deterministic nested lock-order graph in tooling builds, with an opt-in `tooling_build` flag and no release-mode IR or runtime change.
   - [ ] Include thread IDs in backtraces and diagnostics without changing existing single-thread message text.
 
 - [ ] **Backends and platforms**

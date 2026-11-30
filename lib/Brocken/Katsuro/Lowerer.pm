@@ -30,6 +30,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $fuel           : param = $Brocken::default_fuel;
     field $mem_limit      : param = $Brocken::default_mem_limit;
     field $capabilities   : param = $Brocken::default_capabilities;
+    field $tooling_build  : param = 0;                # opt-in tooling-only diagnostics; release lowering is unchanged
     field $builder = Brocken::Lindsay::IR::Builder->new();
     field $current_func;
     field $current_block;
@@ -98,7 +99,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     field $_active_lock_depth = 0;      # compile-time lock scopes around the statement being lowered
     field $_mutex_lowered_handles = {}; # refaddr(IR value) -> 1 for handles captured by a synthesized `lock` cleanup
     field $_rwlock_lowered_handles = {}; # refaddr(IR value) -> 1 for handles captured by a synthesized read/write lock cleanup
-    field $_active_lock_handles = [];   # stack of { ast, handle, kind } for active mutex/read/write lock scopes
+    field $_active_lock_handles = [];   # stack of { ast, handle, kind, lock_order } for active mutex/read/write lock scopes
+    field $_lock_order_edges = {};      # tooling-only nested lock-order graph: key -> { key => 1 }
+    field $_lock_order_labels = {};     # stable key -> display label for lock-order diagnostics
     field $_cancel_tokens = [];        # stack of lowered Atomic<i64> tokens for in-progress cancellation scopes
     field $fuel_exit_block;            # set in lower_function, used by call-site fuel checks
     field $_want_override = undef;     # i64 mask forced on a call while lowering a list-consuming position (a `for` iterable or an argument list)
@@ -3236,6 +3239,8 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         $_mutex_lowered_handles = {};
         $_rwlock_lowered_handles = {};
         $_active_lock_handles = [];
+        $_lock_order_edges    = {};
+        $_lock_order_labels   = {};
         $_cancel_tokens       = [];
         my $name = $self->_qualify( $ast->name, $ast->package );
         $current_package = $ast->package;
@@ -11227,6 +11232,69 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         return $builder->build_barrier_wait( $barrier, $line, $col );
     }
 
+    # Tooling-only lock-order graph. The active-lock stack is authoritative for which locks are simultaneously held
+    # while a body is lowered, so each nested acquisition adds an edge from every enclosing lock to the new lock.
+    # Labels come from source expressions where possible; hidden guard locks get a stable short label rather than
+    # leaking their generated variable name. Nothing here emits IR or changes release-mode lowering.
+    method _lock_order_identity($ast) {
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::Var') ) {
+            my $raw = $ast->sigil . $ast->name;
+            my $label = $raw;
+            $label = "guard lock #$1" if $ast->name =~ /^__bkn_guard_lock_(\d+)\z/;
+            return { key => "var:$raw", label => $label };
+        }
+        if ( $ast->isa('Brocken::Katsuro::AST::Expr::IntrinsicCall') ) {
+            return {
+                key   => 'call:' . join( ':', $ast->name, $ast->line, $ast->col ),
+                label => $ast->name . '() at ' . $ast->line . ':' . $ast->col,
+            };
+        }
+        return {
+            key   => 'expr:' . join( ':', ref($ast), $ast->line, $ast->col ),
+            label => 'lock at ' . $ast->line . ':' . $ast->col,
+        };
+    }
+
+    method _lock_order_label($key) { $_lock_order_labels->{$key} // $key }
+
+    method _lock_order_path($start, $target) {
+        my @queue = ( [$start] );
+        my %seen  = ( $start => 1 );
+        while (@queue) {
+            my $path = shift @queue;
+            my $tail = $path->[-1];
+            return $path if $tail eq $target;
+            for my $next ( sort keys %{ $_lock_order_edges->{$tail} // {} } ) {
+                next if $seen{$next}++;
+                push @queue, [ @$path, $next ];
+            }
+        }
+        return undef;
+    }
+
+    method _add_lock_order_edge($from, $to, $ast) {
+        $_lock_order_labels->{ $from->{key} } //= $from->{label};
+        $_lock_order_labels->{ $to->{key} }   //= $to->{label};
+        $_lock_order_edges->{ $from->{key} }  //= {};
+        return if $_lock_order_edges->{ $from->{key} }{ $to->{key} };
+        $_lock_order_edges->{ $from->{key} }{ $to->{key} } = 1;
+
+        my $path = $self->_lock_order_path( $to->{key}, $from->{key} ) or return;
+        my @cycle = ( $from->{key}, @$path );
+        Carp::croak( "Brocken tooling: deterministic lock-order cycle: "
+            . join( ' -> ', map { $self->_lock_order_label($_) } @cycle )
+            . " at " . $self->_loc($ast) );
+    }
+
+    method _track_lock_order($identity, $active, $ast) {
+        return unless $tooling_build;
+        for my $outer (@$active) {
+            my $from = $outer->{lock_order} or next;
+            $self->_add_lock_order_edge( $from, $identity, $ast );
+        }
+        return;
+    }
+
     # `lock`, `read_lock`, and `write_lock` become an acquire, a hidden try/finally over the original body, and a
     # release in the finalizer. Routing cleanup through the existing try machinery is what makes `return`, `last`,
     # `next`, and `throw` release the lock on every exit. The handle is lowered once and captured as an
@@ -11259,6 +11327,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $_mutex_lowered_handles->{ refaddr($handle) } = 1;
         }
 
+        my $lock_identity = $self->_lock_order_identity( $ast->expr );
+        $self->_track_lock_order( $lock_identity, $_active_lock_handles, $ast );
+
         my $handle_expr = Brocken::Katsuro::AST::Expr::LoweredValue->new(
             line => $line, col => $col, value => $handle
         );
@@ -11284,7 +11355,12 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $depth_before = $_active_lock_depth;
         my $handles_before = scalar $_active_lock_handles->@*;
         $_active_lock_depth = $depth_before + 1;
-        push $_active_lock_handles->@*, { ast => $ast->expr, handle => $handle, kind => $mode };
+        push $_active_lock_handles->@*, {
+            ast        => $ast->expr,
+            handle     => $handle,
+            kind       => $mode,
+            lock_order => $lock_identity,
+        };
         $self->lower_statement($hidden_try);
         $_active_lock_depth = $depth_before;
         splice @$_active_lock_handles, $handles_before;

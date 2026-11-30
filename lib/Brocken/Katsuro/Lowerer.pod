@@ -171,6 +171,12 @@ Cancellation never forces a worker to stop: each worker reaches a safepoint and 
 token stack is reset per function and follows the generated enter/leave markers, so nested scopes observe every active
 token and a worker's token does not leak back to its parent.
 
+Tooling builds (C<tooling_build>) also collect a per-function lock-order graph while lowering scoped C<lock>,
+C<read_lock>, C<write_lock>, and generated guard acquisitions. Each nested acquisition adds an edge from every active
+lock to the new lock; cycle detection walks those edges in sorted key order, so the first reported cycle is stable for a
+given source. The diagnostic closes with C<line N, col N> at the acquisition that closed the cycle and never changes
+the emitted IR, runtime exports, or ABI. Release builds keep the graph disabled.
+
 =head1 ISOLATE INTRINSICS
 
 C<Brocken::isolate_create(worker, ...)> and C<Brocken::isolate_join($handle)> are the native source-level surface of the

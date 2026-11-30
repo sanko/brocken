@@ -123,6 +123,7 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
     my $output;
     my $pod6 = 0;
     my $pod6_meta = 0;
+    my $tooling_build = 0;
     my $strip_runtime_lines = 1;
     my $dce = 0;
     my $abi_dce = 0;
@@ -135,6 +136,7 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
         'o|output=s' => \$output,
         'pod6' => \$pod6,
         'pod6-meta' => \$pod6_meta,
+        'tooling-build' => \$tooling_build,
         'strip-runtime-lines!' => \$strip_runtime_lines,
         'dce!' => \$dce,
         'abi-dce!' => \$abi_dce,
@@ -150,6 +152,7 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
                 --release               Release build
                 --pod6                  Parse opt-in Pod6 documentation/metadata
                 --pod6-meta             Validate whitelisted Pod6 meta annotations
+                --tooling-build         Enable opt-in tooling diagnostics such as lock-order checks
                 --strip-runtime-lines   Omit runtime source locations from .brk_line (default)
                 --no-strip-runtime-lines
                                         Keep runtime source locations for backtraces
@@ -180,6 +183,7 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
     my %opts;
     $opts{pod6} = 1 if $pod6;
     $opts{pod6_meta} = 1 if $pod6_meta;
+    $opts{tooling_build} = 1 if $tooling_build;
     $opts{output} = {
         strip_runtime_lines => $strip_runtime_lines,
         dce                 => $dce,

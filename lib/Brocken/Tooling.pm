@@ -15,8 +15,9 @@ our @EXPORT_OK = qw[hover diagnostics];
 
 sub _compiler (%opts) {
     return Brocken->new(
-        pod6      => exists $opts{pod6}      ? $opts{pod6}      : 1,
-        pod6_meta => exists $opts{pod6_meta} ? $opts{pod6_meta} : 0,
+        pod6          => exists $opts{pod6}          ? $opts{pod6}          : 1,
+        pod6_meta     => exists $opts{pod6_meta}     ? $opts{pod6_meta}     : 0,
+        tooling_build => exists $opts{tooling_build} ? $opts{tooling_build} : 1,
     );
 }
 
@@ -193,5 +194,7 @@ declarator documentation in editor-friendly structures. Positions passed to C<ho
  diagnostics are zero-based LSP positions.
 
 Tooling enables Pod6 parsing by default, like C<bkn doc>. Pass C<pod6 => 0> to require a source-level opt-in and
- C<pod6_meta => 1> only when meta validation is explicitly wanted. Neither helper changes emitted code, compiler
- exception text, or default POD comment behavior.
+ C<pod6_meta => 1> only when meta validation is explicitly wanted. Tooling also enables C<tooling_build =E<gt> 1>
+ by default so opt-in source diagnostics such as deterministic lock-order cycles surface through C<diagnostics>;
+ pass C<tooling_build =E<gt> 0> for release-style lowering. Neither helper changes emitted code, compiler exception
+ text, or default POD comment behavior when a program compiles.

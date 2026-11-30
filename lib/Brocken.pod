@@ -34,7 +34,8 @@ which is its exit status.
 
 C<Brocken-E<gt>new> takes no arguments to get the host platform, and the other three calls never change. A caller that
 wants an executable in a temporary directory rather than a named one uses the C<tmpdir> method, which is where C<$file>
-above comes from.
+above comes from. C<tooling_build =E<gt> 1> enables opt-in compile-time diagnostics such as deterministic lock-order
+checks; it defaults off and never changes emitted code when compilation succeeds.
 
 The runtime source is lowered once per process for each lowering configuration and its front-end state is snapshotted.
 Every later C<compile> lowers only the caller's statements into a fresh lowerer seeded with that snapshot, so the
