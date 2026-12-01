@@ -303,8 +303,10 @@ JS
         my $env      = $args{env}      // {};
         for my $target (@targets) {
             my ( $tag, $platform ) = @$target;
-            my $label   = $tag eq 'host' ? $name                                 : "$name [$tag]";
-            my $brocken = $platform      ? Brocken->new( platform => $platform ) : Brocken->new();
+            my $label    = $tag eq 'host' ? $name : "$name [$tag]";
+            my %new_args = ( output => $args{output} // {} );
+            $new_args{platform} = $platform if $platform;
+            my $brocken = Brocken->new(%new_args);
             my $module  = eval { $brocken->compile($src) };
             if ($@) { fail("$label: compile died: $@"); next }
             my $funcs = $brocken->codegen->emit_functions( $module->functions );

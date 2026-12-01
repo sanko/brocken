@@ -72,7 +72,76 @@ package Brocken::Jenny::Atomic v0.0.1 {
         return $tmp;
     }
 
-    sub emit ( $mbb, $platform, $inst, $ops ) {
+    # x86-64 has native acquire/release loads and stores (ordinary MOV on TSO), locked RMW instructions, and MFENCE.
+    # The opt-in path uses them only for widths the LOCK prefix can encode; bool/i128 and every non-x86-64 target keep
+    # the shared-mutex lowering below. The shared state operand is still emitted by the source lowerer, but the hardware
+    # path does not read it: no runtime export or ABI field is added.
+    sub _hardware_bits($type) {
+        return 64 if $type    && $type->kind eq 'ptr';
+        return 0 unless $type && $type->kind eq 'int';
+        my $bits = $type->bits;
+        return $bits == 8 || $bits == 16 || $bits == 32 || $bits == 64 ? $bits : 0;
+    }
+
+    sub _emit_hardware_x64 ( $mbb, $platform, $inst, $ops, $value_type ) {
+        my $opcode = $inst->opcode;
+        ( my $op = $opcode ) =~ s/_i64\z//;
+        my $order = $inst->order // 'seq_cst';
+        my $tag   = $inst->name  // 'atomic';
+        $tag =~ s/^%//;
+        my $cell     = $ops->[1];
+        my $mem      = _mem( $cell, 0, $value_type );
+        my $value    = _materialize( $mbb, $ops->[2], $tag, 'value',    $value_type ) if @$ops > 2;
+        my $expected = _materialize( $mbb, $ops->[2], $tag, 'expected', $value_type ) if $op eq 'atomic_cmpxchg';
+        my $desired  = _materialize( $mbb, $ops->[3], $tag, 'desired',  $value_type ) if $op eq 'atomic_cmpxchg';
+
+        if ( $op eq 'atomic_load' ) {
+            my $dst = _vreg( $inst->name, $value_type );
+            $mbb->add_instruction( _mi( 'load', [ $dst, $mem ], "$tag hardware load" ) );
+        }
+        elsif ( $op eq 'atomic_store' ) {
+            if ( $order eq 'seq_cst' ) {
+                my $scratch = _phys('rcx');
+                $mbb->add_instruction( _mi( 'mov',            [ $scratch, $value ],   "$tag seq_cst store value" ) );
+                $mbb->add_instruction( _mi( 'atomic_hw_xchg', [ $mem,     $scratch ], "$tag seq_cst hardware store" ) );
+            }
+            else {
+                $mbb->add_instruction( _mi( 'store', [ $mem, $value ], "$tag hardware store" ) );
+            }
+        }
+        elsif ( $op eq 'atomic_exchange' ) {
+            my $dst     = _vreg( $inst->name, $value_type );
+            my $scratch = _phys('rcx');
+            $mbb->add_instruction( _mi( 'mov',            [ $scratch, $value ],   "$tag exchange value" ) );
+            $mbb->add_instruction( _mi( 'atomic_hw_xchg', [ $mem,     $scratch ], "$tag hardware exchange" ) );
+            $mbb->add_instruction( _mi( 'mov',            [ $dst,     $scratch ], "$tag exchange result" ) );
+        }
+        elsif ( $op eq 'atomic_cmpxchg' ) {
+            my $dst     = _vreg( $inst->name, $value_type );
+            my $accum   = _phys('rax');                        # implicit expected/result operand of CMPXCHG
+            my $scratch = _phys('rcx');
+            $mbb->add_instruction( _mi( 'mov',               [ $accum, $expected ],      "$tag cmpxchg expected" ) );
+            $mbb->add_instruction( _mi( 'mov',               [ $scratch, $desired ],     "$tag cmpxchg desired" ) );
+            $mbb->add_instruction( _mi( 'atomic_hw_cmpxchg', [ $mem, $accum, $scratch ], "$tag hardware cmpxchg" ) );
+            $mbb->add_instruction( _mi( 'mov',               [ $dst, $accum ],           "$tag cmpxchg result" ) );
+        }
+        elsif ( $op eq 'atomic_fetch_add' ) {
+            my $dst     = _vreg( $inst->name, $value_type );
+            my $scratch = _phys('rcx');
+            $mbb->add_instruction( _mi( 'mov',            [ $scratch, $value ],   "$tag fetch_add value" ) );
+            $mbb->add_instruction( _mi( 'atomic_hw_xadd', [ $mem,     $scratch ], "$tag hardware fetch_add" ) );
+            $mbb->add_instruction( _mi( 'mov',            [ $dst,     $scratch ], "$tag fetch_add result" ) );
+        }
+        elsif ( $op eq 'atomic_fence' ) {
+            $mbb->add_instruction( _mi( 'atomic_hw_fence', [], "$tag hardware fence" ) );
+        }
+        else {
+            Carp::croak("Unsupported atomic opcode '$opcode'");
+        }
+        return 1;
+    }
+
+    sub emit ( $mbb, $platform, $inst, $ops, $output = {} ) {
         my $opcode = $inst->opcode;
         my $op     = $opcode;
         $op =~ s/_i64\z//;    # legacy i64 intrinsics share the typed emitter with Atomic<T>
@@ -82,13 +151,16 @@ package Brocken::Jenny::Atomic v0.0.1 {
         my $state      = $ops->[0];
         my $cell       = $ops->[1];
         my $value_type = $inst->value_type;
-        my $value      = _materialize( $mbb, $ops->[2], $tag, 'value',    $value_type ) if @$ops > 2;
-        my $expected   = _materialize( $mbb, $ops->[2], $tag, 'expected', $value_type ) if $op eq 'atomic_cmpxchg';
-        my $desired    = _materialize( $mbb, $ops->[3], $tag, 'desired',  $value_type ) if $op eq 'atomic_cmpxchg';
+
+        if ( $output && $output->{hardware_atomics} && $platform->is_x64 && _hardware_bits($value_type) ) {
+            return _emit_hardware_x64( $mbb, $platform, $inst, $ops, $value_type );
+        }
+        my $value    = _materialize( $mbb, $ops->[2], $tag, 'value',    $value_type ) if @$ops > 2;
+        my $expected = _materialize( $mbb, $ops->[2], $tag, 'expected', $value_type ) if $op eq 'atomic_cmpxchg';
+        my $desired  = _materialize( $mbb, $ops->[3], $tag, 'desired',  $value_type ) if $op eq 'atomic_cmpxchg';
         my ( $lock_name, $unlock_name ) = _mutex_names($platform);
         my $lock = _emit_lock_arg( $mbb, $state, $tag );
         _emit_mutex_call( $mbb, $platform, $lock_name, $lock, "$tag enter" );
-
         if ( $op eq 'atomic_load' ) {
             my $dst = _vreg( $inst->name, $value_type );
             $mbb->add_instruction( _mi( 'load', [ $dst, _mem( $cell, 0, $value_type ) ], "$tag load" ) );

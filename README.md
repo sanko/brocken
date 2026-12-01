@@ -11,14 +11,14 @@ use Brocken;
 
 my $brocken = Brocken->new;
 
-my $module = $brocken->compile(<<'BROCKEN');
-sub fib( i64 $n ) :returns(i64) {
-    if ( $n < 2 ) { return $n; }
-    return fib( $n - 1 ) + fib( $n - 2 );
-}
+my $module = $brocken->compile(<<~'BROCKEN');
+    sub fib( i64 $n ) :returns(i64) {
+        return $n if $n < 2;
+        return fib( $n - 1 ) + fib( $n - 2 );
+    }
 
-return fib( 10 );
-BROCKEN
+    say( fib( 10 ) );
+    BROCKEN
 
 my $funcs = $brocken->codegen->emit_functions( $module->functions );
 my $file  = $brocken->tmpdir . '/fib' . $brocken->ext;
@@ -32,23 +32,15 @@ which is its exit status.
 
 `Brocken->new` takes no arguments to get the host platform, and the other three calls never change. A caller that
 wants an executable in a temporary directory rather than a named one uses the `tmpdir` method, which is where `$file`
-above comes from.
+above comes from. `tooling_build => 1` enables opt-in compile-time diagnostics such as deterministic lock-order
+checks; it defaults off and never changes emitted code when compilation succeeds. Shared-memory workers stamp their
+runtime and compiler-emitted diagnostics with `[thread ID]`; the main thread, isolates, and single-thread programs
+keep byte-identical message text.
 
-## Runnable examples
-
-`eg/` contains Brocken source programs that compile and run from a checkout:
-
-```sh
-perl bin/bkn run eg/fibers.brocken
-perl bin/bkn run eg/channels.brocken
-perl bin/bkn run eg/ffi.brocken
-perl bin/bkn run eg/isolates.bkn
-perl bin/bkn run eg/isolate_channels.bkn
-perl bin/bkn run eg/work_stealing.bkn
-```
-
-They demonstrate cooperative fibers, bounded channels, a typed Affix binding to `libc`, share-nothing isolate fan-out, a shared typed channel that carries scalar results from two workers after they are joined, and shared-memory work stealing where each worker claims scalar job descriptors and runs them in locally created fibers. Brocken source uses the short `.bkn` suffix; `.brocken` remains accepted for compatibility. `perl eg/run_examples.pl` verifies every example's exit status and stdout, and `prove -Ilib t/60000_examples/60000_examples.t` pins the same check in the suite.
-See [eg/README.md](eg/README.md) for build commands and platform notes.
+The runtime source is lowered once per process for each lowering configuration and its front-end state is snapshotted.
+Every later `compile` lowers only the caller's statements into a fresh lowerer seeded with that snapshot, so the
+runtime functions still travel with each module without repeating the expensive AST walk. The `core_lowerings` reader
+reports how many runtime lowerings this process has performed.
 
 # DESCRIPTION
 
@@ -70,9 +62,9 @@ cross compile is asked for.
 
 ## The runtime is compiled in
 
-`lib/Brocken/Runtime/core.brocken` is not an optional library. `compile` reads it, parses it, and merges its statements ahead
-of the caller's before anything is lowered, so every program carries the allocator, the collector, the fiber machinery,
-and the exception support with it.
+`lib/Brocken/Runtime/core.brocken` is not an optional library. `compile` reads it, parses it, and merges its
+statements ahead of the caller's before anything is lowered, so every program carries the allocator, the collector, the
+fiber machinery, and the exception support with it.
 
 That is why a program does not have to ask for memory. `new` on a class, `alloca`, an array, and a list all allocate
 out of the same Immix heap, and the collector is what reclaims them. The heap base is the first argument to the entry
@@ -92,7 +84,9 @@ They are set per compiler rather than per platform, through the three package va
 All of this is subject to change. I am building from the back end first, so...
 
 Types are named and explicit. Integers are signed or unsigned, at the widths `i8`, `i16`, `i32`, `i64`, `u8`,
-`u16`, `u32`, and `u64`, and floats are `f32` or `f64`. There is also `Bool`, `ptr`, and `chan` (a typed channel handle that lowers to the same 64-bit pointer representation). `thread` and `shared` are pointer-shaped handles for the gated shared-memory thread model and require `use feature 'brocken_shared_threads';`:
+`u16`, `u32`, and `u64`, and floats are `f32` or `f64`. There is also `Bool`, `ptr`, and `chan` (a typed
+channel handle that lowers to the same 64-bit pointer representation). `thread` and `shared` are pointer-shaped
+handles for the gated shared-memory thread model and require `use feature 'brocken_shared_threads';`:
 
 ```perl
 my i64 $count = 7;
@@ -164,9 +158,12 @@ sub parse_port( i64 $raw ) :returns(i64) {
 }
 ```
 
-The `catch` block receives the thrown value, and a `try` with no `catch` is a `try`-`finally` that only cleans up.
-The `setjmp` and `longjmp` behind this live in the runtime, not in generated code, which is what lets a `return` out
-of a `try` still run the `finally`.
+The `catch` block receives the thrown value. The value is carried as a boxed `Any`, so `catch ($err)` binds a
+dynamic value: an integer `throw` unboxes back to its number, and the message from `die` (or a `throw` of a string)
+reads back as that string -- `say $err`, `"prefix: " . $err`, and string comparison all see the characters. A `try`
+with no `catch` is a `try`-`finally` that only cleans up. The handler chain and the `longjmp` unwind live in the
+runtime (`rt_push_handler`, `rt_pop_handler`, and `rt_throw` in `core.brocken`); only the `setjmp` call stays at
+the `try` site, because a `longjmp` can only return to the frame that called `setjmp`.
 
 Classes hold typed fields and methods. A field marked `:reader` gets a reader, `:writer` gets a `set_` writer that
 returns `$self` (so writer calls chain), and `:accessor` gets both. A `:param` field becomes a constructor argument,
@@ -217,7 +214,7 @@ The bits in that mask are:
 - `$Brocken::CAP_FS_WRITE` - file system write
 - `$Brocken::CAP_NET` - network access
 - `$Brocken::CAP_SYSTEM` - `system()` and process spawn
-- `$Brocken::CAP_FFI` - syscall, libc, and raw FFI
+- `$Brocken::CAP_FFI` - syscall and Affix-declared foreign calls
 - `$Brocken::CAP_SHARED_THREADS` - legacy shared-domain enable bit (bit 32)
 - `$Brocken::CAP_THREAD_CREATE` - create and observe OS threads
 - `$Brocken::CAP_SHARED_MEMORY` - shared handles, atomics, and cancellation
@@ -275,6 +272,48 @@ The initial thread's stack reservation and commit, in bytes, written into a PE e
 today; the other linkers accept and ignore the values, since an ELF or Mach-O image carries no thread-stack size of its
 own. Keep the reserve above the 2 MiB runway the stack guard sets aside below the entry stack pointer.
 
+## `output( ... )`
+
+```perl
+my $brocken = Brocken->new( output => {
+    strip_runtime_lines => 0,
+    dce                 => 1,
+    abi_dce             => 1,
+    runtime_library     => 'libbrocken_runtime.so',
+} );
+my $strip = $brocken->output->{strip_runtime_lines};
+```
+
+Output-shaping flags. `strip_runtime_lines` is enabled by default and omits runtime source locations from the native
+`.brk_line` table; function names remain in `.brk_sym`, so backtraces still resolve frame names without the full
+runtime line map. Set it to false when those line numbers are needed.
+
+`dce` is disabled by default. When enabled, codegen drops runtime helpers that no emitted function reaches. The pass
+runs on the final blob list and follows symbolic call/address fixups, so special intrinsics that lower directly to
+runtime calls are handled. User functions, exported user names, synthesized trampolines, GC dispatch, backtrace anchors
+and native exception handlers are always retained; only unreferenced `Brocken::Runtime::*` blobs are removed.
+
+`abi_dce` is also disabled by default. It narrows blob DCE further by moving a state-explicit allowlist of
+pointer/integer helpers into a shared runtime library and rewriting call fixups to import them. The published v1
+allowlist covers the array accessors `array_get_i64`, `array_len`, `array_pop_i64`, `array_set_i64` and
+`array_shift_i64`; the hash accessors `hash_bucket`, `hash_capacity`, `hash_find`, `hash_get`, `hash_has` and
+`hash_len`; the box/context readers `box_tag`, `is_truthy`, `unbox_f64`, `unbox_i128_hi`, `unbox_i64`,
+`unbox_ptr` and the three `want_is_*` helpers; the string scanners `str_cmp`, `str_eq`, `str_hash`, `str_index`,
+`str_is_incrementable`, `str_is_numeric`, `str_is_space`, `str_len`, `str_rindex`, `str_rindex_end` and
+`str_to_i64`; plus `load_unaligned_i64` and `shift_i128_words`. `runtime_library` names that library; the default
+is `libbrocken_runtime.so` on ELF and `brocken_runtime.dll` on PE. `runtime_exports` may only narrow the built-in
+allowlist, never widen it: heap/ICB ownership, exception handling, GC dispatch, backtraces, fibers, channels, isolates,
+image-relative rodata, and closure-taking helpers must stay in the client image. Mach-O and Wasm reject `abi_dce`
+because this ABI has no import path for them yet. Build the matching library with `build_runtime_library` or `bkn
+build-runtime`. The `bkn` command exposes these flags as `--strip-runtime-lines`/`--no-strip-runtime-lines`,
+`--dce`/`--no-dce`, `--abi-dce`/`--no-abi-dce`, and `--runtime-library`.
+
+Every shared runtime exports a versioned marker named by `Brocken::Jenny::Codegen::runtime_abi_marker` (currently
+`Brocken::Runtime::abi_v1`), and every `abi_dce` client imports it through an unreachable call stub. A stale library
+without that symbol therefore fails at load time instead of silently exporting a different helper ABI. The project is
+unpublished, so the full state-explicit helper set is the one published v1 ABI; bump the marker only for a future real
+ABI change.
+
 ## `platform( ... )`
 
 ```
@@ -303,6 +342,16 @@ $brocken->linker
 Returns the linker chosen for the platform, one of [Brocken::Jenny::Linker::ELF64](https://metacpan.org/pod/Brocken%3A%3AJenny%3A%3ALinker%3A%3AELF64), [Brocken::Jenny::Linker::MachO](https://metacpan.org/pod/Brocken%3A%3AJenny%3A%3ALinker%3A%3AMachO),
 or [Brocken::Jenny::Linker::PE](https://metacpan.org/pod/Brocken%3A%3AJenny%3A%3ALinker%3A%3APE). Its `write_executable` method takes a path, the emitted code, and the platform, and
 writes the file.
+
+## `build_runtime_library( ... )`
+
+```perl
+my $exports = $brocken->build_runtime_library('libbrocken_runtime.so');
+```
+
+Writes the shared half of an `abi_dce` build. It compiles the runtime, emits only the exported helper blobs and what
+they reach, links them as a shared ELF or PE image, and returns the exported names. The compiler instance must have the
+same `runtime_library` name its clients will import; `bkn build-runtime` is the command-line equivalent.
 
 ## `ext( ... )`
 
@@ -356,12 +405,6 @@ my $brocken = Brocken->new(
 The result is a real executable for the other architecture, written by the same linker call. It is not run by the
 compiler, and running it needs an emulator of the sort [Test2::Tools::Brocken](https://metacpan.org/pod/Test2%3A%3ATools%3A%3ABrocken) knows about.
 
-# FUZZING & MINIMIZATION
-
-`bin/fuzz_runner.pl` drives `Brocken::Fuzz`. It can run seeded batches, replay a case ID, and reduce a failing case to a
-small reproducer while preserving its failure signature. See [docs/fuzzing.md](docs/fuzzing.md) for the case-ID format,
-reduction passes, CLI options, API, and triage workflow.
-
 # STATUS
 
 Expect breakage.
@@ -378,16 +421,8 @@ names. A class value is a `ptr`:
     my ptr $p = Point->new(x => 3, y => 4);
     ```
 
-- `i128` and `u128` are opt-in behind `use feature 'brocken_native_types';`. Typed wide locals, literals, ordering,
-  addition/subtraction, multiplication, shifts, unary negation, and full-width stringification work on the native
-  backends and in Wasm where the runtime supports them. Untyped `Any` values wider than 64 bits use 32-byte tag-6
-  boxes. Both 128-to-float and float-to-128 conversion use both words for native values and tag-6 boxes; mixed
-  `i128`/`u128` division and remainder follow the wider operand's signedness (the left operand on a tie). Wide values
-  also travel through the public fiber intrinsics as tag-6 boxes, preserving `i128::MIN` and `u128::MAX` across yield,
-  return, and `await`.
-- The native fiber surface is `Brocken::fiber_create`, `Brocken::fiber_call`, `Brocken::fiber_yield`, and
-  `Brocken::fiber_await`. Bodies must be inline anonymous subs with no captures or parameters. See `docs/spec.md`
-  §11.2 for semantics and the comparison with Acme::Parataxis.
+- `i128` and `u128` are known to [Brocken::Layout](https://metacpan.org/pod/Brocken%3A%3ALayout) and rejected by the parser, and the register allocator has
+no notion of them, so 128-bit values do not work at all yet. Stick to 64-bit integers.
 - Array literals are parsed as a declaration form rather than as an expression, so
 `my [i64; 3] $a = [ 1, 2, 3 ]` is not accepted. Declare the array and assign to it instead.
 - There is no `for` loop, and `str` is not a usable parameter type, so a `str` signature does not parse.
@@ -402,7 +437,8 @@ platform for its back end rather than carrying a table of its own, so the WebAss
 [Brocken::Jenny::Codegen::Wasm](https://metacpan.org/pod/Brocken%3A%3AJenny%3A%3ACodegen%3A%3AWasm), [Brocken::Jenny::Linker::Wasm](https://metacpan.org/pod/Brocken%3A%3AJenny%3A%3ALinker%3A%3AWasm), and [Brocken::Jenny::Lowerer::Wasm](https://metacpan.org/pod/Brocken%3A%3AJenny%3A%3ALowerer%3A%3AWasm) -- are now
 reachable: a wasm32 triple parses into a [Brocken::Katsuro::Platform::Wasm](https://metacpan.org/pod/Brocken%3A%3AKatsuro%3A%3APlatform%3A%3AWasm) and returns a compiler. The generated
 module is valid bytecode, and `wasmtime` validates it and runs it as a WASI command. An architecture with no code
-generator is still refused with `Unsupported platform`. The isolate and fiber source APIs are native-only; Wasm rejects them explicitly.
+generator is still refused with `Unsupported platform`. The isolate and fiber source APIs are native-only; Wasm
+rejects them explicitly.
 
 The default fuel budget is what keeps a runaway loop from hanging a test run, and it is a wall, not a debugging tool: a
 program that legitimately needs more has to be compiled with a larger `fuel`.

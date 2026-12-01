@@ -23,8 +23,15 @@ package Brocken::Jenny::Codegen v0.0.1 {
     # Output customizations are grouped under one compiler option so future image-shaping choices have a stable home.
     # strip_runtime_lines is on by default: runtime source locations dominate .brk_line in small programs, and function
     # names remain in .brk_sym for the backtrace fallback. Pass 0 to restore the old full line table.
-    my %OUTPUT_DEFAULTS
-        = ( strip_runtime_lines => 1, dce => 0, abi_dce => 0, runtime_mode => 'client', runtime_library => undef, runtime_exports => undef );
+    my %OUTPUT_DEFAULTS = (
+        strip_runtime_lines => 1,
+        dce                 => 0,
+        abi_dce             => 0,
+        hardware_atomics    => 0,
+        runtime_mode        => 'client',
+        runtime_library     => undef,
+        runtime_exports     => undef
+    );
 
     sub normalize_output_options( $opts = {} ) {
         return { %OUTPUT_DEFAULTS, %{ $opts // {} } };

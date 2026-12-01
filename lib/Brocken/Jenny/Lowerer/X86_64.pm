@@ -19,6 +19,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
     use Brocken::ICB;
     use List::Util qw[min max];
     field $platform : param;
+    field $output : param = {};    # output-shaping flags; hardware atomics are opt-in through `hardware_atomics`
     method _abi() { $platform->abi }
 
     method lower($ir_func) {
@@ -5299,7 +5300,7 @@ class Brocken::Jenny::Lowerer::X86_64 v0.0.1 {
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::AtomicOp') ) {
                     my @ops = map { $self->_lower_opnd($_) } $inst->operands->@*;
-                    Brocken::Jenny::Atomic::emit( $mbb, $platform, $inst, \@ops );
+                    Brocken::Jenny::Atomic::emit( $mbb, $platform, $inst, \@ops, $output );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::MutexOp') ) {
                     my @ops = map { $self->_lower_opnd($_) } $inst->operands->@*;

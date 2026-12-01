@@ -136,7 +136,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
 
     # Lower Lindsay IR to MIR, allocate registers, then encode to x86_64 machine code
     method emit_function($ir_func) {
-        my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => $platform );
+        my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => $platform, output => $output );
         my $mf      = $lowerer->lower($ir_func);
         my $alloc   = Brocken::Jenny::RegAlloc::LinearScan->new();
         my $int_res = $alloc->allocate( $mf, $platform, 0 );
@@ -190,8 +190,9 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         state %CORE_CACHE;
         my $strip     = Brocken::Jenny::Codegen::output_option( $output, 'strip_runtime_lines' );
         my $dce       = Brocken::Jenny::Codegen::output_option( $output, 'dce' );
+        my $hardware  = Brocken::Jenny::Codegen::output_option( $output, 'hardware_atomics' ) ? 'hw' : 'lock';
         my $abi       = Brocken::Jenny::Codegen::runtime_abi_options( $output, $platform );
-        my $cache_key = join '-', $platform->os, $platform->arch, $strip ? 'strip' : 'lines';
+        my $cache_key = join '-', $platform->os, $platform->arch, $strip ? 'strip' : 'lines', $hardware;
         my @core_ir;
         my @user_ir;
         my $entry_index = -1;
@@ -219,7 +220,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         if ( !$cached_core && @core_ir ) {
             my @built_core;
             for my $func (@core_ir) {
-                my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => $platform );
+                my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => $platform, output => $output );
                 my $mf      = $lowerer->lower($func);
                 my $blob    = $self->_emit_single_mf( $mf, $func->name );
                 $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $func, $blob, $strip );
@@ -235,7 +236,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         my @user_mfs;
         for my $pair (@user_ir) {
             my ( $fn_i, $func ) = @$pair;
-            my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => $platform );
+            my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => $platform, output => $output );
             my $mf      = $lowerer->lower($func);
             $has_fiber ||= $self->_has_fiber_ops_mf($mf);
             push @user_mfs, [ $mf, $fn_i, $func->name, $func ];
@@ -998,6 +999,27 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
             my $rex_b = ( $bid >= 8 ) ? 1 : 0;
             return ( $modrm, \@extra, 0, $rex_b );
         };
+
+        # Hardware atomics are emitted as locked RMW instructions. The register operand names the source (and, after
+        # the instruction, the old memory value); CMPXCHG additionally uses RAX implicitly for expected/result. The
+        # memory operand keeps its IR element type so the same encoding covers byte, word, dword, and qword cells.
+        my $atomic_mem_bits = sub ($mem_op) {
+            my $type = $mem_op->type;
+            return 64 unless $type;
+            return 64 if $type->kind eq 'ptr';
+            return $type->bits if $type->kind eq 'int' && grep { $_ == $type->bits } 8, 16, 32, 64;
+            return 64;
+        };
+        my $emit_locked_rmw = sub ( $mem_op, $reg_op, $opcode_bytes ) {
+            my $bits = $atomic_mem_bits->($mem_op);
+            my $rid  = $reg_id->( $resolve->($reg_op) );
+            my ( $modrm, $extra, $rex_x, $rex_b ) = $mem_modrm->( $mem_op, $rid );
+            my $rex = 0x40 | ( $bits == 64 ? 0x08 : 0 ) | $rex_x | $rex_b | ( $rid >= 8 ? 0x04 : 0 );
+            $bytes .= pack( 'C', 0xF0 );                                         # LOCK
+            $bytes .= pack( 'C', 0x66 ) if $bits == 16;                          # operand-size prefix
+            $bytes .= pack( 'C', $rex ) . $opcode_bytes . pack( 'C', $modrm );
+            $bytes .= join '', $extra->@*;
+        };
         my $alloca_top = $call_arg_frame;
 
         # _Unwind restores only non-volatile registers when it transfers control to a landing pad. Every caller-saved
@@ -1416,6 +1438,22 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                     my $rex = 0x48 | $rex_x | $rex_b | ( $did >= 8 ? 4 : 0 );
                     $bytes .= pack( 'C', $rex ) . pack( 'C', 0x8D ) . pack( 'C', $modrm );
                     $bytes .= join '', $extra->@*;
+                }
+                elsif ( $opcode eq 'atomic_hw_xchg' ) {
+                    my ( $mem, $reg ) = $inst->operands->@*;
+                    $emit_locked_rmw->( $mem, $reg, "\x87" );    # LOCK XCHG r/m, r
+                }
+                elsif ( $opcode eq 'atomic_hw_cmpxchg' ) {
+                    my ( $mem, $accum, $reg ) = $inst->operands->@*;
+                    die 'CMPXCHG requires RAX as its implicit accumulator' unless $resolve->($accum) eq $platform->return_register;
+                    $emit_locked_rmw->( $mem, $reg, "\x0F\xB1" );    # LOCK CMPXCHG r/m, r
+                }
+                elsif ( $opcode eq 'atomic_hw_xadd' ) {
+                    my ( $mem, $reg ) = $inst->operands->@*;
+                    $emit_locked_rmw->( $mem, $reg, "\x0F\xC1" );    # LOCK XADD r/m, r
+                }
+                elsif ( $opcode eq 'atomic_hw_fence' ) {
+                    $bytes .= pack( 'CCC', 0x0F, 0xAE, 0xF0 );       # MFENCE
                 }
                 elsif ( $opcode eq 'load' ) {
                     my $dst_r = $resolve->($dst);
