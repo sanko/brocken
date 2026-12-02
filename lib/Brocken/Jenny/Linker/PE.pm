@@ -472,6 +472,8 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             my $desc_size = 20;
             my $num_idlls = scalar @dll_descriptors;
             my $idir_size = $num_idlls * $desc_size + $desc_size;    # descriptors + null terminator
+            my $payload_off = ( $idir_size + 7 ) & ~7;               # 8-align every ILT
+            my $payload_base = $idata_rva + $payload_off;
             my $idir      = '';
             my $dll_data  = '';
             my @iat_blobs;
@@ -480,14 +482,16 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             # Pass 1: build DLL payload (ILT + names + hint/name entries) and IAT blobs. The descriptors cannot be built
             # yet: FirstThunk points into the IAT, which sits after every DLL's payload, so its RVA is only known once all
             # payloads have been laid out. Computing it here made a second DLL's IAT overlap the first DLL's hint/name
-            # table, which the Windows loader then corrupted while binding imports.
+            # table, which the Windows loader then corrupted while binding imports. Both the ILTs and the IAT must be
+            # 8-byte aligned: the ARM64 import stub loads an IAT slot with `ldr x16, [x16, #imm12]`, whose immediate is
+            # scaled by 8, so an unaligned table silently reads the wrong address.
             for my $dll (@dll_descriptors) {
                 my ( $tag, $list, $dll_name ) = @$dll;
                 next unless @$list;
+                $dll_data .= "\0" x ( ( 8 - length($dll_data) % 8 ) % 8 );
                 my $ilt_off         = length($dll_data);
                 my $dll_name_off    = $ilt_off + ( 8 * ( scalar( $list->@* ) + 1 ) );
                 my $hnt_off         = $dll_name_off + length($dll_name);
-                my $payload_base    = $idata_rva + $idir_size;
                 my $current_hnt_rva = $payload_base + $hnt_off;
                 my ( $ilt_bytes, $hnt_bytes, $iat_bytes ) = ( '', '', '' );
 
@@ -517,7 +521,8 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             }
 
             # Pass 2: the IAT starts after all DLL payloads; each DLL gets its own contiguous slice of it.
-            my $iat_rva = $idata_rva + $idir_size + length($dll_data);
+            my $iat_off = ( $payload_off + length($dll_data) + 7 ) & ~7;
+            my $iat_rva = $idata_rva + $iat_off;
             for my $payload (@dll_payloads) {
                 my $desc = pack( 'V', $payload->{payload_rva} + $payload->{ilt_off} ) .    # OriginalFirstThunk (ILT)
                     pack( 'V', 0 ) .                                                       # TimeDateStamp
@@ -534,7 +539,8 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
                 $iat_rva += length( $payload->{iat_bytes} );
             }
             $idir .= "\x00" x $desc_size;    # null terminator
-            $idata_bytes = $idir . $dll_data . join( '', @iat_blobs );
+            $idata_bytes = $idir . ( "\x00" x ( $payload_off - $idir_size ) ) . $dll_data
+                . ( "\x00" x ( $iat_off - $payload_off - length($dll_data) ) ) . join( '', @iat_blobs );
         }
 
         # Resolve cross-function call fixups at link time, with import stubs
