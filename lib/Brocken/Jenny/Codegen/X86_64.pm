@@ -1010,14 +1010,15 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
             return $type->bits if $type->kind eq 'int' && grep { $_ == $type->bits } 8, 16, 32, 64;
             return 64;
         };
-        my $emit_locked_rmw = sub ( $mem_op, $reg_op, $opcode_bytes ) {
-            my $bits = $atomic_mem_bits->($mem_op);
-            my $rid  = $reg_id->( $resolve->($reg_op) );
+        my $emit_locked_rmw = sub ( $mem_op, $reg_op, $opcode_bytes, $byte_opcode_bytes = undef ) {
+            my $bits    = $atomic_mem_bits->($mem_op);
+            my $opcodes = $bits == 8 && defined $byte_opcode_bytes ? $byte_opcode_bytes : $opcode_bytes;
+            my $rid     = $reg_id->( $resolve->($reg_op) );
             my ( $modrm, $extra, $rex_x, $rex_b ) = $mem_modrm->( $mem_op, $rid );
             my $rex = 0x40 | ( $bits == 64 ? 0x08 : 0 ) | $rex_x | $rex_b | ( $rid >= 8 ? 0x04 : 0 );
-            $bytes .= pack( 'C', 0xF0 );                                         # LOCK
-            $bytes .= pack( 'C', 0x66 ) if $bits == 16;                          # operand-size prefix
-            $bytes .= pack( 'C', $rex ) . $opcode_bytes . pack( 'C', $modrm );
+            $bytes .= pack( 'C', 0xF0 );                                    # LOCK
+            $bytes .= pack( 'C', 0x66 ) if $bits == 16;                     # operand-size prefix
+            $bytes .= pack( 'C', $rex ) . $opcodes . pack( 'C', $modrm );
             $bytes .= join '', $extra->@*;
         };
         my $alloca_top = $call_arg_frame;
@@ -1441,19 +1442,19 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 }
                 elsif ( $opcode eq 'atomic_hw_xchg' ) {
                     my ( $mem, $reg ) = $inst->operands->@*;
-                    $emit_locked_rmw->( $mem, $reg, "\x87" );    # LOCK XCHG r/m, r
+                    $emit_locked_rmw->( $mem, $reg, "\x87", "\x86" );    # LOCK XCHG r/m, r
                 }
                 elsif ( $opcode eq 'atomic_hw_cmpxchg' ) {
                     my ( $mem, $accum, $reg ) = $inst->operands->@*;
                     die 'CMPXCHG requires RAX as its implicit accumulator' unless $resolve->($accum) eq $platform->return_register;
-                    $emit_locked_rmw->( $mem, $reg, "\x0F\xB1" );    # LOCK CMPXCHG r/m, r
+                    $emit_locked_rmw->( $mem, $reg, "\x0F\xB1", "\x0F\xB0" );    # LOCK CMPXCHG r/m, r
                 }
                 elsif ( $opcode eq 'atomic_hw_xadd' ) {
                     my ( $mem, $reg ) = $inst->operands->@*;
-                    $emit_locked_rmw->( $mem, $reg, "\x0F\xC1" );    # LOCK XADD r/m, r
+                    $emit_locked_rmw->( $mem, $reg, "\x0F\xC1", "\x0F\xC0" );    # LOCK XADD r/m, r
                 }
                 elsif ( $opcode eq 'atomic_hw_fence' ) {
-                    $bytes .= pack( 'CCC', 0x0F, 0xAE, 0xF0 );       # MFENCE
+                    $bytes .= pack( 'CCC', 0x0F, 0xAE, 0xF0 );                   # MFENCE
                 }
                 elsif ( $opcode eq 'load' ) {
                     my $dst_r = $resolve->($dst);

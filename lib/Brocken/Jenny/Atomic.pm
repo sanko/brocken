@@ -36,8 +36,8 @@ package Brocken::Jenny::Atomic v0.0.1 {
         return Brocken::Jenny::MIR::MachineOperand->new( kind => 'func', value => $name );
     }
 
-    sub _phys ($name) {
-        return Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $name );
+    sub _phys ( $name, $type = undef ) {
+        return Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $name, type => $type );
     }
 
     sub _mutex_names ($platform) {
@@ -83,6 +83,16 @@ package Brocken::Jenny::Atomic v0.0.1 {
         return $bits == 8 || $bits == 16 || $bits == 32 || $bits == 64 ? $bits : 0;
     }
 
+    # A 32-bit RMW zeroes the upper half of its register, but byte and word forms only overwrite their low bits.
+    # Extend the old-memory result to 32 bits, matching an ordinary load of the same signedness, before it leaves
+    # the physical scratch register.
+    sub _canonicalize_result ( $mbb, $tag, $reg_name, $type ) {
+        return unless $type && $type->kind eq 'int' && $type->bits && $type->bits < 32;
+        my $op = $type->signed ? 'movsx' : 'movzx';
+        $mbb->add_instruction(
+            _mi( $op, [ _phys( $reg_name, Brocken::Lindsay::IR::Type::i32() ), _phys( $reg_name, $type ) ], "$tag hardware result extend" ) );
+    }
+
     sub _emit_hardware_x64 ( $mbb, $platform, $inst, $ops, $value_type ) {
         my $opcode = $inst->opcode;
         ( my $op = $opcode ) =~ s/_i64\z//;
@@ -114,23 +124,26 @@ package Brocken::Jenny::Atomic v0.0.1 {
             my $scratch = _phys('rcx');
             $mbb->add_instruction( _mi( 'mov',            [ $scratch, $value ],   "$tag exchange value" ) );
             $mbb->add_instruction( _mi( 'atomic_hw_xchg', [ $mem,     $scratch ], "$tag hardware exchange" ) );
-            $mbb->add_instruction( _mi( 'mov',            [ $dst,     $scratch ], "$tag exchange result" ) );
+            _canonicalize_result( $mbb, $tag, 'rcx', $value_type );
+            $mbb->add_instruction( _mi( 'mov', [ $dst, $scratch ], "$tag exchange result" ) );
         }
         elsif ( $op eq 'atomic_cmpxchg' ) {
             my $dst     = _vreg( $inst->name, $value_type );
             my $accum   = _phys('rax');                        # implicit expected/result operand of CMPXCHG
             my $scratch = _phys('rcx');
-            $mbb->add_instruction( _mi( 'mov',               [ $accum, $expected ],      "$tag cmpxchg expected" ) );
-            $mbb->add_instruction( _mi( 'mov',               [ $scratch, $desired ],     "$tag cmpxchg desired" ) );
+            $mbb->add_instruction( _mi( 'mov', [ $accum,   $expected ], "$tag cmpxchg expected" ) );
+            $mbb->add_instruction( _mi( 'mov', [ $scratch, $desired ],  "$tag cmpxchg desired" ) );
             $mbb->add_instruction( _mi( 'atomic_hw_cmpxchg', [ $mem, $accum, $scratch ], "$tag hardware cmpxchg" ) );
-            $mbb->add_instruction( _mi( 'mov',               [ $dst, $accum ],           "$tag cmpxchg result" ) );
+            _canonicalize_result( $mbb, $tag, 'rax', $value_type );
+            $mbb->add_instruction( _mi( 'mov', [ $dst, $accum ], "$tag cmpxchg result" ) );
         }
         elsif ( $op eq 'atomic_fetch_add' ) {
             my $dst     = _vreg( $inst->name, $value_type );
             my $scratch = _phys('rcx');
             $mbb->add_instruction( _mi( 'mov',            [ $scratch, $value ],   "$tag fetch_add value" ) );
             $mbb->add_instruction( _mi( 'atomic_hw_xadd', [ $mem,     $scratch ], "$tag hardware fetch_add" ) );
-            $mbb->add_instruction( _mi( 'mov',            [ $dst,     $scratch ], "$tag fetch_add result" ) );
+            _canonicalize_result( $mbb, $tag, 'rcx', $value_type );
+            $mbb->add_instruction( _mi( 'mov', [ $dst, $scratch ], "$tag fetch_add result" ) );
         }
         elsif ( $op eq 'atomic_fence' ) {
             $mbb->add_instruction( _mi( 'atomic_hw_fence', [], "$tag hardware fence" ) );

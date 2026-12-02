@@ -4,7 +4,12 @@ use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as
 use lib 'lib';
 use Brocken;
 use Brocken::Katsuro::Platform;
+use Brocken::Lindsay::IR;
+use Brocken::Lindsay::IR::Builder;
+use Brocken::Jenny::Codegen::X86_64;
 use Brocken::Jenny::Lowerer::X86_64;
+use Brocken::Jenny::Lowerer::ARM64;
+use Brocken::Jenny::Lowerer::RISCV64;
 use Test2::Tools::Brocken qw[answers wasm_platform];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
@@ -42,6 +47,31 @@ sub atomic_comments ( $platform, $hardware ) {
     }
     return @comments;
 }
+
+sub typed_atomic_function ( $type, $op ) {
+    my $builder = Brocken::Lindsay::IR::Builder->new();
+    my $func    = Brocken::Lindsay::IR::Function->new( name => 'probe', return_type => Brocken::Lindsay::IR::Type::i64() );
+    $builder->position_at_end( $func->append_block('entry') );
+    my $state = Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::ptr(), value => 0 );
+    my $cell  = $builder->build_alloca( $type, '%cell', undef, 1, 1 );
+    my $one   = Brocken::Lindsay::IR::Constant->new( type => $type, value => 1 );
+    if ( $op eq 'exchange' ) {
+        $builder->build_atomic_exchange( $state, $cell, $one, $type, 'seq_cst', '%result', 1, 1 );
+    }
+    elsif ( $op eq 'cmpxchg' ) {
+        $builder->build_atomic_cmpxchg( $state, $cell, $one, $one, $type, 'seq_cst', '%result', 1, 1 );
+    }
+    elsif ( $op eq 'fetch_add' ) {
+        $builder->build_atomic_fetch_add( $state, $cell, $one, $type, 'seq_cst', '%result', 1, 1 );
+    }
+    $builder->build_ret( Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 0 ) );
+    return $func;
+}
+
+sub typed_atomic_code ( $platform, $type, $op ) {
+    my $codegen = Brocken::Jenny::Codegen::X86_64->new( platform => $platform, output => { hardware_atomics => 1 } );
+    return $codegen->emit_function( typed_atomic_function( $type, $op ) );
+}
 subtest 'hardware atomics are opt-in and default to the shared mutex' => sub {
     is( Brocken->new->output->{hardware_atomics},                                        0, 'hardware atomics are off by default' );
     is( Brocken->new( output => { hardware_atomics => 1 } )->output->{hardware_atomics}, 1, 'the hardware atomic flag can be enabled per compiler' );
@@ -65,6 +95,54 @@ subtest 'opt-in x86-64 lowering emits hardware sequences without the process mut
             "$triple does not take the process mutex for supported atomics"
         );
         ok( !grep( {/lock address/} @comments ), "$triple does not derive a lock address for supported atomics" );
+    }
+};
+subtest 'x86-64 hardware widths use the matching RMW and extension bytes' => sub {
+    my $platform = Brocken::Katsuro::Platform::parse('x86_64-unknown-linux-gnu');
+    my $i8       = typed_atomic_code( $platform, Brocken::Lindsay::IR::Type::i8(),  'exchange' );
+    my $u8       = typed_atomic_code( $platform, Brocken::Lindsay::IR::Type::u8(),  'exchange' );
+    my $i16      = typed_atomic_code( $platform, Brocken::Lindsay::IR::Type::i16(), 'exchange' );
+    my $i32      = typed_atomic_code( $platform, Brocken::Lindsay::IR::Type::i32(), 'exchange' );
+    my $i64      = typed_atomic_code( $platform, Brocken::Lindsay::IR::Type::i64(), 'exchange' );
+    my $ptr      = typed_atomic_code( $platform, Brocken::Lindsay::IR::Type::ptr(), 'exchange' );
+    like( $i8,  qr/\xF0[\x40-\x4F]\x86/,     'i8 XCHG uses the byte opcode' );
+    like( $i8,  qr/\x0F\xBE/,                'signed i8 results are sign-extended' );
+    like( $u8,  qr/\x0F\xB6/,                'unsigned u8 results are zero-extended' );
+    like( $i16, qr/\xF0\x66[\x40-\x4F]\x87/, 'i16 XCHG carries an operand-size prefix' );
+    like( $i16, qr/\x0F\xBF/,                'signed i16 results are sign-extended' );
+    like( $i32, qr/\xF0[\x40-\x4F]\x87/,     'i32 XCHG uses the dword form' );
+    like( $i64, qr/\xF0[\x48-\x4F]\x87/,     'i64 XCHG uses the qword form' );
+    like( $ptr, qr/\xF0[\x48-\x4F]\x87/,     'ptr XCHG uses the qword form' );
+    like( typed_atomic_code( $platform, Brocken::Lindsay::IR::Type::i8(), 'fetch_add' ), qr/\xF0[\x40-\x4F]\x0F\xC0/, 'i8 XADD is byte-sized' );
+    like( typed_atomic_code( $platform, Brocken::Lindsay::IR::Type::i8(), 'cmpxchg' ),   qr/\xF0[\x40-\x4F]\x0F\xB0/, 'i8 CMPXCHG is byte-sized' );
+    like(
+        typed_atomic_code( $platform, Brocken::Lindsay::IR::Type::i16(), 'fetch_add' ),
+        qr/\xF0\x66[\x40-\x4F]\x0F\xC1/,
+        'i16 XADD carries an operand-size prefix'
+    );
+    like(
+        typed_atomic_code( $platform, Brocken::Lindsay::IR::Type::i16(), 'cmpxchg' ),
+        qr/\xF0\x66[\x40-\x4F]\x0F\xB1/,
+        'i16 CMPXCHG carries an operand-size prefix'
+    );
+};
+subtest 'unsupported widths and non-x86-64 backends keep the process mutex' => sub {
+    my $x86         = Brocken::Katsuro::Platform::parse('x86_64-unknown-linux-gnu');
+    my $x86_lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => $x86, output => { hardware_atomics => 1 } );
+    for my $type ( Brocken::Lindsay::IR::Type::i1(), Brocken::Lindsay::IR::Type::i128() ) {
+        my @comments = mir_comments( $x86_lowerer->lower( typed_atomic_function( $type, 'exchange' ) ) );
+        ok( grep( {/pthread_mutex_lock arg/} @comments ), $type->as_string . ' keeps the process mutex' );
+        ok( !grep( {/hardware/} @comments ),              $type->as_string . ' emits no hardware sequence' );
+    }
+    my @backends = ( [ 'ARM64', 'aarch64-unknown-linux-gnu' ], [ 'RISCV64', 'riscv64-unknown-linux-gnu' ] );
+    for my $backend (@backends) {
+        my ( $name, $triple ) = @$backend;
+        my $platform = Brocken::Katsuro::Platform::parse($triple);
+        my $class    = 'Brocken::Jenny::Lowerer::' . $name;
+        my $lowerer  = $class->new( platform => $platform );
+        my @comments = mir_comments( $lowerer->lower( typed_atomic_function( Brocken::Lindsay::IR::Type::i64(), 'exchange' ) ) );
+        ok( grep( {/pthread_mutex_lock arg/} @comments ), "$triple keeps the process mutex" );
+        ok( !grep( {/hardware/} @comments ),              "$triple emits no hardware sequence" );
     }
 };
 subtest 'unsupported atomic widths keep the process mutex' => sub {

@@ -1,13 +1,12 @@
 package Brocken::Examples v0.0.1 {
     use v5.42;
-    use strict;
-    use warnings;
     use Carp           qw[croak];
     use Exporter       qw[import];
     use File::Basename qw[dirname];
     use File::Spec     ();
     use File::Temp     qw[tempdir];
-    use lib dirname(__FILE__) . '/..';
+    use lib dirname(__FILE__) . '/..', 'lib', '../lib';
+    #
     our @EXPORT_OK   = qw[example_names example_path run_example];
     our %EXPORT_TAGS = ( all => [@EXPORT_OK] );
     my %SPECS = (
@@ -51,7 +50,7 @@ package Brocken::Examples v0.0.1 {
 
     sub example_path ($name) {
         my $spec = $SPECS{$name} or croak "unknown example '$name'";
-        my $dir  = File::Spec->catdir( dirname(__FILE__), '..', '..', 'eg' );
+        my $dir  = File::Spec->catdir( dirname(__FILE__), '..', '..', '60000_examples', 'ex' );
         return File::Spec->catfile( $dir, $spec->{file} );
     }
 
@@ -92,5 +91,6 @@ package Brocken::Examples v0.0.1 {
             expected_stdout => $spec->{stdout}
         };
     }
-}
+};
+#
 1;

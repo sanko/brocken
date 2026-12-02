@@ -23,9 +23,6 @@ provides:
   Brocken:
     file: lib/Brocken.pm
     version: v0.0.1
-  Brocken::Examples:
-    file: lib/Brocken/Examples.pm
-    version: v0.0.1
   Brocken::Fuzz:
     file: lib/Brocken/Fuzz.pm
     version: v0.0.1
