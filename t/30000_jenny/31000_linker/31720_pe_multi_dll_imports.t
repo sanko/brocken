@@ -65,11 +65,14 @@ subtest 'each import descriptor points into the shared IAT' => sub {
         my $oft  = unpack( 'V', substr( $bin, $desc, 4 ) );
         last unless $oft;
         my $name = cstring( $bin, rva_to_offset( $bin, unpack( 'V', substr( $bin, $desc + 12, 4 ) ) ) );
-        push @descs, [ $name, unpack( 'V', substr( $bin, $desc + 16, 4 ) ) ];
+        push @descs, [ $name, $oft, unpack( 'V', substr( $bin, $desc + 16, 4 ) ) ];
     }
     is( scalar @descs, 2, 'kernel32 and msvcrt each get a descriptor' );
+    is( $iat_rva % 8, 0, 'the IAT directory starts on an 8-byte boundary' );
     for my $desc (@descs) {
-        my ( $dll, $first_thunk ) = @$desc;
+        my ( $dll, $ilt, $first_thunk ) = @$desc;
+        is( $ilt % 8, 0, "$dll OriginalFirstThunk is 8-byte aligned for ldr x16, [x16, #imm12]" );
+        is( $first_thunk % 8, 0, "$dll FirstThunk is 8-byte aligned for ldr x16, [x16, #imm12]" );
         ok( $first_thunk >= $iat_rva && $first_thunk + 8 <= $iat_rva + $iat_size,
             "$dll FirstThunk $first_thunk lies inside the IAT at $iat_rva.." . ( $iat_rva + $iat_size ) );
     }
