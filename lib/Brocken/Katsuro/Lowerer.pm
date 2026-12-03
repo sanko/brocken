@@ -7331,8 +7331,9 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
 
     # `$$`/`$PID` and `$!`/`$ERRNO` (spec 2.3) read process state rather than a lexical binding, so they never enter
     # `%symbols`. POSIX exposes the process id through a raw `getpid` syscall and errno through a per-thread location;
-    # Windows exposes both through kernel32. Wasm has neither, so both read as zero there. They are integers in Perl,
-    # and both long aliases reach the same branch through the registry's bare names.
+    # Windows reads the id from kernel32's `GetCurrentProcessId` and errno from msvcrt's `_errno`. Wasm has neither, so
+    # both read as zero there. They are integers in Perl, and both long aliases reach the same branch through the
+    # registry's bare names.
     method lower_process_special($ast) {
         my ( $line, $col ) = ( $ast->line, $ast->col );
         my $i64_type = Brocken::Lindsay::IR::Type::i64();
@@ -7347,7 +7348,7 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         my $value;
         if ( $ast->name eq '$' ) {
             if ( $proc_platform->is_windows ) {
-                my $fn = $self->_ensure_extern( '_getpid', $i64_type, [] );
+                my $fn = $self->_ensure_extern( 'GetCurrentProcessId', $i64_type, [] );
                 $value = $builder->build_call( $fn, [], undef, $line, $col );
             }
             else {

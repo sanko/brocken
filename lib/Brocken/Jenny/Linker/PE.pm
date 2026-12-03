@@ -405,7 +405,7 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
 
         # Generate import stubs for undefined external functions
         my @kernel32_imports = qw(CreateThread WaitForSingleObject CloseHandle SetThreadAffinityMask GetExitCodeThread
-            GetCurrentThreadId Sleep VirtualAlloc VirtualFree RaiseException RtlUnwindEx
+            GetCurrentThreadId GetCurrentProcessId Sleep VirtualAlloc VirtualFree RaiseException RtlUnwindEx
             AcquireSRWLockExclusive ReleaseSRWLockExclusive AcquireSRWLockShared ReleaseSRWLockShared
             InitializeConditionVariable SleepConditionVariableSRW WakeConditionVariable WakeAllConditionVariable
             InitializeSynchronizationBarrier EnterSynchronizationBarrier);
