@@ -3243,9 +3243,13 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
         # with an undefined symbol (F16); it falls through and emits the default return below.
         return if $ast->prototype;
 
-        # A function's dynamic saves cannot outlive its body. Clearing here also keeps a stale entry from a terminated
-        # branch in one function from being visible while the next function is lowered.
+        # A function's dynamic saves and exception-handler bookkeeping cannot outlive its body. Clearing here also keeps
+        # a stale entry from a terminated branch in one function from being visible while the next function is lowered.
+        # `_try_handler_depth` in particular must be zero at function entry: a `local` installs a hidden cleanup handler
+        # and increments it for `return` to pop, and a `return` never decrements the compile-time counter, so without
+        # this reset the next function's `return` pops a handler it never pushed.
         $_try_cleanup_stack          = [];
+        $_try_handler_depth          = 0;
         $_local_active_flags         = {};
         $_local_unwind_records       = [];
         $_local_unwind_handler       = 0;
@@ -5715,6 +5719,10 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Native EH has two x86-64 dispatchers: libgcc on ELF and Windows SEH on PE. Wasm and the other native targets keep
     # the SJLJ lowering, so their existing exception semantics are untouched.
     method _native_eh_kind () {
+
+        # A testing override. Setting BROCKEN_FORCE_SJLJ makes an x86-64 build use the setjmp/longjmp lowering that the
+        # non-x86-64 targets use, so the same exception paths can be exercised on a host that cannot run those binaries.
+        return undef if $ENV{BROCKEN_FORCE_SJLJ};
         my $p = $target_platform // $platform;
         return undef unless $p && $p->can('is_x64') && $p->is_x64 && $p->can('format');
         return 'libgcc' if $p->format eq 'elf';
