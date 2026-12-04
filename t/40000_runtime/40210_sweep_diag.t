@@ -55,7 +55,15 @@ if (!Brocken::ptr_cmp_eq(Brocken::bxor($c62, $p62), 0)) { exit 3; }
 
 #### Phase 4: full mark_line integration smoke test ####
 my ptr $hb = Brocken::heap_base();
-my ptr $block = Brocken::ptr_add($hb, 128);
+
+# mark_line and sweep_block operate on a block's 32-byte, two-bits-per-line bitmap. The heap base is the allocator's
+# ICB, not a block: marking at hb+128 wrote into metadata that may already be non-zero, so the sweep count depended on
+# whatever startup had left there. Take a scratch allocation the test owns and clear its bitmap instead.
+my ptr $block = Brocken::Runtime::bump_alloc($hb, 256);
+Brocken::store_i64($block, 0);
+Brocken::store_i64(Brocken::ptr_add($block, 8), 0);
+Brocken::store_i64(Brocken::ptr_add($block, 16), 0);
+Brocken::store_i64(Brocken::ptr_add($block, 24), 0);
 Brocken::Runtime::mark_line($block, 0);
 Brocken::Runtime::mark_line($block, 1);
 Brocken::Runtime::mark_line($block, 63);
