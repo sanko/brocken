@@ -1,7 +1,7 @@
 use v5.42;
 use Test2::V0 -no_srand => true;
 use blib;
-use lib 'lib', '../lib', 't', '../t/lib';
+use lib 'lib', '../lib', 't/lib', '../t/lib';
 use Brocken::Examples qw[example_names run_example];
 #
 for my $name ( example_names() ) {
