@@ -2537,7 +2537,7 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new(
                                 opcode   => $src_bits >= 64 ? 'mov' : 'movzx',
-                                operands => [ $tmp, $self->_lower_opnd($val) ],
+                                operands => [ $tmp, $self->_materialize_ext_src( $mbb, $val, $inst->name . '_src' ) ],
                                 comment  => 'zext to 64'
                             )
                         );
@@ -2583,10 +2583,16 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                             value => $inst->name . '_tmp',
                             type  => Brocken::Lindsay::IR::Type::i64()
                         );
+                        # A 64-bit source is already the complete low word, so widening it to 64 bits is a plain copy.
+                        # MOVSX is encoded as SXTW, which sign-extends only the low 32 bits: `i64 2**63-1` widened to
+                        # i128 as -1 and the high word then replicated that sign, so large positive i64 values became
+                        # all ones. The same guard exists in the x86_64 backend.
+                        my $src      = $self->_materialize_ext_src( $mbb, $val, $inst->name . '_src' );
+                        my $src_bits = $val->type ? $val->type->bits : 64;
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new(
-                                opcode   => 'movsx',
-                                operands => [ $tmp, $self->_lower_opnd($val) ],
+                                opcode   => $src_bits >= 64 ? 'mov' : 'movsx',
+                                operands => [ $tmp, $src ],
                                 comment  => 'sext to 64'
                             )
                         );

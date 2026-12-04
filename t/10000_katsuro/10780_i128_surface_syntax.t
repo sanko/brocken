@@ -34,6 +34,23 @@ subtest 'an i128 survives a declare/widen/narrow round trip' => sub {
         1, 'an i128 literal narrows to i64' );
     answers( $brocken, "use feature 'brocken_native_types';" . ' my i64 $a = 5; my i128 $b = $a; my i64 $j = $b; exit $j == 5 ? 1 : 0;',
         1, 'an i64 widens to i128 and back' );
+
+    # A 64-bit sign-extension must not read only the low 32 bits. SXTW there turned every i64 at or above 2**31 into
+    # -1 before the high word was replicated from the sign, which broke i128::MAX stringification and tag-6 stepping.
+    answers(
+        $brocken,
+        "use feature 'brocken_native_types';"
+            . ' my i64 $a = 9223372036854775807; my i128 $b = $a; my i64 $hi = $b >> 64; my i64 $lo = $b;'
+            . ' exit ($lo == 9223372036854775807 && $hi == 0) ? 1 : 0;',
+        1, 'a large positive i64 widens without truncating to its low 32 bits'
+    );
+    answers(
+        $brocken,
+        "use feature 'brocken_native_types';"
+            . ' my i64 $a = -9223372036854775807; my i128 $b = $a; my i64 $hi = $b >> 64; my i64 $lo = $b;'
+            . ' exit ($lo == -9223372036854775807 && $hi == -1) ? 1 : 0;',
+        1, 'a large negative i64 still widens to an all-ones high word'
+    );
     answers( $brocken, "use feature 'brocken_native_types';" . ' my i128 $x = -3; my i64 $j = $x; exit $j == -3 ? 1 : 0;',
         1, 'a negative i128 narrows to i64' );
     answers( $brocken, "use feature 'brocken_native_types';" . ' my i128 $x = 3; my i128 $y = $x + 4; my i64 $j = $y; exit $j == 7 ? 1 : 0;',
