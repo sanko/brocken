@@ -3908,6 +3908,14 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                     my ( $gp_idx, $fp_idx, $stk_idx ) = ( 0, 0, 0 );
                     my $is_darwin_var = $platform->is_macos && $callee->can('variadic') && $callee->variadic;
 
+                    # Windows' ARM64 ABI diverges sharply from AAPCS64 for a variadic callee: SIMD and
+                    # floating-point registers are not used at all, and every argument -- the named ones as
+                    # well as the variable ones -- is allocated as if to a stack whose first 64 bytes are
+                    # loaded into x0-x7.  A double therefore has to travel as its raw bit pattern in a general
+                    # register, or `sprintf`'s `va_arg` (which reads the integer home area) sees whatever
+                    # happened to be in that register instead of the value.
+                    my $is_win_var = $platform->is_windows && $callee->can('variadic') && $callee->variadic;
+
                     # An indirect call's `callee` is the IR value holding the code pointer (a `Load`), not a
                     # `Function`, so it has no `params`; the fixed-argument count only feeds the variadic paths above,
                     # which an indirect call does not take.
@@ -3940,7 +3948,7 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                                 $stk_idx += 2;
                             }
                         }
-                        elsif ($is_float) {
+                        elsif ( $is_float && !$is_win_var ) {
                             $where[$i] = $fp_idx < @fp_regs ? [ 'reg', $fp_regs[ $fp_idx++ ] ] : [ 'stack', $stk_idx++ ];
                         }
                         else {
@@ -4046,6 +4054,9 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                                         comment => "arg $i (string) to $reg_name"
                                     )
                                 );
+                            }
+                            elsif ( $is_win_var && $is_float ) {
+                                $self->_place_variadic_float_gp( $mbb, $args[$i], $reg_name, $i );
                             }
                             elsif ( $is_float && $args[$i]->isa('Brocken::Lindsay::IR::Constant') ) {
 
@@ -5703,6 +5714,35 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
         my $dest_typed = Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $dest->value, type => $ir_val->type );
         $mbb->add_instruction(
             Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'fmov_gp2f', operands => [ $dest_typed, $gp ], comment => 'fmc: gp->fp' ) );
+    }
+
+    # A Windows ARM64 variadic callee receives floating-point arguments as raw bit patterns in the general register
+    # file -- the ABI does not use v0-v7 at all for such a call.  A literal is built directly in the destination
+    # register; a computed value is materialized in an FP register and its bits copied across.
+    method _place_variadic_float_gp( $mbb, $ir_val, $reg_name, $arg_idx ) {
+        my $reg = Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $reg_name );
+        if ( $ir_val->isa('Brocken::Lindsay::IR::Constant') ) {
+            my $bits        = $ir_val->type->bits;
+            my $bit_pattern = $bits >= 64 ? unpack( 'Q', pack( 'd', $ir_val->value ) ) : unpack( 'V', pack( 'f', $ir_val->value ) );
+            my $gp_type     = $bits >= 64 ? Brocken::Lindsay::IR::Type::i64() : Brocken::Lindsay::IR::Type::i32();
+            my $dst         = Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $reg_name, type => $gp_type );
+            $mbb->add_instruction(
+                Brocken::Jenny::MIR::MachineInstruction->new(
+                    opcode   => 'mov',
+                    operands => [ $dst, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $bit_pattern, type => $gp_type ) ],
+                    comment  => "arg $arg_idx (float bits) to $reg_name"
+                )
+            );
+            return;
+        }
+        my $val = $self->_materialize( $mbb, $ir_val );
+        $mbb->add_instruction(
+            Brocken::Jenny::MIR::MachineInstruction->new(
+                opcode   => 'fmov_f2gp',
+                operands => [ $reg, $val ],
+                comment  => "arg $arg_idx (float bits) to $reg_name"
+            )
+        );
     }
 
     # The same bit pattern, stored straight to a stack slot, for the argument the register set cannot carry.  A memory

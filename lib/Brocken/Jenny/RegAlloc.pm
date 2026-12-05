@@ -1107,7 +1107,7 @@ class Brocken::Jenny::RegAlloc::LinearScan v0.0.1 {
         my $is_arg = sub ($inst) {
             my $op = $inst->opcode  // '';
             my $cm = $inst->comment // '';
-            return ( $op =~ /^(?:mov|mv|fmov|lea_rodata)$/ && $cm =~ /^(?:arg \d|isolate arg|syscall arg|box: arg)/ ) ? 1 : 0;
+            return ( $op =~ /^(?:mov|mv|fmov|fmov_f2gp|lea_rodata)$/ && $cm =~ /^(?:arg \d|isolate arg|syscall arg|box: arg)/ ) ? 1 : 0;
         };
         for my $bb ( $mf->blocks->@* ) {
             my @insts = $bb->instructions->@*;
