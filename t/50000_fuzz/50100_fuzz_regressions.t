@@ -1383,8 +1383,13 @@ subtest 'fuzz oracle conversion regressions' => sub {
 # Bug: short-circuit result slots were always i64 when both operands were integers. A u64 left operand was narrowed
 # before its assignment to f64, so `$u64 || $i32` produced -33.0 instead of the full unsigned value.
 subtest 'short-circuit preserves wide operand values' => sub {
+    # Check the assigned f64 directly rather than reading it back through i64. Converting an out-of-range f64 to an
+    # integer is undefined behaviour, and the two backends choose opposite ends: ARM64's FCVTZS saturates to i64::MAX
+    # (exit 255) while x86's cvttsd2si yields i64::MIN (exit 0). Comparing against 2**63 still fails if the short
+    # circuit narrowed the u64 to a signed i64, which would make the result negative.
     test_prog( 'u64 || i32 assigned to f64 keeps the unsigned value',
-        'my u64 $v = 18446744073709551583; my i32 $w = 170; my f64 $r = $v || $w; my i64 $i = $r; exit $i;', 0 );
+        'my u64 $v = 18446744073709551583; my i32 $w = 170; my f64 $r = $v || $w; my i64 $i = $r > 9223372036854775808.0; exit $i;',
+        1 );
     test_stdout(
         'i128 || i32 assigned to f64 keeps the wide value',
         'use feature \'brocken_native_types\'; my i128 $v = 18446744073709551621; my i32 $w = 7; my f64 $r = $v || $w; say($r); exit 0;',
