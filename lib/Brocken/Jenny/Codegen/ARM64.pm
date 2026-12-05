@@ -1270,6 +1270,15 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
                     my $base  = $bits == 32 ? FMOV_GP2F_32     : FMOV_GP2F_64;
                     $bytes .= pack( 'V', $base | ( $sid << 5 ) | $did );
                 }
+                elsif ( $opcode eq 'fmov_f2gp' ) {
+                    my $dst_r = $resolve->($dst);
+                    my $did   = $reg_id->($dst_r);
+                    my $src_r = $resolve->($src);
+                    my $sid   = $reg_id->($src_r);
+                    my $bits  = $src->type  ? $src->type->bits : 64;
+                    my $base  = $bits == 32 ? FMOV_F2GP_32     : FMOV_F2GP_64;
+                    $bytes .= pack( 'V', $base | ( $sid << 5 ) | $did );
+                }
                 elsif ( $opcode eq 'fadd' || $opcode eq 'fsub' || $opcode eq 'fmul' || $opcode eq 'fdiv' || $opcode eq 'fmin' || $opcode eq 'fmax' ) {
                     my $dst_r = $resolve->($dst);
                     my $did   = $reg_id->($dst_r);
