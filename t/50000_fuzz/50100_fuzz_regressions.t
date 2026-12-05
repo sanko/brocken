@@ -1263,6 +1263,15 @@ subtest 'wide integer to f64 uses both words' => sub {
     test_stdout( 'typed small negative i128 to f64', $native . 'my i128 $v = -19; my f64 $f = $v; say($f); exit 0;',                "-19.0\n" );
     test_stdout( 'boxed small negative i128 to f64', $native . 'my $v = -19; my i128 $w = $v; my f64 $f = $w; say($f); exit 0;',    "-19.0\n" );
     test_stdout( 'u64 negation promotes to signed i128 before f64 conversion', 'my u64 $v = 19; my f64 $f = -$v; say($f); exit 0;', "-19.0\n" );
+
+    # A u64 is zero-extended to i64 before the signed `sitofp`. On ARM64 that widening emitted MOVZX, which for a
+    # 64-bit source encodes MOV Wd, Wn and clears the upper 32 bits, so any u64 above 2**32 converted as its low
+    # dword (`5000000000` became `705032704`). The high half has to survive.
+    test_stdout(
+        'u64 above 2**32 to f64 keeps its high half',
+        'my u64 $v = 5000000000; my f64 $f = $v; say($f == 5000000000.0); exit 0;',
+        "1\n"
+    );
 };
 subtest 'dynamic wide unbox keeps both words' => sub {
     my $native = "use feature 'brocken_native_types'; ";

@@ -2553,11 +2553,18 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                         );
                     }
                     else {
-                        my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
-                        my $src = $self->_materialize_ext_src( $mbb, $val, $inst->name . '_src' );
+                        my $dst      = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
+                        my $src      = $self->_materialize_ext_src( $mbb, $val, $inst->name . '_src' );
+                        my $src_bits = $val->type ? $val->type->bits : 64;
+
+                        # MOVZX is encoded as MOV Wd, Wn for any source of 32 bits or more, which zeroes the upper
+                        # 32 bits. A 64-bit source is already the complete value -- `zext u64 %x to i64` is only a
+                        # signedness change -- so widening it this way truncated it to its low dword. That turned
+                        # `5330121539357228025` into `-1022641152` before a u64-to-f64 conversion. A plain copy is
+                        # the no-op the width change calls for, matching the x86_64 backend.
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new(
-                                opcode   => 'movzx',
+                                opcode   => $src_bits >= 64 ? 'mov' : 'movzx',
                                 operands => [ $dst, $src ],
                                 comment  => 'zext ' . ( $val->name || $val->value )
                             )
@@ -2614,11 +2621,16 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
                         );
                     }
                     else {
-                        my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
-                        my $src = $self->_materialize_ext_src( $mbb, $val, $inst->name . '_src' );
+                        my $dst      = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
+                        my $src      = $self->_materialize_ext_src( $mbb, $val, $inst->name . '_src' );
+                        my $src_bits = $val->type ? $val->type->bits : 64;
+
+                        # MOVSX is encoded as SXTW for any source of 32 bits or more, which sign-extends only the
+                        # low word of a 64-bit source. A 64-bit value widening to a 64-bit slot is just a copy --
+                        # the same guard the i128 sext path above needs -- so avoid the truncating encoding.
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new(
-                                opcode   => 'movsx',
+                                opcode   => $src_bits >= 64 ? 'mov' : 'movsx',
                                 operands => [ $dst, $src ],
                                 comment  => 'sext ' . ( $val->name || $val->value )
                             )
