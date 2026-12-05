@@ -3,6 +3,7 @@ use feature qw[class];
 no warnings qw[experimental::class experimental::builtin];
 #
 class Brocken v0.0.1 {
+    use Digest::MD5 qw[md5_hex];
     use File::Basename qw[dirname];
     use File::Spec;
     use File::Temp;
@@ -117,7 +118,8 @@ class Brocken v0.0.1 {
     method _read_core_brocken() {
         state %src_cache;
         my $mtime = ( stat($runtime) )[9] // 0;
-        my $key   = "$runtime:$mtime";
+        my $size  = ( -s $runtime )        // 0;
+        my $key   = "$runtime:$mtime:$size";
         unless ( exists $src_cache{$key} ) {
             open my $fh, '<', $runtime or return '';
             local $/;
@@ -125,6 +127,17 @@ class Brocken v0.0.1 {
             close $fh;
         }
         $src_cache{$key};
+    }
+
+    # The back ends cache emitted core-runtime blobs for the life of the process. A caller can construct instances with
+    # different `runtime` files, so the cache key needs the bytes, not just the target: otherwise the first runtime's
+    # machine code is reused for every later runtime on the same platform. The digest is computed once per file version.
+    method _core_runtime_token() {
+        state %cache;
+        my $mtime = ( stat($runtime) )[9] // 0;
+        my $size  = ( -s $runtime )        // 0;
+        my $key   = join "\0", $runtime, $mtime, $size;
+        return $cache{$key} //= md5_hex( $self->_read_core_brocken() );
     }
 
     # A source-level Pod6 opt-in is detected before lexing because the lexer must choose its POD path up front. The
@@ -176,8 +189,9 @@ class Brocken v0.0.1 {
     method compile( $source, $filename = '(eval)', $platform = undef ) {
         state %core_snapshot_cache;
         my $mtime          = ( stat($runtime) )[9] // 0;
+        my $size           = ( -s $runtime )        // 0;
         my $target_is_wasm = ( $self->platform && $self->platform->can('is_wasm') && $self->platform->is_wasm ) ? 1 : 0;
-        my $key = join "\0", $runtime, $mtime, _platform_lowering_key($platform), _platform_lowering_key( $self->platform ), $target_is_wasm, $fuel,
+        my $key = join "\0", $runtime, $mtime, $size, _platform_lowering_key($platform), _platform_lowering_key( $self->platform ), $target_is_wasm, $fuel,
             $mem_limit, $capabilities;
         if ( !exists $core_snapshot_cache{$key} ) {
             my $snapshot;
@@ -201,6 +215,7 @@ class Brocken v0.0.1 {
             $core_snapshot_cache{$key} = $snapshot;
         }
         my $snapshot = $core_snapshot_cache{$key};
+        $codegen->set_core_cache_token( $self->_core_runtime_token ) if $codegen;
         my $lowerer  = Brocken::Katsuro::Lowerer->new(
             module             => Brocken::Lindsay::IR::Module->new( name => 'main' ),
             platform           => $platform,
@@ -256,6 +271,7 @@ class Brocken v0.0.1 {
         builtin::load_module($codegen_class);
         builtin::load_module($linker_class);
         my $lib_codegen = $codegen_class->new( platform => $platform, output => $lib_output );
+        $lib_codegen->set_core_cache_token( $self->_core_runtime_token );
         my $lib_linker  = $linker_class->new( type => 'shared', stack_reserve => $self->stack_reserve, stack_commit => $self->stack_commit );
         my $source      = $args{source}   // '';
         my $filename    = $args{filename} // '(runtime library)';

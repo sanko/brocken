@@ -2,6 +2,7 @@ use v5.42;
 use Test2::V0;
 use blib;
 use Brocken;
+use File::Temp;
 
 # Compiles a snippet and returns the module's rodata map (label -> bytes). `Brocken->compile` seeds it from the lowerer,
 # so this is exactly the map the linker will place and the back end's `lea_rodata` fixups will resolve against.
@@ -76,6 +77,32 @@ subtest 'a second program in one process still runs with correct string output' 
     my ( $rc2, $out2 ) = $run->("my \$s = \"second program\";\nsay(\$s);\nsay( uc(\$s) );\nexit 0;\n");
     is $rc2,  0,                                  'the second program exits cleanly';
     is $out2, "second program\nSECOND PROGRAM\n", 'the second program prints its own literals, not the cached ones';
+};
+subtest 'a different runtime source never reuses another runtime core blobs' => sub {
+
+    # `Brocken->new(runtime => ...)` lets one process compile against more than one runtime. The codegen core cache used
+    # to be keyed only by target and output, so the second runtime silently ran the first runtime's machine code. Give
+    # each copy a helper returning a different value and check which value the linked program actually exits with.
+    my $base = Brocken->DEFAULT_RUNTIME;
+    open my $in, '<', $base or die "open $base: $!";
+    my $source = do { local $/; <$in> };
+    close $in;
+    my $dir = File::Temp->newdir;
+    my @exits;
+    for my $value ( 11, 22 ) {
+        my $runtime = "$dir/runtime-$value.brocken";
+        open my $out, '>', $runtime or die "open $runtime: $!";
+        print {$out} $source, "\npackage Brocken::Runtime {\n    sub cache_probe() : returns(i64) { return $value; }\n}\n";
+        close $out;
+        my $brocken = Brocken->new( runtime => $runtime, output => { dce => 1 } );
+        my $module  = $brocken->compile('exit(Brocken::Runtime::cache_probe());');
+        my $funcs   = $brocken->codegen->emit_functions( $module->functions );
+        my $exe     = $brocken->tmpdir . '/probe' . $brocken->ext;
+        $brocken->linker->write_executable( $exe, $funcs, $brocken->platform );
+        system($exe);
+        push @exits, $? >> 8;
+    }
+    is \@exits, [ 11, 22 ], 'each runtime runs its own core helper';
 };
 done_testing;
 __END__
