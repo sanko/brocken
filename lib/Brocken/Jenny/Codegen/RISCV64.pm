@@ -14,6 +14,9 @@ class Brocken::Jenny::Codegen::RISCV64 v0.0.1 {
     use Brocken::Jenny::Codegen::RISCV64::Encodings qw[:all];
     field $platform : param;
     field $output : param = {};
+    field $core_cache_token : param = '';
+
+    method set_core_cache_token ($token = '') { $core_cache_token = defined $token ? $token : ''; }
 
     method emit_function($ir_func) {
         my $lowerer = Brocken::Jenny::Lowerer::RISCV64->new( platform => $platform );
@@ -52,7 +55,7 @@ class Brocken::Jenny::Codegen::RISCV64 v0.0.1 {
         my $strip    = Brocken::Jenny::Codegen::output_option( $output, 'strip_runtime_lines' );
         my $dce      = Brocken::Jenny::Codegen::output_option( $output, 'dce' );
         my $abi      = Brocken::Jenny::Codegen::runtime_abi_options( $output, $platform );
-        my $plat_key = join '-', $platform->arch, ( $platform->os // '' ), ( $platform->env // '' ), $strip ? 'strip' : 'lines';
+        my $plat_key = Brocken::Jenny::Codegen::core_cache_key( $platform, $output, $core_cache_token );
         my @core_ir;
         my @user_ir;
         my $has_fiber   = 0;

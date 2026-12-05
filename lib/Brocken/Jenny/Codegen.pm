@@ -41,6 +41,23 @@ package Brocken::Jenny::Codegen v0.0.1 {
         return normalize_output_options($opts)->{$name};
     }
 
+    # Emitted core-runtime blobs are cached per process. The key must cover every input that can change their bytes:
+    # the target facts that select lowering, the output options the lowerer consults, and the runtime source identity.
+    # The back ends cannot see the runtime path themselves, so Brocken passes a content token in after reading it.
+    # Omitting the token let a process that switched runtimes reuse the first runtime's machine code; omitting `env` or
+    # `hardware_atomics` did the same for targets/options whose names happened not to include them.
+    sub core_cache_key ( $platform, $output, $token = '' ) {
+        my $opts = normalize_output_options($output);
+        my @facts = (
+            ref($platform) || 'none',
+            ( map { $platform && $platform->can($_) ? ( $platform->$_ // '' ) : '' } qw[arch os env abi_name format] ),
+            $opts->{strip_runtime_lines} ? 'strip' : 'lines',
+            $opts->{hardware_atomics}    ? 'hw'    : 'lock',
+            defined $token ? $token : ''
+        );
+        return join "\x1f", map { my $v = $_; $v =~ s/\x1f/ /g; $v } @facts;
+    }
+
     # The shared-runtime allowlist holds only state-explicit helpers with a pointer/integer ABI and no hidden image
     # state: no image-relative rodata, class tables, exception state, heap/ICB ownership, or user callbacks. Everything
     # else stays in the client image until the shared runtime owns an explicit heap/ICB ABI. This is the single

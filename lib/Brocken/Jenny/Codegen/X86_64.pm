@@ -15,6 +15,9 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
     use Brocken::Jenny::Codegen::X86_64::Encodings qw[:all];
     field $platform : param;
     field $output : param = {};
+    field $core_cache_token : param = '';
+
+    method set_core_cache_token ($token = '') { $core_cache_token = defined $token ? $token : ''; }
 
     sub _is_core_runtime_func($func) {
         my $name = ref($func) ? $func->name : $func;
@@ -190,9 +193,8 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         state %CORE_CACHE;
         my $strip     = Brocken::Jenny::Codegen::output_option( $output, 'strip_runtime_lines' );
         my $dce       = Brocken::Jenny::Codegen::output_option( $output, 'dce' );
-        my $hardware  = Brocken::Jenny::Codegen::output_option( $output, 'hardware_atomics' ) ? 'hw' : 'lock';
         my $abi       = Brocken::Jenny::Codegen::runtime_abi_options( $output, $platform );
-        my $cache_key = join '-', $platform->os, $platform->arch, $strip ? 'strip' : 'lines', $hardware;
+        my $cache_key = Brocken::Jenny::Codegen::core_cache_key( $platform, $output, $core_cache_token );
         my @core_ir;
         my @user_ir;
         my $entry_index = -1;
