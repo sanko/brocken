@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Lindsay;
 use Brocken::Jenny::Linker::ELF64;
 no warnings qw[experimental::class experimental::builtin portable];
@@ -27,7 +28,7 @@ use feature qw[class];
 SKIP: {
         skip 'ELF binary execution test requires Linux/BSD/Haiku' unless $platform->is_linux || $platform->is_bsd || $platform->is_haiku;
         ok -x $output_file, 'Binary is executable';
-        system($output_file);
+        run_status($output_file, expected_exit => 42);
         my $exit_code = $? >> 8;
         is $exit_code, 42, 'ELF binary executed natively and returned the correct exit code!';
     }

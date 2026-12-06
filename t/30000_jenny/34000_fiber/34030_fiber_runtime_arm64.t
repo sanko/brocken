@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Lindsay;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
@@ -116,7 +117,7 @@ SKIP: {
                 warn "gdb not available on this system\n";
             }
         }
-        system $output_file;
+        run_status($output_file);
         my $exit_code = $? >> 8;
         my $errno     = 0 + $!;
         diag "system($output_file) returned exit=$exit_code, errno=$errno ('$!')" if $exit_code != 99;

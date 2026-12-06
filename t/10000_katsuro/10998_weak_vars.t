@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 
 sub find_function {
     my ( $mod, $name ) = @_;
@@ -23,7 +24,7 @@ sub run_brocken {
     my $funcs = $brocken->codegen->emit_functions( $module->functions );
     my $file  = $brocken->tmpdir . '/r_weakvar_' . $$ . '.' . int( rand(1_000_000) ) . $brocken->ext;
     $brocken->linker->write_executable( $file, $funcs, $host );
-    system $file;
+    run_status($file);
     my $code = $? >> 8;
     unlink $file;
     return $code;

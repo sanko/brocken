@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 
@@ -25,7 +26,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/i_multi_class' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is $? >> 8, 42, 'two class instances: sum of fields';
         unlink $file;
     }
@@ -46,7 +47,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/i_writer' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is $? >> 8, 42, 'class with writer method: set and read';
         unlink $file;
     }
@@ -72,7 +73,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/i_many_class' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 45);
         is $? >> 8, 45, '10 class allocations in a loop (0+1+...+9 = 45)';
         unlink $file;
     }
@@ -93,7 +94,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/i_multi_field' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is $? >> 8, 42, 'class with two fields: sum';
         unlink $file;
     }

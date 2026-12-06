@@ -2,7 +2,7 @@ use v5.42;
 use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
-use Test2::Tools::Brocken qw[run_exec];
+use Test2::Tools::Brocken qw[run_status run_exec];
 use Brocken;
 use Brocken::Lindsay;
 no warnings qw[experimental::class experimental::builtin portable];
@@ -366,7 +366,7 @@ SKIP: {
         my $t2 = time;
         diag( 'Test 9b borrow sub: link=' . int( ( $t2 - $t1 ) * 1000 + 0.5 ) . 'ms' );
         ok( -e $output_file, 'Native i128 borrow sub file exists' );
-        system $output_file;
+        run_status($output_file, expected_exit => 255);
         my $exit_code = $? >> 8;
         is( $exit_code, 255, 'Native i128 borrow sub (0-1) returned 255 on ' . $platform->friendly );
         my $t3 = time;
@@ -691,7 +691,7 @@ SKIP: {
         my $t2 = time;
         diag( 'Test 18 sdiv1: link=' . int( ( $t2 - $t1 ) * 1000 + 0.5 ) . 'ms' );
         ok( -e $output_file, 'Native i128 signed div (-42/2) file exists' );
-        system $output_file;
+        run_status($output_file, expected_exit => 235);
         my $exit = $? >> 8;
         is( $exit, 235, 'Native i128 signed div (-42/2) returned 235 (-21) on ' . $platform->friendly );
         my $t3 = time;
@@ -725,7 +725,7 @@ SKIP: {
         my $t2 = time;
         diag( 'Test 19 sdiv2: link=' . int( ( $t2 - $t1 ) * 1000 + 0.5 ) . 'ms' );
         ok( -e $output_file, 'Native i128 signed div (42/-2) file exists' );
-        system $output_file;
+        run_status($output_file, expected_exit => 235);
         my $exit = $? >> 8;
         is( $exit, 235, 'Native i128 signed div (42/-2) returned 235 (-21) on ' . $platform->friendly );
         my $t3 = time;
@@ -796,7 +796,7 @@ SKIP: {
         my $t2 = time;
         diag( 'Test 21 srem: link=' . int( ( $t2 - $t1 ) * 1000 + 0.5 ) . 'ms' );
         ok( -e $output_file, 'Native i128 signed rem (-42%5) file exists' );
-        system $output_file;
+        run_status($output_file, expected_exit => 254);
         my $exit = $? >> 8;
         is( $exit, 254, 'Native i128 signed rem (-42%5) returned 254 (-2) on ' . $platform->friendly );
         my $t3 = time;

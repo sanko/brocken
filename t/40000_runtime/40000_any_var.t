@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 subtest 'Any variable: declare, init, return' => sub {
@@ -17,7 +18,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_any_init' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'Any variable init and return' );
         unlink $file;
     }
@@ -35,7 +36,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_any_arith' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'Any vars unboxed for arithmetic' );
         unlink $file;
     }
@@ -53,7 +54,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_any_reassign' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'Any variable reassignment' );
         unlink $file;
     }
@@ -71,7 +72,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_any_copy' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'Any variable copy between vars' );
         unlink $file;
     }
@@ -89,7 +90,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_any_mixed' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'Any var with i64 var' );
         unlink $file;
     }
@@ -111,7 +112,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_any_loop' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 45);
         is( $? >> 8, 45, 'Any vars in while loop (0+1+...+9 = 45)' );
         unlink $file;
     }
@@ -135,7 +136,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_any_cond' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'Any vars in conditional' );
         unlink $file;
     }

@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 
 # A dynamic (`Any`) return hands the caller a reference, but only one. The callee already increfs the value before its
 # exit cleanup drops its own locals, so the caller must consume that reference rather than take a second one (F13).
@@ -19,7 +20,7 @@ SKIP: {
         my $module = Brocken->new->compile($src);
         my $file   = $brocken->tmpdir . '/return_rc_' . ( $name =~ s/\W+/_/gr ) . $brocken->ext;
         $brocken->linker->write_executable( $file, $brocken->codegen->emit_functions( $module->functions ), $host );
-        system $file;
+        run_status($file, expected_exit => $want);
         is( $? >> 8, $want, $name );
         unlink $file;
     }

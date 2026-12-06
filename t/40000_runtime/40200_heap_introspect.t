@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 #
@@ -43,7 +44,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_intro_init' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'all 7 initial-state checks pass' );
         unlink $file;
     }
@@ -72,7 +73,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_intro_alloc1' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'cursor and line_remaining after single Any allocation' );
         unlink $file;
     }
@@ -97,7 +98,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_intro_alloc3' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'cursor advances 48 after three Any allocations' );
         unlink $file;
     }
@@ -118,7 +119,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_intro_equal' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'heap_cursor == immix_cursor initially' );
         unlink $file;
     }
@@ -149,7 +150,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_intro_blockrem' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'block_remaining decreases by 16 per allocation' );
         unlink $file;
     }
@@ -174,7 +175,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_intro_counts' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'free counts zero after allocations (no decref yet)' );
         unlink $file;
     }
@@ -194,7 +195,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_gc_mem_status_init' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'mem_status: initial state all zeros' );
         unlink $file;
     }
@@ -219,7 +220,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_gc_mem_status_line_full' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'mem_status: bit 0 set when line is full' );
         unlink $file;
     }
@@ -245,7 +246,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_gc_block_decref' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'block-scoped decref frees block-local Any' );
         unlink $file;
     }
@@ -269,7 +270,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_gc_mem_status_free16' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'mem_status: bit 2 set after Any reassignment' );
         unlink $file;
     }
@@ -305,7 +306,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_gc_line_waste' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'line_waste: initial 224, 208 after 1 alloc, 0 at line fill, 240 on new line' );
         unlink $file;
     }
@@ -331,7 +332,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_gc_live_count' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'live_count: 0→1→3 across allocations' );
         unlink $file;
     }
@@ -360,7 +361,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_gc_live_count_dec' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'live_count: 0→1→0 across block-scoped decref' );
         unlink $file;
     }
@@ -385,7 +386,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_gc_if_then' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'then-block Any is freed at the end of the then-block' );
         unlink $file;
     }
@@ -411,7 +412,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_gc_if_else' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'else-block Any is freed at the end of the else-block' );
         unlink $file;
     }
@@ -437,7 +438,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_gc_orassign_borrow' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, '//= promotes a borrowed Any parameter and frees the stored box' );
         unlink $file;
     }
@@ -466,7 +467,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_gc_last_scope' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'break cleanup keeps outer Any alive and frees the loop-body Any once' );
         unlink $file;
     }
@@ -521,7 +522,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_gc_mark_sweep' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'mark_line and sweep_block: 0→1→2→3→4→5→6 marked lines' );
         unlink $file;
     }
@@ -545,7 +546,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_gc_recycle_manual' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'recycle_block: free_blocks_count increments by 1' );
         unlink $file;
     }
@@ -569,7 +570,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_gc_recycle_auto' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'live_count→0 triggers auto-recycle (free_blocks > 0)' );
         unlink $file;
     }
@@ -623,7 +624,7 @@ BROCKEN
         my $funcs  = $brocken->codegen->emit_functions( $module->functions );
         my $file   = $brocken->tmpdir . '/r_gc_multiblock1' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'new block allocated when current block appears full' );
         unlink $file;
     }
@@ -670,7 +671,7 @@ BROCKEN
         my $funcs  = $brocken->codegen->emit_functions( $module->functions );
         my $file   = $brocken->tmpdir . '/r_gc_multiblock2' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'new block preserves old block stats' );
         unlink $file;
     }

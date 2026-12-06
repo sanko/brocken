@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Lindsay;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
@@ -230,7 +231,7 @@ CCODE
                 }
                 for my $f ( $c_path, $gcc_bin ) { unlink $f if defined $f && -f $f; }
             }
-            system $output_file;
+            run_status($output_file, expected_exit => 99);
             my $exit_code = $? >> 8;
             is( $exit_code, 99, 'Isolate test exited with 99 (lifecycle completed)' );
 

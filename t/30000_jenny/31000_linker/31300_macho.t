@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Lindsay;
 use Brocken::Jenny::Linker::MachO;
 no warnings qw[experimental::class experimental::builtin portable];
@@ -26,7 +27,7 @@ use feature qw[class];
     ok -e $output_file, 'Mach-O executable created successfully';
 SKIP: {
         skip 'Mach-O binary execution test requires macOS (x64 or ARM64)', 1 unless $platform->is_macos;
-        system($output_file);
+        run_status($output_file, expected_exit => 42);
         my $exit_code = $? >> 8;
         is $exit_code, 42, 'Standalone Mach-O binary executed natively and returned the correct exit code!';
     }

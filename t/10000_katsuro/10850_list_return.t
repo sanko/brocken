@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Katsuro::AST;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
@@ -21,7 +22,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/list_return' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 7);
         is( $? >> 8, 7, 'list return + unpack gives 3+4=7' );
         unlink $file;
     }
@@ -41,7 +42,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/list_return_3' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 60);
         is( $? >> 8, 60, 'three-element list return gives 10+20+30=60' );
         unlink $file;
     }
@@ -61,7 +62,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/list_one' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'single-element list return gives 42' );
         unlink $file;
     }
@@ -82,7 +83,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/list_expr_elems' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 18);
         is( $? >> 8, 18, 'list with expression elements: (10, 8) sum = 18' );
         unlink $file;
     }
@@ -138,7 +139,7 @@ BROCKEN
             my $module = Brocken->new->compile($src);
             my $file   = $brocken->tmpdir . "/list_kind_$i" . $brocken->ext;
             $brocken->linker->write_executable( $file, $brocken->codegen->emit_functions( $module->functions ), $host );
-            system $file;
+            run_status($file, expected_exit => $want);
             is( $? >> 8, $want, $name );
             unlink $file;
             $i++;
@@ -160,7 +161,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/list_float_eq' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 1);
         is( $? >> 8, 1, 'a float element compares equal to itself' );
         unlink $file;
         my $again = Brocken->new->compile(<<'BROCKEN');
@@ -172,7 +173,7 @@ exit $a == 4611686018427387904 ? 1 : 0;
 BROCKEN
         my $file2 = $brocken->tmpdir . '/list_float_bits' . $brocken->ext;
         $brocken->linker->write_executable( $file2, $brocken->codegen->emit_functions( $again->functions ), $host );
-        system $file2;
+        run_status($file2, expected_exit => 0);
         is( $? >> 8, 0, 'and not equal to its own bit pattern' );
         unlink $file2;
     }

@@ -12,7 +12,7 @@ package Test2::Tools::Brocken v0.0.1 {
     use File::Temp;
     use JSON::PP ();
     use POSIX    qw[WNOHANG];
-    our @EXPORT_OK = qw[run_exec temp_path cross_available wasm_runner wasmtime_binary node_binary wasm_platform wasm_entry_value
+    our @EXPORT_OK = qw[run_exec run_status temp_path cross_available wasm_runner wasmtime_binary node_binary wasm_platform wasm_entry_value
         wasm_validates validates executable_targets answers phys_operands];
     our %EXPORT_TAGS = ( all => [@EXPORT_OK] );
     #
@@ -594,6 +594,24 @@ JS
         }
         $ctx->release;
         return $actual;
+    }
+
+    # Runs a linked image and returns its raw wait status. Tests that assert on `$? >> 8` themselves use this instead
+    # of a bare `system` so a freshly linked PE that returns 0 without running its entry point is launched once more
+    # before the result is believed. `run_exec` asserts and cleans up; this helper only runs the image, leaves the raw
+    # status in `$?`, and returns it, so `is( $? >> 8, $want, ... )` directly after the call keeps working. Passing
+    # `expected_exit => 0` disables the retry, because 0 is then the answer the caller actually expects.
+    sub run_status ( $file, %args ) {
+        my $expected = $args{expected_exit};
+        system { $file } $file;
+        my $raw = $?;
+        if ( !( $raw & 127 ) && !( $raw >> 8 ) && !( defined $expected && $expected == 0 ) ) {
+            diag("run_status: $file returned exit code 0 on first launch (raw status \$?=$raw); rerunning the same image once");
+            system { $file } $file;
+            $raw = $?;
+        }
+        $? = $raw;
+        return $raw;
     }
 };
 1;

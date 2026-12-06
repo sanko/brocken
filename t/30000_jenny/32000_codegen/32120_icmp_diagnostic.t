@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Lindsay;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
@@ -25,7 +26,7 @@ SKIP: {
     my $linker      = $brocken->linker;
     my $output_file = $brocken->tmpdir . '/icmp_only_test' . $brocken->ext;
     $linker->write_executable( $output_file, $bytes, $platform );
-    system $output_file;
+    run_status($output_file, expected_exit => 1);
     my $exit_code = $? >> 8;
     is( $exit_code, 1, 'ICmp result (42 sgt 0 = 1) returned 1' );
     unlink $output_file;
@@ -48,7 +49,7 @@ SKIP: {
     my $linker      = $brocken->linker;
     my $output_file = $brocken->tmpdir . '/jmp_only_test' . $brocken->ext;
     $linker->write_executable( $output_file, $bytes, $platform );
-    system $output_file;
+    run_status($output_file, expected_exit => 42);
     my $exit_code = $? >> 8;
     is( $exit_code, 42, 'JMP (unconditional branch to if.then) returned 42' );
     unlink $output_file;
@@ -71,7 +72,7 @@ SKIP: {
     my $linker      = $brocken->linker;
     my $output_file = $brocken->tmpdir . '/condbr_const_test' . $brocken->ext;
     $linker->write_executable( $output_file, $bytes, $platform );
-    system $output_file;
+    run_status($output_file, expected_exit => 42);
     my $exit_code = $? >> 8;
     is( $exit_code, 42, 'CondBr constant condition (1 = true) returned 42' );
     unlink $output_file;

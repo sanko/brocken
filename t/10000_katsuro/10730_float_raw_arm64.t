@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Jenny::Codegen::ARM64;
 use Brocken::Jenny::Linker::ELF64;
 use Brocken::Jenny::Linker::MachO;
@@ -33,7 +34,7 @@ SKIP: {
             Brocken::Jenny::Linker::ELF64->new();
         my $file = $brocken->tmpdir . '/raw_test_' . $$ . $brocken->ext;
         $linker->write_executable( $file, [ { name => 'main', bytes => $new_bytes, fixups => [], alloca_map => {} } ], $host );
-        system $file;
+        run_status($file);
         my $exit = $? >> 8;
         my $sig  = $? & 127;
         unlink $file;

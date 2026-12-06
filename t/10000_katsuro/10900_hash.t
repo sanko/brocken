@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Katsuro::AST;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
@@ -86,7 +87,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/hash_named_ctor' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 7);
         is( $? >> 8, 7, 'Point->new(x=>3, y=>4) -> x+y=7' );
         unlink $file;
     }
@@ -107,7 +108,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/hash_named_param_ctor' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 11);
         is( $? >> 8, 11, 'Point->new(x=>5, y=>6) with :param -> x+y=11' );
         unlink $file;
     }
@@ -128,7 +129,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/pos_param_ctor' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 13);
         is( $? >> 8, 13, 'Point->new(4, 9) with :param -> 4+9=13' );
         unlink $file;
     }
@@ -149,7 +150,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/mixed_param_ctor' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 13);
         is( $? >> 8, 13, 'Point->new(4, y=>9) -> 4+9=13' );
         unlink $file;
     }

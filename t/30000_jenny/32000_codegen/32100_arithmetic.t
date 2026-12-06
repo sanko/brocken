@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Lindsay;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
@@ -23,7 +24,7 @@ SKIP: {
         skip 'Not native', 1 unless $platform->is_native;
         my $output_file = $brocken->tmpdir . '/arith_test' . $brocken->ext;
         $linker->write_executable( $output_file, $bytes, $platform );
-        system $output_file;
+        run_status($output_file, expected_exit => $name->{expected} & 0xFF);
         my $exit_code = $? >> 8;
         is( $exit_code, $name->{expected} & 0xFF, "$name->{desc}: exit=$name->{expected}" );
         unlink $output_file;
@@ -58,7 +59,7 @@ subtest 'i64 signed division (div)' => sub {
             skip 'Not native', 1 unless $platform->is_native;
             my $f = $brocken->tmpdir . '/arith_div' . $brocken->ext;
             $brocken->linker->write_executable( $f, $bytes, $platform );
-            system $f;
+            run_status($f, expected_exit => $exp & 0xFF);
             is( $? >> 8, $exp & 0xFF, "$desc" );
             unlink $f;
         }
@@ -90,7 +91,7 @@ subtest 'i64 signed remainder (rem)' => sub {
             skip 'Not native', 1 unless $platform->is_native;
             my $f = $brocken->tmpdir . '/arith_rem' . $brocken->ext;
             $brocken->linker->write_executable( $f, $bytes, $platform );
-            system $f;
+            run_status($f, expected_exit => $exp & 0xFF);
             is( $? >> 8, $exp & 0xFF, "$desc" );
             unlink $f;
         }
@@ -121,7 +122,7 @@ subtest 'i64 unsigned division (udiv / urem)' => sub {
             skip 'Not native', 1 unless $platform->is_native;
             my $f = $brocken->tmpdir . '/arith_unsigned' . $brocken->ext;
             $brocken->linker->write_executable( $f, $bytes, $platform );
-            system $f;
+            run_status($f, expected_exit => $exp & 0xFF);
             is( $? >> 8, $exp & 0xFF, "$desc" );
             unlink $f;
         }
@@ -152,7 +153,7 @@ subtest 'i32 signed division and remainder' => sub {
             skip 'Not native', 1 unless $platform->is_native;
             my $f = $brocken->tmpdir . '/arith_i32' . $brocken->ext;
             $brocken->linker->write_executable( $f, $bytes, $platform );
-            system $f;
+            run_status($f, expected_exit => $exp & 0xFF);
             is( $? >> 8, $exp & 0xFF, "$desc" );
             unlink $f;
         }
@@ -185,7 +186,7 @@ subtest 'regression: bitwise ops with negative values' => sub {
             skip 'Not native', 1 unless $platform->is_native;
             my $f = $brocken->tmpdir . '/arith_bitwise' . $brocken->ext;
             $brocken->linker->write_executable( $f, $bytes, $platform );
-            system $f;
+            run_status($f, expected_exit => $exp & 0xFF);
             is( $? >> 8, $exp & 0xFF, "$desc" );
             unlink $f;
         }
@@ -213,7 +214,7 @@ SKIP: {
         my $output_file = $brocken->tmpdir . '/math_test' . $brocken->ext;
         $linker->write_executable( $output_file, $bytes, $platform );
         ok( -x $output_file || $platform->is_windows, 'Math binary exists' );
-        system $output_file;
+        run_status($output_file, expected_exit => 42);
         my $exit_code = $? >> 8;
         is( $exit_code, 42, 'Math binary returned 42 on ' . $platform->friendly );
         unlink $output_file;
