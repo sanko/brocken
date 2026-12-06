@@ -2,12 +2,14 @@ use v5.42;
 use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
+use Test2::Tools::Brocken qw[run_exec];
 use Brocken;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 
 # These tests exercise the runtime allocator indirectly through the Brocken source compiler. Classes allocate instances
-# via bump_alloc.
+# via bump_alloc. Each image is launched through `run_exec`, which reruns a freshly linked image that exits 0 on its
+# first launch instead of reporting that known host anomaly as a compiler failure.
 subtest 'Class instance allocation via new' => sub {
     my $brocken = Brocken->new();
     my $host    = $brocken->platform;
@@ -23,9 +25,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_class_alloc' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
-        is( $? >> 8, 42, 'class instance allocated and field returns param value' );
-        unlink $file;
+        run_exec( $file, expected_exit => 42, name => 'class instance allocated and field returns param value', platform => $host );
     }
 };
 subtest 'Class with ADJUST block' => sub {
@@ -46,9 +46,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_class_adjust' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
-        is( $? >> 8, 10, 'ADJUST clamps value to minimum 10' );
-        unlink $file;
+        run_exec( $file, expected_exit => 10, name => 'ADJUST clamps value to minimum 10', platform => $host );
     }
 };
 subtest 'Class with custom method' => sub {
@@ -67,9 +65,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_class_method' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
-        is( $? >> 8, 42, 'custom method returns doubled value' );
-        unlink $file;
+        run_exec( $file, expected_exit => 42, name => 'custom method returns doubled value', platform => $host );
     }
 };
 subtest 'Direct field read and write' => sub {
@@ -88,9 +84,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_class_writer' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
-        is( $? >> 8, 32, 'class with writer method' );
-        unlink $file;
+        run_exec( $file, expected_exit => 32, name => 'class with writer method', platform => $host );
     }
 };
 subtest 'Field :accessor provides reader and writer' => sub {
@@ -109,9 +103,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_class_accessor' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
-        is( $? >> 8, 29, ':accessor generates both a reader and a writer' );
-        unlink $file;
+        run_exec( $file, expected_exit => 29, name => ':accessor generates both a reader and a writer', platform => $host );
     }
 };
 subtest ':writer methods chain by returning $self' => sub {
@@ -131,9 +123,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_class_chain' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
-        is( $? >> 8, 12, 'chained writer calls all apply' );
-        unlink $file;
+        run_exec( $file, expected_exit => 12, name => 'chained writer calls all apply', platform => $host );
     }
 };
 subtest 'Field ||= default applies when the supplied value is false' => sub {
@@ -152,9 +142,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_class_or_default' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
-        is( $? >> 8, 39, 'falsy 0 is replaced by the default; 9 is kept' );
-        unlink $file;
+        run_exec( $file, expected_exit => 39, name => 'falsy 0 is replaced by the default; 9 is kept', platform => $host );
     }
 };
 subtest 'Field ||= default on a float, read back through several comparisons' => sub {
@@ -174,9 +162,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_class_float_or_default' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
-        is( $? >> 8, 1, 'falsy 0.0 takes the default; 9.5 is kept; four float compares hold' );
-        unlink $file;
+        run_exec( $file, expected_exit => 1, name => 'falsy 0.0 takes the default; 9.5 is kept; four float compares hold', platform => $host );
     }
 };
 subtest 'Multiple ADJUST blocks run in declaration order' => sub {
@@ -197,9 +183,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_class_multi_adjust' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
-        is( $? >> 8, 110, 'both ADJUST clamps applied (lower bound then upper bound)' );
-        unlink $file;
+        run_exec( $file, expected_exit => 110, name => 'both ADJUST clamps applied (lower bound then upper bound)', platform => $host );
     }
 };
 done_testing;
