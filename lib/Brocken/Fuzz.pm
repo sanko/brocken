@@ -2312,6 +2312,7 @@ BROCKEN
     # and a few attempts are made before giving up.  A timeout is reported through the returned error, as before.
     method _system_retry ( $timeout, $code ) {
         my $status;
+        my $timeout_retried = 0;
         for my $attempt ( 1 .. 5 ) {
             my @warn;
             my $err;
@@ -2326,12 +2327,33 @@ BROCKEN
                 } or $err = $@;
                 alarm(0);
             }
-            return { status => $status, error => $err } if $err;
+            if ($err) {
+
+                # A freshly linked image occasionally misses its first launch deadline even though the same bytes run
+                # immediately afterwards. The test helper retries that first-launch anomaly once; do the same here so a
+                # scheduler or antivirus stall is not reported as a compiler failure.
+                if ( $err =~ /fuzz_timeout/ && !$timeout_retried++ ) {
+                    next;
+                }
+                return { status => $status, error => $err };
+            }
             my $spawn_failed = ( $status == -1 ) || grep {/Can't spawn/} @warn;
             return { status => $status, error => undef } unless $spawn_failed;
             select undef, undef, undef, 0.05 * $attempt;
         }
         return { status => $status, error => "spawn failed: $!" };
+    }
+
+    # A timed-out child can still hold its image open on Windows. Give the OS a moment to release it instead of
+    # warning from an unlink that nobody can act on; a genuinely stuck process is reported by the exec timeout itself.
+    sub _unlink_file ($file) {
+        return 1 unless defined $file && length $file && -e $file;
+        for my $attempt ( 1 .. 5 ) {
+            return 1 if unlink $file;
+            return 1 unless -e $file;
+            select undef, undef, undef, 0.05 * $attempt;
+        }
+        return 0;
     }
 
     # Run a compiled executable, optionally with args and output capture.
@@ -2367,14 +2389,14 @@ BROCKEN
                 local $/;
                 $stdout = <$fh> // '';
                 close $fh;
-                unlink $out_file;
+                _unlink_file($out_file);
             }
             if ( defined $err_file && -e $err_file ) {
                 open my $fh, '<', $err_file or die "Cannot read $err_file: $!";
                 local $/;
                 $stderr = <$fh> // '';
                 close $fh;
-                unlink $err_file;
+                _unlink_file($err_file);
             }
         }
         else {
@@ -2438,7 +2460,7 @@ BROCKEN
         $self->_release_funcs($funcs);
         undef $funcs;
         if ( my $err = $@ ) {
-            unlink $file if $file;
+            _unlink_file($file);
             return { %$result, status => 'link_fail', reason => "Link: $err" };
         }
         my $want_stdout = exists $program->{expected_stdout};
@@ -2460,15 +2482,15 @@ BROCKEN
                 copy( $file, $exe_path ) if -e $file;
                 warn "CAPTURED bad exe: source=$src_path exe=$exe_path\n";
             }
-            unlink $file if $file;
+            _unlink_file($file);
             my $reason = $exec_result->{error} =~ /fuzz_timeout/ ? "Exec: timeout" : "Exec: $exec_result->{error}";
             return { %$result, status => 'exec_fail', reason => $reason };
         }
         unless ( defined $exec_result->{exit_code} ) {
-            unlink $file if $file;
+            _unlink_file($file);
             return { %$result, status => 'exec_fail', reason => 'System could not spawn process' };
         }
-        unlink $file if $file;
+        _unlink_file($file);
         if ( $program->{capture_stdout} ) { $result->{stdout} = $exec_result->{stdout} }
         if ( $program->{capture_stderr} ) { $result->{stderr} = $exec_result->{stderr} }
         my $exit_code       = $exec_result->{exit_code};
