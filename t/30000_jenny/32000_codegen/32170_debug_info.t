@@ -1,7 +1,7 @@
 use v5.42;
 use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
-use Test2::Tools::Brocken qw[run_exec temp_path executable_targets wasm_validates wasm_runner wasm_entry_value];
+use Test2::Tools::Brocken qw[run_status run_exec temp_path executable_targets wasm_validates wasm_runner wasm_entry_value];
 use blib;
 use Brocken;
 use Brocken::Katsuro::Platform;
@@ -92,7 +92,7 @@ BROCKEN
             my $file = File::Spec->catfile( $l->tmpdir, "debug_lv$lv" . $l->ext );
             $l->linker->write_executable( $file, $funcs, $host );
             ok( -e $file, "level $lv: binary written" );
-            system $file;
+            run_status($file, expected_exit => 30);
             is( $? >> 8, 30, "level $lv: result 30" );
             unlink $file;
         }
@@ -256,7 +256,7 @@ BROCKEN
             my $file = File::Spec->catfile( $l->tmpdir, "struct_die_lv$lv" . $l->ext );
             $l->linker->write_executable( $file, $funcs, $host );
             ok -e $file, "level $lv: binary written";
-            system $file;
+            run_status($file, expected_exit => 255);
 
             if ( $? >> 8 == 255 ) {
                 my $info = _binary_info($file);
@@ -292,7 +292,7 @@ BROCKEN
             my $file = File::Spec->catfile( $brocken->tmpdir, "coff_lv$lv" . $brocken->ext );
             $brocken->linker->write_executable( $file, $funcs, $host );
             ok -e $file, "level $lv: binary written";
-            system $file;
+            run_status($file, expected_exit => 255);
             if ( $? >> 8 == 255 ) {
                 my $info = _binary_info($file);
                 diag "Spawn failed for '$file': \$!=$! \$^E=$^E $info";

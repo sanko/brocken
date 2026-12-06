@@ -4,6 +4,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Lindsay;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
@@ -84,7 +85,7 @@ SKIP: {
         my $output_file = $brocken->tmpdir . "/i128_icmp_${pred}_native" . $brocken->ext;
         $linker->write_executable( $output_file, $bytes, $platform );
         ok( -e $output_file, "Native i128 icmp $desc file exists" );
-        system $output_file;
+        run_status($output_file, expected_exit => $expected ? 42 : 0);
         my $exit_code = $? >> 8;
         is( $exit_code, $expected ? 42 : 0, "Native i128 icmp $desc returned " . ( $expected ? 42 : 0 ) . " on " . $platform->friendly );
         unlink $output_file if -e $output_file;
@@ -153,7 +154,7 @@ SKIP: {
         my $output_file = $brocken->tmpdir . "/i128_icmp_large_${pred}_native" . $brocken->ext;
         $linker->write_executable( $output_file, $bytes, $platform );
         ok( -e $output_file, "Native i128 icmp $desc file exists" );
-        system $output_file;
+        run_status($output_file, expected_exit => $expected ? 42 : 0);
         my $exit_code = $? >> 8;
         is( $exit_code, $expected ? 42 : 0, "Native i128 icmp $desc returned " . ( $expected ? 42 : 0 ) . " on " . $platform->friendly );
         unlink $output_file if -e $output_file;

@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 subtest 'Return constant' => sub {
@@ -14,7 +15,7 @@ SKIP: {
         my $funcs  = $brocken->codegen->emit_functions( $module->functions );
         my $file   = $brocken->tmpdir . '/e2e_ret_const' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'exit 42' );
         unlink $file;
     }
@@ -33,7 +34,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_vars' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, '10 + 32 = 42' );
         unlink $file;
     }
@@ -50,7 +51,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_arith' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 7);
         is( $? >> 8, 7, '1 + 2 * 3 = 7' );
         unlink $file;
     }
@@ -71,7 +72,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_if' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'if branch taken' );
         unlink $file;
     }
@@ -92,7 +93,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_else' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'else branch taken' );
         unlink $file;
     }
@@ -114,7 +115,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_while' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 45);
         is( $? >> 8, 45, 'sum 0..9 = 45' );
         unlink $file;
     }
@@ -134,7 +135,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_cmp' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 2);
         is( $? >> 8, 2, 'a != b is true' );
         unlink $file;
     }
@@ -153,7 +154,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_call' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'helper() returned 42' );
         unlink $file;
     }
@@ -178,7 +179,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_fact' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 120);
         is( $? >> 8, 120, '5! = 120' );
         unlink $file;
     }
@@ -196,7 +197,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_not' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, '!0 is true' );
         unlink $file;
     }
@@ -216,7 +217,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_class_reader' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'class with reader method' );
         unlink $file;
     }
@@ -237,7 +238,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_class_writer' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 32);
         is( $? >> 8, 32, 'class with writer method' );
         unlink $file;
     }
@@ -260,7 +261,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_class_adjust' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 10);
         is( $? >> 8, 10, 'ADJUST clamps value to minimum 10' );
         unlink $file;
     }
@@ -281,7 +282,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_class_method' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'custom method returns doubled value' );
         unlink $file;
     }
@@ -301,7 +302,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_field_read' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'direct field read returns param value' );
         unlink $file;
     }
@@ -322,7 +323,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_field_write' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'field write then read returns written value' );
         unlink $file;
     }
@@ -343,7 +344,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_implicit_main' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'implicit main returns 42' );
         unlink $file;
     }
@@ -369,7 +370,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_array_sum' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 150);
         is( $? >> 8, 150, 'sum of array elements 10+20+30+40+50 = 150' );
         unlink $file;
     }
@@ -393,7 +394,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_array_feature' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 6);
         is( $? >> 8, 6, 'array sum with feature flag = 6' );
         unlink $file;
     }
@@ -415,7 +416,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_bitwise' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 61);
 
         # band(255,15)=15, bor(240,15)=255, bxor(255,15)=240,
         # shl(1,4)=16, shr(255,4)=15
@@ -441,7 +442,7 @@ BROCKEN
             my $funcs = $brocken->codegen->emit_functions( $module->functions );
             my $file  = $brocken->tmpdir . '/e2e_syscall_discard' . $brocken->ext;
             $brocken->linker->write_executable( $file, $funcs, $host );
-            system $file;
+            run_status($file, expected_exit => 42);
             is( $? >> 8, 42, 'syscall does not crash, program continues' );
             unlink $file;
         };
@@ -453,7 +454,7 @@ BROCKEN
             my $funcs = $brocken->codegen->emit_functions( $module->functions );
             my $file  = $brocken->tmpdir . '/e2e_syscall_retval' . $brocken->ext;
             $brocken->linker->write_executable( $file, $funcs, $host );
-            system $file;
+            run_status($file);
 
             # Cannot predict syscall return value (OS-specific), but it must
             # complete without crashing and produce some exit code 0-255
@@ -478,7 +479,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_syscall_by_name' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
 
         # Platform resolves "exit" to the correct syscall number for this OS.
         # The exit syscall terminates the process with the given code (42).
@@ -502,7 +503,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_libc_abs' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'libc("abs", -42) returns 42' );
         unlink $file;
     }
@@ -525,7 +526,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_libc_exit' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 99);
         is( $? >> 8, 99, 'libc("_exit", 99) exits with code 99' );
         unlink $file;
     }
@@ -548,7 +549,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_break' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 6);
         is( $? >> 8, 6, 'last after 5 iterations (s=6)' );
         unlink $file;
     }
@@ -571,7 +572,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_continue' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 25);
         is( $? >> 8, 25, 'next skips even numbers (sum odds 1..9 = 25)' );
         unlink $file;
     }
@@ -590,7 +591,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/e2e_ternary' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 45);
         is( $? >> 8, 45, 'ternary: $a?42:0 + $b?99:3 = 42+3 = 45' );
         unlink $file;
     }

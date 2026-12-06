@@ -2,6 +2,7 @@ use v5.42;
 use Test2::V0;
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use File::Temp;
 
 # Compiles a snippet and returns the module's rodata map (label -> bytes). `Brocken->compile` seeds it from the lowerer,
@@ -99,7 +100,7 @@ subtest 'a different runtime source never reuses another runtime core blobs' => 
         my $funcs   = $brocken->codegen->emit_functions( $module->functions );
         my $exe     = $brocken->tmpdir . '/probe' . $brocken->ext;
         $brocken->linker->write_executable( $exe, $funcs, $brocken->platform );
-        system($exe);
+        run_status($exe);
         push @exits, $? >> 8;
     }
     is \@exits, [ 11, 22 ], 'each runtime runs its own core helper';

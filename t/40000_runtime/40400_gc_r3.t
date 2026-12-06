@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 
@@ -43,7 +44,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r3_gc_flags' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'get_gc_flags/set_gc_flags round-trip passes' );
         unlink $file;
     }
@@ -76,7 +77,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r3_push_suspect' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'push_suspect_buffer adds entry and sets flags' );
         unlink $file;
     }
@@ -101,7 +102,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r3_push_dedup' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'push_suspect_buffer skips already-buffered objects' );
         unlink $file;
     }
@@ -130,7 +131,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r3_pop_suspect' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'pop_suspect_buffer returns obj and clears Buffered flag' );
         unlink $file;
     }
@@ -149,7 +150,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r3_pop_empty' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'pop_suspect_buffer from empty buffer returns 0' );
         unlink $file;
     }
@@ -184,7 +185,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r3_lifo' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'push/pop LIFO order verified' );
         unlink $file;
     }
@@ -205,7 +206,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r3_drain_empty' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'gc_drain on empty buffer is a no-op' );
         unlink $file;
     }
@@ -229,7 +230,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r3_drain_clears' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'gc_drain clears the suspect buffer' );
         unlink $file;
     }
@@ -254,7 +255,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r3_drain_reachable' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'gc_drain marks reachable suspects as Black, preserving them' );
         unlink $file;
     }
@@ -287,7 +288,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r3_drain_multi' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'gc_drain with multiple reachable suspects preserves all' );
         unlink $file;
     }
@@ -309,7 +310,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r3_decref_suspect' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'decref with RC > 0 pushes to suspect buffer without crash' );
         unlink $file;
     }
@@ -333,7 +334,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r3_alloc_stress' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 10);
         is( $? >> 8, 10, '10 alloc/dealloc cycles stress bump_alloc' );
         unlink $file;
     }

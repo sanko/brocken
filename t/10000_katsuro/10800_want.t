@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Katsuro::AST;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
@@ -15,7 +16,7 @@ SKIP: {
         my $funcs  = $brocken->codegen->emit_functions( $module->functions );
         my $file   = $brocken->tmpdir . '/want_type_match' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 1);
         is( $? >> 8, 1, 'want(i64) is 1 when return type is i64' );
         unlink $file;
     }
@@ -29,7 +30,7 @@ SKIP: {
         my $funcs  = $brocken->codegen->emit_functions( $module->functions );
         my $file   = $brocken->tmpdir . '/want_type_mismatch' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'want(f64) is 0 when return type is i64' );
         unlink $file;
     }
@@ -43,7 +44,7 @@ SKIP: {
         my $funcs  = $brocken->codegen->emit_functions( $module->functions );
         my $file   = $brocken->tmpdir . '/want_scalar' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 1);
         is( $? >> 8, 1, 'want("scalar") is 1 at top level' );
         unlink $file;
     }
@@ -57,7 +58,7 @@ SKIP: {
         my $funcs  = $brocken->codegen->emit_functions( $module->functions );
         my $file   = $brocken->tmpdir . '/want_list' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'want("list") is 0 at top level' );
         unlink $file;
     }
@@ -71,7 +72,7 @@ SKIP: {
         my $funcs  = $brocken->codegen->emit_functions( $module->functions );
         my $file   = $brocken->tmpdir . '/want_void' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'want("void") is 0 at top level' );
         unlink $file;
     }
@@ -90,7 +91,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/want_cross_func' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 1);
         is( $? >> 8, 1, 'want(i64) in function that returns i64' );
         unlink $file;
     }

@@ -6,7 +6,7 @@ use Brocken::Katsuro;
 use Brocken::Katsuro::Platform;
 use Brocken::Lindsay;
 use Brocken::Jenny;
-use Test2::Tools::Brocken qw[run_exec cross_available temp_path];
+use Test2::Tools::Brocken qw[run_status run_exec cross_available temp_path];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 
@@ -121,6 +121,6 @@ sub run {
     my $funcs  = $brocken->codegen->emit_functions( $module->functions );
     my $file   = $brocken->tmpdir . '/shuffle' . $brocken->ext;
     $brocken->linker->write_executable( $file, $funcs, $brocken->platform );
-    system $file;
+    run_status($file);
     return $? >> 8;
 }

@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::ICB;
 use Brocken::Lindsay;
 no warnings qw[experimental::class experimental::builtin portable];
@@ -83,7 +84,7 @@ SKIP: {
         my $output_file = $brocken->tmpdir . '/fiber_guard_graceful' . $brocken->ext;
         $brocken->linker->write_executable( $output_file, $funcs, $platform );
         ok( -f $output_file, 'fiber guard executable exists' ) or do { unlink $output_file if -f $output_file; skip 'no binary', 0 };
-        system $output_file;
+        run_status($output_file, expected_exit => 77);
         is( $? >> 8, 77, 'deep fiber recursion hit the guard: worker saw err_code=6 and yielded 77' );
         unlink $output_file;
     };
@@ -155,7 +156,7 @@ SKIP: {
         my $output_file = $brocken->tmpdir . '/fiber_guard_catch' . $brocken->ext;
         $brocken->linker->write_executable( $output_file, $funcs, $platform );
         ok( -f $output_file, 'fiber catch executable exists' ) or do { unlink $output_file if -f $output_file; skip 'no binary', 0 };
-        system $output_file;
+        run_status($output_file, expected_exit => 77);
         is( $? >> 8, 77, 'guard longjmp to the fiber handler: catch saw err_code=6 and yielded 77' );
         unlink $output_file;
     };

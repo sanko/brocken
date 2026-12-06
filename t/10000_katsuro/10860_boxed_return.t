@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 
@@ -20,7 +21,7 @@ SKIP: {
         my $module = Brocken->new->compile($src);
         my $file   = $brocken->tmpdir . '/boxed_return_' . ( $name =~ s/\W+/_/gr ) . $brocken->ext;
         $brocken->linker->write_executable( $file, $brocken->codegen->emit_functions( $module->functions ), $host );
-        system $file;
+        run_status($file, expected_exit => $want);
         is( $? >> 8, $want, $name );
         unlink $file;
     }

@@ -2,6 +2,7 @@ use v5.42;
 use Test2::V0;
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Lindsay;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
@@ -42,7 +43,7 @@ SKIP: {
     my $output_file = $brocken->tmpdir . '/leaf_test' . $brocken->ext;
     $linker->write_executable( $output_file, $bytes, $platform );
     ok( -x $output_file || $platform->is_windows, 'Leaf binary exists' );
-    system $output_file;
+    run_status($output_file, expected_exit => 42);
     my $exit_code = $? >> 8;
     is( $exit_code, 42, 'Leaf binary returned 42' );
     unlink $output_file;

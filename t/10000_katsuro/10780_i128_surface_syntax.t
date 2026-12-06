@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 
@@ -64,7 +65,7 @@ sub answers ( $brocken, $src, $want, $name ) {
     my $funcs = $brocken->codegen->emit_functions( $module->functions );
     my $file  = $brocken->tmpdir . '/i128syn' . $brocken->ext;
     $brocken->linker->write_executable( $file, $funcs, $brocken->platform );
-    system $file;
+    run_status($file, expected_exit => $want);
     is( $? >> 8, $want, $name );
     unlink $file;
     return;

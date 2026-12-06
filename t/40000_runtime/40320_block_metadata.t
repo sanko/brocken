@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 
@@ -31,7 +32,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r22_clear_bitmap' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'clear_block_bitmap zeros four words' );
         unlink $file;
     }
@@ -80,7 +81,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r22_find_free_line' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'find_free_line returns first unmarked line' );
         unlink $file;
     }
@@ -107,7 +108,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r22_find_full' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'find_free_line returns -1 when all 128 lines marked' );
         unlink $file;
     }
@@ -141,7 +142,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r22_find_start_idx' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'find_free_line respects start_idx' );
         unlink $file;
     }
@@ -170,7 +171,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r22_next_free' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'get_next_free and set_next_free work correctly' );
         unlink $file;
     }
@@ -195,7 +196,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r22_init_mark' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, '_init marks Line 0 in bitmap' );
         unlink $file;
     }
@@ -234,7 +235,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r22_alloc_mark' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'bump_alloc marks lines when advancing' );
         unlink $file;
     }
@@ -267,7 +268,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r22_reuse_line' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'bump_alloc reuses free line via find_free_line' );
         unlink $file;
     }
@@ -306,7 +307,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r22_legacy_fallback' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'bump_alloc falls back to legacy heap when bitmap full' );
         unlink $file;
     }
@@ -346,7 +347,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r22_recycle' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'recycle_block clears bitmap and resets next_free' );
         unlink $file;
     }
@@ -386,7 +387,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r22_sweep_reclaim' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'full sweep-reclaim cycle produces clean recycled block' );
         unlink $file;
     }
@@ -417,7 +418,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r22_lc_multiline' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is $? >> 8, 0, 'live_count tracks allocations across line advances';
         unlink $file;
     }
@@ -451,7 +452,7 @@ BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_r22_nf_advance' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         is( $? >> 8, 0, 'next_free advances when bump_alloc reuses a free line' );
         unlink $file;
     }
