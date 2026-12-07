@@ -7,8 +7,29 @@ use Brocken;
 use Brocken::Lindsay;
 use Brocken::Jenny::IsolateHeap;
 use Brocken::ICB qw[SIZE];
+use Brocken::Katsuro::Platform;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
+
+# The anonymous bit differs per OS, and a wrong value is not a soft failure: on macOS/BSDs 0x10 is MAP_FIXED, so the
+# mapping lands at address zero and the seeder writes through MAP_FAILED. Pin the exact word each target needs.
+subtest 'mmap flags use the platform anonymous mapping bit' => sub {
+    my %expected = (
+        'x86_64-pc-linux-gnu'        => 0x22,
+        'x86_64-pc-haiku-elf'        => 0x0A,
+        'x86_64-pc-solaris-elf'      => 0x102,
+        'x86_64-apple-darwin-macho'  => 0x1002,
+        'x86_64-pc-freebsd-elf'      => 0x1002,
+        'x86_64-pc-netbsd-elf'       => 0x1002,
+        'x86_64-pc-openbsd-elf'      => 0x1002,
+        'x86_64-pc-dragonflybsd-elf' => 0x1002,
+        'x86_64-pc-midnightbsd-elf'  => 0x1002,
+    );
+    for my $triple ( sort keys %expected ) {
+        my $platform = Brocken::Katsuro::Platform::parse($triple);
+        is( Brocken::Jenny::IsolateHeap::_mmap_flags($platform), $expected{$triple}, "$triple uses the right anonymous bit" );
+    }
+};
 SKIP: {
     my $brocken = Brocken->new();
     my $host    = $brocken->platform;
