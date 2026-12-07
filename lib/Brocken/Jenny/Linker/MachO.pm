@@ -42,35 +42,44 @@ class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
         if ( $platform->is_arm64 ) {
             require Brocken::Jenny::Codegen::ARM64::Inst;
             my $add_imm = \&Brocken::Jenny::Codegen::ARM64::Inst::add_imm;
-            my $ldr_64  = \&Brocken::Jenny::Codegen::ARM64::Inst::ldr_64;
             my $str_64  = \&Brocken::Jenny::Codegen::ARM64::Inst::str_64;
+
+            # LC_MAIN calls the entry point like C `main(argc, argv, envp, apple)`: the arguments arrive in x0/x1/x2/x3,
+            # not on the stack the way a Linux `_start` lays them out. Store argc and argv straight from their registers.
             my $save_sp = $add_imm->( 19, 31, 0 );                                                                     # mov x19, sp
             my $sub     = 0xD1000000 | ( 1 << 22 ) | ( 0x100 << 10 ) | ( 31 << 5 ) | 31;
             my $add     = $add_imm->( 3, 31, 0 );                                                                      # mov x3, sp -- ICB base
-            my $argc    = $ldr_64->( 1, 19, 0 );                                                                       # ldr x1, [x19]
-            my $argv    = $add_imm->( 2, 19, 8 );                                                                      # add x2, x19, #8
-            my $st_argc = $str_64->( 1,  3, Brocken::ICB::PROCESS_ARGC() );
-            my $st_argv = $str_64->( 2,  3, Brocken::ICB::PROCESS_ARGV() );
+            my $st_argc = $str_64->( 0,  3, Brocken::ICB::PROCESS_ARGC() );
+            my $st_argv = $str_64->( 1,  3, Brocken::ICB::PROCESS_ARGV() );
             my $st_envc = $str_64->( 31, 3, Brocken::ICB::PROCESS_ENVC() );
             my $st_envp = $str_64->( 31, 3, Brocken::ICB::PROCESS_ENVP() );
             my $heap    = $add_imm->( 0, 3, 0 );                                                                       # mov x0, x3
+
+            # Thirteen words leave the call five words ahead of the entry point, so the displacement stays 20 bytes. The
+            # ADRP page is now at byte 36.
             my $bl      = Brocken::Jenny::Codegen::ARM64::Inst::bl( 20 + ( $func_offsets->{_BROCKEN_ENTRY} // 0 ) );
-            my $adrp    = Brocken::Jenny::Codegen::ARM64::Inst::adrp( 8, $got_exit, $text_rva + 44 );
+            my $adrp    = Brocken::Jenny::Codegen::ARM64::Inst::adrp( 8, $got_exit, $text_rva + 36 );
             my $ldr     = Brocken::Jenny::Codegen::ARM64::Inst::ldr_64( 8, 8, $got_exit & 0xFFF );
             my $blr     = Brocken::Jenny::Codegen::ARM64::Inst::blr(8);
             my $brk     = Brocken::Jenny::Codegen::ARM64::Inst::brk(0);
-            return pack 'V15', $save_sp, $sub, $add, $argc, $argv, $st_argc, $st_argv, $st_envc, $st_envp, $heap, $bl, $adrp, $ldr, $blr, $brk;
+            return pack 'V13', $save_sp, $sub, $add, $st_argc, $st_argv, $st_envc, $st_envp, $heap, $bl, $adrp, $ldr, $blr, $brk;
         }
-        my $stub = pack 'C3 C4 C3 V C3', 0x49, 0x89, 0xE4,    # mov r12, rsp
-            0x48, 0x83, 0xE4, 0xF0,                           # and rsp, -16
-            0x48, 0x81, 0xEC, 0x10_00_00,                     # sub rsp, HEAP_SIZE
-            0x48, 0x89, 0xE7;                                 # mov rdi, rsp
-        $stub .= pack 'C4',     0x49, 0x8B, 0x04, 0x24;                            # mov rax, [r12]
-        $stub .= pack 'C5',     0x49, 0x8D, 0x54, 0x24, 0x08;                      # lea rdx, [r12+8]
-        $stub .= pack 'C3 V',   0x49, 0x89, 0x87, Brocken::ICB::PROCESS_ARGC();    # mov [rdi+argc], rax
-        $stub .= pack 'C3 V',   0x49, 0x89, 0x97, Brocken::ICB::PROCESS_ARGV();    # mov [rdi+argv], rdx
+
+        # LC_MAIN hands the x86-64 entry point argc in rdi and argv in rsi. Keep both in scratch registers while the
+        # stack becomes the ICB.
+        my $stub = pack 'C6', 0x4C, 0x8B, 0xC7,    # mov r8, rdi -- argc
+            0x4C, 0x8B, 0xCE;                      # mov r9, rsi -- argv
+        $stub .= pack 'C4 C3 V C3', 0x48, 0x83, 0xE4, 0xF0,    # and rsp, -16
+            0x48, 0x81, 0xEC, 0x10_00_00,                      # sub rsp, HEAP_SIZE
+            0x48, 0x89, 0xE7;                                  # mov rdi, rsp
+        $stub .= pack 'C3',     0x49, 0x8B, 0xC0;                           # mov rax, r8
+        $stub .= pack 'C3',     0x49, 0x8B, 0xD1;                           # mov rdx, r9
+        $stub .= pack 'C3 V',   0x48, 0x89, 0x87, Brocken::ICB::PROCESS_ARGC();    # mov [rdi+argc], rax
+        $stub .= pack 'C3 V',   0x48, 0x89, 0x97, Brocken::ICB::PROCESS_ARGV();    # mov [rdi+argv], rdx
         $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVC(), 0;
         $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVP(), 0;
+
+        # The runtime derives envp from argv's NULL terminator, so no instruction here does 64-bit argc arithmetic.
 
         # Calculate call main target dynamically
         my $final_len      = length($stub) + 5 + 3 + 6 + 2;
