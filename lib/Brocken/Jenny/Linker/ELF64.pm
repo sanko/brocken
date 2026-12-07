@@ -457,27 +457,49 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             @debug_data{ keys $unwind_sections->%* } = values $unwind_sections->%*;
             $self->set_debug_data( \%debug_data );
         }
+        my $extra_data = $platform->is_bsd ? 32 : ( $platform->is_haiku ? 8 : 0 );
+        my $text_len   = length($code_bytes) + $entry_stub_len;
         if ( !defined $self->layout ) {
-            my $extra_data = $platform->is_bsd ? 32 : ( $platform->is_haiku ? 8 : 0 );
-            $self->pre_layout( length($code_bytes) + $entry_stub_len, $extra_data, $platform, $self->debug_level );
+            $self->pre_layout( $text_len, $extra_data, $platform, $self->debug_level );
         }
         else {
-            # Update text size and recalculate layout so all subsequent RVA lookups (e.g. import_rva, got_rva) reflect
-            # the current code size.
-            $self->layout->get('.text')->{size} = length($code_bytes) + $entry_stub_len;
+            my $dd = $self->debug_data;
 
-            # Update .rodata size to match current rodata content.  Without this, stale size=0 from a prior empty-rodata
-            # compilation causes .calculate() to place .interp (and other sections) at the same offset as .rodata.
-            # The section-output loop then writes .rodata payload first, then .interp overwrites it, making string
-            # constants read as the dynamic linker path.
-            my $_rd = $self->layout->get('.rodata');
-            if ($_rd) {
-                my $_rodata_size = length( join( '', map { $self->rodata->{$_} } sort keys $self->rodata->%* ) );
-                $_rd->{size} = $_rodata_size || 1;
+            # A reused linker must rebuild the layout when this image introduces unwind tables the first one lacked,
+            # otherwise no section ever gets reserved for them.
+            my $want_unwind = length( $dd->{'.eh_frame'} // '' ) ? 1 : 0;
+            my $have_unwind = $self->layout->get('.eh_frame') ? 1 : 0;
+            if ( $want_unwind != $have_unwind ) {
+                $self->clear_layout;
+                $self->pre_layout( $text_len, $extra_data, $platform, $self->debug_level );
             }
-            if ( my $_bs = $self->layout->get('.brk_sym') )  { $_bs->{size} = $self->brk_sym_size()  || 4; }
-            if ( my $_bl = $self->layout->get('.brk_line') ) { $_bl->{size} = $self->brk_line_size() || 16; }
-            $self->layout->calculate( $self->layout->section_align );
+            else {
+                # Update text size and recalculate layout so all subsequent RVA lookups (e.g. import_rva, got_rva)
+                # reflect the current code size.
+                $self->layout->get('.text')->{size} = $text_len;
+
+                # Update .rodata size to match current rodata content.  Without this, stale size=0 from a prior
+                # empty-rodata compilation causes .calculate() to place .interp (and other sections) at the same
+                # offset as .rodata. The section-output loop then writes .rodata payload first, then .interp
+                # overwrites it, making string constants read as the dynamic linker path.
+                my $_rd = $self->layout->get('.rodata');
+                if ($_rd) {
+                    my $_rodata_size = length( join( '', map { $self->rodata->{$_} } sort keys $self->rodata->%* ) );
+                    $_rd->{size} = $_rodata_size || 1;
+                }
+                if ( my $_bs = $self->layout->get('.brk_sym') )  { $_bs->{size} = $self->brk_sym_size()  || 4; }
+                if ( my $_bl = $self->layout->get('.brk_line') ) { $_bl->{size} = $self->brk_line_size() || 16; }
+
+                # The unwind tables are regenerated from the current image's frame descriptors on every write, so a
+                # linker reused across compilations must not keep the size reserved for the first image. A later
+                # image with more functions would otherwise die writing its own .eh_frame payload.
+                for my $name ( '.eh_frame', '.eh_frame_hdr', '.gcc_except_table' ) {
+                    my $sec = $self->layout->get($name);
+                    next unless $sec;
+                    $sec->{size} = length( $dd->{$name} // '' ) || 1;
+                }
+                $self->layout->calculate( $self->layout->section_align );
+            }
         }
         my $l          = $self->layout;
         my $elf_type   = $shared ? 3 : ( $is_pie ? 3 : 2 );    # ET_DYN (3) for PIE, ET_EXEC (2) for static
