@@ -1016,11 +1016,13 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             push @libs, $library unless grep { $_ eq $library } @libs;
         }
 
-        # Native EH links libgcc even for programs with no landing pads: the runtime helpers that call _Unwind_* are
-        # emitted with every native-EH image, so an otherwise valid program without .gcc_except_table still needs the
-        # unwind library at load time.
+        # Native EH links the unwinder even for programs with no landing pads: the runtime helpers that call _Unwind_*
+        # are emitted with every native-EH image, so an otherwise valid program without .gcc_except_table still needs
+        # the unwind library at load time. Most ELF platforms get GCC's runtime; OpenBSD has no libgcc and names
+        # libc++abi (which embeds libunwind) instead.
         if ( length( $self->debug_data->{'.gcc_except_table'} // '' ) || grep {/^_Unwind_/} @imports ) {
-            push @libs, 'libgcc_s.so.1' unless grep { $_ eq 'libgcc_s.so.1' } @libs;
+            my $unwind = $platform->unwind_library_name;
+            push @libs, $unwind if defined $unwind && length $unwind && !grep { $_ eq $unwind } @libs;
         }
         my $dynstr = "\0";
         my %str_off;
