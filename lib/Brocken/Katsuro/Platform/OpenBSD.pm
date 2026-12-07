@@ -6,6 +6,7 @@ class Brocken::Katsuro::Platform::OpenBSD v0.0.1 : isa(Brocken::Katsuro::Platfor
     method libc_name()       {'libc.so.98.1'}
     method libpthread_name() {'libpthread.so'}
     method interpreter()     {'/usr/libexec/ld.so'}
+    method errno_location_name() {'__errno'}
 
     # OpenBSD uses its own syscall numbering lineage (derived from 4.4BSD with local changes).
     # Key difference from FreeBSD: mmap=197 (not 477). Other common syscalls share numbers across all BSDs on x86_64.

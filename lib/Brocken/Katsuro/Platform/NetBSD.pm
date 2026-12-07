@@ -6,6 +6,7 @@ class Brocken::Katsuro::Platform::NetBSD v0.0.1 : isa(Brocken::Katsuro::Platform
     method libc_name()       {'libc.so.12'}
     method libpthread_name() {'libpthread.so.1'}
     method interpreter()     {'/usr/libexec/ld.elf_so'}
+    method errno_location_name() {'__errno'}
 
     # NetBSD uses its own syscall numbering lineage (derived from 4.4BSD with local changes).
     # Key difference from FreeBSD: mmap=197 (not 477). Other common syscalls share numbers across all BSDs on x86_64.

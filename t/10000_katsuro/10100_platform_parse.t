@@ -91,6 +91,25 @@ subtest 'platform properties' => sub {
     ok !$linux->is_bsd, 'linux is not bsd';
     ok !$macos->is_bsd, 'macos is not bsd (darwin is mach-based)';
 };
+subtest 'errno location accessor' => sub {
+    # `$!` reads the thread's errno through the libc accessor below. Each C library exports the pointer-returning
+    # function under a different name, and calling the wrong one fails to link with an undefined symbol.
+    my %expect = (
+        'x86_64-unknown-linux-gnu'    => '__errno_location',
+        'aarch64-apple-darwin'        => '__error',
+        'x86_64-unknown-freebsd'      => '__error',
+        'x86_64-pc-dragonflybsd'      => '__error',
+        'x86_64-unknown-midnightbsd'  => '__error',
+        'x86_64-unknown-netbsd'       => '__errno',
+        'x86_64-unknown-openbsd'      => '__errno',
+        'i86pc-unknown-solaris'       => '___errno',
+        'x86_64-unknown-haiku'        => '_errnop'
+    );
+    for my $triple ( sort keys %expect ) {
+        my $p = Brocken::Katsuro::Platform::parse($triple);
+        is $p->errno_location_name, $expect{$triple}, "$triple: errno_location_name";
+    }
+};
 subtest 'back end selection' => sub {
     my %expect = (
         'x86_64-unknown-linux-gnu'  => [ 'Brocken::Jenny::Codegen::X86_64',  'Brocken::Jenny::Linker::ELF64', '' ],
