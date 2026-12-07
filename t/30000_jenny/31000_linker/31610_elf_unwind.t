@@ -76,7 +76,7 @@ sub _needed_libs ( $raw, $elf ) {
 }
 my $host = Brocken->new->platform;
 SKIP: {
-    skip 'production .eh_frame is wired to the x86_64 frame descriptors', 3 unless $host->is_native && $host->is_x64;
+    skip 'production .eh_frame is wired to the x86_64 frame descriptors', 4 unless $host->is_native && $host->is_x64;
     subtest 'normal ELF links emit mapped .eh_frame and PT_GNU_EH_FRAME' => sub {
         my $source = <<'BROCKEN';
 sub f(i64 $n) :returns(i64) {
@@ -186,6 +186,21 @@ BROCKEN
         my @needed = _needed_libs( $raw, $elf );
         ok scalar(@needed) > 0,                    'ELF has DT_NEEDED entries';
         ok grep { $_ eq 'libgcc_s.so.1' } @needed, 'native EH helpers pull in libgcc_s.so.1';
+        unlink $output;
+    };
+    subtest 'OpenBSD links libc++abi for the unwind helpers instead of libgcc' => sub {
+        my $platform = Brocken::Katsuro::Platform::parse('x86_64-pc-openbsd-elf');
+        my $brocken  = Brocken->new( platform => $platform );
+        my $module   = $brocken->compile('exit 0;');
+        my $funcs    = $brocken->codegen->emit_functions( $module->functions );
+        my $linker   = Brocken::Jenny::Linker::ELF64->new;
+        my $output   = $brocken->tmpdir . '/openbsd_no_landing_pad_elf';
+        $linker->write_executable( $output, $funcs, $platform );
+        my $raw = _raw_file($output);
+        ok defined $raw && length($raw) > 0, 'OpenBSD ELF without try/catch was written';
+        my @needed = _needed_libs( $raw, _elf_info($raw) );
+        ok grep( { $_ eq $platform->unwind_library_name } @needed ), 'OpenBSD records its unwind library in DT_NEEDED';
+        ok !grep( { $_ eq 'libgcc_s.so.1' } @needed ), 'OpenBSD does not name the absent libgcc_s.so.1';
         unlink $output;
     };
     subtest 'rodata fixups resolve past .eh_frame into .rodata' => sub {
