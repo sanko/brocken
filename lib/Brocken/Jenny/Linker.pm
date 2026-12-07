@@ -51,6 +51,9 @@ class Brocken::Jenny::Linker v0.0.1 {
         return $ENV{SOURCE_DATE_EPOCH} if defined $ENV{SOURCE_DATE_EPOCH};
         return time();
     }
+    # A linker can outlive one image (tests link several programs with one Brocken), and a later image may introduce a
+    # section the first one did not have. Dropping the layout lets pre_layout rebuild it with the current section set.
+    method clear_layout()         { $_layout = undef }
     method set_debug_data($d)     { $debug_data = $d; }
     method debug_section($name)   { return $self->debug_data->{$name} // ''; }
     method set_debug_level($l)    { $debug_level    = $l; }
