@@ -7,6 +7,7 @@ class Brocken::Katsuro::Platform::Haiku v0.0.1 : isa(Brocken::Katsuro::Platform)
     method libc_name()   {'libroot.so'}
     method interpreter() {'/boot/system/runtime_loader'}
     method exit_name()   {'exit'}
+    method errno_location_name() {'_errnop'}
 
     # Haiku's syscall numbers are unstable and not officially exposed.
     # We use a heuristic by disassembling libroot.so functions to find the 'mov eax, imm' instruction that precedes the
