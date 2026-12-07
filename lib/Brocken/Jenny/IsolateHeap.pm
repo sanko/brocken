@@ -42,10 +42,15 @@ package Brocken::Jenny::IsolateHeap v0.0.1 {
         return Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $name );
     }
 
-    # MAP_PRIVATE | MAP_ANONYMOUS (Linux/Haiku use 0x20 for ANONYMOUS; the BSDs, macOS and illumos use 0x10).
+    # MAP_PRIVATE | MAP_ANONYMOUS. Every platform spells the anonymous bit differently, and getting it wrong is not a
+    # graceful failure: 0x10 is MAP_FIXED on the BSDs and macOS, so mmap(NULL, ..., 0x12, -1, 0) tries to map at address
+    # zero, returns MAP_FAILED, and the seeder below writes through -1. Keep the values explicit rather than assuming the
+    # Linux layout carries over.
     sub _mmap_flags ($platform) {
-        return 0x22 if $platform->is_linux || $platform->is_haiku;
-        return 0x12;
+        return 0x22 if $platform->is_linux;      # MAP_ANONYMOUS 0x20
+        return 0x0A if $platform->is_haiku;      # MAP_ANONYMOUS 0x08
+        return 0x102 if $platform->is_solaris;   # MAP_ANON 0x100
+        return 0x1002;                           # MAP_ANON 0x1000: macOS and the BSDs
     }
 
     # Allocate the region and seed the allocator metadata. The mapping arrives zero-filled, so every field _init() sets
