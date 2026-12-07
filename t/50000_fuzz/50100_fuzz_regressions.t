@@ -1241,22 +1241,30 @@ subtest 'wide integer to f64 uses both words' => sub {
 
     # `sitofp` sees only one register for a wide SSA value. The lowerer has to convert the low and high words separately,
     # and the runtime has to do the same for a tag-6 box, or values above 2**64 become their low word.
+    # Compare the converted double instead of printing it. `say` of an f64 goes through C `sprintf("%.1f")`, and the
+    # C libraries disagree at full width: glibc and the BSDs print the exact value `18446744073709551616.0`, while
+    # the Windows CRT rounds to 17 significant digits and prints `18446744073709552000.0`. A comparison against the
+    # exact double holds on every host and still rejects a conversion that kept only the low word.
     test_stdout(
         'typed i128 above 2**64 to f64',
-        $native . 'my i128 $v = 18446744073709551621; my f64 $f = $v; say($f); exit 0;',
-        "18446744073709552000.0\n"
+        $native . 'my i128 $v = 18446744073709551621; my f64 $f = $v; say($f == 18446744073709551616.0); exit 0;',
+        "1\n"
     );
     test_stdout(
         'typed negative i128 below -2**64 to f64',
-        $native . 'my i128 $v = -18446744073709551621; my f64 $f = $v; say($f); exit 0;',
-        "-18446744073709552000.0\n"
+        $native . 'my i128 $v = -18446744073709551621; my f64 $f = $v; say($f == -18446744073709551616.0); exit 0;',
+        "1\n"
     );
     test_stdout(
         'typed u128 max to f64',
-        $native . 'my u128 $v = 340282366920938463463374607431768211455; my f64 $f = $v; say($f); exit 0;',
-        "340282366920938460000000000000000000000.0\n"
+        $native . 'my u128 $v = 340282366920938463463374607431768211455; my f64 $f = $v; say($f == 340282366920938463463374607431768211456.0); exit 0;',
+        "1\n"
     );
-    test_stdout( 'boxed wide value to f64', $native . 'my $v = 18446744073709551621; my f64 $f = $v; say($f); exit 0;', "18446744073709552000.0\n" );
+    test_stdout(
+        'boxed wide value to f64',
+        $native . 'my $v = 18446744073709551621; my f64 $f = $v; say($f == 18446744073709551616.0); exit 0;',
+        "1\n"
+    );
 
     # The direct formula cancels to 0.0 for hi=-1: -19 is stored as hi=-1, lo=2**64-19, and both terms round to
     # +/-2**64. Rewrite negative pairs as (hi + 1) * 2**64 + (lo - 2**64) so the terms are both non-positive.
@@ -1392,13 +1400,13 @@ subtest 'short-circuit preserves wide operand values' => sub {
         1 );
     test_stdout(
         'i128 || i32 assigned to f64 keeps the wide value',
-        'use feature \'brocken_native_types\'; my i128 $v = 18446744073709551621; my i32 $w = 7; my f64 $r = $v || $w; say($r); exit 0;',
-        "18446744073709552000.0\n"
+        'use feature \'brocken_native_types\'; my i128 $v = 18446744073709551621; my i32 $w = 7; my f64 $r = $v || $w; say($r == 18446744073709551616.0); exit 0;',
+        "1\n"
     );
     test_stdout(
         'u128 || i32 assigned to f64 keeps the wide value',
-        'use feature \'brocken_native_types\'; my u128 $v = 340282366920938463463374607431768211455; my i32 $w = 0; my f64 $r = $v || $w; say($r); exit 0;',
-        "340282366920938460000000000000000000000.0\n"
+        'use feature \'brocken_native_types\'; my u128 $v = 340282366920938463463374607431768211455; my i32 $w = 0; my f64 $r = $v || $w; say($r == 340282366920938463463374607431768211456.0); exit 0;',
+        "1\n"
     );
 };
 
@@ -1408,8 +1416,8 @@ subtest 'ternary preserves the widest arm value' => sub {
     test_stdout( 'bool and i8 arms keep the i8 value', 'my i8 $a = 37; my bool $b = true; my i64 $x = 95 > 1 ? $a : $b; say($x); exit 0;', "37\n" );
     test_stdout(
         'u64 and i32 arms keep the unsigned value',
-        'my u64 $v = 18446744073709551583; my i32 $w = 170; my f64 $r = 1 ? $v : $w; say($r); exit 0;',
-        "18446744073709552000.0\n"
+        'my u64 $v = 18446744073709551583; my i32 $w = 170; my f64 $r = 1 ? $v : $w; say($r == 18446744073709551616.0); exit 0;',
+        "1\n"
     );
 };
 
