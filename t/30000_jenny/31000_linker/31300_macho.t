@@ -126,6 +126,29 @@ sub _macho_entry_exit_target {
     my $disp     = unpack 'l<', substr( $d, $off + $disp_off, 4 );
     return $addr + $rip_off + $disp;
 }
+# LC_MAIN invokes the entry point like C `main`, with argc/argv in registers. A stub that reads them from the initial
+# stack instead picks up garbage and later faults while it builds @ARGV or %ENV.
+subtest 'Mach-O entry stub reads argc/argv from the LC_MAIN registers' => sub {
+    my $tmp = Brocken->new->tmpdir;
+    require Brocken::Jenny::Codegen::ARM64::Inst;
+    my $arm = Brocken::Katsuro::Platform::parse('aarch64-apple-darwin-macho');
+    my $x64 = Brocken::Katsuro::Platform::parse('x86_64-apple-darwin-macho');
+
+    my $arm_stub = Brocken::Jenny::Linker::MachO->new->_build_entry_stub( $arm, {}, 0x1000, 0x4000 );
+    my @arm_words = unpack 'V13', $arm_stub;
+    is $arm_words[3], Brocken::Jenny::Codegen::ARM64::Inst::str_64( 0, 3, Brocken::ICB::PROCESS_ARGC() ),
+        'arm64 stores x0 as argc';
+    is $arm_words[4], Brocken::Jenny::Codegen::ARM64::Inst::str_64( 1, 3, Brocken::ICB::PROCESS_ARGV() ),
+        'arm64 stores x1 as argv';
+    is $arm_words[8], Brocken::Jenny::Codegen::ARM64::Inst::bl(20), 'arm64 calls the entry five words after the bl';
+
+    my $x64_stub = Brocken::Jenny::Linker::MachO->new->_build_entry_stub( $x64, {}, 0x1000, 0x4000 );
+    is substr( $x64_stub, 0, 6 ), pack( 'C6', 0x4C, 0x8B, 0xC7, 0x4C, 0x8B, 0xCE ),
+        'x86-64 saves rdi/rsi before reusing them';
+    like $x64_stub, qr/\x48\x89\x87/, 'x86-64 stores argc with [rdi+disp32]';
+    unlike $x64_stub, qr/\x49\x89\x87/, 'x86-64 does not store through r15';
+    unlink glob "$tmp/*";
+};
 subtest 'Mach-O entry-stub exit() GOT reference survives a .got shift' => sub {
     my $tmp = Brocken->new->tmpdir;
     for my $triple (qw[x86_64-apple-darwin-macho aarch64-apple-darwin-macho]) {
