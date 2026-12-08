@@ -738,6 +738,50 @@ package Brocken::Runtime {
     sub seh_scope_magic() : returns(i64) { return 0x424B5348; }    # "BKSH"
     sub seh_top_magic() : returns(i64)   { return 0x424B5452; }    # "BKTR"
 
+    # TRACE (temporary debug build): write fixed tokens and raw hex words to stderr so the dispatch sequence can be
+    # reconstructed from a CI log. No allocation, so it is safe inside an exception handler.
+    sub __seh_trace_hex( i64 $v ) {
+        my i64 $i = 60;
+        while ( $i >= 0 ) {
+            my i64 $nib = Brocken::band( Brocken::shr( $v, $i ), 15 );
+            if ( $nib == 0 ) { rt_write_stderr( "0", 1 ); }
+            elsif ( $nib == 1 ) { rt_write_stderr( "1", 1 ); }
+            elsif ( $nib == 2 ) { rt_write_stderr( "2", 1 ); }
+            elsif ( $nib == 3 ) { rt_write_stderr( "3", 1 ); }
+            elsif ( $nib == 4 ) { rt_write_stderr( "4", 1 ); }
+            elsif ( $nib == 5 ) { rt_write_stderr( "5", 1 ); }
+            elsif ( $nib == 6 ) { rt_write_stderr( "6", 1 ); }
+            elsif ( $nib == 7 ) { rt_write_stderr( "7", 1 ); }
+            elsif ( $nib == 8 ) { rt_write_stderr( "8", 1 ); }
+            elsif ( $nib == 9 ) { rt_write_stderr( "9", 1 ); }
+            elsif ( $nib == 10 ) { rt_write_stderr( "a", 1 ); }
+            elsif ( $nib == 11 ) { rt_write_stderr( "b", 1 ); }
+            elsif ( $nib == 12 ) { rt_write_stderr( "c", 1 ); }
+            elsif ( $nib == 13 ) { rt_write_stderr( "d", 1 ); }
+            elsif ( $nib == 14 ) { rt_write_stderr( "e", 1 ); }
+            else { rt_write_stderr( "f", 1 ); }
+            $i = Brocken::i64_sub( $i, 4 );
+        }
+        return;
+    }
+
+    sub __seh_trace_handler( i64 $frame, ptr $dispatch, ptr $state, i64 $magic ) {
+        rt_write_stderr( "H frame=", 8 );
+        __seh_trace_hex( $frame );
+        rt_write_stderr( " pc=", 4 );
+        __seh_trace_hex( Brocken::load_i64( $dispatch ) );
+        rt_write_stderr( " tgt=", 5 );
+        __seh_trace_hex( Brocken::load_i64( Brocken::ptr_add( $dispatch, 32 ) ) );
+        rt_write_stderr( " magic=", 7 );
+        __seh_trace_hex( $magic );
+        rt_write_stderr( " sel=", 5 );
+        __seh_trace_hex( Brocken::load_i64( Brocken::ptr_add( $state, 24 ) ) );
+        rt_write_stderr( " rbp=", 5 );
+        __seh_trace_hex( Brocken::load_i64( Brocken::ptr_add( $state, 48 ) ) );
+        rt_write_stderr( "\n", 1 );
+        return;
+    }
+
     sub __seh_cleanup( i64 $reason, ptr $exc ) {
         if ( Brocken::ptr_cmp_eq( $exc, 0 ) == 0 ) {
             ffi_free( Brocken::load_i64( Brocken::ptr_add( $exc, 40 ) ) );
@@ -885,6 +929,7 @@ package Brocken::Runtime {
         if ( Brocken::ptr_cmp_eq( $data, 0 ) ) { return 1; }
         my i64 $image_base = Brocken::load_i64( Brocken::ptr_add( $dispatch, 8 ) );
         my i64 $magic = Brocken::load_u32($data);
+        __seh_trace_handler( $frame, $dispatch, $state, $magic );
 
         if ( $magic == seh_top_magic() ) {
             # The last-resort frame is outermost, so it is reached only when no Brocken scope claimed the search.
@@ -910,11 +955,22 @@ package Brocken::Runtime {
         my i64 $selected = Brocken::load_i64( Brocken::ptr_add( $state, 24 ) );
 
         if ( $unwinding == 0 ) {
+            rt_write_stderr( "P1 ip=", 6 );
+            __seh_trace_hex( $ip );
+            rt_write_stderr( "\n", 1 );
             my ptr $site = __seh_find_target_site( $data, $ip, $state, $frame );
-            if ( Brocken::ptr_cmp_eq( $site, 0 ) ) { return 1; }
+            if ( Brocken::ptr_cmp_eq( $site, 0 ) ) {
+                rt_write_stderr( "P1-NOSITE\n", 10 );
+                return 1;
+            }
             my i64 $landing    = Brocken::load_u32( Brocken::ptr_add( $site, 8 ) );
             my i64 $action     = Brocken::load_u32( Brocken::ptr_add( $site, 12 ) );
             my i64 $frame_size = Brocken::load_u32( Brocken::ptr_add( $site, 16 ) );
+            rt_write_stderr( "P1-SITE landing=", 15 );
+            __seh_trace_hex( $landing );
+            rt_write_stderr( " action=", 8 );
+            __seh_trace_hex( $action );
+            rt_write_stderr( "\n", 1 );
             if ( ( $action & 2 ) != 0 ) {
                 __seh_mark_cleanup( $state, $frame, $landing );
             }
@@ -926,7 +982,9 @@ package Brocken::Runtime {
             Brocken::store_i64( Brocken::ptr_add( $dispatch, 32 ), $rip );
             Brocken::store_i64( Brocken::ptr_add( $ctx, 248 ), $rip );
             # Transfer through the OS unwinder so intermediate frames are walked before the landing block runs.
+            rt_write_stderr( "UNWIND-BEGIN\n", 13 );
             ffi_rtl_unwind_ex( $frame, $rip, $record, 0, $ctx, 0 );
+            rt_write_stderr( "UNWIND-RET\n", 11 );
             return 0;
         }
 
@@ -937,6 +995,9 @@ package Brocken::Runtime {
             if ( !Brocken::ptr_cmp_eq( $site, 0 ) ) {
                 my i64 $landing = Brocken::load_u32( Brocken::ptr_add( $site, 8 ) );
                 if ( $landing == Brocken::load_i64( Brocken::ptr_add( $state, 16 ) ) ) {
+                    rt_write_stderr( "P2-RESTORE landing=", 17 );
+                    __seh_trace_hex( $landing );
+                    rt_write_stderr( "\n", 1 );
                     __seh_restore_landing_context( $ctx, $frame, $site,
                         Brocken::i64_add( $image_base, $landing ) );
                 }
@@ -964,7 +1025,9 @@ package Brocken::Runtime {
         Brocken::store_i64( Brocken::ptr_add( $state, 32 ), 0 );
         Brocken::store_i64( $args, $state );
         Brocken::store_i64( Brocken::ptr_add( $state, 40 ), $args );
+        rt_write_stderr( "RAISE\n", 6 );
         ffi_raise_exception( seh_exc_code(), 0, 1, $args );
+        rt_write_stderr( "RAISE-RET\n", 10 );
         ffi_free( $args );
         ffi_free( $state );
         return 1;
@@ -973,7 +1036,9 @@ package Brocken::Runtime {
     sub __seh_resume( ptr $exc ) : returns(i64) {
         if ( Brocken::native_eh() == 0 ) { return 0; }
         my ptr $args = Brocken::load_i64( Brocken::ptr_add( $exc, 40 ) );
+        rt_write_stderr( "RESUME\n", 7 );
         ffi_raise_exception( seh_exc_code(), 0, 1, $args );
+        rt_write_stderr( "RESUME-RET\n", 11 );
         return 0;
     }
 
