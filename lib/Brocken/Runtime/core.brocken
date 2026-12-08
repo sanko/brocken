@@ -876,9 +876,11 @@ package Brocken::Runtime {
     # during a UHANDLER walk.
     sub __seh_handler( ptr $record, i64 $frame, ptr $ctx, ptr $dispatch ) : returns(i64) {
         if ( Brocken::load_u32($record) != seh_exc_code() ) { return 1; }
-        # A cleanup re-raise can reuse an exception record that still carries EXCEPTION_UNWINDING, so DispatcherContext
-        # is the only reliable phase marker: TargetIp is nonzero only inside RtlUnwindEx's UHANDLER walk.
-        my i64 $unwinding = Brocken::load_i64( Brocken::ptr_add( $dispatch, 32 ) ) != 0 ? 1 : 0;
+        # The unwind pass sets EXCEPTION_UNWINDING in the exception record. A finally/cleanup re-raise uses
+        # RaiseException, which creates a fresh record with flags==0, so this cleanly separates search from unwind.
+        # (TargetIp is not reliable: on Windows Server 2022 it can retain a stale value during a fresh search.)
+        my i64 $flags = Brocken::load_u32( Brocken::ptr_add( $record, 4 ) );
+        my i64 $unwinding = ( $flags & 2 ) != 0 ? 1 : 0;
         my ptr $state = Brocken::load_i64( Brocken::ptr_add( $record, 32 ) );
         if ( Brocken::ptr_cmp_eq( $state, 0 ) ) { return 1; }
         my ptr $data = Brocken::load_i64( Brocken::ptr_add( $dispatch, 56 ) );
@@ -923,9 +925,9 @@ package Brocken::Runtime {
             Brocken::store_i64( Brocken::ptr_add( $state, 24 ), Brocken::i64_add( $action, eh_handler_flag() ) );
             __seh_install( $hb, $state, $action, $landing );
             my i64 $rip = Brocken::i64_add( $image_base, $landing );
-            Brocken::store_i64( Brocken::ptr_add( $dispatch, 32 ), $rip );
-            Brocken::store_i64( Brocken::ptr_add( $ctx, 248 ), $rip );
             # Transfer through the OS unwinder so intermediate frames are walked before the landing block runs.
+            # Do not mutate the active dispatch/context before this call: the outer SEH dispatcher is still running
+            # and RtlUnwindEx performs the context transfer itself.
             ffi_rtl_unwind_ex( $frame, $rip, $record, 0, $ctx, 0 );
             return 0;
         }
