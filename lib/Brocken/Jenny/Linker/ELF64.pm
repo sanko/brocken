@@ -408,6 +408,13 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
 
     method write_executable ( $output_file, $code_data, $platform, $shared = false, $debug_bytes = undef ) {
         $platform = Brocken::Katsuro::Platform::parse($platform) unless ref $platform;
+
+        # Every image has its own GOT, import stubs, and relocations. The offsets below are assigned from a fresh base
+        # each build, so a linker reused across compilations must forget the previous image's dynamically discovered
+        # externs first. Leaving them behind left stale names holding slots that the new image then reassigned (for
+        # example fflush kept slot 18, free was moved onto it, and write was left with a slot no relocation filled),
+        # which crashed the first call through the unrelocated slot.
+        $_extern_got_offsets = {};
         my @func_fixups;
         my %func_offsets;
         my $code_bytes;
