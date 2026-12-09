@@ -46,4 +46,68 @@ subtest 'the entrance stub exit displacement tracks the final .got rva' => sub {
     is $exit_roff, $linker->image_base + $exit_got, '.rela.dyn exit relocation names the final exit GOT slot';
     unlink $output_file;
 };
+
+# A reused linker keeps per-image dynamic imports in a hash.  The slots are handed out from the same base every build,
+# so anything the previous image imported has to be forgotten first.  Otherwise an old name keeps a slot that the new
+# image hands to a different function, the first relocation claims that slot, and the new function's call jumps through
+# an unrelocated (zero) entry.
+subtest 'a reused linker does not let an old import claim a new GOT slot' => sub {
+    my $platform = Brocken::Katsuro::Platform::parse('x86_64-unknown-linux-gnu');
+    my $brocken  = Brocken->new();
+    my $linker   = Brocken::Jenny::Linker::ELF64->new();
+
+    my $build_with = sub ($name, $file) {
+        my $call_at = 16;
+        my $blob    = ( "\x90" x $call_at ) . pack( 'C5', 0xE8, 0, 0, 0, 0 );
+        my @funcs   = ( { name => '_BROCKEN_ENTRY', bytes => $blob, fixups => [ { type => 'call_rel32', target => $name, offset => $call_at } ] } );
+        $linker->write_executable( $file, \@funcs, $platform );
+        return $blob;
+    };
+
+    my $first  = $brocken->tmpdir . '/got_reuse_first';
+    my $second = $brocken->tmpdir . '/got_reuse_second';
+    $build_with->( 'strlen', $first );
+    $build_with->( 'write',  $second );
+
+    open my $fh, '<:raw', $second or die "open $second: $!";
+    my $bin = do { local $/; <$fh> };
+    close $fh;
+
+    my $dynsym = $linker->layout->get('.dynsym');
+    my $dynstr = $linker->layout->get('.dynstr');
+    my $rela   = $linker->layout->get('.rela.dyn');
+
+    # Resolve the symbol named by the relocation that fills the write slot.
+    my $write_roff = $linker->image_base + $linker->import_rva('write');
+    my $reloc_sym;
+    for ( my $i = 0; $i < $rela->{size}; $i += 24 ) {
+        my ( $roff, $info ) = unpack( 'Q< Q<', substr( $bin, $rela->{off} + $i, 16 ) );
+        next unless $roff == $write_roff;
+        $reloc_sym = $info >> 32;
+        last;
+    }
+    ok defined $reloc_sym, 'the write slot has a relocation';
+
+    my $sym_name;
+    if ( defined $reloc_sym ) {
+        my $sym_off = $reloc_sym * 24;
+        my $str_off = unpack( 'L<', substr( $bin, $dynsym->{off} + $sym_off, 4 ) );
+        $sym_name = substr( $bin, $dynstr->{off} + $str_off );
+        $sym_name =~ s/\0.*//s;
+    }
+    is $sym_name, 'write', 'the write slot is filled from write, not the previous image\'s strlen';
+
+    # The old import must not linger in this image's dynamic table at all.
+    my $has_strlen = 0;
+    for ( my $i = 0; $i < $dynsym->{size}; $i += 24 ) {
+        my $str_off = unpack( 'L<', substr( $bin, $dynsym->{off} + $i, 4 ) );
+        my $name    = substr( $bin, $dynstr->{off} + $str_off );
+        $name =~ s/\0.*//s;
+        $has_strlen = 1 if $name eq 'strlen';
+    }
+    ok !$has_strlen, 'the previous image\'s strlen import is gone';
+
+    unlink $first;
+    unlink $second;
+};
 done_testing;
