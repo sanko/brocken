@@ -465,11 +465,14 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         else {
             my $dd = $self->debug_data;
 
-            # A reused linker must rebuild the layout when this image introduces unwind tables the first one lacked,
-            # otherwise no section ever gets reserved for them.
-            my $want_unwind = length( $dd->{'.eh_frame'} // '' ) ? 1 : 0;
-            my $have_unwind = $self->layout->get('.eh_frame') ? 1 : 0;
-            if ( $want_unwind != $have_unwind ) {
+            # A reused linker must rebuild the layout whenever this image's unwind-section set differs from the one
+            # the layout was built for. Checking only for .eh_frame is not enough: a later image can introduce
+            # .gcc_except_table when it gains its first landing pad. A section that is not in the layout is never
+            # written to the file, so every FDE still names an LSDA and the unwinder faults on the first throw.
+            my @unwind_names = qw[.eh_frame .eh_frame_hdr .gcc_except_table];
+            my $want_unwind  = join ',', grep { length( $dd->{$_} // '' ) } @unwind_names;
+            my $have_unwind  = join ',', grep { $self->layout->get($_) } @unwind_names;
+            if ( $want_unwind ne $have_unwind ) {
                 $self->clear_layout;
                 $self->pre_layout( $text_len, $extra_data, $platform, $self->debug_level );
             }
