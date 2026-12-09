@@ -263,6 +263,12 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
             )
         );
 
+        # The worker runs on this OS thread's stack, not in the creating frame. Reseed ICB.stack_limit from the
+        # thread's own stack pointer, the same `sp - STACK_BUDGET` seeding _BROCKEN_ENTRY uses. The creating frame's
+        # seed points at its private bookkeeping stack / main stack; on Linux and the BSDs a pthread stack sits below
+        # the main stack, so comparing against that seed trips the guard on the worker's first instruction.
+        Brocken::Jenny::StackGuard::seed_entry( $mbb, $icb_ptr, $platform );
+
         # x28 = fcb (fiber register)
         $mbb->add_instruction(
             Brocken::Jenny::MIR::MachineInstruction->new(
