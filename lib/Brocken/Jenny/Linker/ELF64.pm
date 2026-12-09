@@ -569,13 +569,14 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             if ( $platform->is_x64 ) {
 
                 # x64 System V ABI: rdi = buf, rsi = val (longjmp)
-                # Callee-saved: rbx, rbp, r12-r15; also save rdi, rsi, rsp, ret-addr
+                # Callee-saved: rbx, rbp, r12-r15; save rsp and the return address too. rsi is deliberately left
+                # alone: longjmp returns its second argument in rax, so restoring a saved rsi here would make
+                # setjmp come back with the caller's stale rsi (usually 0) and the handler would never dispatch.
                 if ( grep { $_ eq 'setjmp' } keys %extern_seen ) {
 
                     # setjmp(buf): save callee-saved + rsp + ret addr, return 0
                     $text .= pack( 'C3', 0x48, 0x89, 0x3F );          # mov [rdi], rbx
                     $text .= pack( 'C4', 0x48, 0x89, 0x6F, 0x08 );    # mov [rdi+0x08], rbp
-                    $text .= pack( 'C4', 0x48, 0x89, 0x77, 0x10 );    # mov [rdi+0x10], rsi
                     $text .= pack( 'C4', 0x4C, 0x89, 0x67, 0x18 );    # mov [rdi+0x18], r12
                     $text .= pack( 'C4', 0x4C, 0x89, 0x6F, 0x20 );    # mov [rdi+0x20], r13
                     $text .= pack( 'C4', 0x4C, 0x89, 0x77, 0x28 );    # mov [rdi+0x28], r14
@@ -595,7 +596,6 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                     $text .= pack( 'C4', 0x4C, 0x8B, 0x47, 0x40 );    # mov r8, [rdi+0x40]  (return addr)
                     $text .= pack( 'C3', 0x48, 0x8B, 0x1F );          # mov rbx, [rdi]
                     $text .= pack( 'C4', 0x48, 0x8B, 0x6F, 0x08 );    # mov rbp, [rdi+0x08]
-                    $text .= pack( 'C4', 0x48, 0x8B, 0x77, 0x10 );    # mov rsi, [rdi+0x10]
                     $text .= pack( 'C4', 0x4C, 0x8B, 0x67, 0x18 );    # mov r12, [rdi+0x18]
                     $text .= pack( 'C4', 0x4C, 0x8B, 0x6F, 0x20 );    # mov r13, [rdi+0x20]
                     $text .= pack( 'C4', 0x4C, 0x8B, 0x77, 0x28 );    # mov r14, [rdi+0x28]
