@@ -6,10 +6,12 @@ package Brocken::Jenny::StackGuard v0.0.1 {
     # zero stack limit, so a Wasm program never carries this code. The native lowerers flag which functions need which
     # piece, and these builders emit the MIR for the only two shapes either destination ever needs:
     #
-    #   seed_entry        -- emitted into _BROCKEN_ENTRY's entry block, right after the ICB parameter is materialized.
-    #                        It pinches ICB.stack_limit to `stack_reg - STACK_BUDGET`, giving the main thread a 2 MiB
-    #                        runway below wherever its stack pointer happens to start. Runs before _init, which is why
-    #                        _init must not touch stack_limit again.
+    #   seed_entry        -- emitted into _BROCKEN_ENTRY's entry block, right after the ICB parameter is materialized,
+    #                        and into every isolate trampoline on a freshly started OS thread. It pinches
+    #                        ICB.stack_limit to `stack_reg - STACK_BUDGET`, giving the thread a 2 MiB runway below
+    #                        wherever its stack pointer happens to start. Runs before _init, which is why _init must not
+    #                        touch stack_limit again. A creating frame can only seed its own stack, so the isolate
+    #                        trampoline must reseed once it is running on the pthread/CreateThread stack.
     #
     #   guard_user_function -- emitted into every other function whose first parameter is the hidden %__heap_base (all
     #                        user code, never the Brocken::Runtime::* helpers that take an explicit $hb). It compares
@@ -111,7 +113,8 @@ package Brocken::Jenny::StackGuard v0.0.1 {
         return 1;
     }
 
-    # Seed ICB.stack_limit for the main thread from the entry stack pointer.
+    # Seed ICB.stack_limit for the current thread from its current stack pointer. _BROCKEN_ENTRY calls this once on
+    # the main thread; every isolate trampoline calls it again on the OS thread that will run the worker.
     sub seed_entry ( $mbb, $hb_vreg, $platform ) {
         my $ptr  = _ptr();
         my $fp   = _vreg( '%stk.entry.fp',   $ptr );
