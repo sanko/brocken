@@ -178,9 +178,28 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             return pack 'V16', $save_sp, $lui, $sub, $heap, $argc, $argv, $st_argc, $st_argv, $st_envc, $st_envp, $mv, $jal, $auipc, $ld, $jalr,
                 $ebrk;
         }
+        # FreeBSD, MidnightBSD and DragonFly share the FreeBSD rtld, which does not restore rsp to the initial stack before
+        # jumping to the entry point. It passes the original argv block (argc at [rdi], argv at [rdi+8]) in rdi instead.
+        # NetBSD and OpenBSD restore rsp, and Linux leaves argc at the top of the stack. Pick the register that actually
+        # holds the process stack for each target.
+        #
+        # Haiku is different again: its runtime_loader invokes the entry point as a C function with
+        # `(arg_count, args, env)`, so argc arrives as an int in edi and argv/env as pointers in rsi/rdx. Capture all
+        # three now because the heap setup below overwrites rdi. env must be passed explicitly here: Haiku keeps its
+        # environment in a separate array, so the POSIX trick of scanning past argv's NULL terminator would read
+        # unrelated memory.
+        my $rtld_block_in_rdi = $platform->is_freebsd || $platform->is_midnightbsd || $platform->is_dragonflybsd;
+        my $haiku_c_args      = $platform->is_haiku;
+        my $capture =
+            $haiku_c_args
+            ? pack 'C3 C3 C3', 0x41, 0x89, 0xFC,    # mov r12d, edi -- argc is a C int argument
+                                0x49, 0x89, 0xF5,   # mov r13, rsi  -- argv pointer
+                                0x49, 0x89, 0xD6    # mov r14, rdx  -- env pointer
+            : $rtld_block_in_rdi
+            ? pack 'C3', 0x49, 0x89, 0xFC           # mov r12, rdi -- BSD rtld hands the initial argv block over in rdi
+            : pack 'C3', 0x49, 0x89, 0xE4;          # mov r12, rsp -- the kernel leaves argc at the stack top
         my $HEAP_SIZE = 1048576;
-        my $stub      = pack 'C3 C4 C3 V C3',    #
-            0x49, 0x89, 0xE4,                    # mov r12, rsp -- keep the initial process stack
+        my $stub      = $capture . pack 'C4 C3 V C3',    #
             0x48, 0x83, 0xE4, 0xF0,              # and rsp, -16
             0x48, 0x81, 0xEC, $HEAP_SIZE,        # sub rsp, HEAP_SIZE
             0x48, 0x89, 0xE7;                    # mov rdi, rsp
@@ -202,15 +221,22 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         }
         $stub .= $pre_main;
 
-        # The kernel puts argc at [r12] and argv[0] at [r12+8]. Store just those two values: the runtime derives envp
-        # from argv's NULL terminator, so no instruction here has to do 64-bit arithmetic on argc. `envc=0` selects the
-        # runtime's NULL-terminated scan.
-        $stub .= pack 'C4',     0x49, 0x8B, 0x04, 0x24;                            # mov rax, [r12]
-        $stub .= pack 'C5',     0x49, 0x8D, 0x54, 0x24, 0x08;                      # lea rdx, [r12+8]
-        $stub .= pack 'C3 V',   0x48, 0x89, 0x87, Brocken::ICB::PROCESS_ARGC();    # mov [rdi+argc], rax
-        $stub .= pack 'C3 V',   0x48, 0x89, 0x97, Brocken::ICB::PROCESS_ARGV();    # mov [rdi+argv], rdx
-        $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVC(), 0;
-        $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVP(), 0;
+        # r12/r13/r14 or r12 now name the initial process state. Store argc and argv; `envc=0` selects the runtime's
+        # NULL-terminated env scan for the POSIX targets. Haiku supplied env explicitly, so store that pointer too.
+        if ($haiku_c_args) {
+            $stub .= pack 'C3 V', 0x4C, 0x89, 0xA7, Brocken::ICB::PROCESS_ARGC();    # mov [rdi+argc], r12
+            $stub .= pack 'C3 V', 0x4C, 0x89, 0xAF, Brocken::ICB::PROCESS_ARGV();    # mov [rdi+argv], r13
+            $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVC(), 0;
+            $stub .= pack 'C3 V', 0x4C, 0x89, 0xB7, Brocken::ICB::PROCESS_ENVP();    # mov [rdi+envp], r14
+        }
+        else {
+            $stub .= pack 'C4',     0x49, 0x8B, 0x04, 0x24;                            # mov rax, [r12]
+            $stub .= pack 'C5',     0x49, 0x8D, 0x54, 0x24, 0x08;                      # lea rdx, [r12+8]
+            $stub .= pack 'C3 V',   0x48, 0x89, 0x87, Brocken::ICB::PROCESS_ARGC();    # mov [rdi+argc], rax
+            $stub .= pack 'C3 V',   0x48, 0x89, 0x97, Brocken::ICB::PROCESS_ARGV();    # mov [rdi+argv], rdx
+            $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVC(), 0;
+            $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVP(), 0;
+        }
 
         # Calculate dynamic call target offset (call main)
         my $tail_len       = length($pre_main) + 5 + 3 + 6 + 2;                                  # pre_main + call(5) + mov(3) + call exit(6) + ud2(2)
