@@ -323,7 +323,11 @@ SKIP: {
             ok scalar( grep { $_->{target} eq $helper } @imports ), "runnable client imports $short";
             ok !$names{$helper},                                    "runnable client does not emit $short locally";
         }
-        my %env = $host->format eq 'elf' ? ( LD_LIBRARY_PATH => dirname($libfile) ) : ();
+        # Haiku's runtime_loader reads LIBRARY_PATH for B_LIBRARY_IMAGE; it ignores LD_LIBRARY_PATH.
+        my %env =
+            $host->is_haiku          ? ( LIBRARY_PATH    => dirname($libfile) )
+            : $host->format eq 'elf' ? ( LD_LIBRARY_PATH => dirname($libfile) )
+            : ();
         run_exec( $exefile, expected_exit => 42, env => \%env, name => 'shared-runtime client returns 42' );
     }
 };
