@@ -554,12 +554,16 @@ package Brocken::Runtime {
     # The linker emits a private .gcc_except_table beside .eh_frame. Its CIE carries a Brocken personality and each FDE
     # that owns a try body carries a pcrel pointer to one of these records:
     #
-    #   u32 magic, u32 site_count, then 32-byte sites:
-    #     u64 protected_start, u64 protected_end, u64 landing, u32 action, u32 padding
+    #   u8 lpstart (0xFF = omit), u8[7] reserved, u32 magic, u32 site_count, then 32-byte sites:
+    #     i64 protected_start, i64 protected_end, i64 landing, u32 action, u32 padding
+    #
+    # The leading 0xFF is the LPStart encoding a real LSDA would carry; LLVM libunwind logs a warning for any other
+    # first byte when it reads the LSDA. The personality skips the eight-byte prefix.
     #
     # Action 1 means "catch" (the landing block binds the payload and continues in this frame). Action 2 means
-    # "finally/cleanup" (the landing block runs the finalizer and calls _Unwind_Resume). Addresses are final virtual
-    # addresses, so the linker resolves them on its second metadata pass.
+    # "finally/cleanup" (the landing block runs the finalizer and calls _Unwind_Resume). The three address fields are
+    # signed offsets from the record, so the personality adds them to the record's runtime address; that keeps them
+    # correct when a PIE executable loads away from its link-time base.
     #
     # The libgcc exception header is the first 32 bytes of a 64-byte libc allocation. Its private words at +16 and +24
     # must stay zero: libgcc owns them. Bytes 32..63 are Brocken's own: ICB pointer, phase-one landing, phase-one action
@@ -581,19 +585,25 @@ package Brocken::Runtime {
 
     # Pick the innermost protected range containing $pc. Overlapping ranges are legal for nested try statements, so the
     # candidate with the greatest start address wins.
+    # The linker prefixes each record with a 0xFF LPStart-encoding byte and seven reserved bytes so LLVM libunwind does
+    # not warn when it looks at the LSDA; the private magic starts eight bytes in. Site ranges and landings are stored
+    # relative to the record, so adding them to the record's runtime address also handles PIE load bias.
     sub __eh_find_site( ptr $lsda, i64 $pc ) : returns(ptr) {
-        if ( Brocken::load_u32($lsda) != 0x424B4C53 ) { return 0; }
-        my i64 $count = Brocken::load_u32( Brocken::ptr_add( $lsda, 4 ) );
-        my ptr $best  = 0;
-        my i64 $best_start = -1;
+        if ( Brocken::ptr_cmp_eq( $lsda, 0 ) ) { return 0; }
+        my ptr $rec = Brocken::ptr_add( $lsda, 8 );
+        if ( Brocken::load_u32($rec) != 0x424B4C53 ) { return 0; }
+        my i64 $count = Brocken::load_u32( Brocken::ptr_add( $rec, 4 ) );
+        my ptr $best       = 0;
+        my ptr $best_start = 0;
         my i64 $i = 0;
         while ( $i < $count ) {
-            my ptr $site  = Brocken::ptr_add( $lsda, Brocken::i64_add( 8, $i * 32 ) );
-            my i64 $start = Brocken::load_i64($site);
-            my i64 $end   = Brocken::load_i64( Brocken::ptr_add( $site, 8 ) );
+            my ptr $site  = Brocken::ptr_add( $rec, Brocken::i64_add( 8, $i * 32 ) );
+            my ptr $start = Brocken::ptr_add( $lsda, Brocken::load_i64($site) );
+            my ptr $end   = Brocken::ptr_add( $lsda, Brocken::load_i64( Brocken::ptr_add( $site, 8 ) ) );
             # When nested try bodies begin at the same instruction, the linker emits the inner site first. Keep that
             # first match on ties: a later site from the enclosing try would otherwise win and skip the inner catch.
-            if ( $pc >= $start && $pc < $end && $start > $best_start ) {
+            if ( Brocken::ptr_cmp_ge( $pc, $start ) && Brocken::ptr_cmp_lt( $pc, $end )
+                && ( Brocken::ptr_cmp_eq( $best, 0 ) || Brocken::ptr_cmp_gt( $start, $best_start ) ) ) {
                 $best       = $site;
                 $best_start = $start;
             }
@@ -607,16 +617,19 @@ package Brocken::Runtime {
     # the first matching catch wins when nested sites share a start address because the linker emits the inner site
     # first.
     sub __eh_find_catch_site( ptr $lsda, i64 $pc ) : returns(ptr) {
-        if ( Brocken::load_u32($lsda) != 0x424B4C53 ) { return 0; }
-        my i64 $count = Brocken::load_u32( Brocken::ptr_add( $lsda, 4 ) );
-        my ptr $best  = 0;
-        my i64 $best_start = -1;
+        if ( Brocken::ptr_cmp_eq( $lsda, 0 ) ) { return 0; }
+        my ptr $rec = Brocken::ptr_add( $lsda, 8 );
+        if ( Brocken::load_u32($rec) != 0x424B4C53 ) { return 0; }
+        my i64 $count = Brocken::load_u32( Brocken::ptr_add( $rec, 4 ) );
+        my ptr $best       = 0;
+        my ptr $best_start = 0;
         my i64 $i = 0;
         while ( $i < $count ) {
-            my ptr $site  = Brocken::ptr_add( $lsda, Brocken::i64_add( 8, $i * 32 ) );
-            my i64 $start = Brocken::load_i64($site);
-            my i64 $end   = Brocken::load_i64( Brocken::ptr_add( $site, 8 ) );
-            if ( $pc >= $start && $pc < $end && $start > $best_start ) {
+            my ptr $site  = Brocken::ptr_add( $rec, Brocken::i64_add( 8, $i * 32 ) );
+            my ptr $start = Brocken::ptr_add( $lsda, Brocken::load_i64($site) );
+            my ptr $end   = Brocken::ptr_add( $lsda, Brocken::load_i64( Brocken::ptr_add( $site, 8 ) ) );
+            if ( Brocken::ptr_cmp_ge( $pc, $start ) && Brocken::ptr_cmp_lt( $pc, $end )
+                && ( Brocken::ptr_cmp_eq( $best, 0 ) || Brocken::ptr_cmp_gt( $start, $best_start ) ) ) {
                 my i64 $action = Brocken::load_u32( Brocken::ptr_add( $site, 24 ) );
                 if ( ( $action & 1 ) != 0 ) {
                     $best       = $site;
@@ -650,7 +663,7 @@ package Brocken::Runtime {
             # remembered here; phase two runs any intervening cleanups before handing control to that landing.
             my ptr $catch_site = __eh_find_catch_site( $lsda, $ip );
             if ( Brocken::ptr_cmp_eq( $catch_site, 0 ) ) { return eh_continue(); }
-            my i64 $landing = Brocken::load_i64( Brocken::ptr_add( $catch_site, 16 ) );
+            my ptr $landing = Brocken::ptr_add( $lsda, Brocken::load_i64( Brocken::ptr_add( $catch_site, 16 ) ) );
             my i64 $action  = Brocken::load_u32( Brocken::ptr_add( $catch_site, 24 ) );
             Brocken::store_i64( Brocken::ptr_add( $exc, 40 ), $landing );
             Brocken::store_i64( Brocken::ptr_add( $exc, 48 ), $action | eh_handler_flag() );
@@ -665,7 +678,7 @@ package Brocken::Runtime {
         my i64 $landing = 0;
         my i64 $action  = 0;
         if ( !Brocken::ptr_cmp_eq( $site, 0 ) ) {
-            $landing = Brocken::load_i64( Brocken::ptr_add( $site, 16 ) );
+            $landing = Brocken::ptr_add( $lsda, Brocken::load_i64( Brocken::ptr_add( $site, 16 ) ) );
             $action  = Brocken::load_u32( Brocken::ptr_add( $site, 24 ) );
         }
         if ( !Brocken::ptr_cmp_eq( $site, 0 ) && ( $action & 2 ) != 0

@@ -506,8 +506,19 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
     }
 
     # Private LSDA consumed by Brocken::__eh_personality. This is deliberately not GCC's action-prefix encoding: the
-    # personality is generated from Brocken source and reads these fixed records directly. All addresses are final
-    # virtual addresses; the linker builds this table twice so the second pass can patch the real section base.
+    # personality is generated from Brocken source and reads these fixed records directly. The linker builds this table
+    # twice so the second pass can use the real section base; the record sizes do not depend on those addresses, so the
+    # placeholder pass reserves the right amount of space.
+    #
+    # Every record still starts with 0xFF (DW_EH_PE_omit), the LPStart encoding a real LSDA would carry. LLVM
+    # libunwind (FreeBSD's system unwinder) logs "lsda at ... does not start with 0xFF" from
+    # _Unwind_GetLanguageSpecificData whenever it sees another first byte, which pollutes stderr for every caught
+    # exception. Seven reserved bytes follow so the 64-bit magic and site records stay naturally aligned; the
+    # personality skips all eight.
+    #
+    # Site ranges and landings are stored as signed offsets from this record. Absolute virtual addresses only work when
+    # the image loads at its link-time base; Haiku builds PIE executables, so the runtime address differs by the load
+    # bias. An offset from the record is bias-invariant because the personality adds it to the record's runtime address.
     # Returns ($data, \%offsets_by_function), with offsets relative to .gcc_except_table.
     method build_gcc_except_table () {
         return ( '', {} ) unless $gcc_except_table_base && $personality_addr;
@@ -517,6 +528,7 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
             my $regions = $fn->{unwind}{regions} // [];
             next unless @$regions;
             my $off      = length($data);
+            my $record   = $gcc_except_table_base + $off;
             my $sites    = '';
             my $fn_start = $fn->{start} // 0;
             for my $region (@$regions) {
@@ -524,17 +536,17 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
                     my $action = $region->{has_catch} ? 1 : ( $region->{has_finally} ? 2 : 0 );
                     next unless $action;
 
-                    # Codegen records these as offsets inside the function blob; expand them to virtual addresses here.
-                    $sites .= pack( 'Q< Q< Q< L< L<',
-                        $text_base + $fn_start + $range->{start},
-                        $text_base + $fn_start + $range->{end},
-                        $text_base + $fn_start + ( $region->{landing} // 0 ),
-                        $action, 0 );
+                    # Codegen records these as offsets inside the function blob; expand them to virtual addresses here,
+                    # then rebase them onto the record so a PIE load bias cancels out when the personality adds them.
+                    my $start   = $text_base + $fn_start + $range->{start} - $record;
+                    my $end     = $text_base + $fn_start + $range->{end} - $record;
+                    my $landing = $text_base + $fn_start + ( $region->{landing} // 0 ) - $record;
+                    $sites .= pack( 'q< q< q< L< L<', $start, $end, $landing, $action, 0 );
                 }
             }
             next unless length $sites;
             my $count = length($sites) / 32;
-            $data .= pack( 'L< L<', 0x424B4C53, $count ) . $sites;
+            $data .= "\xFF" . ( "\0" x 7 ) . pack( 'L< L<', 0x424B4C53, $count ) . $sites;
             $data .= "\0" x ( ( 8 - ( length($data) % 8 ) ) % 8 );
             $offsets{ $fn->{name} } = $off;
         }
