@@ -76,7 +76,7 @@ sub _needed_libs ( $raw, $elf ) {
 }
 my $host = Brocken->new->platform;
 SKIP: {
-    skip 'production .eh_frame is wired to the x86_64 frame descriptors', 4 unless $host->is_native && $host->is_x64;
+    skip 'production .eh_frame is wired to the x86_64 frame descriptors', 5 unless $host->is_native && $host->is_x64;
     subtest 'normal ELF links emit mapped .eh_frame and PT_GNU_EH_FRAME' => sub {
         my $source = <<'BROCKEN';
 sub f(i64 $n) :returns(i64) {
@@ -148,7 +148,8 @@ BROCKEN
         is ord( substr( $raw, $eh_off + $fde_off + 16, 1 ) ), 4, 'FDE carries a 4-byte LSDA augmentation after the range';
         my $lsda = $elf->{sections}{'.gcc_except_table'};
         ok $lsda, 'private .gcc_except_table is present';
-        is unpack( 'V', substr( $raw, $lsda->{offset}, 4 ) ), 0x424B4C53, 'LSDA starts with the Brocken magic';
+        is ord( substr( $raw, $lsda->{offset}, 1 ) ), 0xFF, 'LSDA starts with the LPStart-omitted byte libunwind expects';
+        is unpack( 'V', substr( $raw, $lsda->{offset} + 8, 4 ) ), 0x424B4C53, 'the Brocken magic follows the eight-byte prefix';
         my @lsda_addrs;
         my $walk = $eh_off + $fde_off;
 
@@ -168,6 +169,65 @@ BROCKEN
         for my $addr ( grep {$_} @lsda_addrs ) {
             cmp_ok $addr, '>=', $lsda->{addr},                 'LSDA pointer lies at or after .gcc_except_table';
             cmp_ok $addr, '<',  $lsda->{addr} + $lsda->{size}, 'LSDA pointer stays inside .gcc_except_table';
+        }
+
+        # The site ranges and landings are offsets from their record so a PIE load bias cancels out in the personality.
+        # Resolving each one against the record's virtual address must land inside .text.
+        my $text = $elf->{sections}{'.text'};
+        for my $addr ( grep {$_} @lsda_addrs ) {
+            my $rec_off = $lsda->{offset} + ( $addr - $lsda->{addr} );
+            my $sites   = unpack 'V', substr( $raw, $rec_off + 12, 4 );
+            cmp_ok $sites, '>', 0, 'LSDA record carries at least one site';
+            for my $i ( 0 .. $sites - 1 ) {
+                my ( $start, $end, $landing ) = unpack 'q<3', substr( $raw, $rec_off + 16 + $i * 32, 24 );
+                cmp_ok $addr + $start,   '>=', $text->{addr},               'site start offset resolves into .text';
+                cmp_ok $addr + $start,   '<',  $text->{addr} + $text->{size}, 'site start offset stays inside .text';
+                cmp_ok $addr + $end,     '>',  $text->{addr},               'site end offset resolves into .text';
+                cmp_ok $addr + $end,     '<=', $text->{addr} + $text->{size}, 'site end offset stays inside .text';
+                cmp_ok $addr + $landing, '>=', $text->{addr},               'landing offset resolves into .text';
+                cmp_ok $addr + $landing, '<',  $text->{addr} + $text->{size}, 'landing offset stays inside .text';
+            }
+        }
+        unlink $output;
+    };
+    subtest 'Haiku PIE stores LSDA ranges relative to the record' => sub {
+        my $platform = Brocken::Katsuro::Platform::parse('x86_64-pc-haiku-elf');
+        is $platform->is_haiku, 1, 'Haiku target profile is selected';
+        my $brocken = Brocken->new( platform => $platform );
+        my $module  = $brocken->compile(<<'BROCKEN');
+try {
+    throw 7;
+} catch ($e) {
+    exit 3;
+}
+exit 9;
+BROCKEN
+        my $funcs  = $brocken->codegen->emit_functions( $module->functions );
+        my $linker = Brocken::Jenny::Linker::ELF64->new;
+        my $output = $brocken->tmpdir . '/haiku_pie_unwind';
+        $linker->write_executable( $output, $funcs, $platform );
+        my $raw = _raw_file($output);
+        ok defined $raw && length($raw) > 0, 'Haiku ELF with unwind metadata was written';
+        my $elf = _elf_info($raw);
+        is unpack( 'v', substr( $raw, 16, 2 ) ), 3, 'Haiku executable is ET_DYN so it can load at a random base';
+        my $lsda = $elf->{sections}{'.gcc_except_table'};
+        my $text = $elf->{sections}{'.text'};
+        ok $lsda && $text, 'unwind table and text section are present';
+
+        my $record = $lsda->{offset};
+        my $count  = unpack 'V', substr( $raw, $record + 12, 4 );
+        cmp_ok $count, '>', 0, 'Haiku LSDA contains a site';
+        for my $i ( 0 .. $count - 1 ) {
+            my ( $start, $end, $landing ) = unpack 'q<3', substr( $raw, $record + 16 + $i * 32, 24 );
+
+            # A link-time absolute address would be several hundred thousand bytes away from the record; an offset is
+            # at most the image size. Resolve both ends against the link-time record address and require .text.
+            cmp_ok $lsda->{addr} + $start,   '>=', $text->{addr},                 'start offset resolves into .text';
+            cmp_ok $lsda->{addr} + $start,   '<',  $text->{addr} + $text->{size}, 'start offset stays inside .text';
+            cmp_ok $lsda->{addr} + $end,     '>',  $text->{addr},                 'end offset resolves into .text';
+            cmp_ok $lsda->{addr} + $end,     '<=', $text->{addr} + $text->{size}, 'end offset stays inside .text';
+            cmp_ok $lsda->{addr} + $landing, '>=', $text->{addr},                 'landing offset resolves into .text';
+            cmp_ok $lsda->{addr} + $landing, '<',  $text->{addr} + $text->{size}, 'landing offset stays inside .text';
         }
         unlink $output;
     };
