@@ -459,7 +459,12 @@ JS
     }
 
     sub run_exec ( $file, %args ) {
-        croak "run_exec: file '$file' not found" unless -e $file;
+
+        # Most callers pass the path of an image that was just linked, but `$^X` can be a bare command name such as
+        # `perl` on a runtime that puts no path in it. exec() searches PATH for a name without a directory separator,
+        # so only a value that names a path has to exist up front.
+        croak "run_exec: file '$file' not found"
+            unless -e $file || ( $file !~ m{[/\\]} && _find_binary($file) );
         my $TIMEOUT  = $args{timeout} // 30;
         my $expected = $args{expected_exit};
         my $name     = $args{name} // "Run $file";
