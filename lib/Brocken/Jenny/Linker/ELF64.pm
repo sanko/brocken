@@ -919,9 +919,8 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         # Deterministic OSABI and ABI notes explicitly defined per platform.
         # OSABI constants: 0=ELFOSABI_NONE, 2=ELFOSABI_NETBSD, 9=ELFOSABI_FREEBSD
         # Note format: namesz, descsz, type=NT_VERSION(1), name, desc (OS version integer)
-        my $osabi        = 0;
-        my $note_data    = '';
-        my $has_pintable = 0;
+        my $osabi     = 0;
+        my $note_data = '';
         if ( $platform->is_freebsd ) {
             $osabi     = 9;
             $note_data = pack 'L<3 a8 L<', 8, 4, 1, "FreeBSD\0", 1400097;
@@ -937,35 +936,14 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 4, 4, 3, "PaX\0",      0x0a;
         }
         elsif ( $platform->is_openbsd ) {
-            $osabi        = 0;
-            $note_data    = pack 'L<3 a8 L<', 8, 4, 1, "OpenBSD\0", 0;
-            $has_pintable = 1;
+            $osabi     = 0;
+            $note_data = pack 'L<3 a8 L<', 8, 4, 1, "OpenBSD\0", 0;
         }
         elsif ( $platform->is_dragonflybsd ) {
             $osabi     = 0;
             $note_data = pack 'L<3 a12 L< L<3 a12 L<',    #
                 10, 4, 1,  "DragonFly\0\0\0", 600401,     #
                 10, 4, 32, "DragonFly\0\0\0", 1;          # DF_FEATURE_PTHREAD
-        }
-        my $pintable_data = '';
-        if ( $has_pintable && $platform->is_openbsd ) {
-            my $pos             = 0;
-            my $text_rva_actual = $self->layout->get('.text')->{rva};
-            my $exit_sys        = $platform->syscall('exit') // 1;
-            if ( $platform->is_x64 ) {
-                while ( ( my $idx = index( $text, "\x0F\x05", $pos ) ) != -1 ) {
-                    my $vaddr = $base + $text_rva_actual + $idx;
-                    $pintable_data .= pack( 'Q< L< x4', $vaddr, $exit_sys );
-                    $pos = $idx + 2;
-                }
-            }
-            else {
-                while ( ( my $idx = index( $text, "\x01\x00\x00\xd4", $pos ) ) != -1 ) {
-                    my $vaddr = $base + $text_rva_actual + $idx;
-                    $pintable_data .= pack( 'Q< L< x4', $vaddr, $exit_sys );
-                    $pos = $idx + 4;
-                }
-            }
         }
         my $interp     = '';
         my $has_interp = 0;
@@ -1693,7 +1671,6 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         my $num_ph          = $separate_rodata ? 6 : 5;
         $num_ph++ if $has_interp;
         $num_ph++ if $note_data;
-        $num_ph++ if $pintable_data;
         $num_ph++ if $is_pie;
         my $eh_frame_hdr_sec = $self->layout->get('.eh_frame_hdr');
         $num_ph++ if $eh_frame_hdr_sec;
@@ -1771,13 +1748,6 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 4 );
             $extra_off += length($note_data);
         }
-        if ($pintable_data) {
-
-            # PT_OPENBSD_PINTABLE=0x65a3dbe9: system call pinning table
-            push @phdrs, pack 'L< L< Q< Q< Q< Q< Q< Q<', 0x65a3dbe9, 4, $extra_off, $base + $extra_off, $base + $extra_off, length($pintable_data),
-                length($pintable_data), 4;
-            $extra_off += length($pintable_data);
-        }
         if ($eh_frame_hdr_sec) {
 
             # PT_GNU_EH_FRAME=0x6474e550: points to .eh_frame_hdr index for binary FDE lookup
@@ -1809,7 +1779,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             ( $platform->is_arm64 ? 183 : ( $platform->is_riscv64 ? 243 : 62 ) ), 1, $entry_point, 64, $shoff,
             ( $platform->is_riscv64 ? 0x0004 : 0 ), 64, 56, $num_ph, 64, scalar(@shdrs), $shstrtab_idx;
         seek $fh, 0, 0;
-        print $fh $ehdr, @phdrs, $note_data, $pintable_data;
+        print $fh $ehdr, @phdrs, $note_data;
         close $fh;
         chmod 0755, $output_file;
         return $output_file;
