@@ -14,8 +14,51 @@ jobs:
         ]
       os_version: 7.8
       task: |
-        echo "===== dmesg baseline"
-        dmesg | tail -8 || true
+        echo "===== baseline"
+        uname -a
+        ulimit -a
+        sysctl kern.corefile kern.nosuidcoredump 2>&1 || true
+        which gdb egdb cc 2>&1 || true
+        cat > /tmp/segv.c <<'CEOF'
+        #include <signal.h>
+        #include <stdio.h>
+        #include <string.h>
+        #include <unistd.h>
+        #include <ucontext.h>
+
+        static void segv(int sig, siginfo_t *si, void *vctx) {
+            ucontext_t *uc = (ucontext_t *)vctx;
+            mcontext_t *mc = &uc->uc_mcontext;
+            char buf[256];
+            int n = snprintf(buf, sizeof buf,
+                "SEGV sig=%d addr=%p rip=%p rsp=%p rbp=%p r12=%p rbx=%p rdi=%p rax=%p\n",
+                sig, si->si_addr, (void *)mc->sc_rip, (void *)mc->sc_rsp, (void *)mc->sc_rbp,
+                (void *)mc->sc_r12, (void *)mc->sc_rbx, (void *)mc->sc_rdi, (void *)mc->sc_rax);
+            write(2, buf, n);
+            unsigned long *sp = (unsigned long *)mc->sc_rsp;
+            for (int i = 0; i < 48; i++) {
+                n = snprintf(buf, sizeof buf, "  [%02d] %016lx\n", i, sp[i]);
+                write(2, buf, n);
+            }
+            _exit(99);
+        }
+
+        static char altstk[65536];
+
+        __attribute__((constructor)) static void setup(void) {
+            stack_t ss;
+            ss.ss_sp = altstk; ss.ss_size = sizeof altstk; ss.ss_flags = 0;
+            sigaltstack(&ss, 0);
+            struct sigaction sa;
+            memset(&sa, 0, sizeof sa);
+            sa.sa_sigaction = segv;
+            sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+            sigemptyset(&sa.sa_mask);
+            sigaction(SIGSEGV, &sa, 0);
+            sigaction(SIGBUS, &sa, 0);
+        }
+        CEOF
+        cc -shared -fPIC -o /tmp/segv.so /tmp/segv.c && echo "built segv.so" || echo "BUILD FAILED"
         cat > /tmp/fibgen.pl <<'PERL'
         use v5.42;
         use lib 'lib';
@@ -27,7 +70,6 @@ jobs:
         my $mode    = shift // 'single';
         my $brocken = Brocken->new();
         my $plat    = $brocken->platform;
-        say "host: ", ref($plat), " native=", ( $plat->is_native ? 1 : 0 );
 
         my $i32 = Brocken::Lindsay::IR::Type::i32();
         my $i64 = Brocken::Lindsay::IR::Type::i64();
@@ -45,8 +87,7 @@ jobs:
             my $mb = Brocken::Lindsay::IR::Builder->new();
             $mb->position_at_end( $main->append_block('entry') );
             my $fcb  = $mb->build_fiber_create( $worker, [], '%fcb' );
-            my $send = Brocken::Lindsay::IR::Constant->new( type => $i64, value => 42 );
-            my $recv = $mb->build_fiber_transfer( $fcb, $send, '%recv' );
+            my $recv = $mb->build_fiber_transfer( $fcb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 42 ), '%recv' );
             $mb->build_ret($recv);
         }
         elsif ( $mode eq 'multi' ) {
@@ -72,7 +113,6 @@ jobs:
         }
 
         my $funcs = $brocken->codegen->emit_functions( [ $main, $worker ] );
-        say "functions: ", join( ', ', map { $_->{name} } @$funcs );
         my $out = "/tmp/fib_$mode";
         $brocken->linker->write_executable( $out, $funcs, $plat );
         say "wrote $out";
@@ -82,18 +122,24 @@ jobs:
           perl -Ilib /tmp/fibgen.pl "$m" || exit 1
         done
         for m in single multi; do
-          echo "===== run $m"
+          echo "===== run $m plain"
           set +e
-          "/tmp/fib_$m"
+          ( cd /tmp && ulimit -c unlimited && "./fib_$m" )
           echo "exit=$?"
           set -e
-          echo "----- dmesg tail"
-          dmesg | tail -6 || true
+          echo "===== run $m with segv handler"
+          set +e
+          ( cd /tmp && LD_PRELOAD=/tmp/segv.so "./fib_$m" )
+          echo "exit=$?"
+          set -e
         done
-        echo "===== install gdb"
-        pkg_add gdb || true
-        echo "===== gdb multi"
-        gdb -batch -ex 'set pagination off' -ex 'set confirm off' -ex run -ex 'bt' -ex 'info registers' -ex 'x/8i $pc-24' --args /tmp/fib_multi 2>&1 | tail -80 || true
+        echo "===== cores and gdb"
+        ls -la /tmp/*.core /var/crash 2>&1 || true
+        for c in /tmp/*.core /var/crash/*; do
+          [ -f "$c" ] || continue
+          echo "----- core $c"
+          gdb -batch -ex 'set pagination off' -ex 'bt' -ex 'info registers' -ex 'x/8i $pc-16' /tmp/fib_single "$c" 2>&1 | tail -40 || true
+        done
       test_files: t/30000_jenny/34000_fiber/34020_fiber_runtime.t
 name: Debug Threading Issues
 on:
