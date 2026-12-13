@@ -18,8 +18,8 @@
 ### Windows
 | Setup | Toolchain | Perl | Result |
 |:---|:---|:---|:---|
-| ARM (5.42.3.1) | - | 5.42.3 | :white_check_mark: |
-| Intel (5.42.3.1) | - | 5.42.3 | :white_check_mark: |
+| ARM (5.42.3.1) | - | 5.44.0 | :white_check_mark: |
+| Intel (5.42.3.1) | - | 5.44.0 | :white_check_mark: |
 ### FreeBSD
 | Setup | Toolchain | Perl | Result |
 |:---|:---|:---|:---|
