@@ -119,7 +119,10 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         return \%sections;
     }
 
-    method _build_entry_stub( $platform, $func_offsets, $text_rva, $got_exit, $got_init_tls = undef, $got_rtld_call_init = undef ) {
+    method _build_entry_stub(
+        $platform, $func_offsets, $text_rva, $got_exit, $got_init_tls = undef, $got_rtld_call_init = undef,
+        $eh_rva = undef, $got_register = undef
+    ) {
         if ( $platform->is_arm64 ) {
             require Brocken::Jenny::Codegen::ARM64::Inst;
             my $add_imm = \&Brocken::Jenny::Codegen::ARM64::Inst::add_imm;
@@ -236,6 +239,27 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             $stub .= pack 'C3 V',   0x48, 0x89, 0x97, Brocken::ICB::PROCESS_ARGV();    # mov [rdi+argv], rdx
             $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVC(), 0;
             $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVP(), 0;
+        }
+
+        # NetBSD and Haiku build libgcc without the dl_iterate_phdr PT_GNU_EH_FRAME lookup, so the unwinder only finds
+        # frames that crtbegin registered at startup. This entry stub bypasses libc's startup path, so register the
+        # image's .eh_frame itself. Emit a fixed 19-byte block for these targets whether or not .eh_frame exists: without
+        # one the block jumps over the registration, which keeps every function offset stable for the frame descriptors.
+        if ( $platform->is_netbsd || $platform->is_haiku ) {
+            if ( defined $eh_rva && defined $got_register ) {
+                $stub .= pack 'C3', 0x49, 0x89, 0xFC;                        # mov r12, rdi -- keep the ICB pointer
+                my $lea_end   = length($stub) + 7;
+                my $lea_disp  = $eh_rva - ( $text_rva + $lea_end );
+                $stub .= pack 'C3 l<', 0x48, 0x8D, 0x3D, $lea_disp;         # lea rdi, [rip + .eh_frame]
+                my $call_end  = length($stub) + 6;
+                my $call_disp = $got_register - ( $text_rva + $call_end );
+                $stub .= pack 'C2 l<', 0xFF, 0x15, $call_disp;              # call [rip + __register_frame]
+                $stub .= pack 'C3', 0x4C, 0x89, 0xE7;                        # mov rdi, r12
+            }
+            else {
+                $stub .= pack 'C2', 0xEB, 17;                                # jmp over the registration block
+                $stub .= "\x90" x 17;                                        # fixed size keeps frame offsets stable
+            }
         }
 
         # Calculate dynamic call target offset (call main)
@@ -545,6 +569,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         my $text       = $code_bytes;
         my $entry_stub = '';
 
+        my ( $eh_rva, $got_register );
         if ($unwind_sections) {
             my $eh_sec   = $l->get('.eh_frame');
             my $hdr_sec  = $l->get('.eh_frame_hdr');
@@ -561,6 +586,16 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 @debug_data{ keys $real->%* } = values $real->%*;
                 $self->set_debug_data( \%debug_data );
             }
+
+            # NetBSD and Haiku have no working PT_GNU_EH_FRAME lookup in libgcc, so their unwinder relies on
+            # __register_frame having been called (normally from crtbegin). The entry stub registers the image's frame
+            # table itself, so reserve slot 144 for the call before the stub is built. Slot 144 is where the dynamic
+            # extern region starts; the GOT allocator below starts after whatever is already reserved.
+            if ( $self->type eq 'exe' && ( $platform->is_netbsd || $platform->is_haiku ) ) {
+                $eh_rva                     = $eh_sec->{rva};
+                $_extern_got_offsets->{'__register_frame'} = 144;
+                $got_register               = $self->import_rva('__register_frame');
+            }
         }
         if ( $self->type eq 'exe' ) {
             my $got_exit = $self->import_rva('exit');
@@ -569,7 +604,8 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 $got_init_tls       = $self->import_rva('_init_tls');
                 $got_rtld_call_init = $self->import_rva('_rtld_call_init');
             }
-            $entry_stub = $self->_build_entry_stub( $platform, \%func_offsets, $text_rva, $got_exit, $got_init_tls, $got_rtld_call_init );
+            $entry_stub = $self->_build_entry_stub(
+                $platform, \%func_offsets, $text_rva, $got_exit, $got_init_tls, $got_rtld_call_init, $eh_rva, $got_register );
             $text       = $entry_stub . $code_bytes;
             $self->layout->get('.text')->{size} = length($text);
         }
@@ -725,9 +761,14 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         }
 
         # Allocate GOT slots for extern functions after the fixed imports (slot 18+, +144). The two shared-memory
-        # thread imports above occupy the first two slots past the old dynamic-extern region.
+        # thread imports above occupy the first two slots past the old dynamic-extern region. A registration slot may
+        # already be reserved at +144 for NetBSD/Haiku, so start after the highest preassigned slot.
         my $next_got_offset = 144;
+        for my $off ( values %$_extern_got_offsets ) {
+            $next_got_offset = $off + 8 if $off >= $next_got_offset;
+        }
         for my $name ( sort keys %extern_seen ) {
+            next if exists $_extern_got_offsets->{$name};
             $_extern_got_offsets->{$name} = $next_got_offset;
             $next_got_offset += 8;
         }
@@ -1056,7 +1097,10 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         # are emitted with every native-EH image, so an otherwise valid program without .gcc_except_table still needs
         # the unwind library at load time. Most ELF platforms get GCC's runtime; OpenBSD has no libgcc and names
         # libc++abi (which embeds libunwind) instead.
-        if ( length( $self->debug_data->{'.gcc_except_table'} // '' ) || grep {/^_Unwind_/} @imports ) {
+        if (    length( $self->debug_data->{'.gcc_except_table'} // '' )
+            || scalar( grep {/^_Unwind_/} @imports )
+            || exists $_extern_got_offsets->{'__register_frame'} )
+        {
             my $unwind = $platform->unwind_library_name;
             push @libs, $unwind if defined $unwind && length $unwind && !grep { $_ eq $unwind } @libs;
         }
@@ -1344,8 +1388,16 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 $got_init_tls       = $self->import_rva('_init_tls');
                 $got_rtld_call_init = $self->import_rva('_rtld_call_init');
             }
+            my ( $final_eh_rva, $final_got_register );
+            if ( ( $platform->is_netbsd || $platform->is_haiku ) && exists $_extern_got_offsets->{'__register_frame'} ) {
+                my $eh_sec = $self->layout->get('.eh_frame');
+                if ($eh_sec) {
+                    $final_eh_rva       = $eh_sec->{rva};
+                    $final_got_register = $self->import_rva('__register_frame');
+                }
+            }
             my $stub = $self->_build_entry_stub( $platform, \%func_offsets, $self->layout->get('.text')->{rva},
-                $got_exit, $got_init_tls, $got_rtld_call_init );
+                $got_exit, $got_init_tls, $got_rtld_call_init, $final_eh_rva, $final_got_register );
             substr( $text, 0, length($stub), $stub );
         }
         for my $pad (@import_patches) {

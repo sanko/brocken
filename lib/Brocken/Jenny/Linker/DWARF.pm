@@ -629,6 +629,11 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
             push @fde_offsets, $fde_offset;
             $data .= pack( 'L<', length($fde_body) + 4 ) . pack( 'L<', $fde_offset + 4 ) . $fde_body;
         }
+
+        # A zero-length record closes the table. The PT_GNU_EH_FRAME lookup uses the header's FDE count and never
+        # needs it, but __register_frame walks the records linearly until it sees this terminator. NetBSD and Haiku
+        # rely on that registered path because their libgcc has no dl_iterate_phdr lookup.
+        $data .= pack( 'L<', 0 );
         return ( $data, \@fde_offsets );
     }
 
