@@ -17,28 +17,34 @@ jobs:
         echo "===== baseline"
         uname -a
         ulimit -a
-        sysctl kern.corefile kern.nosuidcoredump 2>&1 || true
-        which gdb egdb cc 2>&1 || true
         cat > /tmp/segv.c <<'CEOF'
         #include <signal.h>
         #include <stdio.h>
         #include <string.h>
         #include <unistd.h>
-        #include <ucontext.h>
 
         static void segv(int sig, siginfo_t *si, void *vctx) {
             ucontext_t *uc = (ucontext_t *)vctx;
             mcontext_t *mc = &uc->uc_mcontext;
-            char buf[256];
-            int n = snprintf(buf, sizeof buf,
-                "SEGV sig=%d addr=%p rip=%p rsp=%p rbp=%p r12=%p rbx=%p rdi=%p rax=%p\n",
+            char b[256];
+            int n = snprintf(b, sizeof b,
+                "SEGV sig=%d addr=%p rip=%p rsp=%p rbp=%p r12=%p r13=%p r14=%p r15=%p rbx=%p rdi=%p rsi=%p rdx=%p rax=%p\n",
                 sig, si->si_addr, (void *)mc->sc_rip, (void *)mc->sc_rsp, (void *)mc->sc_rbp,
-                (void *)mc->sc_r12, (void *)mc->sc_rbx, (void *)mc->sc_rdi, (void *)mc->sc_rax);
-            write(2, buf, n);
-            unsigned long *sp = (unsigned long *)mc->sc_rsp;
-            for (int i = 0; i < 48; i++) {
-                n = snprintf(buf, sizeof buf, "  [%02d] %016lx\n", i, sp[i]);
-                write(2, buf, n);
+                (void *)mc->sc_r12, (void *)mc->sc_r13, (void *)mc->sc_r14, (void *)mc->sc_r15,
+                (void *)mc->sc_rbx, (void *)mc->sc_rdi, (void *)mc->sc_rsi, (void *)mc->sc_rdx, (void *)mc->sc_rax);
+            write(2, b, n);
+            unsigned long *fcb = (unsigned long *)mc->sc_r12;
+            for (int i = 0; i < 14; i++) {
+                n = snprintf(b, sizeof b, "  fcb[%02d] %016lx\n", i, fcb[i]);
+                write(2, b, n);
+            }
+            unsigned long sp = fcb[6];
+            n = snprintf(b, sizeof b, "  saved_sp=%016lx stack=%016lx\n", sp, sp - 65528);
+            write(2, b, n);
+            unsigned long *ss = (unsigned long *)(sp - 16);
+            for (int i = 0; i < 6; i++) {
+                n = snprintf(b, sizeof b, "  stk[%02d] %016lx\n", i, ss[i]);
+                write(2, b, n);
             }
             _exit(99);
         }
@@ -76,37 +82,30 @@ jobs:
 
         my ( $worker, $main );
 
-        if ( $mode eq 'single' ) {
+        if ( $mode eq 'empty' || $mode eq 'single' || $mode eq 'multi' ) {
             $worker = Brocken::Lindsay::IR::Function->new( name => 'worker_fn', return_type => $i32 );
             my $wb = Brocken::Lindsay::IR::Builder->new();
             $wb->position_at_end( $worker->append_block('entry') );
-            $wb->build_fiber_yield( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 99 ), '%yv' );
-            $wb->build_ret( Brocken::Lindsay::IR::Constant->new( type => $i32, value => 0 ) );
-
-            $main = Brocken::Lindsay::IR::Function->new( name => '_BROCKEN_ENTRY', return_type => $i32 );
-            my $mb = Brocken::Lindsay::IR::Builder->new();
-            $mb->position_at_end( $main->append_block('entry') );
-            my $fcb  = $mb->build_fiber_create( $worker, [], '%fcb' );
-            my $recv = $mb->build_fiber_transfer( $fcb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 42 ), '%recv' );
-            $mb->build_ret($recv);
-        }
-        elsif ( $mode eq 'multi' ) {
-            $worker = Brocken::Lindsay::IR::Function->new( name => 'worker_fn', return_type => $i32 );
-            my $wb = Brocken::Lindsay::IR::Builder->new();
-            $wb->position_at_end( $worker->append_block('entry') );
-            $wb->build_fiber_yield( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 100 ), '%y1' );
-            $wb->build_fiber_yield( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 200 ), '%y2' );
-            $wb->build_fiber_yield( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 77 ),  '%y3' );
+            if ( $mode eq 'single' ) {
+                $wb->build_fiber_yield( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 99 ), '%yv' );
+            }
+            elsif ( $mode eq 'multi' ) {
+                $wb->build_fiber_yield( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 100 ), '%y1' );
+                $wb->build_fiber_yield( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 200 ), '%y2' );
+                $wb->build_fiber_yield( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 77 ),  '%y3' );
+            }
             $wb->build_ret( Brocken::Lindsay::IR::Constant->new( type => $i32, value => 0 ) );
 
             $main = Brocken::Lindsay::IR::Function->new( name => '_BROCKEN_ENTRY', return_type => $i32 );
             my $mb = Brocken::Lindsay::IR::Builder->new();
             $mb->position_at_end( $main->append_block('entry') );
             my $fcb = $mb->build_fiber_create( $worker, [], '%fcb' );
-            $mb->build_fiber_transfer( $fcb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ), '%r1' );
-            $mb->build_fiber_transfer( $fcb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 2 ), '%r2' );
-            my $r3 = $mb->build_fiber_transfer( $fcb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 3 ), '%r3' );
-            $mb->build_ret($r3);
+            my $r1  = $mb->build_fiber_transfer( $fcb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 42 ), '%r1' );
+            if ( $mode eq 'multi' ) {
+                $mb->build_fiber_transfer( $fcb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ), '%r2' );
+                $mb->build_fiber_transfer( $fcb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 2 ), '%r3' );
+            }
+            $mb->build_ret($r1);
         }
         else {
             die "unknown mode $mode";
@@ -117,29 +116,20 @@ jobs:
         $brocken->linker->write_executable( $out, $funcs, $plat );
         say "wrote $out";
         PERL
-        for m in single multi; do
+        for m in empty single multi; do
           echo "===== generate $m"
           perl -Ilib /tmp/fibgen.pl "$m" || exit 1
         done
-        for m in single multi; do
-          echo "===== run $m plain"
-          set +e
-          ( cd /tmp && ulimit -c unlimited && "./fib_$m" )
-          echo "exit=$?"
-          set -e
+        for m in empty single multi; do
           echo "===== run $m with segv handler"
           set +e
           ( cd /tmp && LD_PRELOAD=/tmp/segv.so "./fib_$m" )
           echo "exit=$?"
           set -e
         done
-        echo "===== cores and gdb"
-        ls -la /tmp/*.core /var/crash 2>&1 || true
-        for c in /tmp/*.core /var/crash/*; do
-          [ -f "$c" ] || continue
-          echo "----- core $c"
-          gdb -batch -ex 'set pagination off' -ex 'bt' -ex 'info registers' -ex 'x/8i $pc-16' /tmp/fib_single "$c" 2>&1 | tail -40 || true
-        done
+        echo "===== gdb core details"
+        ( cd /tmp && "./fib_single" ) || true
+        gdb -batch -ex 'set pagination off' -ex 'p/x $rsp' -ex 'p/x $r12' -ex 'info registers rsp rbp r12 rbx rax' -ex 'x/16gx $r12' -ex 'bt' /tmp/fib_single /tmp/fib_single.core 2>&1 | tail -60 || true
       test_files: t/30000_jenny/34000_fiber/34020_fiber_runtime.t
 name: Debug Threading Issues
 on:
