@@ -1013,10 +1013,10 @@ exit $r;
 PROG
 
     # Phase-one handler selection must not stop at an inner cleanup-only site. The inner finalizer still runs first,
-    # then the enclosing catch in the same frame handles the exception.
-    # The zero-cost personality selects an enclosing catch even when an inner cleanup-only site is innermost. SJLJ
-    # keeps its existing dispatch semantics, where this program leaves $r at 1.
-    my $nested_expected = Brocken::Jenny::Codegen::_native_eh_active( $fuzz->host ) ? 11 : 1;
+    # then the enclosing catch in the same frame handles the exception. This holds on both dispatchers: the zero-cost
+    # personality selects an enclosing catch even when an inner cleanup-only site is innermost, and the SJLJ landing
+    # runs the finalizer and then rethrows to the next handler.
+    my $nested_expected = 11;
     $test_eh->( 'inner finally runs before an enclosing catch', <<'PROG', $nested_expected );
 my i64 $r = 0;
 try {

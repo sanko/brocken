@@ -31,6 +31,9 @@ package Brocken::Runtime {
     sub ffi_longjmp(i64 $buffer, i64 $value) :returns(void) :affix(libc(), 'longjmp');
     sub ffi_free(ptr $pointer) :returns(void) :affix(libc(), 'free');
     sub ffi_malloc(i64 $size) :returns(ptr) :affix(libc(), 'malloc');
+    # OpenBSD fiber stacks are MAP_STACK mappings (see ThreadHeap::alloc_stack), so their owning record releases the
+    # block with munmap rather than free. The declaration is portable; only OpenBSD-generated code references it.
+    sub ffi_munmap(ptr $pointer, i64 $length) :returns(i64) :affix(libc(), 'munmap');
     sub ffi_write(i64 $fd, ptr $buffer, i64 $length) :returns(i64) :affix(libc(), 'write');
     sub ffi_unwind_lsd(ptr $context) :returns(ptr) :affix(libc(), '_Unwind_GetLanguageSpecificData');
     sub ffi_unwind_ip(ptr $context) :returns(i64) :affix(libc(), '_Unwind_GetIP');
@@ -541,6 +544,21 @@ package Brocken::Runtime {
             $scan = Brocken::load_i64($scan);
         }
         if ( $has_catch == 0 ) {
+            set_err_code( $hb, 5 );
+            return 1;
+        }
+        ffi_longjmp( Brocken::load_i64( Brocken::ptr_add( $head, 8 ) ), 1 );
+        return 0;
+    }
+
+    # Continue an unwind that a cleanup-only landing interrupted. The landing pops its own node before running its
+    # finalizer, so the head here is the next enclosing scope: longjmp straight to it, which may be another cleanup
+    # landing that rethrows again, or the catch that handles the exception. The thrown box stays parked in
+    # ICB.thrown_value so the eventual catch binds the original value. With no node left (the chain shrank while the
+    # finalizer ran), record ERR_THROW and return, keeping the same fall-through a bare `throw` has.
+    sub rt_rethrow( ptr $hb ) : returns(i64) {
+        my ptr $head = get_exception_handler_stack($hb);
+        if ( Brocken::ptr_cmp_eq( $head, 0 ) ) {
             set_err_code( $hb, 5 );
             return 1;
         }

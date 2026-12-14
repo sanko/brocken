@@ -9,6 +9,14 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     use Carp                       ();
     use Digest::MD5                ();
     use Scalar::Util               qw[blessed refaddr];
+
+    # Native `fiber_create` carves one 64 KiB stack with the FCB at its top. OpenBSD allocates that whole block with
+    # mmap(MAP_STACK) (ThreadHeap::alloc_stack) so the kernel's stack-pointer check accepts it, and the hidden fiber
+    # record must therefore munmap it. mmap rounds the request up to a whole page, so the recorded length is the stack
+    # plus one page: enough to cover the FCB at the top (which fits in that page) without unmapping a neighboring
+    # mapping.
+    use constant FIBER_STACK_SIZE       => 64 * 1024;
+    use constant FIBER_BLOCK_UNMAP_SIZE => 64 * 1024 + 4096;
     #
     field $module : param = Brocken::Lindsay::IR::Module->new( name => 'main' );
     field $platform : reader : param = undef;
@@ -6109,8 +6117,28 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
             $builder->build_call( $rt_pop, [$hb], undef, $line, $col );
         }
 
-        # Branch to catch or finally
-        $builder->build_br( $catch_or_finally, $line, $col );
+        # Branch to catch or finally. SJLJ has no personality that could rediscover the cleanup landing, and `rt_throw`
+        # longjmps to the innermost handler even when that handler is cleanup-only, so a finally-only landing must run
+        # its finalizer and then rethrow to the next handler itself. The shared finally block stays the normal-exit
+        # path; a `try` with a catch does not rethrow because the catch consumes the exception before the finally runs.
+        if ( !$native && $finally_block && !$catch_block ) {
+            my $cleanup_block = $func->append_block( $self->unique_block_name('sjlj_cleanup') );
+            $builder->build_br( $cleanup_block, $line, $col );
+            $builder->position_at_end($cleanup_block);
+            $current_block = $cleanup_block;
+            my $cleanup_local_base = scalar @$_try_cleanup_stack;
+            $self->lower_block_body( $ast->finally_body );
+            my @cleanup_local_cleanups = $self->_take_local_cleanups($cleanup_local_base);
+            unless ( $current_block->terminator ) {
+                $self->_emit_local_cleanups( $line, $col, @cleanup_local_cleanups );
+                my $rethrow = $self->_reflect_runtime( 'rt_rethrow', $ast, $line, $col );
+                $builder->build_call( $rethrow, [$hb], undef, $line, $col );
+                $builder->build_br( $merge_block, $line, $col );
+            }
+        }
+        else {
+            $builder->build_br( $catch_or_finally, $line, $col );
+        }
 
         # --- catch body block ---
         if ($catch_block) {
@@ -10363,16 +10391,26 @@ class Brocken::Katsuro::Lowerer v0.0.1 {
     # Build the hidden class whose managed instance is the fiber handle. Its first field sits at offset 8 -- the same
     # slot a boxed pointer uses -- and holds the raw FCB, so the intrinsics can read it with one payload load. The
     # field is a plain `ptr`, deliberately outside the GC's owned-field table: the collector must never decref an
-    # FCB. DESTROY reconstructs the malloc base by subtracting the fixed 64 KiB stack; putting the free here (rather
-    # than only in the reclaim thunk) also covers fibers collected as cycles.
+    # FCB. DESTROY reconstructs the allocation base by subtracting the fixed 64 KiB stack; putting the release here
+    # (rather than only in the reclaim thunk) also covers fibers collected as cycles. On OpenBSD the block came from
+    # mmap(MAP_STACK), so the release is munmap with the page-rounded length; elsewhere it is a plain free.
     method _build_fiber_record_class() {
         my $fcb   = Brocken::Katsuro::AST::Expr::Var->new( sigil => '$', name => 'fcb' );
         my $block = Brocken::Katsuro::AST::Expr::IntrinsicCall->new(
             name => 'ptr_sub',
-            args => [ $fcb, Brocken::Katsuro::AST::Expr::Const->new( value => 65536, type => 'Int' ) ]
+            args => [ $fcb, Brocken::Katsuro::AST::Expr::Const->new( value => FIBER_STACK_SIZE(), type => 'Int' ) ]
         );
-        my $free    = Brocken::Katsuro::AST::Expr::Call->new( func_name => 'Brocken::Runtime::ffi_free', args => [$block] );
-        my $destroy = Brocken::Katsuro::AST::Stmt::Adjust->new( body => Brocken::Katsuro::AST::Stmt::Block->new( statements => [$free] ) );
+        my $release;
+        if ( $target_platform && $target_platform->is_openbsd ) {
+            $release = Brocken::Katsuro::AST::Expr::Call->new(
+                func_name => 'Brocken::Runtime::ffi_munmap',
+                args      => [ $block, Brocken::Katsuro::AST::Expr::Const->new( value => FIBER_BLOCK_UNMAP_SIZE(), type => 'Int' ) ]
+            );
+        }
+        else {
+            $release = Brocken::Katsuro::AST::Expr::Call->new( func_name => 'Brocken::Runtime::ffi_free', args => [$block] );
+        }
+        my $destroy = Brocken::Katsuro::AST::Stmt::Adjust->new( body => Brocken::Katsuro::AST::Stmt::Block->new( statements => [$release] ) );
         my $field   = Brocken::Katsuro::AST::Stmt::FieldDecl->new( type => 'ptr', name => 'fcb' );
         return Brocken::Katsuro::AST::Stmt::ClassDecl->new( name => '__BrockenFiberRecord', fields => [$field], destroys => [$destroy] );
     }

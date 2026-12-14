@@ -177,7 +177,7 @@ sub helper() :returns(i64) {
 }
 exit helper();
 BROCKEN
-    is( scalar $module->functions->@*, 352, 'the compiled runtime function count is unchanged' );
+    is( scalar $module->functions->@*, 354, 'the compiled runtime function count is unchanged' );
     my $exports = Brocken::Jenny::Codegen::default_runtime_exports();
     ok( !grep( {/thread|shared_heap|atomic|mutex|condvar|rwlock|barrier|once|semaphore/} @$exports ),
         'no synchronization helper becomes a default runtime export' );

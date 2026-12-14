@@ -8,6 +8,9 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
     # parent frame. Join, detach, and the synthesized worker converge on thread_record_release so exactly one caller
     # frees the record after both the OS handle and the worker body are finished with it.
     #
+    # Native fiber stacks are the exception: shared-thread workers keep the malloc'd stack, but `fiber_create` uses
+    # alloc_stack, which maps the stack as MAP_STACK on OpenBSD (see that helper for why).
+    #
     # Long-lived synchronization handles have a different lifetime. Condvar, rwlock, barrier, once, and semaphore
     # creates allocate their zeroed platform blocks from the shared arena through bump_alloc, so every worker sees the
     # same storage without a new runtime helper or export. Mutex handles remain on the existing malloc path.
@@ -54,6 +57,26 @@ package Brocken::Jenny::ThreadHeap v0.0.1 {
         my @args = $platform->abi->argument_locations( ['int'] )->@*;
         $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[0] ), _imm($size) ],                 "$comment: malloc size" ) );
         $mbb->add_instruction( _mi( 'call_func', [ _func('malloc') ],                                "$comment: malloc" ) );
+        $mbb->add_instruction( _mi( 'mov',       [ $dst, _phys( $platform->abi->return_register ) ], $comment ) );
+        return $dst;
+    }
+
+    # A fiber stack has to be a real stack mapping on OpenBSD. The kernel's page-fault path calls
+    # uvm_map_inentry_sp() with the current stack pointer and kills the process with SIGSEGV/SEGV_ACCERR (reporting
+    # the PC as si_addr) whenever that pointer falls in a mapping without UVM_ET_STACK. A malloc'd fiber stack is
+    # such a mapping, so the fiber dies on its first page fault -- including faults caused by heap or libc access,
+    # not only by touching its own stack. mmap with MAP_STACK marks the entry, and is also what the destructor
+    # expects: it releases OpenBSD blocks with munmap (see the hidden fiber record class in Katsuro::Lowerer).
+    # Everywhere else a plain malloc keeps the existing behavior.
+    use constant OPENBSD_MAP_STACK_FLAGS => 0x5002;    # MAP_ANON 0x1000 | MAP_PRIVATE 0x2 | MAP_STACK 0x4000
+    sub alloc_stack ( $mbb, $platform, $dst, $size, $comment ) {
+        return alloc( $mbb, $platform, $dst, $size, $comment ) unless $platform->is_openbsd;
+
+        # mmap(NULL, size, PROT_READ|PROT_WRITE, flags, -1, 0)
+        my @args = $platform->abi->argument_locations( [ ('int') x 6 ] )->@*;
+        my @vals = ( _imm(0), _imm($size), _imm(3), _imm( OPENBSD_MAP_STACK_FLAGS() ), _imm(-1), _imm(0) );
+        $mbb->add_instruction( _mi( 'mov',       [ _phys( $args[$_] ), $vals[$_] ], "$comment: mmap arg$_" ) ) for 0 .. 5;
+        $mbb->add_instruction( _mi( 'call_func', [ _func('mmap') ],                 "$comment: mmap(MAP_STACK)" ) );
         $mbb->add_instruction( _mi( 'mov',       [ $dst, _phys( $platform->abi->return_register ) ], $comment ) );
         return $dst;
     }

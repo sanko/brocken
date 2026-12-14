@@ -4237,8 +4237,9 @@ class Brocken::Jenny::Lowerer::ARM64 v0.0.1 {
 
                     # The stack and FCB are one process-owned allocation. A nested create runs on another fiber's
                     # stack, so carving either object out of that fixed 64 KiB frame would overwrite live parent state.
-                    # The managed fiber record owns this block and frees it from its destructor.
-                    Brocken::Jenny::ThreadHeap::alloc( $mbb, $platform, $stack, $stack_sz + $fcl->{size}, $inst->name . ' fiber block' );
+                    # The managed fiber record owns this block and releases it from its destructor: free() on a malloc'd
+                    # block, munmap() on an OpenBSD MAP_STACK mapping.
+                    Brocken::Jenny::ThreadHeap::alloc_stack( $mbb, $platform, $stack, $stack_sz + $fcl->{size}, $inst->name . ' fiber block' );
                     my $fptr = Brocken::Jenny::MIR::MachineOperand->new(
                         kind  => 'virt_reg',
                         value => $inst->name . '.fptr',
