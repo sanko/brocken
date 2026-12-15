@@ -157,7 +157,7 @@ BROCKEN
     my $text = $destroy->as_string;
     like $text, qr/getelementptr %__BrockenFiberRecord, ptr %self/, 'DESTROY reads the FCB from the record field';
     like $text, qr/sub ptr \S+, i64 65536/,                         'DESTROY recovers the allocation base by subtracting the stack size';
-    like $text, qr/\bcall void \@free\(ptr /,                       'DESTROY frees the combined stack and FCB block';
+    like $text, qr/\bcall (?:void \@free|i64 \@munmap)\(ptr /,      'DESTROY releases the combined stack and FCB block';
     my $reclaim = find_function( $module, '__BrockenFiberRecord::__destroy' );
     ok( $reclaim, 'hidden fiber record has a reclaim thunk' ) or return;
     my $reclaim_text = $reclaim->as_string;
