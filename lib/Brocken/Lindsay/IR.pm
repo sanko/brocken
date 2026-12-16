@@ -137,6 +137,7 @@ class Brocken::Lindsay::IR::Instruction v0.0.1: isa(Brocken::Lindsay::IR::Value)
         weaken($parent) if defined $parent;
         Brocken::Lindsay::IR::_weaken_ir_use( $operands, $_ ) for 0 .. $#$operands;
     }
+    method _set_parent($p) { $parent = $p; weaken($parent) if defined $parent; return; }
 
     method render() {
         my $res = $self->type->kind eq 'void' ? '' : ( $self->name // '%<anon>' ) . ' = ';
@@ -895,6 +896,7 @@ class Brocken::Lindsay::IR::Block v0.0.1 {
     # through its block list. Weaken it for the same reason as an instruction's parent: a strong back-reference would
     # leak the whole IR graph when the module is dropped.
     ADJUST { weaken($parent) if defined $parent }
+    method _set_parent($p) { $parent = $p; weaken($parent) if defined $parent; return; }
 
     method append_inst($inst) {
         push $instructions->@*, $inst;
@@ -979,6 +981,11 @@ class Brocken::Lindsay::IR::Function v0.0.1{
     method set_unwind_regions($r) { $unwind_regions = $r }
     method set_native_eh($v)      { $native_eh = $v ? 1 : 0 }
     method add_unwind_region($r)  { push $unwind_regions->@*, $r }
+    method add_block($block) {
+        $block->_set_parent($self);
+        push $blocks->@*, $block;
+        return $block;
+    }
 
     method append_block($name) {
         my $bb = Brocken::Lindsay::IR::Block->new( name => $name, parent => $self );
@@ -1037,6 +1044,7 @@ class Brocken::Lindsay::IR::Module v0.0.1 {
         push $functions->@*, $func;
         return $func;
     }
+    method _set_functions($fns) { $functions = $fns; return; }
 
     # The graph is acyclic by construction: modules own functions, functions own blocks, and blocks own instructions,
     # while every edge back into that tree (parents, branch targets, SSA uses, call targets and phi incoming blocks) is
