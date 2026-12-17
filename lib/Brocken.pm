@@ -168,6 +168,18 @@ class Brocken v0.0.1 {
         no warnings 'recursion';
         return undef unless defined $v;
         if ( !ref $v ) {
+            # Preserve pure-NV float bit patterns exactly; Storable can perturb them on round-trip.
+            if ( defined $v ) {
+                require B;
+                my $sv    = B::svref_2object( \$v );
+                my $flags = $sv->FLAGS;
+                my $is_pv = ( $flags & B::SVf_POK() ) != 0;
+                my $is_iv = ( $flags & ( B::SVf_IOK() | B::SVp_IOK() ) ) != 0;
+                my $is_nv = ( $flags & ( B::SVf_NOK() | B::SVp_NOK() ) ) != 0;
+                if ( $is_nv && !$is_pv && !$is_iv ) {
+                    return { k => 'nv', v => unpack( 'H16', pack( 'd', $v + 0.0 ) ) };
+                }
+            }
             return { k => 's', v => $v };
         }
         if ( ref $v eq 'ARRAY' ) {
@@ -218,7 +230,24 @@ class Brocken v0.0.1 {
             };
         }
         elsif ( $c eq 'Brocken::Lindsay::IR::Constant' ) {
-            $obj->{f} = { type => _pack_ir_value( $v->type, $seen, $objs ), value => _pack_ir_value( $v->value, $seen, $objs ), name => $v->name };
+            my $type = $v->type;
+            my $val  = $v->value;
+            my %f = ( type => _pack_ir_value( $type, $seen, $objs ), name => $v->name );
+            if ( defined $type && $type->kind eq 'float' && defined $val && !ref($val) ) {
+                # Storable round-trips can perturb NV bit patterns; preserve float constants exactly.
+                if ( ( $type->bits // 64 ) <= 32 ) {
+                    $f{float_bits}       = unpack( 'H8',  pack( 'f', $val + 0.0 ) );
+                    $f{float_bits_width} = 32;
+                }
+                else {
+                    $f{float_bits}       = unpack( 'H16', pack( 'd', $val + 0.0 ) );
+                    $f{float_bits_width} = 64;
+                }
+            }
+            else {
+                $f{value} = _pack_ir_value( $val, $seen, $objs );
+            }
+            $obj->{f} = \%f;
         }
         elsif ( $c eq 'Brocken::Lindsay::IR::RodataRef' ) {
             $obj->{f} = { type => _pack_ir_value( $v->type, $seen, $objs ), label => $v->label, bytes => $v->bytes, name => $v->name };
@@ -312,6 +341,7 @@ class Brocken v0.0.1 {
         return $node unless ref $node eq 'HASH';
         my $k = $node->{k};
         return $node->{v} if $k eq 's';
+        return unpack( 'd', pack( 'H16', $node->{v} ) ) if $k eq 'nv';
         if ( $k eq 'a' ) {
             return [ map { _unpack_ir_value( $_, $objs, $built ) } @{ $node->{v} // [] } ];
         }
@@ -371,9 +401,17 @@ class Brocken v0.0.1 {
                 return $built->{$id};
             }
             elsif ( $c eq 'Brocken::Lindsay::IR::Constant' ) {
+                my $type  = _unpack_ir_value( $f->{type}, $objs, $built );
+                my $value = exists $f->{float_bits}
+                    ? (
+                        ( ( $f->{float_bits_width} // 64 ) <= 32 )
+                        ? unpack( 'f', pack( 'H8',  $f->{float_bits} ) )
+                        : unpack( 'd', pack( 'H16', $f->{float_bits} ) )
+                    )
+                    : _unpack_ir_value( $f->{value}, $objs, $built );
                 $built->{$id} = Brocken::Lindsay::IR::Constant->new(
-                    type  => _unpack_ir_value( $f->{type}, $objs, $built ),
-                    value => _unpack_ir_value( $f->{value}, $objs, $built ),
+                    type  => $type,
+                    value => $value,
                     ( defined $f->{name} ? ( name => $f->{name} ) : () ),
                 );
                 return $built->{$id};
@@ -505,7 +543,7 @@ class Brocken v0.0.1 {
         my $path = $self->_core_snapshot_cache_path($key);
         return undef unless defined $path && -f $path;
         my $payload = eval { Storable::lock_retrieve($path) };
-        return undef unless $payload && ref $payload eq 'HASH' && $payload->{v} == 1;
+        return undef unless $payload && ref $payload eq 'HASH' && $payload->{v} == 2;
         my $objs  = $payload->{objs} // [];
         my $built = {};
         my $snap  = eval { _unpack_ir_value( $payload->{root}, $objs, $built ) };
@@ -531,7 +569,7 @@ class Brocken v0.0.1 {
         my $root = eval { _pack_ir_value( \%copy, $seen, $objs ) };
         return if $@;
         my $tmp = $path . ".tmp.$$";
-        my $ok = eval { Storable::nstore( { v => 1, root => $root, objs => $objs }, $tmp ); 1 };
+        my $ok = eval { Storable::nstore( { v => 2, root => $root, objs => $objs }, $tmp ); 1 };
         if ( $ok && -f $tmp ) {
             rename $tmp, $path or unlink $tmp;
         }

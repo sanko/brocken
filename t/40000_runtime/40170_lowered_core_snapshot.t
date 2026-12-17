@@ -3,8 +3,15 @@ use Test2::V0;
 use blib;
 use Brocken;
 use Brocken::Lindsay::IR;
+use File::Temp            qw[tempdir];
 use Scalar::Util          qw[weaken];
 use Test2::Tools::Brocken qw[answers];
+
+# This test measures in-process lowering reuse; isolate it from any ambient/default disk snapshot cache.
+BEGIN {
+    $ENV{BROCKEN_CACHE_DIR} = tempdir( CLEANUP => 1 );
+    delete $ENV{BROCKEN_NO_DISK_CACHE};
+}
 
 sub find_function {
     my ( $mod, $name ) = @_;
