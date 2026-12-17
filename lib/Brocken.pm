@@ -146,11 +146,15 @@ class Brocken v0.0.1 {
     method _core_snapshot_cache_dir() {
         return undef if $ENV{BROCKEN_NO_DISK_CACHE};
 
-        # Disk snapshot caching is opt-in. It avoids core parse+lower on a fresh process, but the current manual
-        # IR snapshot deserialize/rebuild is not faster than lowering on measured hot paths, so don't enable it by
-        # default. Set BROCKEN_CACHE_DIR explicitly to opt in.
+        # Fresh-process compiles spend most of their time parsing/lowering core.brocken. Persist the lowered core
+        # snapshot so later processes can skip that work. This is opt-out via BROCKEN_NO_DISK_CACHE; BROCKEN_CACHE_DIR
+        # overrides the default location.
         my $dir = $ENV{BROCKEN_CACHE_DIR};
-        return undef if !defined($dir) || $dir eq '';
+        if ( !defined($dir) || $dir eq '' ) {
+            my $home = $ENV{HOME} // $ENV{USERPROFILE} // '';
+            return undef if $home eq '';
+            $dir = File::Spec->catdir( $home, '.cache', 'brocken' );
+        }
         return File::Spec->catdir( $dir, 'core-snapshots' );
     }
 
@@ -186,10 +190,18 @@ class Brocken v0.0.1 {
         push @$objs, $obj;
 
         my $c = ref $v;
-        # Blessed refs that aren't IR/AST nodes (e.g. Math::BigInt constants) are stored opaquely and left to Storable.
+        # Blessed refs that aren't IR/AST nodes (e.g. Math::BigInt constants) need explicit handling.
+        # Math::BigInt objects revived by Storable are unusable until Math::BigInt is loaded and constructed
+        # normally, so persist them as strings and reconstruct.
         if ( $c ne 'ARRAY' && $c ne 'HASH' && !$v->isa('Brocken::Lindsay::IR::Type') && !$v->isa('Brocken::Lindsay::IR::Value')
             && !$v->isa('Brocken::Lindsay::IR::Block') && !$v->isa('Brocken::Lindsay::IR::Function')
             && !$v->isa('Brocken::Lindsay::IR::Module') && !$v->isa('Brocken::Katsuro::AST::Expr::Const') ) {
+            if ( $c eq 'Math::BigInt' || ( ref($v) && eval { $v->isa('Math::BigInt') } ) ) {
+                require Math::BigInt;
+                $obj->{f} = { bigint => $v->bstr() };
+                $obj->{bigint} = 1;
+                return { k => 'r', id => $idx };
+            }
             $obj->{f} = { __opaque => $v };
             $obj->{opaque} = 1;
             return { k => 'r', id => $idx };
@@ -320,6 +332,11 @@ class Brocken v0.0.1 {
 
             if ( $obj->{opaque} ) {
                 $built->{$id} = $f->{__opaque};
+                return $built->{$id};
+            }
+            if ( $obj->{bigint} ) {
+                require Math::BigInt;
+                $built->{$id} = Math::BigInt->new( $f->{bigint} );
                 return $built->{$id};
             }
             if ( $c eq 'Brocken::Lindsay::IR::Type' ) {
