@@ -2026,12 +2026,15 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                             value => $inst->name . '_tmp',
                             type  => Brocken::Lindsay::IR::Type::i64()
                         );
+                        # A 64-bit source is already the full low word. RISCV movzx for 32+-bit sources is encoded
+                        # as slli32/srli32, which would discard the high half of a u64 widened to i128/u128.
+                        my $src      = $self->_materialize_ext_src( $mbb, $val, $inst->name . '_esrc' );
                         my $src_bits = $val->type ? $val->type->bits : 64;
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new(
-                                opcode   => $src_bits >= 64 ? 'mv' : 'movzx',
-                                operands => [ $tmp, $self->_materialize_ext_src( $mbb, $val, $inst->name . '_esrc' ) ],
-                                comment  => 'zext to 64'
+                                opcode   => $src_bits >= 64 ? 'mov' : 'movzx',
+                                operands => [ $tmp, $src ],
+                                comment  => $src_bits >= 64 ? 'zext from 64-bit source' : 'zext to 64'
                             )
                         );
                         $mbb->add_instruction(
@@ -2075,11 +2078,15 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                             value => $inst->name . '_tmp',
                             type  => Brocken::Lindsay::IR::Type::i64()
                         );
+                        # A 64-bit source is already the complete low word. RISCV movsx is encoded as addiw for
+                        # 32+-bit sources, which sign-extends only the low 32 bits and would corrupt large i64 values.
+                        my $src      = $self->_materialize_ext_src( $mbb, $val, $inst->name . '_esrc' );
+                        my $src_bits = $val->type ? $val->type->bits : 64;
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new(
-                                opcode   => 'movsx',
-                                operands => [ $tmp, $self->_materialize_ext_src( $mbb, $val, $inst->name . '_esrc' ) ],
-                                comment  => 'sext to 64'
+                                opcode   => $src_bits >= 64 ? 'mov' : 'movsx',
+                                operands => [ $tmp, $src ],
+                                comment  => $src_bits >= 64 ? 'i128 sext from 64-bit source' : 'sext to 64'
                             )
                         );
                         $mbb->add_instruction(
@@ -2100,11 +2107,13 @@ class Brocken::Jenny::Lowerer::RISCV64 v0.0.1 {
                         );
                     }
                     else {
-                        my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
+                        my $dst      = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
+                        my $src      = $self->_materialize_ext_src( $mbb, $val, $inst->name . '_esrc' );
+                        my $src_bits = $val->type ? $val->type->bits : 64;
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new(
-                                opcode   => 'movsx',
-                                operands => [ $dst, $self->_materialize_ext_src( $mbb, $val, $inst->name . '_esrc' ) ],
+                                opcode   => $src_bits >= 64 ? 'mov' : 'movsx',
+                                operands => [ $dst, $src ],
                                 comment  => 'sext ' . ( $val->name || $val->value )
                             )
                         );

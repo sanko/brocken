@@ -992,10 +992,14 @@ class Brocken::Jenny::Codegen::RISCV64 v0.0.1 {
                             $bytes .= pack( 'V', ( 48 << 20 ) | ( $sid << 15 ) | ( 1 << 12 ) | ( $did << 7 ) | OP_IMM );
                             $bytes .= pack( 'V', ( 48 << 20 ) | ( $did << 15 ) | ( 5 << 12 ) | ( $did << 7 ) | OP_IMM );
                         }
-                        else {
+                        elsif ( $src_bits <= 32 ) {
                             # slli rd, rs, 32; srli rd, rd, 32
                             $bytes .= pack( 'V', ( 32 << 20 ) | ( $sid << 15 ) | ( 1 << 12 ) | ( $did << 7 ) | OP_IMM );
                             $bytes .= pack( 'V', ( 32 << 20 ) | ( $did << 15 ) | ( 5 << 12 ) | ( $did << 7 ) | OP_IMM );
+                        }
+                        else {
+                            # 64-bit source is already full width; a 32-bit zero-extend would discard the high half.
+                            $bytes .= pack( 'V', ( 0 << 20 ) | ( $sid << 15 ) | ( 0 << 12 ) | ( $did << 7 ) | OP_IMM ) if $did != $sid;
                         }
                     }
                     elsif ( $opcode eq 'movsx' ) {
@@ -1047,9 +1051,13 @@ class Brocken::Jenny::Codegen::RISCV64 v0.0.1 {
                             $bytes .= pack( 'V', ( 48 << 20 ) | ( $sid << 15 ) | ( 1 << 12 ) | ( $did << 7 ) | OP_IMM );
                             $bytes .= pack( 'V', SRAI_B | ( 48 << 20 ) | ( $did << 15 ) | ( 5 << 12 ) | ( $did << 7 ) | OP_IMM );
                         }
-                        else {
+                        elsif ( $src_bits <= 32 ) {
                             # addiw rd, rs, 0 (sign-extends 32-bit to 64-bit)
                             $bytes .= pack( 'V', ( 0 << 20 ) | ( $sid << 15 ) | ( 0 << 12 ) | ( $did << 7 ) | 0x1B );
+                        }
+                        else {
+                            # 64-bit source is already full width; addiw would truncate to the low 32 bits.
+                            $bytes .= pack( 'V', ( 0 << 20 ) | ( $sid << 15 ) | ( 0 << 12 ) | ( $did << 7 ) | OP_IMM ) if $did != $sid;
                         }
                     }
                     elsif ( $opcode eq 'add' ||
