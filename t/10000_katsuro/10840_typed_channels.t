@@ -121,8 +121,8 @@ BROCKEN
 };
 subtest 'a shared chan handle crosses into a share-nothing isolate' => sub {
     my $host = Brocken->new->platform;
-    skip 'Cross-isolate channels only on native hosts', 4 unless $host->is_native;
-    skip 'Isolate spawn segfaults on illumos',          4 if $host->is_solaris;
+    skip_all 'Cross-isolate channels only on native hosts' unless $host->is_native;
+    skip_all 'Isolate spawn segfaults on illumos' if $host->is_solaris;
     run_source(
         'shared_handoff', <<'BROCKEN',
 use feature 'brocken_native_types';
@@ -149,8 +149,8 @@ BROCKEN
 };
 subtest 'an inline isolate worker captures a typed channel explicitly' => sub {
     my $host = Brocken->new->platform;
-    skip 'Cross-isolate channels only on native hosts', 4 unless $host->is_native;
-    skip 'Isolate spawn segfaults on illumos',          4 if $host->is_solaris;
+    skip_all 'Cross-isolate channels only on native hosts' unless $host->is_native;
+    skip_all 'Isolate spawn segfaults on illumos' if $host->is_solaris;
     run_source(
         'inline_shared_handoff', <<'BROCKEN',
 use feature 'brocken_native_types';
@@ -172,8 +172,8 @@ BROCKEN
 };
 subtest 'a CCB created inside an isolate survives join' => sub {
     my $host = Brocken->new->platform;
-    skip 'Isolate channels only on native hosts', 4 unless $host->is_native;
-    skip 'Isolate spawn segfaults on illumos',    4 if $host->is_solaris;
+    skip_all 'Isolate channels only on native hosts' unless $host->is_native;
+    skip_all 'Isolate spawn segfaults on illumos' if $host->is_solaris;
 
     # The bridge is an ordinary channel so it can carry the raw CCB bits. The worker's CCB must be process-owned:
     # isolate_join unmaps the worker heap before the parent uses the handle it received.

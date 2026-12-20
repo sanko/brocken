@@ -38,8 +38,8 @@ sub expect_compile_error ( $label, $src, $pattern ) {
 }
 subtest 'source isolate create and join run a worker with an argument' => sub {
     my $host = Brocken->new->platform;
-    skip 'Isolate intrinsics only on native hosts', 4 unless $host->is_native;
-    skip 'Isolate spawn segfaults on illumos',      4 if $host->is_solaris;
+    skip_all 'Isolate intrinsics only on native hosts' unless $host->is_native;
+    skip_all 'Isolate spawn segfaults on illumos' if $host->is_solaris;
     run_source(
         'argument_round_trip', <<'BROCKEN',
 use feature 'brocken_native_types';
@@ -56,8 +56,8 @@ BROCKEN
 };
 subtest 'inline isolate worker bodies take explicit captures' => sub {
     my $host = Brocken->new->platform;
-    skip 'Isolate intrinsics only on native hosts', 15 unless $host->is_native;
-    skip 'Isolate spawn segfaults on illumos',      15 if $host->is_solaris;
+    skip_all 'Isolate intrinsics only on native hosts' unless $host->is_native;
+    skip_all 'Isolate spawn segfaults on illumos' if $host->is_solaris;
     run_source(
         'inline_capture', <<'BROCKEN',
 use feature 'brocken_native_types';
