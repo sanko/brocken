@@ -4549,27 +4549,16 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             my i64 $header  = Brocken::load_i64($dyn);
             my i64 $lo_word = Brocken::load_i64( Brocken::ptr_add( $dyn, 8 ) );
             my i64 $hi_word = Brocken::load_i64( Brocken::ptr_add( $dyn, 16 ) );
-            my u128 $mask   = 18446744073709551615;
-            my u128 $base   = 18446744073709551616;
-            if ( Brocken::band( $header, 4294967296 ) != 0 ) {
-                my u128 $lo   = $lo_word;
-                $lo           = $lo & $mask;
-                my u128 $hi   = $hi_word;
-                my u128 $val  = $lo | ( $hi << 64 );
-                $val          = $val + 1;
-                my i64 $new_lo = $val & $mask;
-                my i64 $new_hi = $val / $base;
-                return make_box_i128( $hb, $new_lo, $new_hi, 1 );
+            my i64 $new_lo  = Brocken::i64_add( $lo_word, 1 );
+            my i64 $new_hi  = $hi_word;
+            if ( $new_lo == 0 ) {
+                $new_hi = Brocken::i64_add( $hi_word, 1 );
             }
-            my i128 $lo   = $lo_word;
-            $lo           = $lo & $mask;
-            my i128 $hi   = $hi_word;
-            my i128 $val  = $lo | ( $hi << 64 );
-            $val          = $val + 1;
-            my u128 $bits  = $val;
-            my i64 $new_lo = $bits & $mask;
-            my i64 $new_hi = $bits / $base;
-            return make_box_i128( $hb, $new_lo, $new_hi, 0 );
+            my i64 $is_unsigned = 0;
+            if ( Brocken::band( $header, 4294967296 ) != 0 ) {
+                $is_unsigned = 1;
+            }
+            return make_box_i128( $hb, $new_lo, $new_hi, $is_unsigned );
         }
         return make_box_i64( $hb, Brocken::i64_add( unbox_i64($dyn), 1 ) );
     }
@@ -4594,27 +4583,16 @@ sub str_sprintf( ptr $format, ptr $args = 0, ptr $hb = 0 ) : returns(ptr) {
             my i64 $header  = Brocken::load_i64($dyn);
             my i64 $lo_word = Brocken::load_i64( Brocken::ptr_add( $dyn, 8 ) );
             my i64 $hi_word = Brocken::load_i64( Brocken::ptr_add( $dyn, 16 ) );
-            my u128 $mask   = 18446744073709551615;
-            my u128 $base   = 18446744073709551616;
-            if ( Brocken::band( $header, 4294967296 ) != 0 ) {
-                my u128 $lo   = $lo_word;
-                $lo           = $lo & $mask;
-                my u128 $hi   = $hi_word;
-                my u128 $val  = $lo | ( $hi << 64 );
-                $val          = $val - 1;
-                my i64 $new_lo = $val & $mask;
-                my i64 $new_hi = $val / $base;
-                return make_box_i128( $hb, $new_lo, $new_hi, 1 );
+            my i64 $new_lo  = Brocken::i64_sub( $lo_word, 1 );
+            my i64 $new_hi  = $hi_word;
+            if ( $lo_word == 0 ) {
+                $new_hi = Brocken::i64_sub( $hi_word, 1 );
             }
-            my i128 $lo   = $lo_word;
-            $lo           = $lo & $mask;
-            my i128 $hi   = $hi_word;
-            my i128 $val  = $lo | ( $hi << 64 );
-            $val          = $val - 1;
-            my u128 $bits  = $val;
-            my i64 $new_lo = $bits & $mask;
-            my i64 $new_hi = $bits / $base;
-            return make_box_i128( $hb, $new_lo, $new_hi, 0 );
+            my i64 $is_unsigned = 0;
+            if ( Brocken::band( $header, 4294967296 ) != 0 ) {
+                $is_unsigned = 1;
+            }
+            return make_box_i128( $hb, $new_lo, $new_hi, $is_unsigned );
         }
         return make_box_i64( $hb, Brocken::i64_sub( unbox_i64($dyn), 1 ) );
     }
