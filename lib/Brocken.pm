@@ -630,8 +630,8 @@ class Brocken v0.0.1 {
         my $mtime          = ( stat($runtime) )[9] // 0;
         my $size           = ( -s $runtime )        // 0;
         my $target_is_wasm = ( $self->platform && $self->platform->can('is_wasm') && $self->platform->is_wasm ) ? 1 : 0;
-        my $key = join "\0", $runtime, $mtime, $size, _platform_lowering_key($platform), _platform_lowering_key( $self->platform ), $target_is_wasm, $fuel,
-            $mem_limit, $capabilities;
+        my $key = join "\0", $runtime, $mtime, $size, Brocken::Jenny::Codegen::compiler_fingerprint(), _platform_lowering_key($platform),
+            _platform_lowering_key( $self->platform ), $target_is_wasm, $fuel, $mem_limit, $capabilities;
         if ( !exists $core_snapshot_cache{$key} ) {
             my $snapshot = $self->_load_core_snapshot_disk($key);
             if ( !defined $snapshot ) {
