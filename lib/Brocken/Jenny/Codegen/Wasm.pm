@@ -444,6 +444,15 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
                 elsif ( $opcode eq 'f64_gt' )            { $$buf .= pack( 'C', F64_GT ) }
                 elsif ( $opcode eq 'f64_le' )            { $$buf .= pack( 'C', F64_LE ) }
                 elsif ( $opcode eq 'f64_ge' )            { $$buf .= pack( 'C', F64_GE ) }
+                elsif ( $opcode eq 'raw_loop' ) {
+                    $$buf .= pack( 'CC', LOOP, 0x40 );
+                }
+                elsif ( $opcode eq 'raw_end' ) {
+                    $$buf .= pack( 'C', END_BLOCK );
+                }
+                elsif ( $opcode eq 'raw_br_if' ) {
+                    $$buf .= pack( 'C', BR_IF ) . $self->_uleb( $ops[0]->value );
+                }
                 elsif ( $opcode eq 'ret' ) {
                     $$buf .= pack( 'C', RETURN );
                 }
