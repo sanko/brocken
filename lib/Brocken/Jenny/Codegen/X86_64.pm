@@ -217,20 +217,24 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
             }
         }
 
-        # Obtain core runtime functions (cached per platform)
+        # Obtain core runtime functions (cached per platform in memory and on disk)
         my $cached_core = $CORE_CACHE{$cache_key};
         if ( !$cached_core && @core_ir ) {
-            my @built_core;
-            for my $func (@core_ir) {
-                my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => $platform, output => $output );
-                my $mf      = $lowerer->lower($func);
-                my $blob    = $self->_emit_single_mf( $mf, $func->name );
-                $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $func, $blob, $strip );
-                $self->_attach_unwind_regions( $blob, $func );
-                push @built_core, $blob;
+            $cached_core = Brocken::Jenny::Codegen::load_core_blobs_disk($cache_key) if length $core_cache_token;
+            if ( !$cached_core ) {
+                my @built_core;
+                for my $func (@core_ir) {
+                    my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => $platform, output => $output );
+                    my $mf      = $lowerer->lower($func);
+                    my $blob    = $self->_emit_single_mf( $mf, $func->name );
+                    $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $func, $blob, $strip );
+                    $self->_attach_unwind_regions( $blob, $func );
+                    push @built_core, $blob;
+                }
+                $cached_core = \@built_core;
+                Brocken::Jenny::Codegen::store_core_blobs_disk( $cache_key, $cached_core ) if length $core_cache_token;
             }
-            $cached_core = \@built_core;
-            $CORE_CACHE{$cache_key} = \@built_core;
+            $CORE_CACHE{$cache_key} = $cached_core;
         }
 
         # Lower and emit user functions (and dynamic dispatchers)

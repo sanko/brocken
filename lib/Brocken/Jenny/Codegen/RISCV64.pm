@@ -79,16 +79,20 @@ class Brocken::Jenny::Codegen::RISCV64 v0.0.1 {
         }
         my $cached_core = $core_cache{$plat_key};
         if ( !$cached_core && @core_ir ) {
-            my @built_core;
-            for my $func (@core_ir) {
-                my $lowerer = Brocken::Jenny::Lowerer::RISCV64->new( platform => $platform );
-                my $mf      = $lowerer->lower($func);
-                my $blob    = $self->_emit_single_mf( $mf, $func->name );
-                $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $func, $blob, $strip );
-                push @built_core, $blob;
+            $cached_core = Brocken::Jenny::Codegen::load_core_blobs_disk($plat_key) if length $core_cache_token;
+            if ( !$cached_core ) {
+                my @built_core;
+                for my $func (@core_ir) {
+                    my $lowerer = Brocken::Jenny::Lowerer::RISCV64->new( platform => $platform );
+                    my $mf      = $lowerer->lower($func);
+                    my $blob    = $self->_emit_single_mf( $mf, $func->name );
+                    $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $func, $blob, $strip );
+                    push @built_core, $blob;
+                }
+                $cached_core = \@built_core;
+                Brocken::Jenny::Codegen::store_core_blobs_disk( $plat_key, $cached_core ) if length $core_cache_token;
             }
-            $cached_core = \@built_core;
-            $core_cache{$plat_key} = \@built_core;
+            $core_cache{$plat_key} = $cached_core;
         }
         my @user_blobs;
         my @user_mfs;

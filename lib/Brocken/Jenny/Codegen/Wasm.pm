@@ -134,13 +134,17 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
         }
         my $cached_core = $CORE_CACHE{$cache_key};
         if ( !$cached_core && @core_ir ) {
-            my @new_core;
-            for my $ir_func (@core_ir) {
-                next if _ir_uses_closures($ir_func);
-                push @new_core, $self->_emit_single_func($ir_func);
+            $cached_core = Brocken::Jenny::Codegen::load_core_blobs_disk($cache_key) if length $core_cache_token;
+            if ( !$cached_core ) {
+                my @new_core;
+                for my $ir_func (@core_ir) {
+                    next if _ir_uses_closures($ir_func);
+                    push @new_core, $self->_emit_single_func($ir_func);
+                }
+                $cached_core = \@new_core;
+                Brocken::Jenny::Codegen::store_core_blobs_disk( $cache_key, $cached_core ) if length $core_cache_token;
             }
-            $cached_core = \@new_core;
-            $CORE_CACHE{$cache_key} = \@new_core;
+            $CORE_CACHE{$cache_key} = $cached_core;
         }
         if ($cached_core) {
             push @funcs, map { _clone_wasm_blob($_) } @$cached_core;

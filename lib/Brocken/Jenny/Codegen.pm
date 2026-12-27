@@ -1,6 +1,12 @@
 use v5.42;
 
 package Brocken::Jenny::Codegen v0.0.1 {
+    use Digest::MD5    qw[md5_hex];
+    use File::Basename qw[dirname];
+    use File::Find     qw[find];
+    use File::Path     qw[make_path];
+    use File::Spec;
+    use Storable ();
 
     #~ use Brocken::Jenny::Codegen::X86_64;
     #~ use Brocken::Jenny::Codegen::ARM64;
@@ -46,6 +52,82 @@ package Brocken::Jenny::Codegen v0.0.1 {
     # The back ends cannot see the runtime path themselves, so Brocken passes a content token in after reading it.
     # Omitting the token let a process that switched runtimes reuse the first runtime's machine code; omitting `env` or
     # `hardware_atomics` did the same for targets/options whose names happened not to include them.
+    # Fingerprint all compiler Perl modules (relative path, size, mtime) once per process so edits to the front end,
+    # lowerers, register allocator, or backends automatically invalidate both IR snapshots and emitted core blobs.
+    sub compiler_fingerprint() {
+        state $fp;
+        return $fp if defined $fp;
+        my $jenny_dir = dirname( File::Spec->rel2abs(__FILE__) );
+        my $root      = dirname($jenny_dir);
+        my @entries;
+        if ( -d $root ) {
+            find(
+                {
+                    wanted => sub {
+                        return unless -f $_ && /\.pm\z/;
+                        my @st = stat($_);
+                        my $rel = File::Spec->abs2rel( $File::Find::name, $root );
+                        $rel =~ s{\\}{/}g;
+                        push @entries, "$rel\t" . ( $st[7] // 0 ) . "\t" . ( $st[9] // 0 );
+                    },
+                    no_chdir => 0,
+                },
+                $root
+            );
+        }
+        my $brocken_pm = File::Spec->catfile( dirname($root), 'Brocken.pm' );
+        if ( -f $brocken_pm ) {
+            my @st = stat($brocken_pm);
+            push @entries, "Brocken.pm\t" . ( $st[7] // 0 ) . "\t" . ( $st[9] // 0 );
+        }
+        $fp = md5_hex( join "\n", sort @entries );
+        return $fp;
+    }
+
+    sub core_blob_cache_dir() {
+        return undef if $ENV{BROCKEN_NO_DISK_CACHE};
+        my $dir = $ENV{BROCKEN_CACHE_DIR};
+        if ( !defined($dir) || $dir eq '' ) {
+            my $home = $ENV{HOME} // $ENV{USERPROFILE} // '';
+            return undef if $home eq '';
+            $dir = File::Spec->catdir( $home, '.cache', 'brocken' );
+        }
+        return File::Spec->catdir( $dir, 'core-blobs' );
+    }
+
+    sub core_blob_cache_path($key) {
+        my $dir = core_blob_cache_dir();
+        return undef unless defined $dir;
+        return File::Spec->catfile( $dir, md5_hex($key) . '.sto' );
+    }
+
+    sub load_core_blobs_disk($key) {
+        my $path = core_blob_cache_path($key);
+        return undef unless defined $path && -f $path;
+        my $payload = eval { Storable::lock_retrieve($path) };
+        return undef unless $payload && ref $payload eq 'HASH' && ( $payload->{v} // 0 ) == 1;
+        return undef unless ref $payload->{blobs} eq 'ARRAY';
+        return $payload->{blobs};
+    }
+
+    sub store_core_blobs_disk( $key, $blobs ) {
+        my $path = core_blob_cache_path($key);
+        return unless defined $path;
+        my $dir = core_blob_cache_dir();
+        return unless defined $dir;
+        eval { make_path($dir) };
+        return if $@;
+        my $tmp = $path . ".tmp.$$";
+        my $ok  = eval { Storable::nstore( { v => 1, blobs => $blobs }, $tmp ); 1 };
+        if ( $ok && -f $tmp ) {
+            rename $tmp, $path or unlink $tmp;
+        }
+        else {
+            unlink $tmp if -f $tmp;
+        }
+        return;
+    }
+
     sub core_cache_key ( $platform, $output, $token = '' ) {
         my $opts = normalize_output_options($output);
         my @facts = (
@@ -53,6 +135,7 @@ package Brocken::Jenny::Codegen v0.0.1 {
             ( map { $platform && $platform->can($_) ? ( $platform->$_ // '' ) : '' } qw[arch os env abi_name format] ),
             $opts->{strip_runtime_lines} ? 'strip' : 'lines',
             $opts->{hardware_atomics}    ? 'hw'    : 'lock',
+            compiler_fingerprint(),
             defined $token ? $token : ''
         );
         return join "\x1f", map { my $v = $_; $v =~ s/\x1f/ /g; $v } @facts;
