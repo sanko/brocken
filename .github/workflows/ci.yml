@@ -363,7 +363,11 @@ jobs:
 name: CI Matrix
 on:
   pull_request: ~
-  push: ~
+  push:
+    branches-ignore:
+      - 'bisect/**'
+    paths-ignore:
+      - '.github/**'
   schedule:
     - cron: 42 5 * * 0
   workflow_dispatch: ~

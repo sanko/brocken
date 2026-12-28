@@ -1,0 +1,59 @@
+---
+name: Windows Intel
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref to test (branch, tag, or commit SHA)'
+        required: true
+        type: string
+      test_files:
+        description: 'Optional space-separated test files (leave empty for the full suite)'
+        required: false
+        default: ''
+        type: string
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: 'windows-intel-${{ inputs.ref }}'
+  cancel-in-progress: true
+jobs:
+  windows-intel:
+    name: Windows Intel
+    runs-on: windows-2022
+    timeout-minutes: 360
+    steps:
+      - name: Checkout ${{ inputs.ref }}
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+      - name: Install Strawberry Perl
+        shell: bash
+        run: |
+          set -e
+          curl -sL -o /c/strawberry.zip https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_54231_64bit/strawberry-perl-5.42.3.1-64bit-portable.zip
+          rm -rf /c/Strawberry
+          powershell -NoProfile -Command "Expand-Archive -Path C:/strawberry.zip -DestinationPath C:/Strawberry -Force -ErrorAction Stop"
+          rm -f /c/strawberry.zip
+      - name: Test
+        shell: bash
+        env:
+          AUTOMATED_TESTING: '1'
+          AUTHOR_TESTING: '0'
+          TEST_FILES: ${{ inputs.test_files }}
+        run: |
+          set -e
+          export PATH="/c/Strawberry/perl/site/bin:/c/Strawberry/perl/bin:/c/Strawberry/c/bin:$PATH"
+          perl -e 'print qq(perl=\$^X :: \$^O\n)'
+          curl -L https://cpanmin.us | perl - --notest App::cpanminus
+          command -v cpanm
+          cpanm --installdeps --notest --with-suggests --with-recommends --with-configure -v .
+          if [ -n "$TEST_FILES" ]; then
+            perl Build.PL
+            perl Build
+            prove -Ilib -lv $TEST_FILES
+          else
+            cpanm --test-only -v .
+          fi
