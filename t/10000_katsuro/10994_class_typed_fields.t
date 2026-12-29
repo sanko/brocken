@@ -19,6 +19,15 @@ sub find_function {
     return undef;
 }
 
+# Pull the little-endian owned-field offset table a dispatch call hands to the generic walker, as a list of byte
+# offsets. The table travels as rodata, so the label in the call text is looked up in the module's rodata map.
+sub table_offsets {
+    my ( $mod, $fn, $walker ) = @_;
+    my ($label) = $fn->as_string =~ /\@Brocken::Runtime::\Q$walker\E\(.*?ptr (__str_\w+)/;
+    return () unless defined $label;
+    return unpack( 'Q<*', $mod->rodata->{$label} // '' );
+}
+
 # A Probe counts DESTROY runs through a raw i64 store at offset 8; a Node links to another Node through the
 # class-typed field and bumps the Probe when it is finalized.
 my $probe_and_node = <<'BROCKEN';
@@ -46,19 +55,18 @@ class Plain {
 }
 my ptr $n = Node->new(id => 1);
 my ptr $p = Plain->new(n => 2);
-return $p->n;
+exit $p->n;
 BROCKEN
     ok( !$@, 'compiled class program' ) or diag $@;
 
-    # The field slot is an instance pointer, so scan/restore walk it with the object collector's hooks rather than the
-    # boxed-value ones.
-    my $nscan = find_function( $mod, 'Node::__scan' )->as_string;
-    like( $nscan, qr/succ\.scan/,                    'scan addresses the class-typed field' );
-    like( $nscan, qr/load ptr/,                      'the field is loaded as an instance pointer' );
-    like( $nscan, qr/\@Brocken::Runtime::gc_decref/, 'scan drops a reference to the field' );
-    my $nrestore = find_function( $mod, 'Node::__restore' )->as_string;
-    like( $nrestore, qr/succ\.restore/,                        'restore addresses the class-typed field' );
-    like( $nrestore, qr/\@Brocken::Runtime::gc_restore_black/, 'restore takes the reference back' );
+    # The field slot is an instance pointer, so the class's owned-field table carries it and the generic runtime
+    # walker reaches it; the per-class body is gone.
+    my $scan    = find_function( $mod, 'Brocken::Runtime::gc_scan_class' );
+    my $restore = find_function( $mod, 'Brocken::Runtime::gc_restore_class' );
+    ok( !find_function( $mod, 'Node::__scan' ), 'no per-class scan body' );
+    like( $scan->as_string,    qr/\@Brocken::Runtime::gc_scan_instance/,    'scan calls the generic instance walker' );
+    like( $restore->as_string, qr/\@Brocken::Runtime::gc_restore_instance/, 'restore calls the generic instance walker' );
+    is( [ table_offsets( $mod, $scan, 'gc_scan_instance' ) ], [8], 'Node table holds the class-typed field at offset 8' );
 
     # The reclaim thunk releases the field through the child's own destructor, not a bare decref.
     my $destroy = find_function( $mod, 'Node::__destroy' )->as_string;
@@ -80,7 +88,7 @@ class Node {
     field i64  $id   :param;
 }
 my ptr $a = Node->new(id => 1);
-return $a->id;
+exit $a->id;
 BROCKEN
     ok( !$@, 'compiled class program' ) or diag $@;
     my $writer = find_function( $mod, 'Node::set_succ' )->as_string;
@@ -97,7 +105,7 @@ my ptr $p  = Probe->new();
     $a->tie();
 }
 Brocken::Runtime::gc_drain($hb);
-return $p->hits();
+exit $p->hits();
 BROCKEN
         1, 'the self-cycle was collected and DESTROY ran exactly once', %native
     );
@@ -114,7 +122,7 @@ my ptr $p  = Probe->new();
     $b->succ = $a;
 }
 Brocken::Runtime::gc_drain($hb);
-return $p->hits();
+exit $p->hits();
 BROCKEN
         2, 'both cycle members were collected and finalized', %native
     );
@@ -128,7 +136,7 @@ my ptr $a  = Node->new(probe => $p, id => 1);
 $a->tie();
 Brocken::Runtime::push_suspect_buffer($a, $hb);
 Brocken::Runtime::gc_drain($hb);
-return $p->hits();
+exit $p->hits();
 BROCKEN
         0, 'the live reference kept the cycle alive through the sweep', %native
     );
@@ -148,7 +156,7 @@ my ptr $p  = Probe->new();
     my ptr $k = keep($a);
 }
 Brocken::Runtime::gc_drain($hb);
-return $p->hits();
+exit $p->hits();
 BROCKEN
         0, 'the escaped instance was not finalized while still reachable', %native
     );
@@ -164,11 +172,11 @@ class Node {
 my ptr $a = Node->new(id => 1);
 my ptr $b = Node->new(id => 2);
 $a->succ = $b;
-if ($a->succ->id != 2) { return 91; }
-if ($a->succ->show() != 2) { return 92; }
+if ($a->succ->id != 2) { exit 91; }
+if ($a->succ->show() != 2) { exit 92; }
 my ptr $s = $a->succ;
-if ($s->show() != 2) { return 93; }
-return 0;
+if ($s->show() != 2) { exit 93; }
+exit 0;
 BROCKEN
         0, 'field read, chained method call, and borrowed local all resolve the class', %native
     );

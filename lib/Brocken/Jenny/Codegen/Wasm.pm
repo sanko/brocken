@@ -4,17 +4,34 @@ no warnings qw[portable experimental::class];
 #
 class Brocken::Jenny::Codegen::Wasm v0.0.1 {
     use Brocken::Katsuro::Platform;
+    use Brocken::Jenny::Codegen ();
     use Brocken::Jenny::Lowerer::Wasm;
     use Brocken::Jenny::RegAlloc;
     use Brocken::Jenny::MIR;
     use Brocken::Jenny::Codegen::Wasm::Encodings qw[:all];
     field $platform : param;
+    field $output : param = {};
+    field $core_cache_token : param = '';
+
+    method set_core_cache_token ($token = '') { $core_cache_token = defined $token ? $token : ''; }
 
     sub _is_core_runtime_func($func) {
         my $name = ref($func) ? $func->name : $func;
         return 0 unless $name =~ /^Brocken::Runtime::/;
         return 0 if $name     =~ /^Brocken::Runtime::gc_(?:scan|restore|destroy)_class$/;
         return 1;
+    }
+
+    # A core runtime helper that invokes a closure carries an indirect call, which the Wasm target cannot encode. Such
+    # a helper (array_map/array_grep today) is only reachable from code that builds a closure, and building one already
+    # fails to lower on Wasm, so the helper is left out of the module rather than aborting the whole compile.
+    sub _ir_uses_closures($func) {
+        for my $block ( $func->blocks->@* ) {
+            for my $inst ( $block->instructions->@* ) {
+                return 1 if $inst->isa('Brocken::Lindsay::IR::Instruction::CallIndirect');
+            }
+        }
+        return 0;
     }
 
     sub _clone_wasm_blob($fd) {
@@ -28,7 +45,7 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
             ],
             source_map     => { $fd->{source_map}->%* },
             return_valtype => $fd->{return_valtype},
-            param_valtypes => [ $fd->{param_valtypes}->@* ],
+            param_valtypes => [ $fd->{param_valtypes}->@* ]
         };
     }
 
@@ -92,17 +109,22 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
             fixups         => \@adjusted_fixups,
             source_map     => \%source_map,
             return_valtype => $result->{return_valtype},
-            param_valtypes => \@param_valtypes,
+            param_valtypes => \@param_valtypes
         };
     }
 
     method emit_functions($ir_funcs) {
         state %CORE_CACHE;
-        my $cache_key = $platform->os . '-' . $platform->arch;
+        my $strip     = Brocken::Jenny::Codegen::output_option( $output, 'strip_runtime_lines' );
+        my $dce       = Brocken::Jenny::Codegen::output_option( $output, 'dce' );
+        my $abi       = Brocken::Jenny::Codegen::runtime_abi_options( $output, $platform );
+        my $cache_key = Brocken::Jenny::Codegen::core_cache_key( $platform, $output, $core_cache_token );
         my @funcs;
         my @core_ir;
         my @user_ir;
+
         for my $ir_func ( $ir_funcs->@* ) {
+            next if Brocken::Jenny::Codegen::_is_native_eh_helper( $ir_func, $platform );
             if ( _is_core_runtime_func($ir_func) ) {
                 push @core_ir, $ir_func;
             }
@@ -112,18 +134,26 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
         }
         my $cached_core = $CORE_CACHE{$cache_key};
         if ( !$cached_core && @core_ir ) {
-            my @new_core;
-            for my $ir_func (@core_ir) {
-                push @new_core, $self->_emit_single_func($ir_func);
+            $cached_core = Brocken::Jenny::Codegen::load_core_blobs_disk($cache_key) if length $core_cache_token;
+            if ( !$cached_core ) {
+                my @new_core;
+                for my $ir_func (@core_ir) {
+                    next if _ir_uses_closures($ir_func);
+                    push @new_core, $self->_emit_single_func($ir_func);
+                }
+                $cached_core = \@new_core;
+                Brocken::Jenny::Codegen::store_core_blobs_disk( $cache_key, $cached_core ) if length $core_cache_token;
             }
-            $cached_core = \@new_core;
-            $CORE_CACHE{$cache_key} = \@new_core;
+            $CORE_CACHE{$cache_key} = $cached_core;
         }
         if ($cached_core) {
             push @funcs, map { _clone_wasm_blob($_) } @$cached_core;
         }
         for my $ir_func (@user_ir) {
             push @funcs, $self->_emit_single_func($ir_func);
+        }
+        if ( $dce || $abi->{abi_dce} || $abi->{runtime_mode} eq 'library' ) {
+            @funcs = Brocken::Jenny::Codegen::prune_runtime_blobs( \@funcs, $abi )->@*;
         }
         return \@funcs;
     }
@@ -414,6 +444,15 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
                 elsif ( $opcode eq 'f64_gt' )            { $$buf .= pack( 'C', F64_GT ) }
                 elsif ( $opcode eq 'f64_le' )            { $$buf .= pack( 'C', F64_LE ) }
                 elsif ( $opcode eq 'f64_ge' )            { $$buf .= pack( 'C', F64_GE ) }
+                elsif ( $opcode eq 'raw_loop' ) {
+                    $$buf .= pack( 'CC', LOOP, 0x40 );
+                }
+                elsif ( $opcode eq 'raw_end' ) {
+                    $$buf .= pack( 'C', END_BLOCK );
+                }
+                elsif ( $opcode eq 'raw_br_if' ) {
+                    $$buf .= pack( 'C', BR_IF ) . $self->_uleb( $ops[0]->value );
+                }
                 elsif ( $opcode eq 'ret' ) {
                     $$buf .= pack( 'C', RETURN );
                 }
@@ -442,6 +481,17 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
                     my $fixup_pos = length($$buf);
                     $$buf .= pack( 'C', CALL ) . "\x80\x80\x80\x80\x00";    # call + placeholder LEB128
                     push @func_fixups, { type => 'call_idx', target => $func_name, block => $bi, offset => $fixup_pos + 1 };
+                }
+                elsif ( $opcode eq 'lea_rodata' ) {
+
+                    # The address of a string literal is a linear-memory offset the linker assigns, so push an
+                    # `i64.const` whose immediate is patched once the data segment is laid out. The placeholder is the
+                    # same five bytes a call uses: long enough for any address the module can hold, and patched with a
+                    # shorter LEB in the same rebuild pass.
+                    my $label     = $ops[0]->value;
+                    my $fixup_pos = length($$buf);
+                    $$buf .= pack( 'C', I64_CONST ) . "\x80\x80\x80\x80\x00";
+                    push @func_fixups, { type => 'rodata_addr', target => $label, block => $bi, offset => $fixup_pos + 1 };
                 }
                 else {
                     # Silently emitting nothing here is how the encoder produces a module that links but does not
@@ -559,7 +609,7 @@ class Brocken::Jenny::Codegen::Wasm v0.0.1 {
     # meeting an i64 offset, or a pointer argument, and disagreeing.
     method _wasm_valtype($ir_type) {
         return VALTYPE_I32 if $ir_type->kind eq 'int' && $ir_type->bits <= 32;      # i32
-        return VALTYPE_I64 if $ir_type->kind eq 'int' && $ir_type->bits == 64;      # i64
+        return VALTYPE_I64 if $ir_type->kind eq 'int' && $ir_type->bits >= 64;      # i64 (a 128-bit value is split into i64 words)
         return VALTYPE_I64 if $ir_type->kind eq 'ptr';                              # pointer
         return VALTYPE_I64 if $ir_type->kind eq 'dynamic';                          # boxed value is an address
         return VALTYPE_F32 if $ir_type->kind eq 'float' && $ir_type->bits <= 32;    # f32

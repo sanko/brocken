@@ -4,8 +4,10 @@ no warnings qw[portable experimental::class];
 #
 class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
     use Brocken::Jenny::MIR;
+    use Brocken::Jenny::Channel;
     use Brocken::ICB ();
     use List::Util   qw[min max];
+    use Carp         ();
 
     method lower($ir_func) {
         my $mf       = Brocken::Jenny::MIR::MachineFunction->new( name => $ir_func->name );
@@ -32,15 +34,15 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
             my $mbb = Brocken::Jenny::MIR::MachineBasicBlock->new( name => $block->name );
             if ( $heap_base_param && $is_entry && $ir_func->blocks->[0] == $block ) {
 
-                # Seed at the arena base, not at %__heap_base itself. The ICB that %__heap_base points at is 144 bytes
-                # of runtime state and the Immix block header starts right after it, so handing out frames from the base
-                # itself made the first few allocas land on
+                # Seed at the arena base, not at %__heap_base itself. The ICB that %__heap_base points at is
+                # ICB::SIZE bytes of runtime state and the Immix block header starts right after it, so handing out
+                # frames from the base itself made the first few allocas land on
                 # top of it: the block metadata at base+ICB::SIZE, and -- the visible one -- the fuel counter at base+64,
                 # which every function reads to decide whether to keep recursing. That is why fib(8) returned 21 and
                 # fib(9) returned 0: eight frames of 24 bytes each just reached the end of the header, and the ninth
                 # overwrote the fuel the next call was about to read.
                 #
-                # The frame region cannot share the arena. An Immix block runs from base+144 for HEAP_SIZE bytes, and
+                # The frame region cannot share the arena. An Immix block runs from base+ICB::SIZE for HEAP_SIZE bytes, and
                 # `bump_alloc` hands out boxed values and lists from it. Seeding the frames at the same base then made
                 # the first `bump_alloc` return the address the frame was already using, so a box overwrote
                 # `%__heap_base.addr` with its own header (tag << 24). A later `decref` read that header back as the
@@ -84,6 +86,28 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
             for my $inst ( $block->instructions->@* ) {
                 my $before_mir = scalar $mbb->instructions->@*;
                 my $opcode     = $inst->opcode;
+
+                # Shared-memory threads reuse the isolate IR shapes, so ThreadCreate/ThreadJoin would otherwise fall
+                # through to the isolate stubs below and silently pretend to work on Wasm. The lifecycle and atomic IR
+                # classes have no Wasm shared-memory lowering either. Reject the whole shared-memory domain before any
+                # stub is emitted; the source front end already rejects the intrinsics, but IR can also arrive from a
+                # builder or another lowering pass. Existing isolate diagnostics and lowering stay untouched.
+                if ( $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate') ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin')    ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach')  ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId')      ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadYield')   ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadSleep')   ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadIsAlive') ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::AtomicOp')      ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::MutexOp')       ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::CondvarOp')     ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::RwLockOp')      ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::BarrierOp')     ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::OnceOp')        ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::SemaphoreOp') ) {
+                    $self->_reject_wasm_thread($inst);
+                }
                 if ( $opcode eq 'add' ||
                     $opcode eq 'sub'  ||
                     $opcode eq 'mul'  ||
@@ -1188,236 +1212,173 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                             }
 
                             # end input abs
-                            for my $ii ( reverse 0 .. 127 ) {
-                                my $val   = $ii >= 64 ? $hi_lhs  : $lo_lhs;
-                                my $shift = $ii >= 64 ? $ii - 64 : $ii;
-
-                                # bit = (val >> $shift) & 1
-                                $mbb->add_instruction( $self->_wasm_push_opnd( $val, "bit$ii" ) );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new(
-                                        opcode   => 'i64_const',
-                                        operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $shift ) ]
-                                    )
-                                );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_shr_u', operands => [] ) );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new(
-                                        opcode   => 'i64_const',
-                                        operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 1 ) ]
-                                    )
-                                );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_and', operands => [] ) );
-                                my $bit = Brocken::Jenny::MIR::MachineOperand->new(
+                            my $mk_wvreg = sub ( $suffix, $type = undef ) {
+                                return Brocken::Jenny::MIR::MachineOperand->new(
                                     kind  => 'virt_reg',
-                                    value => $inst->name . "_b$ii",
-                                    type  => Brocken::Lindsay::IR::Type::i64()
+                                    value => $inst->name . $suffix,
+                                    type  => $type // Brocken::Lindsay::IR::Type::i64()
                                 );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$bit] ) );
+                            };
+                            my $emit_w = sub ( $op, @ops ) {
+                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => $op, operands => \@ops ) );
+                            };
+                            my $imm_op = sub ($v) { Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $v ) };
+                            my $d_lo       = $mk_wvreg->('_d_lo');
+                            my $d_hi       = $mk_wvreg->('_d_hi');
+                            my $cnt        = $mk_wvreg->( '_cnt', Brocken::Lindsay::IR::Type::i32() );
+                            my $bit        = $mk_wvreg->('_b');
+                            my $carry      = $mk_wvreg->('_c');
+                            my $qcarry     = $mk_wvreg->('_qc');
+                            my $cond_hi_gt = $mk_wvreg->( '_hgt', Brocken::Lindsay::IR::Type::i32() );
+                            my $cond_hi_eq = $mk_wvreg->( '_heq', Brocken::Lindsay::IR::Type::i32() );
+                            my $cond_lo_ge = $mk_wvreg->( '_lge', Brocken::Lindsay::IR::Type::i32() );
+                            my $cond       = $mk_wvreg->('_cond');
+                            my $neg_cond   = $mk_wvreg->('_neg');
+                            my $masked_d_lo = $mk_wvreg->('_mdl');
+                            my $borrow     = $mk_wvreg->( '_bor', Brocken::Lindsay::IR::Type::i32() );
+                            my $masked_d_hi = $mk_wvreg->('_mdh');
 
-                                # carry = r_lo >> 63
-                                $mbb->add_instruction( $self->_wasm_push_opnd( $r_lo, 'r_lo' ) );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new(
-                                        opcode   => 'i64_const',
-                                        operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 63 ) ]
-                                    )
-                                );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_shr_u', operands => [] ) );
-                                my $carry = Brocken::Jenny::MIR::MachineOperand->new(
-                                    kind  => 'virt_reg',
-                                    value => $inst->name . "_c$ii",
-                                    type  => Brocken::Lindsay::IR::Type::i64()
-                                );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$carry] ) );
+                            # Copy dividend into loop-local temporaries
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $lo_lhs, 'd_lo' ) );
+                            $emit_w->( 'local_set', $d_lo );
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $hi_lhs, 'd_hi' ) );
+                            $emit_w->( 'local_set', $d_hi );
+                            $emit_w->( 'i32_const', $imm_op->(128) );
+                            $emit_w->( 'local_set', $cnt );
 
-                                # r_lo = (r_lo << 1) | bit
-                                $mbb->add_instruction( $self->_wasm_push_opnd( $r_lo, 'r_lo' ) );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new(
-                                        opcode   => 'i64_const',
-                                        operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 1 ) ]
-                                    )
-                                );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_shl',   operands => [] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_get', operands => [$bit] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_or',    operands => [] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$r_lo] ) );
+                            $emit_w->('raw_loop');
 
-                                # r_hi = (r_hi << 1) | carry
-                                $mbb->add_instruction( $self->_wasm_push_opnd( $r_hi, 'r_hi' ) );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new(
-                                        opcode   => 'i64_const',
-                                        operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 1 ) ]
-                                    )
-                                );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_shl',   operands => [] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_get', operands => [$carry] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_or',    operands => [] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$r_hi] ) );
+                            # bit = d_hi >> 63
+                            $emit_w->( 'local_get', $d_hi );
+                            $emit_w->( 'i64_const', $imm_op->(63) );
+                            $emit_w->('i64_shr_u');
+                            $emit_w->( 'local_set', $bit );
 
-                                # Compare R >= D
-                                # cond_hi_gt = r_hi > d_hi
-                                $mbb->add_instruction( $self->_wasm_push_opnd( $r_hi,   'r_hi' ) );
-                                $mbb->add_instruction( $self->_wasm_push_opnd( $hi_rhs, 'd_hi' ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_gt_u', operands => [] ) );
-                                my $cond_hi_gt = Brocken::Jenny::MIR::MachineOperand->new(
-                                    kind  => 'virt_reg',
-                                    value => $inst->name . "_hgt$ii",
-                                    type  => Brocken::Lindsay::IR::Type::i32()
-                                );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$cond_hi_gt] ) );
+                            # d_hi = (d_hi << 1) | (d_lo >> 63); d_lo <<= 1
+                            $emit_w->( 'local_get', $d_hi );
+                            $emit_w->( 'i64_const', $imm_op->(1) );
+                            $emit_w->('i64_shl');
+                            $emit_w->( 'local_get', $d_lo );
+                            $emit_w->( 'i64_const', $imm_op->(63) );
+                            $emit_w->('i64_shr_u');
+                            $emit_w->('i64_or');
+                            $emit_w->( 'local_set', $d_hi );
+                            $emit_w->( 'local_get', $d_lo );
+                            $emit_w->( 'i64_const', $imm_op->(1) );
+                            $emit_w->('i64_shl');
+                            $emit_w->( 'local_set', $d_lo );
 
-                                # cond_hi_eq = r_hi == d_hi
-                                $mbb->add_instruction( $self->_wasm_push_opnd( $r_hi,   'r_hi' ) );
-                                $mbb->add_instruction( $self->_wasm_push_opnd( $hi_rhs, 'd_hi' ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_eq', operands => [] ) );
-                                my $cond_hi_eq = Brocken::Jenny::MIR::MachineOperand->new(
-                                    kind  => 'virt_reg',
-                                    value => $inst->name . "_heq$ii",
-                                    type  => Brocken::Lindsay::IR::Type::i32()
-                                );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$cond_hi_eq] ) );
+                            # carry = r_lo >> 63
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $r_lo, 'r_lo' ) );
+                            $emit_w->( 'i64_const', $imm_op->(63) );
+                            $emit_w->('i64_shr_u');
+                            $emit_w->( 'local_set', $carry );
 
-                                # cond_lo_ge = !(r_lo < d_lo)
-                                $mbb->add_instruction( $self->_wasm_push_opnd( $r_lo,   'r_lo' ) );
-                                $mbb->add_instruction( $self->_wasm_push_opnd( $lo_rhs, 'd_lo' ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_lt_u', operands => [] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i32_eqz',  operands => [] ) );
-                                my $cond_lo_ge = Brocken::Jenny::MIR::MachineOperand->new(
-                                    kind  => 'virt_reg',
-                                    value => $inst->name . "_lge$ii",
-                                    type  => Brocken::Lindsay::IR::Type::i32()
-                                );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$cond_lo_ge] ) );
+                            # r_lo = (r_lo << 1) | bit
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $r_lo, 'r_lo' ) );
+                            $emit_w->( 'i64_const', $imm_op->(1) );
+                            $emit_w->('i64_shl');
+                            $emit_w->( 'local_get', $bit );
+                            $emit_w->('i64_or');
+                            $emit_w->( 'local_set', $r_lo );
 
-                                # cond = cond_hi_gt | (cond_hi_eq & cond_lo_ge)
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_get', operands => [$cond_hi_eq] ) );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_get', operands => [$cond_lo_ge] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i32_and', operands => [] ) );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_get', operands => [$cond_hi_gt] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i32_or',           operands => [] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_extend_i32_u', operands => [] ) );
-                                my $cond = Brocken::Jenny::MIR::MachineOperand->new(
-                                    kind  => 'virt_reg',
-                                    value => $inst->name . "_cond$ii",
-                                    type  => Brocken::Lindsay::IR::Type::i64()
-                                );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$cond] ) );
+                            # r_hi = (r_hi << 1) | carry
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $r_hi, 'r_hi' ) );
+                            $emit_w->( 'i64_const', $imm_op->(1) );
+                            $emit_w->('i64_shl');
+                            $emit_w->( 'local_get', $carry );
+                            $emit_w->('i64_or');
+                            $emit_w->( 'local_set', $r_hi );
 
-                                # neg_cond = -cond = 0 - cond
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new(
-                                        opcode   => 'i64_const',
-                                        operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0 ) ]
-                                    )
-                                );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_get', operands => [$cond] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_sub',   operands => [] ) );
-                                my $neg_cond = Brocken::Jenny::MIR::MachineOperand->new(
-                                    kind  => 'virt_reg',
-                                    value => $inst->name . "_neg$ii",
-                                    type  => Brocken::Lindsay::IR::Type::i64()
-                                );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$neg_cond] ) );
+                            # Compare R >= D
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $r_hi,   'r_hi' ) );
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $hi_rhs, 'd_hi' ) );
+                            $emit_w->('i64_gt_u');
+                            $emit_w->( 'local_set', $cond_hi_gt );
 
-                                # masked_d_lo = d_lo & neg_cond
-                                $mbb->add_instruction( $self->_wasm_push_opnd( $lo_rhs, 'd_lo' ) );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_get', operands => [$neg_cond] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_and', operands => [] ) );
-                                my $masked_d_lo = Brocken::Jenny::MIR::MachineOperand->new(
-                                    kind  => 'virt_reg',
-                                    value => $inst->name . "_mdl$ii",
-                                    type  => Brocken::Lindsay::IR::Type::i64()
-                                );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$masked_d_lo] ) );
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $r_hi,   'r_hi' ) );
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $hi_rhs, 'd_hi' ) );
+                            $emit_w->('i64_eq');
+                            $emit_w->( 'local_set', $cond_hi_eq );
 
-                                # borrow = r_lo < masked_d_lo
-                                $mbb->add_instruction( $self->_wasm_push_opnd( $r_lo, 'r_lo' ) );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_get', operands => [$masked_d_lo] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_lt_u', operands => [] ) );
-                                my $borrow = Brocken::Jenny::MIR::MachineOperand->new(
-                                    kind  => 'virt_reg',
-                                    value => $inst->name . "_bor$ii",
-                                    type  => Brocken::Lindsay::IR::Type::i32()
-                                );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$borrow] ) );
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $r_lo,   'r_lo' ) );
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $lo_rhs, 'd_lo' ) );
+                            $emit_w->('i64_lt_u');
+                            $emit_w->('i32_eqz');
+                            $emit_w->( 'local_set', $cond_lo_ge );
 
-                                # r_lo -= masked_d_lo
-                                $mbb->add_instruction( $self->_wasm_push_opnd( $r_lo, 'r_lo' ) );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_get', operands => [$masked_d_lo] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_sub',   operands => [] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$r_lo] ) );
+                            # cond = cond_hi_gt | (cond_hi_eq & cond_lo_ge)
+                            $emit_w->( 'local_get', $cond_hi_eq );
+                            $emit_w->( 'local_get', $cond_lo_ge );
+                            $emit_w->('i32_and');
+                            $emit_w->( 'local_get', $cond_hi_gt );
+                            $emit_w->('i32_or');
+                            $emit_w->('i64_extend_i32_u');
+                            $emit_w->( 'local_set', $cond );
 
-                                # masked_d_hi = d_hi & neg_cond
-                                $mbb->add_instruction( $self->_wasm_push_opnd( $hi_rhs, 'd_hi' ) );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_get', operands => [$neg_cond] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_and', operands => [] ) );
-                                my $masked_d_hi = Brocken::Jenny::MIR::MachineOperand->new(
-                                    kind  => 'virt_reg',
-                                    value => $inst->name . "_mdh$ii",
-                                    type  => Brocken::Lindsay::IR::Type::i64()
-                                );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$masked_d_hi] ) );
+                            # neg_cond = 0 - cond
+                            $emit_w->( 'i64_const', $imm_op->(0) );
+                            $emit_w->( 'local_get', $cond );
+                            $emit_w->('i64_sub');
+                            $emit_w->( 'local_set', $neg_cond );
 
-                                # r_hi -= masked_d_hi + borrow
-                                $mbb->add_instruction( $self->_wasm_push_opnd( $r_hi, 'r_hi' ) );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_get', operands => [$masked_d_hi] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_get', operands => [$borrow] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_extend_i32_u', operands => [] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_add',          operands => [] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_sub',          operands => [] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$r_hi] ) );
+                            # masked_d_lo = d_lo & neg_cond
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $lo_rhs, 'd_lo' ) );
+                            $emit_w->( 'local_get', $neg_cond );
+                            $emit_w->('i64_and');
+                            $emit_w->( 'local_set', $masked_d_lo );
 
-                                # Q_bit = (1 << ($ii % 64)) & neg_cond
-                                my $qbit_val = 1 << ( $ii % 64 );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new(
-                                        opcode   => 'i64_const',
-                                        operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $qbit_val ) ]
-                                    )
-                                );
-                                $mbb->add_instruction(
-                                    Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_get', operands => [$neg_cond] ) );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_and', operands => [] ) );
-                                my $qbit = Brocken::Jenny::MIR::MachineOperand->new(
-                                    kind  => 'virt_reg',
-                                    value => $inst->name . "_qb$ii",
-                                    type  => Brocken::Lindsay::IR::Type::i64()
-                                );
-                                $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$qbit] ) );
-                                if ( $ii >= 64 ) {
-                                    $mbb->add_instruction( $self->_wasm_push_opnd( $q_hi, 'q_hi' ) );
-                                    $mbb->add_instruction(
-                                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_get', operands => [$qbit] ) );
-                                    $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_or', operands => [] ) );
-                                    $mbb->add_instruction(
-                                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$q_hi] ) );
-                                }
-                                else {
-                                    $mbb->add_instruction( $self->_wasm_push_opnd( $q_lo, 'q_lo' ) );
-                                    $mbb->add_instruction(
-                                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_get', operands => [$qbit] ) );
-                                    $mbb->add_instruction( Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_or', operands => [] ) );
-                                    $mbb->add_instruction(
-                                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$q_lo] ) );
-                                }
-                            }
+                            # borrow = r_lo < masked_d_lo
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $r_lo, 'r_lo' ) );
+                            $emit_w->( 'local_get', $masked_d_lo );
+                            $emit_w->('i64_lt_u');
+                            $emit_w->( 'local_set', $borrow );
+
+                            # r_lo -= masked_d_lo
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $r_lo, 'r_lo' ) );
+                            $emit_w->( 'local_get', $masked_d_lo );
+                            $emit_w->('i64_sub');
+                            $emit_w->( 'local_set', $r_lo );
+
+                            # masked_d_hi = d_hi & neg_cond; r_hi -= masked_d_hi + borrow
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $hi_rhs, 'd_hi' ) );
+                            $emit_w->( 'local_get', $neg_cond );
+                            $emit_w->('i64_and');
+                            $emit_w->( 'local_set', $masked_d_hi );
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $r_hi, 'r_hi' ) );
+                            $emit_w->( 'local_get', $masked_d_hi );
+                            $emit_w->( 'local_get', $borrow );
+                            $emit_w->('i64_extend_i32_u');
+                            $emit_w->('i64_add');
+                            $emit_w->('i64_sub');
+                            $emit_w->( 'local_set', $r_hi );
+
+                            # q = (q << 1) | cond
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $q_lo, 'q_lo' ) );
+                            $emit_w->( 'i64_const', $imm_op->(63) );
+                            $emit_w->('i64_shr_u');
+                            $emit_w->( 'local_set', $qcarry );
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $q_hi, 'q_hi' ) );
+                            $emit_w->( 'i64_const', $imm_op->(1) );
+                            $emit_w->('i64_shl');
+                            $emit_w->( 'local_get', $qcarry );
+                            $emit_w->('i64_or');
+                            $emit_w->( 'local_set', $q_hi );
+                            $mbb->add_instruction( $self->_wasm_push_opnd( $q_lo, 'q_lo' ) );
+                            $emit_w->( 'i64_const', $imm_op->(1) );
+                            $emit_w->('i64_shl');
+                            $emit_w->( 'local_get', $cond );
+                            $emit_w->('i64_or');
+                            $emit_w->( 'local_set', $q_lo );
+
+                            # cnt--; br_if 0 (cnt != 0)
+                            $emit_w->( 'local_get', $cnt );
+                            $emit_w->( 'i32_const', $imm_op->(1) );
+                            $emit_w->('i32_sub');
+                            $emit_w->( 'local_set', $cnt );
+                            $emit_w->( 'local_get', $cnt );
+                            $emit_w->( 'raw_br_if', $imm_op->(0) );
+                            $emit_w->('raw_end');
 
                             # signed i128 div/rem: apply sign to quotient and remainder
                             # sign_d and sign_v are already 0/-1 masks from i64_shr_s
@@ -1943,7 +1904,7 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                                 lshr => "${p}_shr_u",
                                 ashr => "${p}_shr_s",
                                 min  => "${p}_min",
-                                max  => "${p}_max",
+                                max  => "${p}_max"
                             );
                             $mbb->add_instruction(
                                 Brocken::Jenny::MIR::MachineInstruction->new( opcode => $map{$opcode}, operands => [], comment => $opcode ) );
@@ -2123,7 +2084,7 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                             [ "${p}_const", $move ],
                             [ "${p}_shl",   undef ],
                             [ "${p}_const", $move ],
-                            [ "${p}_shr_s", undef ],
+                            [ "${p}_shr_s", undef ]
                         );
                         for my $step (@steps) {
                             my ( $op, $imm ) = @$step;
@@ -2141,13 +2102,62 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                     );
                 }
                 elsif ( $opcode eq 'neg' || $opcode eq 'abs' || $opcode eq 'sqrt' ) {
-                    my ($val) = $inst->operands->@*;
-                    my $kind = $inst->type ? $inst->type->kind : '';
+                    my ($val)       = $inst->operands->@*;
+                    my $kind        = $inst->type ? $inst->type->kind : '';
+                    my $wide_result = 0;
                     if ( $kind eq 'float' ) {
                         my $p = $inst->type->bits >= 64 ? 'f64' : 'f32';
                         $mbb->add_instruction( $self->_wasm_push( $val, 'unop: val' ) );
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new( opcode => "${p}_${opcode}", operands => [], comment => $opcode ) );
+                    }
+                    elsif ( $opcode eq 'neg' && $kind eq 'int' && $inst->type->bits == 128 ) {
+
+                        # A 128-bit negation is a two-word two's-complement subtract. The low word borrows whenever it is
+                        # nonzero; that borrow has to come out of the high word as well. Emitting one `i64.sub` and storing
+                        # a single local left every consumer of `%name_lo`/`%name_hi` reading the old (or undefined) halves.
+                        my ( $lo_src, $hi_src ) = $self->_split_i128($val);
+                        my ( $lo_dst, $hi_dst ) = $self->_split_i128($inst);
+                        my $zero = Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0 );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $zero,   'neg zero lo' ) );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $lo_src, 'neg lo_src' ) );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_sub', operands => [], comment => 'neg lo' ) );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$lo_dst], comment => 'store neg lo' ) );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $zero,   'neg zero borrow' ) );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $lo_src, 'neg borrow src' ) );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_lt_u', operands => [], comment => 'neg borrow' ) );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'i64_extend_i32_u',
+                                operands => [],
+                                comment  => 'neg borrow i32->i64'
+                            )
+                        );
+                        my $borrow = Brocken::Jenny::MIR::MachineOperand->new(
+                            kind  => 'virt_reg',
+                            value => $inst->name . '_borrow',
+                            type  => Brocken::Lindsay::IR::Type::i64()
+                        );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'local_set',
+                                operands => [$borrow],
+                                comment  => 'save neg borrow'
+                            )
+                        );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $zero,   'neg zero hi' ) );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $hi_src, 'neg hi_src' ) );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_sub', operands => [], comment => 'neg hi' ) );
+                        $mbb->add_instruction( $self->_wasm_push_opnd( $borrow, 'neg borrow' ) );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_sub', operands => [], comment => 'neg hi borrow' ) );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$hi_dst], comment => 'store neg hi' ) );
+                        $wide_result = 1;
                     }
                     elsif ( $opcode eq 'neg' ) {
 
@@ -2192,10 +2202,16 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                     else {
                         die "Wasm has no integer sqrt";
                     }
-                    my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$dst], comment => 'store ' . $inst->name )
-                    );
+                    unless ($wide_result) {
+                        my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'local_set',
+                                operands => [$dst],
+                                comment  => 'store ' . $inst->name
+                            )
+                        );
+                    }
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Br') ) {
                     $mbb->add_instruction(
@@ -2217,7 +2233,7 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                             opcode   => 'bne',
                             operands => [
                                 Brocken::Jenny::MIR::MachineOperand->new( kind => 'label', value => $inst->true_block->name ),
-                                Brocken::Jenny::MIR::MachineOperand->new( kind => 'label', value => $inst->false_block->name ),
+                                Brocken::Jenny::MIR::MachineOperand->new( kind => 'label', value => $inst->false_block->name )
                             ],
                             comment => 'cond_br'
                         )
@@ -2369,7 +2385,8 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                             $op = $val->type->bits >= 64 ? 'f64_store' : 'f32_store';
                         }
                         else {
-                            my $mem_ty   = $self->_find_alloca_stored_type( $ir_func, $ptr->name ) // $val->type;
+                            my $mem_ty = ( $inst->type && $inst->type->kind ne 'void' ) ? $inst->type :
+                                ( $self->_find_alloca_stored_type( $ir_func, $ptr->name ) // $val->type );
                             my $mem_bits = $self->_scalar_bits($mem_ty)      || 32;
                             my $val_bits = $self->_scalar_bits( $val->type ) || 32;
                             if ( $val_bits >= 64 ) {
@@ -2446,6 +2463,8 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                     my $val       = $inst->operands->[0];
                     my $heap_base = $inst->operands->[1];
                     my $tag       = $self->_type_tag( $val->type );
+                    my $is_wide   = $val->type && $val->type->kind eq 'int' && $val->type->bits == 128;
+                    my $size      = $is_wide ? 32 : 16;
                     if ($heap_base) {
 
                         # Allocate from the Immix arena, not this frame's `%heap_ptr` region. A frame's bump region is
@@ -2457,7 +2476,7 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new(
                                 opcode   => 'i64_const',
-                                operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 16 ) ],
+                                operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $size ) ],
                                 comment  => 'box: arg 1 size'
                             )
                         );
@@ -2487,13 +2506,13 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                             )
                         );
 
-                        # heap_ptr += 16
+                        # heap_ptr += size
                         $mbb->add_instruction( $self->_wasm_push_vreg( '%heap_ptr', 'box: push heap', Brocken::Lindsay::IR::Type::ptr() ) );
                         $mbb->add_instruction(
                             Brocken::Jenny::MIR::MachineInstruction->new(
                                 opcode   => 'i64_const',
-                                operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 16 ) ],
-                                comment  => 'box: bump 16'
+                                operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $size ) ],
+                                comment  => 'box: bump size'
                             )
                         );
                         $mbb->add_instruction(
@@ -2501,48 +2520,93 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                         $mbb->add_instruction( $self->_wasm_set_vreg( '%heap_ptr', 'box: save heap', Brocken::Lindsay::IR::Type::ptr() ) );
                     }
 
-                    # store header (tag << 24) at [%dyn + 0]
+                    # store header (tag << 24, plus the u128 signedness bit) at [%dyn + 0]. Runtime helpers read the
+                    # whole header as i64, so the store must be 64-bit for bit 32 to survive.
                     my $header_val = $tag << 24;
+                    $header_val |= 1 << 32 if $is_wide && !$val->type->is_signed;
                     $mbb->add_instruction( $self->_wasm_push_vreg( $inst->name, 'box: push dyn' ) );
                     $self->_wasm_wrap_addr( $mbb, 'box: addr' );
                     $mbb->add_instruction(
                         Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'i32_const',
+                            opcode   => 'i64_const',
                             operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $header_val ) ],
                             comment  => 'box: header'
                         )
                     );
                     $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i32_store', operands => [], comment => 'box: store header' ) );
-
-                    # store payload at [%dyn + 8]
-                    $mbb->add_instruction( $self->_wasm_push_vreg( $inst->name, 'box: push dyn' ) );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'i64_const',
-                            operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 8 ) ],
-                            comment  => 'box: offset 8'
-                        )
-                    );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_add', operands => [], comment => 'box: add offset' ) );
-                    $self->_wasm_wrap_addr( $mbb, 'box: addr' );
-                    $mbb->add_instruction( $self->_wasm_push( $val, 'box: push val' ) );
-
-                    # The payload keeps the width of the value it boxes. i32_store here truncated every boxed i64 to 32
-                    # bits, and because a Wasm store declares the value it takes, pushing an i64 at an i32_store is not
-                    # a silent truncation but a validation error -- so an untyped `my`, which is boxed as an i64, made
-                    # the whole module uncompilable. An untyped variable is the common case, so this broke nearly every
-                    # program.
-                    my $pay_op;
-                    if ( $val->type && $val->type->kind eq 'float' ) {
-                        $pay_op = $val->type->bits >= 64 ? 'f64_store' : 'f32_store';
+                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_store', operands => [], comment => 'box: store header' ) );
+                    if ($is_wide) {
+                        my ( $lo, $hi ) = $self->_split_i128($val);
+                        for my $half ( [ $lo, 8, 'lo' ], [ $hi, 16, 'hi' ] ) {
+                            my ( $src, $disp, $label ) = @$half;
+                            $mbb->add_instruction( $self->_wasm_push_vreg( $inst->name, 'box: push dyn' ) );
+                            $mbb->add_instruction(
+                                Brocken::Jenny::MIR::MachineInstruction->new(
+                                    opcode   => 'i64_const',
+                                    operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $disp ) ],
+                                    comment  => "box: offset $disp"
+                                )
+                            );
+                            $mbb->add_instruction(
+                                Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_add', operands => [], comment => 'box: add offset' ) );
+                            $self->_wasm_wrap_addr( $mbb, 'box: addr' );
+                            if ( $src->kind eq 'imm' ) {
+                                $mbb->add_instruction(
+                                    Brocken::Jenny::MIR::MachineInstruction->new(
+                                        opcode   => 'i64_const',
+                                        operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $src->value ) ],
+                                        comment  => "box: i128 $label"
+                                    )
+                                );
+                            }
+                            else {
+                                $mbb->add_instruction(
+                                    Brocken::Jenny::MIR::MachineInstruction->new(
+                                        opcode   => 'local_get',
+                                        operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $src->value ) ],
+                                        comment  => "box: i128 $label"
+                                    )
+                                );
+                            }
+                            $mbb->add_instruction(
+                                Brocken::Jenny::MIR::MachineInstruction->new(
+                                    opcode   => 'i64_store',
+                                    operands => [],
+                                    comment  => "box: store i128 $label"
+                                )
+                            );
+                        }
                     }
                     else {
-                        $pay_op = $val->type && $val->type->bits >= 64 ? 'i64_store' : 'i32_store';
+                        # store payload at [%dyn + 8]
+                        $mbb->add_instruction( $self->_wasm_push_vreg( $inst->name, 'box: push dyn' ) );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                                opcode   => 'i64_const',
+                                operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 8 ) ],
+                                comment  => 'box: offset 8'
+                            )
+                        );
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'i64_add', operands => [], comment => 'box: add offset' ) );
+                        $self->_wasm_wrap_addr( $mbb, 'box: addr' );
+                        $mbb->add_instruction( $self->_wasm_push( $val, 'box: push val' ) );
+
+                        # The payload keeps the width of the value it boxes. i32_store here truncated every boxed i64 to
+                        # 32 bits, and because a Wasm store declares the value it takes, pushing an i64 at an i32_store is
+                        # not a silent truncation but a validation error -- so an untyped `my`, which is boxed as an i64,
+                        # made the whole module uncompilable. An untyped variable is the common case, so this broke nearly
+                        # every program.
+                        my $pay_op;
+                        if ( $val->type && $val->type->kind eq 'float' ) {
+                            $pay_op = $val->type->bits >= 64 ? 'f64_store' : 'f32_store';
+                        }
+                        else {
+                            $pay_op = $val->type && $val->type->bits >= 64 ? 'i64_store' : 'i32_store';
+                        }
+                        $mbb->add_instruction(
+                            Brocken::Jenny::MIR::MachineInstruction->new( opcode => $pay_op, operands => [], comment => 'box: store payload' ) );
                     }
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => $pay_op, operands => [], comment => 'box: store payload' ) );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Unbox') ) {
                     my $dyn = $inst->operands->[0];
@@ -2577,12 +2641,53 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                         )
                     );
                 }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::BuildI128') ) {
+                    my ( $lo,     $hi )     = $inst->operands->@*;
+                    my ( $lo_dst, $hi_dst ) = $self->_split_i128($inst);
+                    $mbb->add_instruction( $self->_wasm_push( $lo, 'build_i128 lo' ) );
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'local_set',
+                            operands => [$lo_dst],
+                            comment  => 'build_i128 store lo'
+                        )
+                    );
+                    $mbb->add_instruction( $self->_wasm_push( $hi, 'build_i128 hi' ) );
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'local_set',
+                            operands => [$hi_dst],
+                            comment  => 'build_i128 store hi'
+                        )
+                    );
+                }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::I128Word') ) {
+                    my ($wide) = $inst->operands->@*;
+                    my ( $lo_src, $hi_src ) = $self->_split_i128($wide);
+                    my $src = $inst->word == 0 ? $lo_src : $hi_src;
+                    $mbb->add_instruction( $self->_wasm_push_opnd( $src, 'i128_word ' . $inst->word ) );
+                    $mbb->add_instruction(
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'local_set',
+                            operands => [
+                                Brocken::Jenny::MIR::MachineOperand->new(
+                                    kind  => 'virt_reg',
+                                    value => $inst->name,
+                                    type  => Brocken::Lindsay::IR::Type::i64()
+                                )
+                            ],
+                            comment => 'i128_word store ' . $inst->word
+                        )
+                    );
+                }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Incref') || $inst->isa('Brocken::Lindsay::IR::Instruction::Decref') ) {
                     my $val       = $inst->operands->[0];
                     my $op_name   = $inst->opcode;
-                    my $func_name = 'Brocken::Runtime::' . $op_name;
+                    my $has_heap  = $inst->operands->[1]                                                 ? 1         : 0;
+                    my $suffix    = $inst->isa('Brocken::Lindsay::IR::Instruction::Incref') && $has_heap ? '_shared' : '';
+                    my $func_name = 'Brocken::Runtime::' . $op_name . $suffix;
                     $mbb->add_instruction( $self->_wasm_push( $val, "$op_name arg 0" ) );
-                    if ( $inst->isa('Brocken::Lindsay::IR::Instruction::Decref') && $inst->operands->[1] ) {
+                    if ($has_heap) {
                         $mbb->add_instruction( $self->_wasm_push( $inst->operands->[1], "$op_name arg 1 (heap_base)" ) );
                     }
                     $mbb->add_instruction(
@@ -2782,6 +2887,9 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                         $mbb->add_instruction( $self->_wasm_set_vreg( $inst->name, 'select store', $result_type ) );
                     }
                 }
+                elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::CallIndirect') ) {
+                    Carp::croak('Closures are not supported on the Wasm target (indirect calls are unimplemented)');
+                }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Call') ) {
                     my $callee = $inst->callee;
                     for my $arg ( $inst->operands->@* ) {
@@ -2905,62 +3013,27 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                     }
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanCreate') ) {
-                    my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'i64_const',
-                            operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0 ) ],
-                            comment  => 'chan_create stub (null ptr)'
-                        )
-                    );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$dst], comment => 'chan_create result' ) );
+                    my $dst    = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
+                    my $callee = $inst->opcode eq 'chan_create_shared' ? 'Brocken::Runtime::chan_create_shared' : 'Brocken::Runtime::chan_create';
+                    Brocken::Jenny::Channel::emit_wasm_call( $self, $mbb, $callee, [ $inst->operands->[0] ], $dst, 1 );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanSend') ) {
-
-                    # stub -- no-op
+                    Brocken::Jenny::Channel::emit_wasm_call( $self, $mbb, 'Brocken::Runtime::chan_send', $inst->operands, undef );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanRecv') ) {
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'i64_const',
-                            operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0 ) ],
-                            comment  => 'chan_recv stub (0)'
-                        )
-                    );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$dst], comment => 'chan_recv result' ) );
+                    Brocken::Jenny::Channel::emit_wasm_call( $self, $mbb, 'Brocken::Runtime::chan_recv', [ $inst->operands->[0] ], $dst, 1 );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanClose') ) {
-
-                    # stub -- no-op
+                    Brocken::Jenny::Channel::emit_wasm_call( $self, $mbb, 'Brocken::Runtime::chan_close', [ $inst->operands->[0] ], undef );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanTrySend') ) {
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'i64_const',
-                            operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0 ) ],
-                            comment  => 'chan_try_send stub (false)'
-                        )
-                    );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$dst], comment => 'chan_try_send result' )
-                    );
+                    Brocken::Jenny::Channel::emit_wasm_call( $self, $mbb, 'Brocken::Runtime::chan_try_send', $inst->operands, $dst );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::ChanTryRecv') ) {
                     my $dst = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $inst->name, type => $inst->type );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new(
-                            opcode   => 'i64_const',
-                            operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0 ) ],
-                            comment  => 'chan_try_recv stub (0)'
-                        )
-                    );
-                    $mbb->add_instruction(
-                        Brocken::Jenny::MIR::MachineInstruction->new( opcode => 'local_set', operands => [$dst], comment => 'chan_try_recv result' )
-                    );
+                    Brocken::Jenny::Channel::emit_wasm_call( $self, $mbb, 'Brocken::Runtime::chan_try_recv', [ $inst->operands->[0] ], $dst, 1 );
                 }
                 elsif ( $inst->isa('Brocken::Lindsay::IR::Instruction::Ret') ) {
                     if ( $inst->type->kind ne 'void' ) {
@@ -3046,6 +3119,18 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
                 opcode   => $op,
                 operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $value ) ],
                 comment  => "push $label=" . $value
+            );
+        }
+
+        # A string literal arrives as a `RodataRef`: it carries a content-derived label but no register name, so the
+        # generic path below would emit `local_get undef` and the code generator would hand out an i32 local holding
+        # nothing -- invalid Wasm at the first store or call that expects a 64-bit pointer. Instead emit a
+        # `lea_rodata`, whose label the linker resolves to the address the literal is placed at in linear memory.
+        if ( $ir_val->isa('Brocken::Lindsay::IR::RodataRef') ) {
+            return Brocken::Jenny::MIR::MachineInstruction->new(
+                opcode   => 'lea_rodata',
+                operands => [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'rodata_label', value => $ir_val->label ) ],
+                comment  => 'lea_rodata ' . $ir_val->label
             );
         }
 
@@ -3246,12 +3331,12 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
             $lo = -( ~$lo & 0xFFFFFFFFFFFFFFFF ) - 1 if $lo >= 0x8000000000000000;
             return (
                 Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $lo, type => Brocken::Lindsay::IR::Type::i64() ),
-                Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $hi, type => Brocken::Lindsay::IR::Type::i64() ),
+                Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => $hi, type => Brocken::Lindsay::IR::Type::i64() )
             );
         }
         return (
             Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $ir_val->name . '_lo', type => Brocken::Lindsay::IR::Type::i64() ),
-            Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $ir_val->name . '_hi', type => Brocken::Lindsay::IR::Type::i64() ),
+            Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => $ir_val->name . '_hi', type => Brocken::Lindsay::IR::Type::i64() )
         );
     }
 
@@ -3264,6 +3349,23 @@ class Brocken::Jenny::Lowerer::Wasm v0.0.1 {
             }
         }
         return undef;
+    }
+
+    # Keep the same diagnostic prefix as the source-level gate. Include whatever identity the IR carries so a dump can
+    # be matched back to the offending instruction, but never skip the rejection just because a hand-built instruction
+    # has no source location.
+    method _reject_wasm_thread($inst) {
+        my @where;
+        my $file = $inst->file // '';
+        push @where, $file if length $file;
+        my $line = $inst->line // 0;
+        my $col  = $inst->col  // 0;
+        push @where, 'line ' . $line if $line;
+        push @where, 'col ' . $col   if $col;
+        my $name = $inst->name;
+        push @where, $name if defined $name && length $name;
+        push @where, $inst->opcode unless @where;
+        Carp::croak( 'Shared-memory threads are not supported on Wasm targets at ' . join( ', ', @where ) );
     }
 };
 #

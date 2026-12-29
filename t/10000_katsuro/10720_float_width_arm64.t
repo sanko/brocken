@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Lindsay;
 use Brocken::Jenny::Codegen::ARM64;
 use Brocken::Jenny::Linker::ELF64;
@@ -29,7 +30,7 @@ SKIP: {
 
     sub run_check( $name, $expected, $func ) {
         my $file = make_binary($func);
-        system $file;
+        run_status($file);
         my $exit = $? >> 8;
         my $sig  = $? & 127;
         unlink $file;

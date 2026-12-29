@@ -1,0 +1,90 @@
+# Shared-memory workers own one run queue each. The queues carry job descriptors only: a worker claims a descriptor,
+# creates a fresh fiber on its own ICB, and runs it locally. A suspended FCB never crosses a thread boundary.
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+
+# Each claimed job gets a fresh fiber. The first transfer starts the body and stops at its yield; the second transfer
+# resumes with the job value and collects the result. The fiber body is inline and capture-free as the fiber ABI requires.
+sub run_job(i64 $value) :returns(i64) {
+    my $fiber = Brocken::fiber_create(sub {
+        my $n = Brocken::fiber_yield(0);
+        return $n * $n;
+    });
+    Brocken::fiber_call($fiber, 0);
+    my i64 $result = Brocken::fiber_call($fiber, $value);
+    return $result;
+}
+
+# Queue layout: +0 head, +8 steal cursor, +16 count, +24 owner budget, +32 job slots.
+# The owner claims descriptors from the head; a thief claims them from the tail. Fixed budgets make the split
+# deterministic regardless of which worker reaches the queue first.
+sub run_owned(shared $queue, i64 $budget) :returns(i64) {
+    my i64 $sum  = 0;
+    my i64 $done = 0;
+    while ($done < $budget) {
+        my i64 $slot  = Brocken::atomic_fetch_add_i64(Brocken::ptr_add($queue, 0), 1, 'acq_rel');
+        my i64 $value = Brocken::atomic_load_i64(Brocken::ptr_add($queue, 32 + $slot * 8), 'acquire');
+        $sum  = $sum + run_job($value);
+        $done = $done + 1;
+    }
+    return $sum;
+}
+
+sub run_stolen(shared $victim, i64 $budget) :returns(i64) {
+    my i64 $sum   = 0;
+    my i64 $done  = 0;
+    my i64 $count = Brocken::atomic_load_i64(Brocken::ptr_add($victim, 16), 'acquire');
+    while ($done < $budget) {
+        my i64 $stolen = Brocken::atomic_fetch_add_i64(Brocken::ptr_add($victim, 8), 1, 'acq_rel');
+        my i64 $slot   = $count - 1 - $stolen;
+        my i64 $value  = Brocken::atomic_load_i64(Brocken::ptr_add($victim, 32 + $slot * 8), 'acquire');
+        $sum  = $sum + run_job($value);
+        $done = $done + 1;
+    }
+    return $sum;
+}
+
+sub worker(shared $own, shared $victim, i64 $steal) :returns(i64) {
+    my i64 $budget = Brocken::atomic_load_i64(Brocken::ptr_add($own, 24), 'acquire');
+    my i64 $sum = run_owned($own, $budget);
+    if ($steal != 0) {
+        $sum = $sum + run_stolen($victim, $steal);
+    }
+    return $sum;
+}
+
+my shared $q0 = Brocken::Runtime::ffi_malloc(128);
+my shared $q1 = Brocken::Runtime::ffi_malloc(128);
+
+# Worker 0 owns jobs 1..6. Worker 1 owns jobs 9..10 and steals jobs 7..8 from worker 0's tail.
+Brocken::atomic_store_i64(Brocken::ptr_add($q0, 0), 0, 'relaxed');
+Brocken::atomic_store_i64(Brocken::ptr_add($q0, 8), 0, 'relaxed');
+Brocken::atomic_store_i64(Brocken::ptr_add($q0, 16), 8, 'relaxed');
+Brocken::atomic_store_i64(Brocken::ptr_add($q0, 24), 6, 'relaxed');
+Brocken::atomic_store_i64(Brocken::ptr_add($q0, 32), 1, 'relaxed');
+Brocken::atomic_store_i64(Brocken::ptr_add($q0, 40), 2, 'relaxed');
+Brocken::atomic_store_i64(Brocken::ptr_add($q0, 48), 3, 'relaxed');
+Brocken::atomic_store_i64(Brocken::ptr_add($q0, 56), 4, 'relaxed');
+Brocken::atomic_store_i64(Brocken::ptr_add($q0, 64), 5, 'relaxed');
+Brocken::atomic_store_i64(Brocken::ptr_add($q0, 72), 6, 'relaxed');
+Brocken::atomic_store_i64(Brocken::ptr_add($q0, 80), 7, 'relaxed');
+Brocken::atomic_store_i64(Brocken::ptr_add($q0, 88), 8, 'relaxed');
+
+Brocken::atomic_store_i64(Brocken::ptr_add($q1, 0), 0, 'relaxed');
+Brocken::atomic_store_i64(Brocken::ptr_add($q1, 8), 0, 'relaxed');
+Brocken::atomic_store_i64(Brocken::ptr_add($q1, 16), 2, 'relaxed');
+Brocken::atomic_store_i64(Brocken::ptr_add($q1, 24), 2, 'relaxed');
+Brocken::atomic_store_i64(Brocken::ptr_add($q1, 32), 9, 'relaxed');
+Brocken::atomic_store_i64(Brocken::ptr_add($q1, 40), 10, 'relaxed');
+
+say('work stealing: started two workers');
+my thread $t0 = Brocken::thread_create(worker, $q0, $q1, 0);
+my thread $t1 = Brocken::thread_create(worker, $q1, $q0, 2);
+my i64 $a = Brocken::thread_join($t0);
+my i64 $b = Brocken::thread_join($t1);
+say('work stealing: joined workers');
+say($a);
+say($b);
+say('work stealing: total');
+say($a + $b);
+exit(($a + $b == 385 && $a == 91 && $b == 294) ? 0 : 1);

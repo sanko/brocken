@@ -6,10 +6,12 @@ package Brocken::Jenny::StackGuard v0.0.1 {
     # zero stack limit, so a Wasm program never carries this code. The native lowerers flag which functions need which
     # piece, and these builders emit the MIR for the only two shapes either destination ever needs:
     #
-    #   seed_entry        -- emitted into _BROCKEN_ENTRY's entry block, right after the ICB parameter is materialized.
-    #                        It pinches ICB.stack_limit to `stack_reg - STACK_BUDGET`, giving the main thread a 2 MiB
-    #                        runway below wherever its stack pointer happens to start. Runs before _init, which is why
-    #                        _init must not touch stack_limit again.
+    #   seed_entry        -- emitted into _BROCKEN_ENTRY's entry block, right after the ICB parameter is materialized,
+    #                        and into every isolate trampoline on a freshly started OS thread. It pinches
+    #                        ICB.stack_limit to `stack_reg - STACK_BUDGET`, giving the thread a 2 MiB runway below
+    #                        wherever its stack pointer happens to start. Runs before _init, which is why _init must not
+    #                        touch stack_limit again. A creating frame can only seed its own stack, so the isolate
+    #                        trampoline must reseed once it is running on the pthread/CreateThread stack.
     #
     #   guard_user_function -- emitted into every other function whose first parameter is the hidden %__heap_base (all
     #                        user code, never the Brocken::Runtime::* helpers that take an explicit $hb). It compares
@@ -111,7 +113,8 @@ package Brocken::Jenny::StackGuard v0.0.1 {
         return 1;
     }
 
-    # Seed ICB.stack_limit for the main thread from the entry stack pointer.
+    # Seed ICB.stack_limit for the current thread from its current stack pointer. _BROCKEN_ENTRY calls this once on
+    # the main thread; every isolate trampoline calls it again on the OS thread that will run the worker.
     sub seed_entry ( $mbb, $hb_vreg, $platform ) {
         my $ptr  = _ptr();
         my $fp   = _vreg( '%stk.entry.fp',   $ptr );
@@ -127,7 +130,7 @@ package Brocken::Jenny::StackGuard v0.0.1 {
     # longjmp to a live try/catch handler or return 0. Returns the cold blocks; the caller appends them to the
     # MachineFunction *after* every normal block so the entry block keeps its block[0] position (the codegen and
     # regalloc treat block[0] as the function entry).
-    sub guard_user_function ( $mbb, $hb_vreg, $platform ) {
+    sub guard_user_function ( $mbb, $hb_vreg, $platform, $native_eh = 0 ) {
         my $ptr  = _ptr();
         my $i64  = _i64();
         my $fp   = _vreg( '%stk.fp',   $ptr );
@@ -144,6 +147,25 @@ package Brocken::Jenny::StackGuard v0.0.1 {
         $fail->add_instruction( _mi( 'mov', [ $err, _imm(Brocken::ICB::ERR_STACK) ], 'stk: ERR_STACK' ) );
         $fail->add_instruction( _mi( 'store', [ _mem( $hb_vreg, Brocken::ICB::ERR_CODE, $i64 ), $err ], 'stk: err_code = ERR_STACK' ) );
 
+        # On native x86-64 targets the table-driven unwinder owns dispatch, so there is no jmp_buf to jump to. Park the raw
+        # ERR_STACK sentinel (the landing pad's coerce_thrown_box normalizes it) and raise through the selected dispatcher.
+        # If no landing frame exists the raise helper returns and the code falls through to the graceful return below.
+        if ( $native_eh && $platform->is_x64 && ( $platform->format eq 'elf' || $platform->format eq 'pe' ) ) {
+            my $raise = $platform->format eq 'pe' ? 'Brocken::Runtime::__seh_raise' : 'Brocken::Runtime::__eh_raise';
+            my ($arg0) = $platform->abi->argument_locations( ['int'] )->@*;
+            $fail->add_instruction( _mi( 'store', [ _mem( $hb_vreg, Brocken::ICB::THROWN_VALUE, $i64 ), $err ], 'stk: thrown_value = ERR_STACK' ) );
+            $fail->add_instruction( _mi( 'mov', [ _phys($arg0), _vreg( '%__heap_base', $ptr ) ], 'stk: raise arg0 = heap base' ) );
+            $fail->add_instruction(
+                _mi( 'call_func', [ Brocken::Jenny::MIR::MachineOperand->new( kind => 'func', value => $raise ) ], 'stk: native raise' ) );
+            $fail->add_instruction( _mi( 'jmp', [ _label('%stk.graceful') ], 'stk: raise returns only when unhandled' ) );
+            my $grace = Brocken::Jenny::MIR::MachineBasicBlock->new( name => '%stk.graceful' );
+            $grace->add_instruction( _mi( 'label', [ _label('%stk.graceful') ],                      'stk: graceful' ) );
+            $grace->add_instruction( _mi( 'mov',   [ _phys( $platform->return_register ), _imm(0) ], 'stk: return 0' ) );
+            $grace->add_instruction( _mi( 'ret',   [],                                               'stk: ret' ) );
+            $mbb->add_instruction( _mi( 'bne', [ $over, _label('%stk.fail') ], 'stk: trap on overflow' ) );
+            return ( $fail, $grace );
+        }
+
         # A live try/catch handler (ICB.exception_handler_stack != 0) wins: unwind to it like `throw` does. The record
         # of the error is already in err_code and goes into thrown_value so the catch binding can inspect it.
         my $has  = _vreg( '%stk.has',  $ptr );
@@ -153,7 +175,12 @@ package Brocken::Jenny::StackGuard v0.0.1 {
         $fail->add_instruction( _mi( 'bne', [ $none, _label('%stk.graceful') ], 'stk: no handler -> graceful return' ) );
         my ( $arg0, $arg1 ) = $platform->abi->argument_locations( [ 'int', 'int' ] )->@*;
         my $jb = _vreg( '%stk.jb', $ptr );
-        $fail->add_instruction( _mi( 'load',  [ $jb, _mem( $has, 8, $ptr ) ], 'stk: jmp_buf = handler[8]' ) );
+        $fail->add_instruction( _mi( 'load', [ $jb, _mem( $has, 8, $ptr ) ], 'stk: jmp_buf = handler[8]' ) );
+
+        # Park the raw ERR_STACK integer, not a box. This cold block is emitted into *any* guarded function, including
+        # hand-built IR that links no Brocken::Runtime::* helper, so it stays runtime-free and calls only the extern
+        # `longjmp`. The catch landing pad normalizes ICB.thrown_value to a boxed `Any` before binding, treating the raw
+        # ERR_STACK sentinel (never a valid box pointer) as the value to box.
         $fail->add_instruction( _mi( 'store', [ _mem( $hb_vreg, Brocken::ICB::THROWN_VALUE, $i64 ), $err ], 'stk: thrown_value = ERR_STACK' ) );
         $fail->add_instruction( _mi( 'mov',   [ _phys($arg0), $jb ],     'stk: longjmp arg0' ) );
         $fail->add_instruction( _mi( 'mov',   [ _phys($arg1), _imm(1) ], 'stk: longjmp arg1' ) );
@@ -168,10 +195,11 @@ package Brocken::Jenny::StackGuard v0.0.1 {
         return ( $fail, $grace );
     }
 
-    # Seed the main fiber's stack limit inside the fiber init wrapper. The wrapper owns the per-thread ICB and the main
-    # fiber's FCB, so both get the same margin below the current stack pointer and the first context switch can hand the
-    # ICB to a child fiber without losing the main thread's limit. Also load the ICB into the first argument register,
-    # because the wrapper calls the real main function which takes %__heap_base (the ICB) as its register parameter.
+    # Seed the main fiber's stack limit inside the fiber init wrapper. The wrapper owns the main fiber's FCB and forwards
+    # the incoming per-thread ICB, so both get the same margin below the current stack pointer and the first context
+    # switch can hand the ICB to a child fiber without losing the main thread's limit. Also load the ICB into the first
+    # argument register, because the wrapper calls the real main function which takes %__heap_base (the ICB) as its
+    # register parameter.
     sub seed_main_fiber_limit ( $mbb, $platform, $fcb_vreg, $icb_vreg ) {
         my $ptr = _ptr();
         my $lim = _vreg( '%stk.mf.lim', $ptr );
@@ -209,8 +237,18 @@ package Brocken::Jenny::StackGuard v0.0.1 {
         # that value in the return register across ctx_swap: they route it through the target FCB's transfer slot, which
         # the resumed side reads back after the switch. That leaves arg0 free to carry the ICB into a fresh fiber without
         # ambiguity. x86-64 puts arg0 in rcx/rdi, distinct from rax, so the handoff never collided there.
-        my ($arg0) = $platform->abi->argument_locations( ['int'] )->@*;
+        my ( $arg0, $arg1, $arg2 ) = $platform->abi->argument_locations( [qw[int int int]] )->@*;
         $mbb->add_instruction( _mi( 'mov', [ _phys($arg0), $icb ], 'stk: param0 = ICB' ) );
+
+        # The other two fixed closure parameters are static for a fiber and were stored in its FCB at creation.
+        # They are reloaded on every switch so a resumed hidden function sees the same `%__want`/`%__env` it was
+        # created with, even though the argument registers are caller-saved across the context switch.
+        my $want = _vreg( "%stk.$tag.want", $ptr );
+        my $env  = _vreg( "%stk.$tag.env",  $ptr );
+        $mbb->add_instruction( _mi( 'load', [ $want, _mem( $target, $fcb->{entry_want}, $ptr ) ], 'stk: param1 = entry want' ) );
+        $mbb->add_instruction( _mi( 'load', [ $env,  _mem( $target, $fcb->{entry_env}, $ptr ) ],  'stk: param2 = entry env' ) );
+        $mbb->add_instruction( _mi( 'mov',  [ _phys($arg1), $want ], 'stk: param1 = want' ) );
+        $mbb->add_instruction( _mi( 'mov',  [ _phys($arg2), $env ],  'stk: param2 = env' ) );
         return 1;
     }
 }

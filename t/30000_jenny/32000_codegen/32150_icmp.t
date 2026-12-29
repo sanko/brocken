@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Lindsay;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
@@ -36,7 +37,7 @@ SKIP: {
         my $output_file = $brocken->tmpdir . '/icmp_test' . $brocken->ext;
         $linker->write_executable( $output_file, $bytes, $platform );
         ok( -e $output_file || $platform->is_windows, 'ICmp binary exists' );
-        system $output_file;
+        run_status($output_file, expected_exit => 42);
         my $exit_code = $? >> 8;
         is( $exit_code, 42, 'ICmp signed (42 sgt 0 = true) returned 42 on ' . $platform->friendly );
         unlink $output_file;
@@ -70,7 +71,7 @@ SKIP: {
         my $output_file = $brocken->tmpdir . '/icmp_unsigned_test' . $brocken->ext;
         $linker->write_executable( $output_file, $bytes, $platform );
         ok( -e $output_file || $platform->is_windows, 'ICmp unsigned binary exists' );
-        system $output_file;
+        run_status($output_file, expected_exit => 42);
         my $exit_code = $? >> 8;
         is( $exit_code, 42, 'ICmp unsigned (42 ugt 0 = true) returned 42 on ' . $platform->friendly );
         unlink $output_file;

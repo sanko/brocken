@@ -15,7 +15,7 @@ SKIP: {
 my i64 $x = 10;
 my i64 $y = 20;
 my i64 $z = $x + $y;
-return $z;
+exit $z;
 BROCKEN
         my $module    = Brocken->new->compile( $source, 'test_dwarf.brocken' );
         my $ir_funcs  = $module->functions;
@@ -139,13 +139,13 @@ BROCKEN
 };
 subtest '.eh_frame_hdr structure validation' => sub {
     my $dwarf = Brocken::Jenny::Linker::DWARF->new(
-        source_locs   => [ { offset => 0, line => 1 }, { offset => 12, line => 2 }, ],
+        source_locs   => [ { offset => 0, line => 1 }, { offset => 12, line => 2 } ],
         text_base     => 0x400000,
         source_file   => 'test_eh.brocken',
-        func_ranges   => [ { name => 'main', start => 0, end => 24 }, { name => 'helper', start => 32, end => 64 }, ],
+        func_ranges   => [ { name => 'main', start => 0, end => 24 }, { name => 'helper', start => 32, end => 64 } ],
         debug         => 3,
         eh_frame_base => 1,
-        arch          => 'x64',
+        arch          => 'x64'
     );
     ok( 1, 'DWARF object created with eh_frame_base set' );
     my $sections = $dwarf->build_all;
@@ -155,23 +155,37 @@ subtest '.eh_frame_hdr structure validation' => sub {
     ok( length($hdr) > 16, '.eh_frame_hdr has size > 16' );
     my ( $ver, $ptr_enc, $cnt_enc, $tbl_enc ) = unpack 'C4', substr( $hdr, 0, 4 );
     is( $ver,     1,    'version == 1' );
-    is( $ptr_enc, 0x00, 'eh_frame_ptr_enc == DW_EH_PE_absptr' );
+    is( $ptr_enc, 0x1B, 'eh_frame_ptr_enc == pcrel|sdata4' );
     is( $cnt_enc, 0x03, 'fde_count_enc == DW_EH_PE_udata4' );
-    is( $tbl_enc, 0x00, 'table_enc == DW_EH_PE_absptr' );
-    my $eh_frame_ptr = unpack 'Q<', substr( $hdr, 4, 8 );
-    is( $eh_frame_ptr, 1, 'eh_frame_ptr == eh_frame_base' );
-    my $fde_count = unpack 'L<', substr( $hdr, 12, 4 );
+    is( $tbl_enc, 0x3B, 'table_enc == datarel|sdata4' );
+    my $eh_frame_ptr = unpack 'l<', substr( $hdr, 4, 4 );
+    is( $eh_frame_ptr, 1 - 4, 'eh_frame_ptr is pcrel to its own field' );
+    my $fde_count = unpack 'L<', substr( $hdr, 8, 4 );
     is( $fde_count, 2, 'FDE count == number of func_ranges' );
-    my $entry_size     = 16;
-    my $total_expected = 16 + $fde_count * $entry_size;
-    is( length($hdr), $total_expected, 'total size == header(16) + N*16 entries' );
-    my ( $loc0, $fde0 ) = unpack 'Q< Q<', substr( $hdr, 16, $entry_size );
+    my $entry_size     = 8;
+    my $total_expected = 12 + $fde_count * $entry_size;
+    is( length($hdr), $total_expected, 'total size == header(12) + N*8 entries' );
+    my ( $loc0, $fde0 ) = unpack 'l< l<', substr( $hdr, 12, $entry_size );
     is( $loc0, 0x400000, 'first entry initial_location == text_base + fn[0].start' );
     cmp_ok( $fde0, '>', 1, 'first entry fde_addr > eh_frame_base' );
-    my ( $loc1, $fde1 ) = unpack 'Q< Q<', substr( $hdr, 16 + $entry_size, $entry_size );
+    my ( $loc1, $fde1 ) = unpack 'l< l<', substr( $hdr, 12 + $entry_size, $entry_size );
     is( $loc1, 0x400020, 'second entry initial_location == text_base + fn[1].start' );
     cmp_ok( $loc0, '<', $loc1, 'entries sorted by initial_location' );
     cmp_ok( $fde0, '<', $fde1, 'FDE offsets in ascending order' );
+    my $eh      = $sections->{'.eh_frame'};
+    my $cie_len = unpack 'L<', substr( $eh, 0, 4 );
+    my $cie_id  = unpack 'L<', substr( $eh, 4, 4 );
+    is( $cie_id,             0,    'first .eh_frame entry is a CIE' );
+    is( substr( $eh, 9, 2 ), 'zR', 'CIE declares the zR augmentation' );
+    my $fde_off = $cie_len + 4;
+    my ( $fde_len, $cie_ptr ) = unpack 'L< L<', substr( $eh, $fde_off, 8 );
+    is( $cie_ptr, $fde_off + 4, 'FDE CIE pointer is the distance from its field back to the CIE' );
+    my $pcrel = unpack 'l<', substr( $eh, $fde_off + 8, 4 );
+    is( $pcrel, 0x400000 - ( 1 + $fde_off + 8 ), 'FDE initial location is pcrel to its own field' );
+    my $range = unpack 'L<', substr( $eh, $fde_off + 12, 4 );
+    is( $range,                                 24, 'FDE range matches the function length' );
+    is( ord( substr( $eh, $fde_off + 16, 1 ) ), 0,  'FDE has a zero-length augmentation after the range' );
+    cmp_ok( $fde_len, '>', 13, 'FDE carries CFI instructions after its header' );
 };
 subtest '.eh_frame_hdr absent when eh_frame_base is 0' => sub {
     my $dwarf = Brocken::Jenny::Linker::DWARF->new(
@@ -181,7 +195,7 @@ subtest '.eh_frame_hdr absent when eh_frame_base is 0' => sub {
         func_ranges   => [ { name => 'main', start => 0, end => 8 } ],
         debug         => 3,
         eh_frame_base => 0,
-        arch          => 'x64',
+        arch          => 'x64'
     );
     my $sections = $dwarf->build_all;
     ok( !exists $sections->{'.eh_frame_hdr'}, '.eh_frame_hdr absent when eh_frame_base is 0' );
@@ -193,19 +207,19 @@ subtest 'Multi-file line program emits DW_LNS_set_file' => sub {
             { offset => 0,  line => 1, file => 'a.brocken' },
             { offset => 12, line => 2, file => 'a.brocken' },
             { offset => 24, line => 1, file => 'b.brocken' },
-            { offset => 36, line => 2, file => 'b.brocken' },
+            { offset => 36, line => 2, file => 'b.brocken' }
         ],
         text_base    => 0x400000,
         source_file  => 'a.brocken',
         source_files => [ 'a.brocken', 'b.brocken' ],
         func_ranges  => [
             { name => 'fn_a', start => 0,  end => 20, source_file => 'a.brocken' },
-            { name => 'fn_b', start => 24, end => 48, source_file => 'b.brocken' },
+            { name => 'fn_b', start => 24, end => 48, source_file => 'b.brocken' }
         ],
         class_info => {},
         arch       => 'x86_64',
         platform   => 'linux',
-        debug      => 5,
+        debug      => 5
     );
     my $sections = $dwarf->build_all;
     ok( exists $sections->{'.debug_line'}, '.debug_line section present with multiple files' );

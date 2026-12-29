@@ -279,10 +279,20 @@ class Brocken::Katsuro::Platform v0.0.1 {
     }
     #
     method libc_name()               {'libc.so'}
+    method libm_name()               {'libm.so'}
     method libpthread_name()         {undef}
-    method interpreter()             {undef}
+
+    # The shared library that exports the Itanium `_Unwind_*` helpers and the C++ personality routine. ELF images that
+    # use the native unwinder name it in DT_NEEDED; GCC's runtime is the common case, but a platform without libgcc
+    # overrides this (OpenBSD folds libunwind into libc++abi).
+    method unwind_library_name() {'libgcc_s.so.1'}
+    method interpreter()         {undef}
     method exit_name()               {'exit'}
     method needs_sched_setaffinity() {0}
+
+    # The libc accessor that returns a pointer to the calling thread's `errno`. `$!` reads through it; platforms whose
+    # libc names it differently override this (Windows reads the last error through GetLastError instead).
+    method errno_location_name() {'__errno_location'}
     #
     method is_arm64()   { $self->arch eq 'aarch64' }
     method is_riscv64() { $self->arch eq 'riscv64' }
@@ -366,6 +376,6 @@ class Brocken::Katsuro::Platform v0.0.1 {
     method fp_return_register()                    { $self->abi->fp_return_register }
     method fiber_reg()                             { $self->abi->fiber_reg }
     method ctx_swap_scratch()                      { $self->abi->ctx_swap_scratch }
-    }
-    #
-    1;
+};
+#
+1;

@@ -5,6 +5,7 @@ use blib;
 use Brocken::Katsuro;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
+#
 subtest 'normalize triple' => sub {
     is Brocken::Katsuro::Platform::normalize_triple('x86_64'),               'x86_64-unknown-unknown-unknown',  'single part';
     is Brocken::Katsuro::Platform::normalize_triple('x86_64-linux-gnu'),     'x86_64-pc-linux-gnu',             'arch-os-env';
@@ -39,7 +40,7 @@ subtest 'parse triples' => sub {
         [ 'x86_64-unknown-freebsd13.4',  'x86_64',  'unknown', 'freebsd',      'unknown' ],
         [ 'i86pc-unknown-solaris',       'x86_64',  'unknown', 'solaris',      'unknown' ],
         [ 'riscv64gc-unknown-linux-gnu', 'riscv64', 'unknown', 'linux',        'gnu' ],
-        [ 'arm64_32-apple-watchos',      'aarch64', 'apple',   'watchos',      'unknown' ],
+        [ 'arm64_32-apple-watchos',      'aarch64', 'apple',   'watchos',      'unknown' ]
     );
     for my $t (@tests) {
         my ( $raw, $arch, $vendor, $os, $env ) = $t->@*;
@@ -90,6 +91,25 @@ subtest 'platform properties' => sub {
     ok !$linux->is_bsd, 'linux is not bsd';
     ok !$macos->is_bsd, 'macos is not bsd (darwin is mach-based)';
 };
+subtest 'errno location accessor' => sub {
+    # `$!` reads the thread's errno through the libc accessor below. Each C library exports the pointer-returning
+    # function under a different name, and calling the wrong one fails to link with an undefined symbol.
+    my %expect = (
+        'x86_64-unknown-linux-gnu'    => '__errno_location',
+        'aarch64-apple-darwin'        => '__error',
+        'x86_64-unknown-freebsd'      => '__error',
+        'x86_64-pc-dragonflybsd'      => '__errno_location',
+        'x86_64-unknown-midnightbsd'  => '__error',
+        'x86_64-unknown-netbsd'       => '__errno',
+        'x86_64-unknown-openbsd'      => '__errno',
+        'i86pc-unknown-solaris'       => '___errno',
+        'x86_64-unknown-haiku'        => '_errnop'
+    );
+    for my $triple ( sort keys %expect ) {
+        my $p = Brocken::Katsuro::Platform::parse($triple);
+        is $p->errno_location_name, $expect{$triple}, "$triple: errno_location_name";
+    }
+};
 subtest 'back end selection' => sub {
     my %expect = (
         'x86_64-unknown-linux-gnu'  => [ 'Brocken::Jenny::Codegen::X86_64',  'Brocken::Jenny::Linker::ELF64', '' ],
@@ -100,7 +120,7 @@ subtest 'back end selection' => sub {
         'aarch64-apple-darwin'      => [ 'Brocken::Jenny::Codegen::ARM64',   'Brocken::Jenny::Linker::MachO', '' ],
         'x86_64-apple-darwin'       => [ 'Brocken::Jenny::Codegen::X86_64',  'Brocken::Jenny::Linker::MachO', '' ],
         'x86_64-unknown-freebsd'    => [ 'Brocken::Jenny::Codegen::X86_64',  'Brocken::Jenny::Linker::ELF64', '' ],
-        'wasm32-unknown-wasi'       => [ 'Brocken::Jenny::Codegen::Wasm',    'Brocken::Jenny::Linker::Wasm',  '.wasm' ],
+        'wasm32-unknown-wasi'       => [ 'Brocken::Jenny::Codegen::Wasm',    'Brocken::Jenny::Linker::Wasm',  '.wasm' ]
     );
     for my $triple ( sort keys %expect ) {
         my ( $codegen, $linker, $ext ) = @{ $expect{$triple} };
@@ -115,4 +135,5 @@ subtest 'back end selection for an unsupported architecture' => sub {
     is $p->codegen_class, undef,                           'no code generator targets i386';
     is $p->linker_class,  'Brocken::Jenny::Linker::ELF64', 'the linker still follows the format';
 };
+#
 done_testing;

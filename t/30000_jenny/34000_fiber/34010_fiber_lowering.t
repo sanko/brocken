@@ -5,6 +5,8 @@ use Brocken::Katsuro;
 use Brocken::Lindsay::IR;
 use Brocken::Lindsay::IR::Builder;
 use Brocken::Jenny::Pass::Fiber;
+use Brocken::Jenny::Lowerer::ARM64;
+use Brocken::Jenny::Lowerer::RISCV64;
 use Brocken::Jenny::Lowerer::X86_64;
 no warnings qw[experimental::class];
 use feature qw[class];
@@ -106,6 +108,76 @@ my $dyn  = Brocken::Lindsay::IR::Type::dynamic();
     ok !$opcodes{ctx_save} && !$opcodes{ctx_restore}, 'fiber_transfer no longer emits ctx_save/ctx_restore';
 }
 
+# 5a. every native backend reparents the target to the fiber that resumed it
+{
+    my @cases = (
+        [ x86_64  => 'x86_64-unknown-linux-gnu',  'Brocken::Jenny::Lowerer::X86_64' ],
+        [ aarch64 => 'aarch64-unknown-linux-gnu', 'Brocken::Jenny::Lowerer::ARM64' ],
+        [ riscv64 => 'riscv64-unknown-linux-gnu', 'Brocken::Jenny::Lowerer::RISCV64' ]
+    );
+    for my $case (@cases) {
+        my ( $label, $triple, $class ) = @$case;
+        my $b      = Brocken::Lindsay::IR::Builder->new();
+        my $worker = Brocken::Lindsay::IR::Function->new( name => 'worker', return_type => $void );
+        $b->position_at_end( $worker->append_block('entry') );
+        $b->build_ret();
+        my $main = Brocken::Lindsay::IR::Function->new( name => 'main', return_type => $i32 );
+        $b->position_at_end( $main->append_block('entry') );
+        my $fiber = $b->build_fiber_create( $worker, [], '%f' );
+        $b->build_fiber_transfer( $fiber, Brocken::Lindsay::IR::Constant->new( type => $i32, value => 42 ), '%r' );
+        $b->build_ret( Brocken::Lindsay::IR::Constant->new( type => $i32, value => 0 ) );
+        my $lowerer = $class->new( platform => Brocken::Katsuro::Platform::parse($triple) );
+        my $mf      = $lowerer->lower($main);
+        my $stores  = 0;
+
+        for my $mbb ( $mf->blocks->@* ) {
+            for my $inst ( $mbb->instructions->@* ) {
+                $stores++ if $inst->opcode eq 'store' && $inst->comment eq 'FCB.parent = resuming fiber';
+            }
+        }
+        ok $stores, "$label fiber_transfer stores the dynamic resume parent";
+    }
+}
+
+# 5b. fiber stacks and FCBs are process-owned storage, not carved from the creating frame
+{
+    my @cases = (
+        [ x86_64  => 'x86_64-unknown-linux-gnu',  'Brocken::Jenny::Lowerer::X86_64' ],
+        [ aarch64 => 'aarch64-unknown-linux-gnu', 'Brocken::Jenny::Lowerer::ARM64' ],
+        [ riscv64 => 'riscv64-unknown-linux-gnu', 'Brocken::Jenny::Lowerer::RISCV64' ]
+    );
+    for my $case (@cases) {
+        my ( $label, $triple, $class ) = @$case;
+        my $b      = Brocken::Lindsay::IR::Builder->new();
+        my $worker = Brocken::Lindsay::IR::Function->new( name => 'worker', return_type => $void );
+        $b->position_at_end( $worker->append_block('entry') );
+        $b->build_ret();
+        my $main = Brocken::Lindsay::IR::Function->new( name => 'main', return_type => $i32 );
+        $b->position_at_end( $main->append_block('entry') );
+        $b->build_fiber_create( $worker, [], '%f' );
+        $b->build_ret( Brocken::Lindsay::IR::Constant->new( type => $i32, value => 0 ) );
+        my $lowerer = $class->new( platform => Brocken::Katsuro::Platform::parse($triple) );
+        my $mf      = $lowerer->lower($main);
+        my @comments;
+        my $mallocs  = 0;
+        my $fcb_base = 0;
+        my $fcb_off  = 0;
+
+        for my $mbb ( $mf->blocks->@* ) {
+            for my $inst ( $mbb->instructions->@* ) {
+                push @comments, $inst->comment if defined $inst->comment;
+                $mallocs++  if $inst->opcode eq 'call_func' && ( $inst->comment // '' ) =~ /fiber block: malloc\z/;
+                $fcb_base++ if $inst->opcode eq 'mov'       && $inst->comment eq 'fiber FCB = block';
+                $fcb_off++  if $inst->opcode eq 'add'       && $inst->comment eq 'fiber FCB += stack_sz';
+            }
+        }
+        ok $mallocs,                                                        "$label fiber_create mallocs one stack/FCB block";
+        ok $fcb_base,                                                       "$label fiber FCB starts at the owned block";
+        ok $fcb_off,                                                        "$label fiber FCB is offset from the owned block";
+        ok !grep( { $_ eq 'fiber stack' || $_ eq 'fiber FCB' } @comments ), "$label fiber storage is not alloca'd";
+    }
+}
+
 # 6. fiber_yield lowered produces ctx_save + ctx_restore
 {
     my $b    = Brocken::Lindsay::IR::Builder->new();
@@ -150,5 +222,49 @@ my $dyn  = Brocken::Lindsay::IR::Type::dynamic();
     my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => Brocken::Katsuro::Platform::parse('x86_64-unknown-linux-gnu') );
     my $mf      = $lowerer->lower($func);
     ok $mf, 'fiber_pin lowered successfully';
+}
+
+# 9. fiber_return stores FCB.done and switches back to the parent
+{
+    my $b    = Brocken::Lindsay::IR::Builder->new();
+    my $func = Brocken::Lindsay::IR::Function->new( name => 'returning', return_type => $dyn );
+    $b->position_at_end( $func->append_block('entry') );
+    $b->build_fiber_return( Brocken::Lindsay::IR::Constant->new( type => $dyn, value => 42 ), '%ret' );
+    $b->build_ret( Brocken::Lindsay::IR::Constant->new( type => $dyn, value => 0 ) );
+    my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => Brocken::Katsuro::Platform::parse('x86_64-unknown-linux-gnu') );
+    my $mf      = $lowerer->lower($func);
+    my %opcodes;
+
+    for my $mbb ( $mf->blocks->@* ) {
+        for my $inst ( $mbb->instructions->@* ) {
+            $opcodes{ $inst->opcode }++;
+        }
+    }
+    ok $opcodes{store_imm}, 'fiber_return stores the done flag';
+    ok $opcodes{ctx_swap},  'fiber_return switches back to the parent';
+}
+
+# 10. fiber_done loads the flag without switching contexts
+{
+    my $b    = Brocken::Lindsay::IR::Builder->new();
+    my $func = Brocken::Lindsay::IR::Function->new(
+        name        => 'done_probe',
+        return_type => $i64,
+        params      => [ Brocken::Lindsay::IR::Value->new( type => $ptr, name => '%fiber' ) ]
+    );
+    $b->position_at_end( $func->append_block('entry') );
+    my $done = $b->build_fiber_done( $func->params->[0], '%done' );
+    $b->build_ret($done);
+    my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => Brocken::Katsuro::Platform::parse('x86_64-unknown-linux-gnu') );
+    my $mf      = $lowerer->lower($func);
+    my %opcodes;
+
+    for my $mbb ( $mf->blocks->@* ) {
+        for my $inst ( $mbb->instructions->@* ) {
+            $opcodes{ $inst->opcode }++;
+        }
+    }
+    ok $opcodes{load},      'fiber_done loads FCB.done';
+    ok !$opcodes{ctx_swap}, 'fiber_done does not switch fibers';
 }
 done_testing;

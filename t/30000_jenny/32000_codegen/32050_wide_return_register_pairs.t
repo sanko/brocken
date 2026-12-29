@@ -23,7 +23,7 @@ my %lowerer_for = (
     'x86_64-pc-linux-gnu'       => 'Brocken::Jenny::Lowerer::X86_64',
     'x86_64-pc-windows-msvc'    => 'Brocken::Jenny::Lowerer::X86_64',
     'aarch64-unknown-linux-gnu' => 'Brocken::Jenny::Lowerer::ARM64',
-    'riscv64-unknown-linux-gnu' => 'Brocken::Jenny::Lowerer::RISCV64',
+    'riscv64-unknown-linux-gnu' => 'Brocken::Jenny::Lowerer::RISCV64'
 );
 is( [ Brocken::Katsuro::Platform::ABI->new->return_pair_registers ],                             [], 'the base ABI names no wide return pair' );
 is( [ Brocken::Katsuro::Platform::ABI->new->param_pair_registers(0) ],                           [], 'the base ABI names no wide parameter pair' );
@@ -40,7 +40,7 @@ is( [ $win64->param_pair_registers(0) ], [qw(rcx rdx)], 'Win64 pairs the first t
 is( [ $win64->param_pair_registers(3) ], [],            'Win64 has no pair once only one integer register is left' );
 
 # A 128-bit result for every backend, lowered on any host.
-my $src = "use feature 'brocken_native_types';\n" . "sub g(i64 \$x) :returns(i128) { my i128 \$v = \$x; return \$v; }\n" . "return g(5);\n";
+my $src = "use feature 'brocken_native_types';\n" . "sub g(i64 \$x) :returns(i128) { my i128 \$v = \$x; return \$v; }\n" . "exit g(5);\n";
 for my $arch ( sort keys %lowerer_for ) {
     my $platform = Brocken::Katsuro::Platform::parse($arch);
     my $abi      = $platform->abi;

@@ -5,6 +5,7 @@ no warnings qw[experimental::class];
 class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
     use List::Util ();
     use Brocken::Katsuro::Platform;
+    use Brocken::Jenny::Codegen ();
     use Brocken::Jenny::Lowerer::ARM64;
     use Brocken::Jenny::RegAlloc;
     use Brocken::Jenny::MIR;
@@ -15,6 +16,10 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
     use Brocken::Jenny::Codegen::ARM64::Encodings qw[:all];
     #
     field $platform : param;
+    field $output : param = {};
+    field $core_cache_token : param = '';
+    #
+    method set_core_cache_token ($token = '') { $core_cache_token = defined $token ? $token : ''; }
     #
     method emit_function($ir_func) {
         my $lowerer = Brocken::Jenny::Lowerer::ARM64->new( platform => $platform );
@@ -51,7 +56,10 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
 
     method emit_functions($ir_funcs) {
         state %core_cache;
-        my $plat_key = $platform->arch . '-' . ( $platform->os // '' ) . '-' . ( $platform->env // '' );
+        my $strip    = Brocken::Jenny::Codegen::output_option( $output, 'strip_runtime_lines' );
+        my $dce      = Brocken::Jenny::Codegen::output_option( $output, 'dce' );
+        my $abi      = Brocken::Jenny::Codegen::runtime_abi_options( $output, $platform );
+        my $plat_key = Brocken::Jenny::Codegen::core_cache_key( $platform, $output, $core_cache_token );
         my @core_ir;
         my @user_ir;
         my $has_fiber   = 0;
@@ -62,6 +70,7 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
         for my $i ( 0 .. $#$ir_funcs ) {
             my $func = $ir_funcs->[$i];
             next unless $func->blocks->@*;
+            next if Brocken::Jenny::Codegen::_is_native_eh_helper( $func, $platform );
             if ( _is_core_runtime_func($func) ) {
                 push @core_ir, $func;
             }
@@ -74,14 +83,20 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
         }
         my $cached_core = $core_cache{$plat_key};
         if ( !$cached_core && @core_ir ) {
-            my @built_core;
-            for my $func (@core_ir) {
-                my $lowerer = Brocken::Jenny::Lowerer::ARM64->new( platform => $platform );
-                my $mf      = $lowerer->lower($func);
-                push @built_core, $self->_emit_single_mf( $mf, $func->name );
+            $cached_core = Brocken::Jenny::Codegen::load_core_blobs_disk($plat_key) if length $core_cache_token;
+            if ( !$cached_core ) {
+                my @built_core;
+                for my $func (@core_ir) {
+                    my $lowerer = Brocken::Jenny::Lowerer::ARM64->new( platform => $platform );
+                    my $mf      = $lowerer->lower($func);
+                    my $blob    = $self->_emit_single_mf( $mf, $func->name );
+                    $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $func, $blob, $strip );
+                    push @built_core, $blob;
+                }
+                $cached_core = \@built_core;
+                Brocken::Jenny::Codegen::store_core_blobs_disk( $plat_key, $cached_core ) if length $core_cache_token;
             }
-            $cached_core = \@built_core;
-            $core_cache{$plat_key} = \@built_core;
+            $core_cache{$plat_key} = $cached_core;
         }
         my @user_blobs;
         my @user_mfs;
@@ -90,15 +105,17 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
             my $lowerer = Brocken::Jenny::Lowerer::ARM64->new( platform => $platform );
             my $mf      = $lowerer->lower($func);
             $has_fiber ||= $self->_has_fiber_ops_mf($mf);
-            push @user_mfs, [ $mf, $fn_i, $func->name ];
+            push @user_mfs, [ $mf, $fn_i, $func->name, $func ];
         }
         my $emit_init = $has_fiber && $entry_index >= 0;
         for my $entry (@user_mfs) {
-            my ( $mf, $fn_i, $fname ) = @$entry;
+            my ( $mf, $fn_i, $fname, $ir_fn ) = @$entry;
             if ( $emit_init && $fn_i == $entry_index ) {
                 $fname = '_real_main';
             }
-            push @user_blobs, $self->_emit_single_mf( $mf, $fname );
+            my $blob = $self->_emit_single_mf( $mf, $fname );
+            $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $ir_fn, $blob, $strip );
+            push @user_blobs, $blob;
         }
         my @result;
         if ($cached_core) {
@@ -116,6 +133,9 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
         if ($has_gate) {
             my $gate_mf = $self->_build_gate_dispatch_mf;
             push @result, $self->_emit_single_mf($gate_mf);
+        }
+        if ( $dce || $abi->{abi_dce} || $abi->{runtime_mode} eq 'library' ) {
+            @result = Brocken::Jenny::Codegen::prune_runtime_blobs( \@result, $abi )->@*;
         }
         return \@result;
     }
@@ -174,11 +194,18 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
         return 0;
     }
 
+    # Include the worker-lifecycle ops here: ThreadDetach/ThreadId have no isolate call of their own, but still need
+    # the trampoline and its runtime imports to be emitted. Yield/sleep/is_alive emit direct calls instead.
     method _has_isolate_ops_ir($func) {
         for my $block ( $func->blocks->@* ) {
             for my $inst ( $block->instructions->@* ) {
                 return 1
-                    if $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate') || $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateJoin');
+                    if $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate') ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateJoin')      ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate')     ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin')       ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach')     ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId');
             }
         }
         return 0;
@@ -239,6 +266,12 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
                 comment => 'FCB.os_thread = ICB'
             )
         );
+
+        # The worker runs on this OS thread's stack, not in the creating frame. Reseed ICB.stack_limit from the
+        # thread's own stack pointer, the same `sp - STACK_BUDGET` seeding _BROCKEN_ENTRY uses. The creating frame's
+        # seed points at its private bookkeeping stack / main stack; on Linux and the BSDs a pthread stack sits below
+        # the main stack, so comparing against that seed trips the guard on the worker's first instruction.
+        Brocken::Jenny::StackGuard::seed_entry( $mbb, $icb_ptr, $platform );
 
         # x28 = fcb (fiber register)
         $mbb->add_instruction(
@@ -486,25 +519,16 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
             )
         );
 
-        # Allocate main Isolate Control Block (ICB) - thread-local state holder
+        # Forward the ICB the entry received from _start. _real_main's own prologue calls _init on this ICB, so the
+        # wrapper must not substitute a fresh stack-allocated one: it would leave the heap cursor and every other ICB
+        # field uninitialized, and bump_alloc would carve objects out of the entry stack over the return address.
         my $icb = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => '%init.icb', type => $ptr );
+        my ($arg0) = $platform->abi->argument_locations( ['int'] )->@*;
         $mbb->add_instruction(
             Brocken::Jenny::MIR::MachineInstruction->new(
-                opcode   => 'alloca',
-                operands => [ $icb, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => Brocken::ICB::SIZE, type => $i64 ) ],
-                comment  => 'main thread ICB'
-            )
-        );
-
-        # Zero ICB.heap_cursor (offset 0) - marks "not yet initialized"
-        $mbb->add_instruction(
-            Brocken::Jenny::MIR::MachineInstruction->new(
-                opcode   => 'store_imm',
-                operands => [
-                    Brocken::Jenny::MIR::MachineOperand->new( kind => 'mem', value => { base => '%init.icb', disp => 0 }, type => $i64 ),
-                    Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0,                                  type => $i64 )
-                ],
-                comment => 'ICB.heap_cursor = NULL'
+                opcode   => 'mov',
+                operands => [ $icb, Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $arg0 ) ],
+                comment  => 'main thread ICB = incoming heap base'
             )
         );
 
@@ -883,7 +907,7 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
                         udiv  => ( $bits >= 64 ? UDIV_X : UDIV_W ),
                         sdiv  => ( $bits >= 64 ? SDIV_X : SDIV_W ),
                         adc   => ADCS_X,
-                        sbb   => SBCS_X,
+                        sbb   => SBCS_X
                     );
                     if ( $src->kind eq 'imm' && ( $opcode eq 'add' || $opcode eq 'sub' ) ) {
                         my $v = $src->value;
@@ -1259,6 +1283,15 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
                     my $base  = $bits == 32 ? FMOV_GP2F_32     : FMOV_GP2F_64;
                     $bytes .= pack( 'V', $base | ( $sid << 5 ) | $did );
                 }
+                elsif ( $opcode eq 'fmov_f2gp' ) {
+                    my $dst_r = $resolve->($dst);
+                    my $did   = $reg_id->($dst_r);
+                    my $src_r = $resolve->($src);
+                    my $sid   = $reg_id->($src_r);
+                    my $bits  = $src->type  ? $src->type->bits : 64;
+                    my $base  = $bits == 32 ? FMOV_F2GP_32     : FMOV_F2GP_64;
+                    $bytes .= pack( 'V', $base | ( $sid << 5 ) | $did );
+                }
                 elsif ( $opcode eq 'fadd' || $opcode eq 'fsub' || $opcode eq 'fmul' || $opcode eq 'fdiv' || $opcode eq 'fmin' || $opcode eq 'fmax' ) {
                     my $dst_r = $resolve->($dst);
                     my $did   = $reg_id->($dst_r);
@@ -1407,7 +1440,7 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
                             my $reg_num = $num_named + $j;
                             $bytes .= pack( 'V', STR_64 | ( $j << 10 ) | ( 31 << 5 ) | $reg_num );
                         }
-                        push @func_fixups, { offset => $current_offset->(), type => 'call_bl', target => $func_name };
+                        push @func_fixups, { offset => $current_offset->(), type => 'call_bl', target => $func_name, library => $inst->ffi_library };
                         $bytes .= pack( 'V', BL );
                         $bytes .= pack( 'V', ADD_SP | ( $save_size << 10 ) );
                     }
@@ -1416,7 +1449,7 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
                         # `bl` leaves the return address in x30, so sp is already pointing at the first outgoing
                         # argument.  Subtracting anything put the arguments 64 bytes above where the callee reads them
                         # from, which is only visible once there is a ninth argument to read.
-                        push @func_fixups, { offset => $current_offset->(), type => 'call_bl', target => $func_name };
+                        push @func_fixups, { offset => $current_offset->(), type => 'call_bl', target => $func_name, library => $inst->ffi_library };
                         $bytes .= pack( 'V', BL );
                     }
                 }
@@ -1467,7 +1500,7 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
                 substr $bytes, $fixup->{offset}, 4, pack( 'V', $inst );
             }
         }
-        my %unwind_info = ( frame_size => $total_frame, num_saved_int => scalar( grep { !/^x(29|30)$/ } @to_save ), saves_lr => !$is_leaf, );
+        my %unwind_info = ( frame_size => $total_frame, num_saved_int => scalar( grep { !/^x(29|30)$/ } @to_save ), saves_lr => !$is_leaf );
         return ( $bytes, \@func_fixups, \%unwind_info );
     }
 
@@ -1544,7 +1577,7 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
                 my $vreg = '%' . $p->name . '.addr';
                 my $slot = $alloca_map->{$vreg};
                 push @params,
-                    { name => ( $p->name =~ s/^%//r ), type => 'Int', slot => defined $slot ? $slot : 0, line => 0, col => 0, artificial => 0, };
+                    { name => ( $p->name =~ s/^%//r ), type => 'Int', slot => defined $slot ? $slot : 0, line => 0, col => 0, artificial => 0 };
             }
             my @locals;
             for my $block ( $ir_fn->blocks->@* ) {
@@ -1612,7 +1645,12 @@ class Brocken::Jenny::Codegen::ARM64 v0.0.1 {
             ],
             alloca_map => $blob->{alloca_map} ? { $blob->{alloca_map}->%* } : {},
             source_map => $blob->{source_map} ? { $blob->{source_map}->%* } : {},
-            unwind     => $blob->{unwind}     ? { $blob->{unwind}->%* }     : undef
+            line_locs  => [
+                map {
+                    {%$_}
+                } ( $blob->{line_locs} // [] )->@*
+            ],
+            unwind => $blob->{unwind} ? { $blob->{unwind}->%* } : undef
         };
     }
 };

@@ -15,9 +15,10 @@ Brocken::ICB - Isolate Control Block layout constants
 
 =head1 DESCRIPTION
 
-An isolate's control block is the 144-byte structure at the base of its heap, holding everything the runtime needs to
-keep running: where the allocator is, how much fuel is left, what went wrong, and where exceptions are going. This
-module is the layout of that structure, as constants.
+An isolate's control block is the 320-byte structure at the base of its heap, holding everything the runtime needs to
+keep running: where the allocator is, how much fuel is left, what went wrong, where exceptions are going, and the
+scratch space the zero-cost unwinder needs while transferring control to a landing pad. This module is the layout of
+that structure, as constants.
 
 It exists because two things have to agree on those offsets. The runtime, written in Brocken, reaches its own fields
 with accessor functions, and the linker and the debug machinery in Perl need the same offsets as plain integers. Rather
@@ -33,9 +34,8 @@ at the point of use.
 
 =head1 THE LAYOUT
 
-All 17 fields are pointers or C<i64>s, both eight bytes on every target, so the block is 136 bytes of fields rounded up
-to 144. Offsets fall out of that uniform size, and a struct of nothing but pointers and 64-bit integers has no internal
-padding at all.
+All 40 fields are pointers or C<i64>s, both eight bytes on every target, so the block is 320 bytes of fields with no
+internal padding. Offsets fall out of that uniform size.
 
 The heap and collector state comes first, then the interpreter limits, then error and exception state:
 
@@ -98,8 +98,10 @@ Heap bytes currently in use, compared against C<MEMORY_LIMIT> on every allocatio
 
 =item 104 - C<CAPABILITIES>
 
-The capability bitmask, which the FFI and syscall gates read before acting. See C<$Brocken::CAP_FS_READ> and its
-neighbours in L<Brocken>.
+The capability bitmask, which the FFI, syscall, and shared/thread gates read before acting. See
+C<$Brocken::CAP_FS_READ> and its neighbours in L<Brocken>. The legacy C<$Brocken::CAP_SHARED_THREADS> bit (32) enables
+the shared domain: alone it expands to C<$Brocken::CAP_THREAD_CREATE> (64) and C<$Brocken::CAP_SHARED_MEMORY> (128),
+while omitting it clears both fine-grained gates.
 
 =item 112 - C<GATE_TABLE>
 
@@ -115,11 +117,71 @@ Top of the C<setjmp> chain that C<try> and C<catch> are built from.
 
 =item 136 - C<THROWN_VALUE>
 
-The value the in-flight C<throw> carried.
+The value the in-flight C<throw> carried, as a boxed C<Any> pointer. C<catch ($err)> reads it back through the box
+header, so an integer throw unboxes to its number and a C<die> message reads back as its string. The native stack guard
+is the one writer that parks a raw integer (C<ERR_STACK>) instead of a box; the catch landing pad normalizes it through
+C<coerce_thrown_box> before binding.
 
-=item 144 - C<SIZE>
+=item 224 - C<PROCESS_ENV_VALUE>
 
-The size of the whole block, 144. This is what to reserve for an isolate.
+The lazily built C<%ENV> table, cached here after the first read.
+
+=item 232 - C<STATE_TABLE>
+
+The isolate's persistent lexical storage table. The compiler allocates it on first use and stores one 16-byte
+guard/value cell per C<state> declaration.
+
+=item 240 - C<UNWIND_IP>
+
+Scratch slot for the instruction pointer of the frame being unwound.
+
+=item 248 - C<UNWIND_FP>
+
+Scratch slot for that frame's base pointer, used to restore registers before the landing pad runs.
+
+=item 256 - C<UNWIND_LANDING>
+
+Scratch slot for the landing-pad address selected by the personality routine.
+
+=item 264 - C<UNWIND_FRAME_SIZE>
+
+Scratch slot for the frame size needed to find the caller-saved register spill slots.
+
+=item 272 - C<UNWIND_ACTION>
+
+Scratch slot for the selected LSDA action, including the handler flag used by phase one.
+
+=item 280 - C<UNWIND_EXCEPTION>
+
+Scratch slot for the in-flight exception wrapper, so landing code can recover it after the register-file transfer.
+
+=item 288 - C<SHARED_HEAP>
+
+Pointer to the process-owned heap state block. Zero for the main ICB and every isolate, which makes allocator accessors
+alias the ICB itself. A shared-memory thread keeps its control words in the ICB and points this field at a shared
+block.
+
+When C<SHARED_HEAP> is nonzero the state block reuses the 320-byte header for allocator metadata. C<SHARED_LOCK> is 184
+(a 64-byte process-owned mutex slot) in that shared block. The re-entrancy words stay on each ICB view instead:
+checking a shared owner word before taking the mutex would itself be a data race.
+
+=item 296 - C<SHARED_LOCK_OWNER>
+
+The ICB view that currently holds the process lock, as observed by this view only.
+
+=item 304 - C<SHARED_LOCK_DEPTH>
+
+This view's re-entrancy count for nested allocator, RC, and collector boundaries.
+
+=item 312 - C<THREAD_ID>
+
+Zero on the main ICB and every isolate. A shared-memory worker seeds this private word with its platform thread id,
+which prefixes runtime and compiler-emitted diagnostics with C<[thread ID]> without changing single-thread message
+text.
+
+=item 320 - C<SIZE>
+
+The size of the whole block, 320. This is what to reserve for an isolate.
 
 =back
 
@@ -155,7 +217,9 @@ exported by default:
 
 C<HEAP_CURSOR>, C<CURRENT_FCB>, C<FIBER_HEAD>, C<IMMIX_CURSOR>, C<IMMIX_LIMIT>, C<FREE_BLOCKS>, C<FREE16_HEAD>,
 C<SUSPECT_BUFFER_HEAD>, C<FUEL>, C<ERR_CODE>, C<CURRENT_BLOCK>, C<MEMORY_LIMIT>, C<MEMORY_USED>, C<CAPABILITIES>,
-C<GATE_TABLE>, C<HOST_ICB>, C<EXCEPTION_HANDLER_STACK>, C<THROWN_VALUE>, and C<SIZE>.
+C<GATE_TABLE>, C<HOST_ICB>, C<EXCEPTION_HANDLER_STACK>, C<THROWN_VALUE>, C<STATE_TABLE>, C<UNWIND_IP>, C<UNWIND_FP>,
+C<UNWIND_LANDING>, C<UNWIND_FRAME_SIZE>, C<UNWIND_ACTION>, C<UNWIND_EXCEPTION>, C<SHARED_HEAP>, C<SHARED_LOCK_OWNER>,
+C<SHARED_LOCK_DEPTH>, and C<SIZE>. The shared-block mutex constant C<SHARED_LOCK> is exported alongside them.
 
 =head2 Error constants
 
@@ -163,15 +227,15 @@ C<ERR_OK>, C<ERR_OOM>, C<ERR_NO_FUEL>, C<ERR_SECURITY>, C<ERR_DIV_ZERO>, and C<E
 
 =head1 STATUS
 
-The field list is in the order the runtime initializes them, which is the order F<src/runtime/core.brocken> writes them
-in C<init_isolate>, and it stops at C<THROWN_VALUE>. Several things the project wants on an isolate are not here yet:
-an isolated-thread count, a root set beyond the fiber list, and the fields a fiber needs beyond a bare pointer. Those
-are ahead of this.
+The field list is in the order the runtime initializes them, with the compiler-managed state table appended after the
+process fields and the native-unwind scratch slots appended after that. Several things the project wants on an isolate
+are not here yet: an isolated-thread count, a root set beyond the fiber list, and the fields a fiber needs beyond a
+bare pointer. Those are ahead of this.
 
 Note also that this table and the runtime's accessors are the same structure described twice. The accessors in
-F<src/runtime/core.brocken> use named C<get_*> and C<set_*> calls rather than raw offsets, which is why adding a field
-means changing both, and nothing in the test suite checks that the two agree. The first 17 C<set_*> calls in the
-runtime's C<init_isolate> do currently match this field list in order, but that agreement is a convention being
+F<lib/Brocken/Runtime/core.brocken> use named C<get_*> and C<set_*> calls rather than raw offsets, which is why adding
+a field means changing both, and nothing in the test suite checks that the two agree. The first 17 C<set_*> calls in
+the runtime's C<init_isolate> do currently match this field list in order, but that agreement is a convention being
 maintained by hand rather than something enforced.
 
 =head1 LICENSE & LEGAL

@@ -14,6 +14,21 @@ sub find_function {
     }
     return undef;
 }
+
+sub find_struct_type {
+    my ( $mod, $name ) = @_;
+    for my $f ( $mod->functions->@* ) {
+        for my $b ( $f->blocks->@* ) {
+            for my $i ( $b->instructions->@* ) {
+                next unless $i->isa('Brocken::Lindsay::IR::Instruction::GetElementPtr');
+                my $bt = $i->base_type;
+                next unless $bt->kind eq 'struct' && $bt->struct_name eq $name;
+                return $bt;
+            }
+        }
+    }
+    return undef;
+}
 subtest 'Empty program produces empty module' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile('');
@@ -55,10 +70,12 @@ BROCKEN
 subtest 'Return constant' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile(<<'BROCKEN');
-return 42;
+sub f() :returns(i64) {
+    return 42;
+}
 BROCKEN
-    my $f = find_function( $mod, '_BROCKEN_ENTRY' );
-    ok( $f, 'found entry function' );
+    my $f = find_function( $mod, 'f' );
+    ok( $f, 'found function f' );
     my $text = $f->as_string();
     like( $text, qr/ret\s+i64\s+42/, 'returns constant 42' );
 };
@@ -68,7 +85,7 @@ subtest 'Variable declaration and assignment' => sub {
 my i64 $x = 10;
 my i64 $y;
 $y = 20;
-return $x;
+exit $x;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -82,7 +99,7 @@ subtest 'Binary arithmetic with precedence' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile(<<'BROCKEN');
 my i64 $r = 1 + 2 * 3;
-return $r;
+exit $r;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -99,7 +116,7 @@ if ($x) {
 } else {
     $x = 2;
 }
-return $x;
+exit $x;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -115,7 +132,7 @@ my i64 $i = 0;
 while ($i < 10) {
     $i = $i + 1;
 }
-return $i;
+exit $i;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -129,11 +146,11 @@ subtest 'Comparison operators' => sub {
     my $mod = $c->compile(<<'BROCKEN');
 my i64 $a = 10;
 my i64 $b = 20;
-if ($a == $b) { return 1; }
-if ($a != $b) { return 2; }
-if ($a < $b)  { return 3; }
-if ($a > $b)  { return 4; }
-return 0;
+if ($a == $b) { exit 1; }
+if ($a != $b) { exit 2; }
+if ($a < $b)  { exit 3; }
+if ($a > $b)  { exit 4; }
+exit 0;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -147,8 +164,8 @@ subtest 'Unary negation and logical not' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile(<<'BROCKEN');
 my i64 $a = -5;
-if (! $a) { return 1; }
-return 0;
+if (! $a) { exit 1; }
+exit 0;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -160,7 +177,7 @@ subtest 'Intrinsic calls' => sub {
     my $mod = $c->compile(<<'BROCKEN');
 my ptr $p = 0;
 my ptr $q = Brocken::ptr_add($p, 16);
-return 0;
+exit 0;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -177,7 +194,7 @@ subtest 'Bitwise intrinsics' => sub {
     ) {
         my ( $name, $op, $src ) = @$tc;
         my $c   = Brocken->new;
-        my $mod = $c->compile("my i64 \$x = $src;\nreturn \$x;\n");
+        my $mod = $c->compile("my i64 \$x = $src;\nexit \$x;\n");
         my $f   = find_function( $mod, '_BROCKEN_ENTRY' );
         ok( $f, "found entry function for $name" );
         my $text = $f->as_string();
@@ -188,7 +205,7 @@ subtest 'Syscall intrinsic' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile(<<'BROCKEN');
 my i64 $ret = Brocken::syscall(0, 0, 0, 0);
-return 0;
+exit 0;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -257,7 +274,7 @@ class Point {
     field i64 $_x :param(amount) :reader(get_x) :writer(write_x);
 }
 my ptr $p = Point->new(amount => 3);
-return $p->get_x();
+exit $p->get_x();
 BROCKEN
     ok( find_function( $mod,  'Point::get_x' ),   'reader is named get_x, not x' );
     ok( find_function( $mod,  'Point::write_x' ), 'writer is named write_x, not set__x' );
@@ -273,7 +290,7 @@ class Point {
     field i64 $_coordinate :param :reader :writer;
 }
 my ptr $p = Point->new(coordinate => 5);
-return $p->coordinate();
+exit $p->coordinate();
 BROCKEN
     ok( find_function( $mod,  'Point::coordinate' ),     'reader name has the leading underscore stripped' );
     ok( find_function( $mod,  'Point::set_coordinate' ), 'writer name is set_ plus the stripped name' );
@@ -288,7 +305,7 @@ class Counter {
     field i64 $count :param ||= 3;
 }
 my ptr $a = Counter->new(count => 0);
-return 1;
+exit 1;
 BROCKEN
     my $f    = find_function( $mod, '_BROCKEN_ENTRY' );
     my $text = $f->as_string();
@@ -301,7 +318,7 @@ subtest '//= on a ptr lowers to a null-check select' => sub {
 my ptr $p;
 my ptr $b = 100;
 $p //= $b;
-return 0;
+exit 0;
 BROCKEN
     my $f    = find_function( $mod, '_BROCKEN_ENTRY' );
     my $text = $f->as_string();
@@ -313,7 +330,7 @@ subtest '//= on a native scalar is a plain store' => sub {
     my $mod = $c->compile(<<'BROCKEN');
 my i64 $x = 0;
 $x //= 42;
-return $x;
+exit $x;
 BROCKEN
     my $f    = find_function( $mod, '_BROCKEN_ENTRY' );
     my $text = $f->as_string();
@@ -325,7 +342,7 @@ subtest '||= on a native scalar lowers to a zero-check select' => sub {
     my $mod = $c->compile(<<'BROCKEN');
 my i64 $x = 0;
 $x ||= 5;
-return $x;
+exit $x;
 BROCKEN
     my $f    = find_function( $mod, '_BROCKEN_ENTRY' );
     my $text = $f->as_string();
@@ -338,7 +355,7 @@ subtest '//= on a dynamic slot lowers to a conditional owned store' => sub {
 my Any $a;
 my Any $b = 100;
 $a //= $b;
-return 0;
+exit 0;
 BROCKEN
     my $f    = find_function( $mod, '_BROCKEN_ENTRY' );
     my $text = $f->as_string();
@@ -355,7 +372,7 @@ subtest '||= on a dynamic slot also lowers to a conditional owned store' => sub 
 my Any $a = 1;
 my Any $b = 2;
 $a ||= $b;
-return 0;
+exit 0;
 BROCKEN
     my $f    = find_function( $mod, '_BROCKEN_ENTRY' );
     my $text = $f->as_string();
@@ -368,12 +385,12 @@ subtest '// in expression position lowers to a defined-check select' => sub {
 my ptr $a;
 my ptr $b;
 my ptr $c = $a // $b;
-return 0;
+exit 0;
 BROCKEN
     my $f    = find_function( $mod, '_BROCKEN_ENTRY' );
     my $text = $f->as_string();
-    like( $text, qr/icmp\s+eq\s+ptr/, 'compares the left operand to null' );
-    like( $text, qr/select\s+i1/,     'selects the right operand when it is null' );
+    like $text, qr/icmp\s+eq\s+ptr/, 'compares the left operand to null';
+    like $text, qr/select\s+i1/,     'selects the right operand when it is null';
 };
 subtest 'Multiple ADJUST blocks lower in declaration order' => sub {
     my $c   = Brocken->new;
@@ -418,7 +435,7 @@ class Point {
     field i64 $x;
 }
 my ptr $p = Point->new(x => 42);
-return $p->x;
+exit $p->x;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -468,10 +485,10 @@ subtest 'Function calls' => sub {
 sub helper() :returns(i64) {
     return 42;
 }
-return helper();
+exit helper();
 BROCKEN
-    is( $mod->functions->@*, 150,
-        '150 functions (99 runtime incl. gate_table/host_icb + eh_stack/thrown_val + free_big + stack_limit accessors + 11 array helpers + 5 block-geometry helpers + decref_obj/free_obj + gc_scan_class/gc_restore_class + str_trim/str_is_space + 19 hash/list helpers incl. mark_span + 14 increment helpers + is_truthy + unbox_ptr + helper + entry)'
+    is( $mod->functions->@*, 354,
+        '354 functions (339 Brocken::Runtime helpers -- including GC/RC/alloc, 18 array, 3 list, 21 hash, 26 string, 1 byte-program regex matcher, 1 compiled-regex matcher, 1 match-variable reader, 1 regex substitution helper, 1 compiled-regex substitution helper, 3 wide-integer stringifiers, 1 wide-box constructor, 1 dynamic neg helper, 1 wide-unbox helper, 1 wide-shift helper, 10 sprintf, 11 caller/backtrace, 7 SJLJ exception helpers, 19 native unwind helpers, 14 native SEH helpers, 3 closure helpers, 12 process-state helpers, 18 channel helpers, 3 shared-heap accessors, 10 shared-heap lock/attach/seed helpers, 3 shared-thread state/release helpers, 1 diagnostic thread-tag helper, 8 guarded mutation wrappers and 10 Pod6 runtime-table helpers -- + 13 Affix declarations + helper + _BROCKEN_ENTRY)'
     );
     my $text = $mod->as_string();
     like( $text, qr/call\s+i64\s+\@helper/, 'call to helper' );
@@ -482,7 +499,7 @@ subtest 'Omitted trailing parameters are filled with their defaults at the call 
 sub add(i64 $a = 3, i64 $b = 4) :returns(i64) {
     return $a + $b;
 }
-return add();
+exit add();
 BROCKEN
     my $text = $mod->as_string();
     like( $text, qr/call\s+i64\s+\@add\s*\([^)]*i64\s+3[^)]*i64\s+4/, 'both defaults materialised as literal i64 args' );
@@ -525,7 +542,7 @@ class Point {
 }
 my ptr $p = Point->new(x => 42);
 $p->x;
-return $p->x;
+exit $p->x;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -542,7 +559,7 @@ class Point {
 sub make() :returns(Point) {
     return Point->new(x => 42);
 }
-return make()->x;
+exit make()->x;
 BROCKEN
     my $make = find_function( $mod, 'make' );
     ok( $make, 'found function make' );
@@ -561,7 +578,7 @@ subtest 'Array declaration and element read' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile(<<'BROCKEN');
 my [i64; 10] @arr;
-return @arr[3];
+exit @arr[3];
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -577,7 +594,7 @@ subtest 'Array element write' => sub {
     my $mod = $c->compile(<<'BROCKEN');
 my [i64; 5] @arr;
 @arr[2] = 42;
-return @arr[2];
+exit @arr[2];
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -591,7 +608,7 @@ subtest 'Top-level code becomes entry function' => sub {
     my $mod = $c->compile(<<'BROCKEN');
 my i64 $x = 10;
 my i64 $y = 20;
-return $x + $y;
+exit $x + $y;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'entry function created from top-level code' );
@@ -610,7 +627,7 @@ subtest 'Top-level code with array' => sub {
 my [i64; 3] @arr;
 @arr[0] = 10;
 @arr[1] = 20;
-return @arr[0] + @arr[1];
+exit @arr[0] + @arr[1];
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'entry function with array' );
@@ -623,7 +640,7 @@ subtest 'int type lowers to i64' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile(<<'BROCKEN');
 my int $x = 42;
-return $x;
+exit $x;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry' );
@@ -637,7 +654,7 @@ subtest 'bool type lowers to i1' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile(<<'BROCKEN');
 my bool $flag = 1;
-return 0;
+exit 0;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry' );
@@ -647,11 +664,13 @@ BROCKEN
 subtest 'u64 type variable' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile(<<'BROCKEN');
-my u64 $x = 100;
-return $x;
+sub f() :returns(u64) {
+    my u64 $x = 100;
+    return $x;
+}
 BROCKEN
-    my $f = find_function( $mod, '_BROCKEN_ENTRY' );
-    ok( $f, 'found entry' );
+    my $f = find_function( $mod, 'f' );
+    ok( $f, 'found function f' );
     my $text = $f->as_string();
     like( $text, qr/alloca\s+u64/,      'u64 variable is u64 alloca' );
     like( $text, qr/store\s+i64\s+100/, 'u64 store as i64 (literal)' );
@@ -663,7 +682,7 @@ subtest 'u8 and u16 type variables' => sub {
     my $mod = $c->compile(<<'BROCKEN');
 my u8 $a = 10;
 my u16 $b = 20;
-return 0;
+exit 0;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry' );
@@ -675,7 +694,7 @@ subtest 'u32 type variable' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile(<<'BROCKEN');
 my u32 $x = 50;
-return 0;
+exit 0;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry' );
@@ -686,7 +705,7 @@ subtest 'Int alias (capital I) lowers to i64' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile(<<'BROCKEN');
 my Int $x = 7;
-return $x;
+exit $x;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry' );
@@ -697,7 +716,7 @@ subtest 'Bool alias (capital B) lowers to i1' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile(<<'BROCKEN');
 my Bool $flag = 1;
-return 0;
+exit 0;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry' );
@@ -709,7 +728,7 @@ subtest 'unsigned widening emits zext' => sub {
     my $mod = $c->compile(<<'BROCKEN');
 my u8 $small = 200;
 my i64 $big = $small;
-return $big;
+exit $big;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry' );
@@ -720,7 +739,7 @@ subtest 'bool widening emits zext (not sext)' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile(<<'BROCKEN');
 my bool $flag = 1;
-return $flag;
+exit $flag;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry' );
@@ -736,7 +755,7 @@ my i64 $b = 8 >> 1;
 my u32 $c = 16;
 my u32 $d = 32 >> 2;
 my u64 $e = $c >> 1;
-return $a + $b + $d + $e;
+exit $a + $b + $d + $e;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -750,7 +769,7 @@ subtest 'signed widening emits sext' => sub {
     my $mod = $c->compile(<<'BROCKEN');
 my i8 $small = -5;
 my i64 $big = $small;
-return $big;
+exit $big;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry' );
@@ -808,43 +827,94 @@ BROCKEN
 };
 subtest 'syscall_by_name errors without platform' => sub {
     my $c = Brocken->new;
-    eval { $c->compile( 'return Brocken::syscall_by_name("exit", 0);', 'test.br' ) };
+    eval { $c->compile( 'exit Brocken::syscall_by_name("exit", 0);', 'test.br' ) };
     ok( $@, 'error thrown without platform' );
     like( $@, qr/platform/, 'error mentions platform' );
 };
 subtest 'syscall_by_name errors on unknown syscall name' => sub {
     my $platform = Brocken::Katsuro::Platform::parse();
     my $c        = Brocken->new;
-    eval { $c->compile( 'return Brocken::syscall_by_name("nonexistent", 0);', 'test.br', $platform ) };
+    eval { $c->compile( 'exit Brocken::syscall_by_name("nonexistent", 0);', 'test.br', $platform ) };
     ok( $@, 'error thrown for unknown syscall name' );
     like( $@, qr/nonexistent/, 'error mentions unknown name' );
 };
 subtest 'syscall_by_name errors on non-string first argument' => sub {
     my $platform = Brocken::Katsuro::Platform::parse();
     my $c        = Brocken->new;
-    eval { $c->compile( 'return Brocken::syscall_by_name(42, 0);', 'test.br', $platform ) };
+    eval { $c->compile( 'exit Brocken::syscall_by_name(42, 0);', 'test.br', $platform ) };
     ok( $@, 'error thrown for non-string argument' );
     like( $@, qr/string/, 'error mentions string literal requirement' );
 };
-subtest 'libc intrinsic produces call to named function' => sub {
+subtest 'Affix declaration produces call to the foreign symbol' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile(<<'BROCKEN');
+sub write(i64 $fd, i64 $buffer, i64 $length) :returns(i64) :affix(libc());
 sub foo() :returns(i64) {
-    return Brocken::libc("write", 1, 0, 6);
+    return write(1, 0, 6);
 }
 BROCKEN
     my $f = find_function( $mod, 'foo' );
     ok( $f, 'found function foo' );
     my $ir = $f->as_string;
-    like( $ir, qr/call\s+i64\s+\@write/, 'libc("write") produces call to @write' );
+    like( $ir, qr/call\s+i64\s+\@write/, 'typed declaration produces call to @write' );
     like( $ir, qr/i64\s+1/,              'first arg (fd=1) preserved' );
     like( $ir, qr/i64\s+6/,              'third arg (count=6) preserved' );
+    like( $ir, qr/cap_violation/,        'foreign call site enforces CAP_FFI' );
+    my $extern = find_function( $mod, 'write' );
+    ok( $extern->is_foreign, 'declaration is marked foreign' );
+    is( $extern->foreign_library,   'libc', 'library travels into the IR' );
+    is( scalar $extern->params->@*, 3,      'foreign ABI has no hidden Brocken parameters' );
+    is( $extern->params->[0]->name, '%fd',  'first foreign parameter is the declared one' );
 };
-subtest 'libc intrinsic errors on non-string first argument' => sub {
+subtest 'Affix declaration can rename the foreign symbol' => sub {
+    my $c   = Brocken->new;
+    my $mod = $c->compile(<<'BROCKEN');
+sub absolute(i64 $value) :returns(i64) :affix(libc(), 'abs');
+sub foo() :returns(i64) {
+    return absolute(0 - 42);
+}
+BROCKEN
+    my $ir = find_function( $mod, 'foo' )->as_string;
+    like( $ir, qr/call\s+i64\s+\@abs/, 'renamed declaration calls the C symbol' );
+    unlike( $ir, qr/\@absolute/, 'source name is not emitted as a symbol' );
+    my $extern = find_function( $mod, 'abs' );
+    ok( $extern, 'IR function carries the foreign symbol' );
+    is( $extern->foreign_library, 'libc', 'renamed binding keeps its library' );
+    ok( !find_function( $mod, 'absolute' ), 'source name is not a separate IR symbol' );
+};
+subtest 'Affix declaration keeps the f64 ABI' => sub {
+    my $c   = Brocken->new;
+    my $mod = $c->compile(<<'BROCKEN');
+sub power(f64 $base, f64 $exponent) :returns(f64) :affix(libm(), 'pow');
+sub foo() :returns(f64) {
+    return power(2.0, 8.0);
+}
+BROCKEN
+    my $ir = find_function( $mod, 'foo' )->as_string;
+    like( $ir, qr/call\s+f64\s+\@pow/, 'libm binding keeps an f64 return' );
+    like( $ir, qr/f64\s+2(?:\.0+)?\b/, 'f64 argument preserved' );
+    is( find_function( $mod, 'pow' )->foreign_library, 'libm', 'libm library recorded on the IR function' );
+};
+subtest 'Brocken::libc is removed' => sub {
     my $c = Brocken->new;
-    eval { $c->compile( 'return Brocken::libc(42, 1, 0);', 'test.br' ) };
-    ok( $@, 'error thrown for non-string argument' );
-    like( $@, qr/string/, 'error mentions string literal requirement' );
+    eval { $c->compile( 'exit Brocken::libc("abs", 1);', 'test.br' ) };
+    ok( $@, 'error thrown for the removed intrinsic' );
+    like( $@, qr/replaced by an Affix-style declaration/, 'diagnostic points at the replacement' );
+};
+subtest 'Affix declaration validation' => sub {
+    my $c = Brocken->new;
+    eval { $c->compile( 'sub abs(i64 $v) :returns(i64) :affix(libc()) { return $v; }', 'test.br' ) };
+    like( $@, qr/cannot have a body/, 'a foreign declaration cannot also define a body' );
+    eval { $c->compile( 'sub abs(i64 $v) :affix(libc());', 'test.br' ) };
+    like( $@, qr/explicit :returns type/, 'a foreign declaration needs an explicit return type' );
+    eval { $c->compile( 'sub abs(i64 $v) :returns(i64, i64) :affix(libc());', 'test.br' ) };
+    like( $@, qr/explicit :returns type/, 'tuple returns are rejected on foreign declarations' );
+    eval { $c->compile( 'sub abs :returns(i64) :affix(libc());', 'test.br' ) };
+    like( $@, qr/cannot be variadic/, 'a foreign declaration needs a fixed signature' );
+    eval { $c->compile( 'sub abs(i64 $v) :returns(i64) :affix(libc()); sub abs(i64 $v) :returns(i64) :affix(libc());', 'test.br' ); };
+    like( $@, qr/declared more than once/, 'duplicate foreign declarations are rejected' );
+    eval { $c->compile( 'sub abs(i64 $v) :returns(i64) :affix(libc()) :affix(libc());', 'test.br' ) };
+    like( $@, qr/must appear exactly once/, 'exactly one affix annotation is required' );
 };
 subtest 'Mixed-signedness comparison widens operands (u8 vs i8)' => sub {
     my $c   = Brocken->new;
@@ -853,9 +923,9 @@ use feature 'brocken_native_types';
 my u8 $a = 227;
 my i8 $b = -73;
 if ($a > $b) {
-    return 1;
+    exit 1;
 }
-return 0;
+exit 0;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -871,9 +941,9 @@ use feature 'brocken_native_types';
 my i8 $a = -1;
 my u8 $b = 0;
 if ($a < $b) {
-    return 1;
+    exit 1;
 }
-return 0;
+exit 0;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -888,7 +958,7 @@ subtest 'Mixed-width signed/unsigned promotion lands at the target width' => sub
 use feature 'brocken_native_types';
 my i8 $a = -61;
 my u16 $b = 65509;
-return $a >= $b ? 1 : 0;
+exit $a >= $b ? 1 : 0;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -921,12 +991,12 @@ subtest 'Mixed-width signed/unsigned comparisons agree with the widened values' 
         [ 'i16', -2,  'u32', 4294967294,           '<',  0 ],
         [ 'i8',  -61, 'u32', 4294967235,           '==', 1 ],
         [ 'i32', -1,  'u64', 18446744073709551615, '>=', 1 ],
-        [ 'i8',  -1,  'u8',  255,                  '>=', 1 ],
+        [ 'i8',  -1,  'u8',  255,                  '>=', 1 ]
     );
     for my $case (@cases) {
         my ( $lt, $lv, $rt, $rv, $op, $want ) = @$case;
         my $label = "$lt $lv $op $rt $rv";
-        my $src   = "my $lt \$a = $lv; my $rt \$b = $rv; return \$a $op \$b ? 1 : 0;";
+        my $src   = "my $lt \$a = $lv; my $rt \$b = $rv; exit \$a $op \$b ? 1 : 0;";
         my $mod   = eval { $host->compile($src) };
         if ($@) { fail("$label: compile died: $@"); next }
         my $file = temp_path('mixedwidth') . $host->ext;
@@ -939,7 +1009,7 @@ subtest 'Bool negation promotes i1 to i8' => sub {
     my $mod = $c->compile(<<'BROCKEN');
 my bool $b = true;
 my i64 $v = -$b;
-return $v;
+exit $v;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
@@ -947,19 +1017,104 @@ BROCKEN
     like( $text, qr/zext\s+i1\s+.*\s+to\s+i8/, 'bool promoted from i1 to i8 before neg' );
     like( $text, qr/neg\s+i8/,                 'neg operates on i8, not i1' );
 };
-subtest 'Bool negation double-negate preserves value' => sub {
+subtest 'i1 negation double-negate preserves value' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile(<<'BROCKEN');
-my bool $b = true;
+my i1 $b = true;
 $b = -$b;
 $b = -$b;
-return $b;
+exit $b;
 BROCKEN
     my $f = find_function( $mod, '_BROCKEN_ENTRY' );
     ok( $f, 'found entry function' );
     my $text = $f->as_string();
     like( $text, qr/neg\s+i8/,           'first neg on i8' );
-    like( $text, qr/and\s+i8\s+.*,\s+1/, 'result masked to 1-bit for bool storage' );
+    like( $text, qr/and\s+i8\s+.*,\s+1/, 'result masked to 1-bit for i1 storage' );
+};
+subtest 'bool handed a non-boolean value is promoted to Any and warns' => sub {
+    my $c = Brocken->new;
+    my @warnings;
+    my $mod;
+    {
+        local $SIG{__WARN__} = sub { push @warnings, $_[0] };
+        $mod = $c->compile(<<'BROCKEN');
+my bool $b = false;
+$b = $b || -26;
+exit $b;
+BROCKEN
+    }
+    my $f = find_function( $mod, '_BROCKEN_ENTRY' );
+    ok( $f, 'found entry function' );
+    my $text = $f->as_string();
+    like( $text, qr/alloca dynamic/, 'a promoted bool is stored in a dynamic slot' );
+    ok( scalar( grep {/promoting it to Any/} @warnings ), 'the promotion is reported to the user' ) or diag "warnings: @warnings";
+};
+subtest 'Role members flatten into the consuming class' => sub {
+    my $mod = Brocken->new->compile(<<'BROCKEN');
+role Counter {
+    field i64 $start :param :reader;
+    method base_value() :returns(i64) { return $start; }
+}
+class Widget {
+    field i64 $own :param :reader;
+    adjoin Counter;
+    method total() :returns(i64) { return $own + $start; }
+}
+BROCKEN
+    ok( find_function( $mod, 'Widget::base_value' ), 'the role method is now a class method' );
+    ok( find_function( $mod, 'Widget::total' ),      'the class method is still present' );
+    ok( find_function( $mod, 'Widget::start' ),      'the role field generated its reader on the class' );
+    ok( !( grep { $_->name =~ /^Counter::/ } $mod->functions->@* ), 'no Role::method symbol is emitted' );
+    my $st = find_struct_type( $mod, 'Widget' );
+    ok( $st, 'found the flattened Widget struct' );
+    is( [ $st->field_names->@* ], [qw[own start]], 'class field comes before role field' );
+    is( $st->field_offset(0),     8,               'class field starts after the header' );
+    is( $st->field_offset(1),     16,              'role field follows it' );
+    ok( !find_struct_type( $mod, 'Counter' ), 'a role has no struct layout' );
+};
+subtest 'One role can flatten into several classes' => sub {
+    my $mod = Brocken->new->compile(<<'BROCKEN');
+role Shared {
+    method ping() :returns(i64) { return 1; }
+}
+class A { adjoin Shared; }
+class B { adjoin Shared; }
+BROCKEN
+    ok( find_function( $mod, 'A::ping' ), 'A got the role method' );
+    ok( find_function( $mod, 'B::ping' ), 'B got the same role method' );
+    ok( !( grep { $_->name =~ /^Shared::/ } $mod->functions->@* ), 'the role still has no symbol of its own' );
+};
+subtest 'Requirements accept generated and inherited methods' => sub {
+    my $gen = Brocken->new->compile(<<'BROCKEN');
+role Named {
+    requires label() :returns(i64);
+}
+class Tagged {
+    adjoin Named;
+    field i64 $label :reader = 9;
+}
+BROCKEN
+    ok( find_function( $gen, 'Tagged::label' ), 'the generated reader satisfies the requirement' );
+    my $inherited = Brocken->new->compile(<<'BROCKEN');
+role Named {
+    requires label() :returns(i64);
+}
+class Base {
+    method label() :returns(i64) { return 5; }
+}
+class Derived :isa(Base) {
+    adjoin Named;
+}
+BROCKEN
+    ok( find_function( $inherited, 'Base::label' ), 'the inherited method remains on the parent' );
+};
+subtest 'A forward role does not clobber its definition' => sub {
+    my $mod = Brocken->new->compile(<<'BROCKEN');
+role Later;
+role Later { method here() :returns(i64) { return 1; } }
+class C { adjoin Later; }
+BROCKEN
+    ok( find_function( $mod, 'C::here' ), 'the definition after the forward declaration is flattened' );
 };
 subtest 'A forward class declaration does not clobber a definition' => sub {
     my $c   = Brocken->new;
@@ -967,7 +1122,7 @@ subtest 'A forward class declaration does not clobber a definition' => sub {
 class P;
 class P { field i64 $x :param :reader; }
 my ptr $p = P->new(7);
-return $p->x();
+exit $p->x();
 BROCKEN
     ok( find_function( $mod, 'P::x' ), 'the definition after the forward declaration registers its reader' );
     my $c2   = Brocken->new;
@@ -975,8 +1130,56 @@ BROCKEN
 class Q { field i64 $y :param :reader; }
 class Q;
 my ptr $q = Q->new(8);
-return $q->y();
+exit $q->y();
 BROCKEN
     ok( find_function( $mod2, 'Q::y' ), 'a forward declaration after the definition keeps the field' );
+};
+subtest 'A float assigned to a 128-bit slot builds both words' => sub {
+    my $c   = Brocken->new;
+    my $mod = $c->compile(<<'BROCKEN');
+use feature 'brocken_native_types';
+my f64 $f = 18446744073709551616.0;
+my u128 $v = $f;
+say($v);
+BROCKEN
+    my $f = find_function( $mod, '_BROCKEN_ENTRY' );
+    ok( $f, 'found the top-level entry function' );
+    my $text = $f->as_string;
+    like( $text, qr/build_i128/, 'nonconstant float-to-u128 rebuilds a wide pair' );
+    like( $text, qr/fptosi/,     'the pair is built from truncated float words' );
+};
+subtest 'once and permit lower to distinct intrinsics with hidden cleanup' => sub {
+    my $c   = Brocken->new;
+    my $mod = $c->compile(<<'BROCKEN');
+use feature 'brocken_native_types';
+use feature 'brocken_shared_threads';
+my once $o = Brocken::once_create();
+my semaphore $s = Brocken::semaphore_create(1);
+once ($o) {
+    say('initialized');
+}
+permit ($s) {
+    say('permitted');
+}
+BROCKEN
+    my $entry = find_function( $mod, '_BROCKEN_ENTRY' );
+    ok( $entry, 'found the top-level entry function' );
+    my $text = $entry->as_string;
+    like( $text, qr/alloca ptr[^\n]*type="once"/,      'once variable keeps its source type' );
+    like( $text, qr/alloca ptr[^\n]*type="semaphore"/, 'semaphore variable keeps its source type' );
+    like( $text, qr/\bonce_create\b/,                  'once has a distinct create opcode' );
+    like( $text, qr/once_enter ptr /,                  'once enter carries the typed handle' );
+    like( $text, qr/once_finish ptr /,                 'once finish publishes through the typed handle' );
+    like( $text, qr/\bsemaphore_create\b/,             'semaphore has a distinct create opcode' );
+    like( $text, qr/semaphore_wait ptr /,              'semaphore wait carries the typed handle' );
+    like( $text, qr/semaphore_post ptr /,              'semaphore post carries the typed handle' );
+    like( $text, qr/__bkn_once_status_0/,              'once claim token is a hidden local' );
+    like( $text, qr/__bkn_once_failed_0/,              'once failure flag is a hidden local' );
+    like( $text, qr/__bkn_once_error_0/,               'once saved exception is a hidden local' );
+    like( $text, qr/try_body_\d+:/,                    'both scopes install hidden try bodies' );
+    like( $text, qr/catch_\d+:/,                       'once installs a hidden catch path' );
+    like( $text, qr/finally_\d+:/,                     'both scopes install hidden finalizers' );
+    my $caps = () = $text =~ /and i64 %\d+, 128/g;
+    cmp_ok( $caps, '>=', 5, 'once and every semaphore operation check CAP_SHARED_MEMORY' );
 };
 done_testing;

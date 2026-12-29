@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Lindsay;
 use Brocken::Jenny::Codegen::ARM64;
 use Brocken::Jenny::Linker::ELF64;
@@ -31,7 +32,7 @@ SKIP: {
     # Helper: run a binary and check exit code
     sub run_check( $name, $expected, $func ) {
         my $file = make_binary($func);
-        system $file;
+        run_status($file);
         my $exit = $? >> 8;
         my $sig  = $? & 127;
         unlink $file;
@@ -46,7 +47,7 @@ SKIP: {
         my $builder = Brocken::Lindsay::IR::Builder->new();
         $builder->position_at_end( $func->append_block('entry') );
         $builder->build_ret( Brocken::Lindsay::IR::Constant->new( type => Brocken::Lindsay::IR::Type::i64(), value => 31 ) );
-        run_check( 'return 31', 31, $func );
+        run_check( 'exit 31', 31, $func );
     };
 
     # f64 constant via alloca load + fptosi (tests fload + fcvtzs)

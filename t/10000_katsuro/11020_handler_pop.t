@@ -3,24 +3,26 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
-use Test2::Tools::Brocken qw[answers executable_targets];
+use Test2::Tools::Brocken qw[executable_targets];
 
-# try/catch lowers to setjmp/longjmp, which the Wasm backend does not implement, so the runtime checks run on every
+# try/catch lowers to setjmp/longjmp, which the Wasm backend does not implement, so the runtime answerss run on every
 # executable target except Wasm.
 my @targets = grep { $_->[0] !~ /wasm/ } executable_targets();
 
-sub check {
-    my ( $source, $want, $label ) = @_;
-    answers( $source, $want, $label, targets => [@targets] );
+sub answers ( $source, $want, $label ) {
+    Test2::Tools::Brocken::answers( $source, $want, $label, targets => [@targets] );
 }
 
 # F4: a non-local jump out of a `try` body -- `return`, `last`, `next` -- leaves the ICB exception handler stack
 # pointing at that try's handler, whose jmp_buf belongs to a frame the jump abandons. A later `throw` then longjmps
 # into the stale handler. The lowerer now pops the handlers a jump abandons: `return` pops every try body it is
-# inside, and `last`/`next` pop the ones opened inside the loop they target. The pop is the same `head = *head`
-# sequence try/catch emits on its normal and exceptional exits.
-subtest 'a return from a try body pops the handler before returning' => sub {
-    my $mod = Brocken->new->compile(<<'BROCKEN');
+# inside, and `last`/`next` pop the ones opened inside the loop they target. The pop is the runtime's
+# `rt_pop_handler`, the same call try/catch emits on its normal and exceptional exits. Native-EH targets do not dispatch
+# through that stack, but they push a marker node so a bare throw can tell an active user `try` from a hidden local
+# cleanup region; the marker must be popped too.
+subtest 'a return from a try body pops the handler or marker before returning' => sub {
+    my $brocken = Brocken->new;
+    my $mod     = $brocken->compile(<<'BROCKEN');
 sub f() :returns(i64) {
     try {
         return 7;
@@ -29,14 +31,19 @@ sub f() :returns(i64) {
     }
     return 2;
 }
-return f();
+exit f();
 BROCKEN
     my ($f) = grep { $_->name eq 'f' } $mod->functions->@*;
     ok( $f, 'found function f' );
+    my $ir = $f->as_string;
+    my $eh = Brocken::Jenny::Codegen::_native_eh_kind( $brocken->platform );
+    if ($eh) {
+        like( $ir, qr/call ptr \@Brocken::Runtime::rt_push_handler\(ptr %\d+\)/, 'native EH pushes a dispatch marker' );
+    }
     like(
-        $f->as_string,
-        qr/load ptr, ptr %\S+\n\s+%\d+ = add ptr %\d+, i64 \d+\n\s+%\d+ = load i64, ptr %\d+\n\s+%\d+ = load i64, i64 %\d+\n\s+store i64 %\d+, ptr %\d+\n\s+ret i64 7/,
-        'the try body drops the handler before it returns 7',
+        $ir,
+        qr/load ptr, ptr %\S+\n\s+call void \@Brocken::Runtime::rt_pop_handler\(ptr %\d+\)\n\s+ret i64 7/,
+        'the try body drops the handler or marker before it returns 7'
     );
 };
 
@@ -44,7 +51,7 @@ BROCKEN
 # buggy program, so the test is shaped to expose the leak without looping: the outer catch returns 7 when the throw
 # reaches it and the inner catch returns 99 if the throw instead lands on the abandoned handler.
 subtest 'next out of a try inside a loop pops the handler' => sub {
-    check( <<'BROCKEN', 7, 'a later throw reaches the outer catch, not the abandoned inner one' );
+    answers( <<'BROCKEN', 7, 'a later throw reaches the outer catch, not the abandoned inner one' );
 sub g() :returns(i64) {
     my i64 $sum = 0;
     try {
@@ -62,11 +69,11 @@ sub g() :returns(i64) {
     }
     return 0;
 }
-return g();
+exit g();
 BROCKEN
 };
 subtest 'last out of a try inside a loop pops the handler' => sub {
-    check( <<'BROCKEN', 7, 'a later throw reaches the outer catch, not the abandoned inner one' );
+    answers( <<'BROCKEN', 7, 'a later throw reaches the outer catch, not the abandoned inner one' );
 sub g() :returns(i64) {
     my i64 $sum = 0;
     try {
@@ -84,7 +91,7 @@ sub g() :returns(i64) {
     }
     return 0;
 }
-return g();
+exit g();
 BROCKEN
 };
 done_testing;

@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 
 sub find_function {
     my ( $mod, $name ) = @_;
@@ -10,6 +11,15 @@ sub find_function {
         return $f if $f->name eq $name;
     }
     return undef;
+}
+
+# Pull the little-endian owned-field offset table a dispatch call hands to the generic walker, as a list of byte
+# offsets. The table travels as rodata, so the label in the call text is looked up in the module's rodata map.
+sub table_offsets {
+    my ( $mod, $fn, $walker ) = @_;
+    my ($label) = $fn->as_string =~ /\@Brocken::Runtime::\Q$walker\E\(.*?ptr (__str_\w+)/;
+    return () unless defined $label;
+    return unpack( 'Q<*', $mod->rodata->{$label} // '' );
 }
 
 # Compile a class program, link it natively, run it, and hand back its exit code.
@@ -23,12 +33,12 @@ sub run_brocken {
     my $funcs = $brocken->codegen->emit_functions( $module->functions );
     my $file  = $brocken->tmpdir . '/r_class_gc_' . $$ . '.' . int( rand(1_000_000) ) . $brocken->ext;
     $brocken->linker->write_executable( $file, $funcs, $host );
-    system $file;
+    run_status($file);
     my $code = $? >> 8;
     unlink $file;
     return $code;
 }
-subtest 'per-class scan/restore mirror the owned dynamic fields' => sub {
+subtest 'a class is walked through a shared offset table, not per-class hooks' => sub {
     my $c   = Brocken->new;
     my $mod = $c->compile(<<'BROCKEN');
 class Node {
@@ -40,24 +50,26 @@ class Plain {
 }
 my ptr $n = Node->new(tag => 1);
 my ptr $p = Plain->new(n => 2);
-return $p->n;
+exit $p->n;
 BROCKEN
     ok( !$@, 'compiled class program' ) or diag $@;
+
+    # The bespoke per-class bodies are gone; the collector walks any class through one generic runtime helper.
     for my $name (qw[Node::__scan Node::__restore Plain::__scan Plain::__restore]) {
-        ok( find_function( $mod, $name ), "generated $name" );
+        ok( !find_function( $mod, $name ), "no per-class $name" );
     }
 
-    # The dynamic field is walked; the i64 field is not.
-    my $nscan = find_function( $mod, 'Node::__scan' )->as_string;
-    like( $nscan, qr/getelementptr %Node/,           'scan addresses the instance struct' );
-    like( $nscan, qr/\@Brocken::Runtime::gc_decref/, 'scan drops a reference to the dynamic field' );
-    unlike( $nscan, qr/load i64/, 'scan does not touch the i64 field' );
-    my $nrestore = find_function( $mod, 'Node::__restore' )->as_string;
-    like( $nrestore, qr/\@Brocken::Runtime::gc_restore_black/, 'restore takes the reference back and repaints the child Black' );
+    # The dispatch hands Node's owned-field offset table to the generic walker. `next` sits at offset 8 (the header
+    # is 8 bytes); the i64 field is not an owned reference, so it contributes no entry.
+    my $scan    = find_function( $mod, 'Brocken::Runtime::gc_scan_class' );
+    my $restore = find_function( $mod, 'Brocken::Runtime::gc_restore_class' );
+    like( $scan->as_string,    qr/\@Brocken::Runtime::gc_scan_instance/,    'scan calls the generic instance walker' );
+    like( $restore->as_string, qr/\@Brocken::Runtime::gc_restore_instance/, 'restore calls the generic instance walker' );
+    is( [ table_offsets( $mod, $scan,    'gc_scan_instance' ) ],    [8], 'Node scan table holds the owned field offset' );
+    is( [ table_offsets( $mod, $restore, 'gc_restore_instance' ) ], [8], 'Node restore table holds the owned field offset' );
 
-    # A class with no owned dynamic field has empty hooks.
-    like( find_function( $mod, 'Plain::__scan' )->as_string,    qr/entry:\s+ret void/, 'Plain::__scan is empty (Leaf)' );
-    like( find_function( $mod, 'Plain::__restore' )->as_string, qr/entry:\s+ret void/, 'Plain::__restore is empty (Leaf)' );
+    # Plain owns nothing, so it is Leaf and the dispatch has no branch for its id (2).
+    unlike( $scan->as_string, qr/icmp eq i64 \S+, 2\b/, 'no dispatch branch for the Leaf class' );
 };
 subtest 'constructor header encodes the class id and the Leaf flag' => sub {
     my $c   = Brocken->new;
@@ -70,7 +82,7 @@ class Plain {
 }
 my ptr $n = Node->new();
 my ptr $p = Plain->new(n => 2);
-return $p->n;
+exit $p->n;
 BROCKEN
     ok( !$@, 'compiled class program' ) or diag $@;
     my $entry = find_function( $mod, '_BROCKEN_ENTRY' )->as_string;
@@ -96,14 +108,13 @@ BROCKEN
     my $scan = find_function( $mod, 'Brocken::Runtime::gc_scan_class' );
     ok( $scan, 'generated gc_scan_class' );
     my $scan_text = $scan->as_string;
-    like( $scan_text, qr/lshr i64 \S+, 32/, 'reads the class id from the header' );
-    like( $scan_text, qr/\@Node::__scan/,   'dispatches to Node::__scan' );
-    like( $scan_text, qr/\@Plain::__scan/,  'dispatches to Plain::__scan' );
+    like( $scan_text, qr/lshr i64 \S+, 32/,                     'reads the class id from the header' );
+    like( $scan_text, qr/\@Brocken::Runtime::gc_scan_instance/, 'dispatches to the generic scan walker' );
+    is( [ table_offsets( $mod, $scan, 'gc_scan_instance' ) ], [8], 'the branch passes the class table' );
     my $restore = find_function( $mod, 'Brocken::Runtime::gc_restore_class' );
     ok( $restore, 'generated gc_restore_class' );
     my $restore_text = $restore->as_string;
-    like( $restore_text, qr/\@Node::__restore/,  'dispatches to Node::__restore' );
-    like( $restore_text, qr/\@Plain::__restore/, 'dispatches to Plain::__restore' );
+    like( $restore_text, qr/\@Brocken::Runtime::gc_restore_instance/, 'dispatches to the generic restore walker' );
 };
 subtest 'the runtime scan hooks classes, not boxed pointers' => sub {
     my $c   = Brocken->new;
@@ -113,7 +124,7 @@ class Bag {
     field i64 $n :param;
 }
 my ptr $bag = Bag->new(n => 1);
-return $bag->n;
+exit $bag->n;
 BROCKEN
     ok( !$@, 'compiled class program' ) or diag $@;
     my $scan = find_function( $mod, 'Brocken::Runtime::gc_scan_obj' )->as_string;
@@ -132,7 +143,7 @@ my ptr $hb  = Brocken::heap_base();
 my ptr $bag = Bag->new(n => 55);
 Brocken::Runtime::push_suspect_buffer($bag, $hb);
 Brocken::Runtime::gc_drain($hb);
-return $bag->n;
+exit $bag->n;
 BROCKEN
 SKIP: {
         skip 'Not native', 1 unless defined $code;
@@ -150,7 +161,7 @@ my $keep = 77;
 $holder->set_val($keep);
 Brocken::Runtime::push_suspect_buffer($holder, $hb);
 Brocken::Runtime::gc_drain($hb);
-return $holder->val;
+exit $holder->val;
 BROCKEN
 SKIP: {
         skip 'Not native', 1 unless defined $code;

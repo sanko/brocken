@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Lindsay;
 use Brocken::Jenny::Linker::ELF64;
 no warnings qw[experimental::class experimental::builtin portable];
@@ -27,7 +28,7 @@ use feature qw[class];
 SKIP: {
         skip 'ELF binary execution test requires Linux/BSD/Haiku' unless $platform->is_linux || $platform->is_bsd || $platform->is_haiku;
         ok -x $output_file, 'Binary is executable';
-        system($output_file);
+        run_status($output_file, expected_exit => 42);
         my $exit_code = $? >> 8;
         is $exit_code, 42, 'ELF binary executed natively and returned the correct exit code!';
     }
@@ -67,6 +68,35 @@ SKIP: {
         }
     }
     unlink $output_file;
+};
+subtest 'Affix library tags choose the DT_NEEDED entry' => sub {
+    my $platform = Brocken::Katsuro::Platform::parse('x86_64-unknown-linux-gnu');
+    my $blob     = "\xE8" . ( "\0" x 4 ) . "\xC3";
+    my @funcs
+        = ( { name => '_BROCKEN_ENTRY', bytes => $blob, fixups => [ { type => 'call_rel32', target => 'pow', offset => 1, library => 'libm' } ] } );
+    my $brocken     = Brocken->new();
+    my $output_file = $brocken->tmpdir . '/affix_libm_test';
+    my $linker      = Brocken::Jenny::Linker::ELF64->new();
+    $linker->write_executable( $output_file, \@funcs, $platform );
+    open my $fh, '<:raw', $output_file or die "open $output_file: $!";
+    my $bin = do { local $/; <$fh> };
+    close $fh;
+    like( $bin, qr/libm\.so\.6\0/, 'libm binding adds the platform libm to DT_NEEDED' );
+    unlink $output_file;
+    my $bad = $brocken->tmpdir . '/affix_dylib_test';
+    eval {
+        $linker->write_executable(
+            $bad,
+            [   {   name   => '_BROCKEN_ENTRY',
+                    bytes  => $blob,
+                    fixups => [ { type => 'call_rel32', target => 'pow', offset => 1, library => 'libX.dylib' } ]
+                }
+            ],
+            $platform
+        );
+    };
+    like( $@, qr/unsupported foreign library/, 'arbitrary dylibs are rejected on ELF' );
+    unlink $bad;
 };
 #
 done_testing;

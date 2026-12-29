@@ -6,7 +6,7 @@ use Brocken::Katsuro;
 use Brocken::Katsuro::Platform;
 use Brocken::Lindsay;
 use Brocken::Jenny;
-use Test2::Tools::Brocken qw[run_exec cross_available temp_path];
+use Test2::Tools::Brocken qw[run_status run_exec cross_available temp_path];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 
@@ -47,8 +47,8 @@ SKIP: {
         $total += $_ for @args;
         my $free = <<"BROCKEN";
 sub f( @{[ join ', ', @params ]} ) :returns(i64) { return $sum; }
-if ( f( @{[ join ', ', @args ]} ) == $total ) { return 42; }
-return 1;
+if ( f( @{[ join ', ', @args ]} ) == $total ) { exit 42; }
+exit 1;
 BROCKEN
         is( run($free), 42, "native: free function with $n argument(s), all in registers" );
     }
@@ -103,14 +103,14 @@ sub g( $params ) :returns(i64) {
     my i64 \$j = \$s;
     return \$j;
 }
-if ( g( $call ) == $sum ) { return 42; }
-return 1;
+if ( g( $call ) == $sum ) { exit 42; }
+exit 1;
 BROCKEN
         my $module = $cross->compile($src);
         my $funcs  = $cross->codegen->emit_functions( $module->functions );
         my $out    = temp_path( 'shuffle_mixed' . $cross->ext );
         $cross->linker->write_executable( $out, $funcs, $target );
-        run_exec( $out, expected_exit => 42, platform => $target, name => "x86_64 SysV: $n interleaved integer/float argument(s)", );
+        run_exec( $out, expected_exit => 42, platform => $target, name => "x86_64 SysV: $n interleaved integer/float argument(s)" );
     }
 }
 done_testing;
@@ -121,6 +121,6 @@ sub run {
     my $funcs  = $brocken->codegen->emit_functions( $module->functions );
     my $file   = $brocken->tmpdir . '/shuffle' . $brocken->ext;
     $brocken->linker->write_executable( $file, $funcs, $brocken->platform );
-    system $file;
+    run_status($file);
     return $? >> 8;
 }

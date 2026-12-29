@@ -14,6 +14,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 my $name = 'shl(1,N) per-shift diagnostic: ';
@@ -60,12 +61,12 @@ Brocken::store_i64($slot, $r63);
 my i64 $readback = Brocken::load_i64($slot);
 if (!Brocken::ptr_cmp_eq($readback, $r63)) { $fail = 80; }
 
-return $fail;
+exit $fail;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/shl_diag2' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file);
         my $rc = $? >> 8;
         unlink $file;
         $rc;

@@ -2,6 +2,7 @@ use v5.42;
 use Test2::V0 '!subtest';
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Katsuro;
 use Brocken::Lindsay;
 use Brocken::Jenny;
@@ -47,8 +48,8 @@ sub g( @{[ join ', ', @params ]} ) :returns(i64) {
 $setup
 my i64 \$want = 0;
 $want
-if (g( $call ) == \$want) { return 42; }
-return 1;
+if (g( $call ) == \$want) { exit 42; }
+exit 1;
 BROCKEN
         is( run($src), 42, "native: $n of $fp_args f64 parameter(s) in registers" );
     }
@@ -61,6 +62,6 @@ sub run {
     my $funcs  = $brocken->codegen->emit_functions( $module->functions );
     my $file   = $brocken->tmpdir . '/fparams' . $brocken->ext;
     $brocken->linker->write_executable( $file, $funcs, $brocken->platform );
-    system $file;
+    run_status($file);
     return $? >> 8;
 }

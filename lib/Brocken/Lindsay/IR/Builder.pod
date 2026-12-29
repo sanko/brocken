@@ -60,8 +60,8 @@ Sets the block where subsequent build_* methods will insert instructions.
 
     $builder->build_box($val, $name?)
     $builder->build_unbox($dynamic_val, $dest_type, $name?)
-    $builder->build_incref($val)
-    $builder->build_decref($val)
+    $builder->build_incref($val, $line?, $col?, $heap_base?)
+    $builder->build_decref($val, $line?, $col?, $heap_base?)
 
 =head1 LICENSE
 

@@ -3,18 +3,21 @@ use feature qw[class];
 no warnings qw[experimental::class];
 #
 class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
-    field $source_locs    : param : reader;
-    field $text_base      : param : reader;
-    field $source_file    : param : reader //= 'source.brocken';
-    field $source_files   : param : reader = undef;
-    field $func_ranges    : param : reader = [];
-    field $context_size   : param : reader = 64;
-    field $class_info     : param : reader = {};
-    field $debug          : param : reader = 0;
-    field $eh_frame_base  : param : reader = 0;
-    field $arch           : param : reader = 'x64';
-    field $preserved_regs : param : reader = [];
-    field $platform       : param : reader = undef;    # Optional target Platform
+    field $source_locs           : param : reader;
+    field $text_base             : param : reader;
+    field $source_file           : param : reader //= 'source.brocken';
+    field $source_files          : param : reader = undef;
+    field $func_ranges           : param : reader = [];
+    field $context_size          : param : reader = 64;
+    field $class_info            : param : reader = {};
+    field $debug                 : param : reader = 0;
+    field $eh_frame_base         : param : reader = 0;
+    field $eh_frame_hdr_base     : param : reader = 0;
+    field $gcc_except_table_base : param : reader = 0;
+    field $personality_addr      : param : reader = 0;
+    field $arch                  : param : reader = 'x64';
+    field $preserved_regs        : param : reader = [];
+    field $platform              : param : reader = undef;    # Optional target Platform
     field @pubnames;
 
     # Unified DWARF register number resolver delegating to Katsuro::Platform::ABI
@@ -43,9 +46,11 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
             $sections->{'.debug_frame'}   = $self->build_debug_frame;
             $sections->{'.debug_aranges'} = $self->build_debug_aranges;
             if ( $self->eh_frame_base ) {
-                my ( $eh_frame, $fde_offsets ) = $self->build_eh_frame;
-                $sections->{'.eh_frame'}     = $eh_frame;
-                $sections->{'.eh_frame_hdr'} = $self->build_eh_frame_hdr($fde_offsets);
+                my ( $lsda, $lsda_offsets )    = $self->build_gcc_except_table;
+                my ( $eh_frame, $fde_offsets ) = $self->build_eh_frame($lsda_offsets);
+                $sections->{'.eh_frame'}         = $eh_frame;
+                $sections->{'.eh_frame_hdr'}     = $self->build_eh_frame_hdr($fde_offsets);
+                $sections->{'.gcc_except_table'} = $lsda if length $lsda;
             }
         }
         if ( $self->debug >= 4 ) {
@@ -193,7 +198,25 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
         my $CU_HEADER_SIZE = 12;
         my $type_off       = {};
 
-        for my $t ( [ 'Int', 5 ], [ 'Bool', 2 ], [ 'String', 1 ], [ 'Any', 1 ], [ 'ptr', 1 ], [ 'Array', 1 ] ) {
+        for my $t (
+            [ 'Int',          5 ],
+            [ 'Bool',         2 ],
+            [ 'String',       1 ],
+            [ 'Any',          1 ],
+            [ 'chan',         1 ],
+            [ 'thread',       1 ],
+            [ 'shared',       1 ],
+            [ 'mutex',        1 ],
+            [ 'condvar',      1 ],
+            [ 'rwlock',       1 ],
+            [ 'barrier',      1 ],
+            [ 'ptr',          1 ],
+            [ 'Array',        1 ],
+            [ 'Atomic<i64>',  1 ],
+            [ 'Atomic<u64>',  1 ],
+            [ 'Atomic<bool>', 1 ],
+            [ 'Atomic<ptr>',  1 ]
+        ) {
             $type_off->{ $t->[0] } = $CU_HEADER_SIZE + length($cu_body);
             $cu_body .= $self->_uleb(2) . "$t->[0]\0" . pack( 'CC', 8, $t->[1] );
         }
@@ -292,7 +315,7 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
             my $name   = $pn->{name};
             my $hash   = $self->_djb_hash($name);
             my $bucket = $hash % $bucket_count;
-            push @sorted, { name => $name, offset => $pn->{offset}, hash => $hash, bucket => $bucket, };
+            push @sorted, { name => $name, offset => $pn->{offset}, hash => $hash, bucket => $bucket };
         }
         @sorted = sort { $a->{bucket} <=> $b->{bucket} || $a->{name} cmp $b->{name} } @sorted;
 
@@ -395,6 +418,47 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
         return $out;
     }
 
+    # Emit the DW_CFA_advance_loc opcode for a byte delta, widening when the compact form cannot hold it.
+    method _advance_loc ($delta) {
+        return ''                          if $delta <= 0;
+        return pack( 'C', 0x40 | $delta )  if $delta < 64;
+        return pack( 'CC', 0x02, $delta )  if $delta < 256;
+        return pack( 'CS<', 0x03, $delta ) if $delta < 65536;
+        return pack( 'CL<', 0x04, $delta );
+    }
+
+    # Turn a codegen unwind descriptor into CFI instructions. The descriptor records the frame state at each prologue
+    # transition, so the linker no longer has to guess a single CFA rule for the whole function.
+    method _frame_cfi ($fn) {
+        my $frame = $fn->{unwind}{frame};
+        return undef unless $frame && $frame->{cfa_rows} && $frame->{cfa_rows}->@*;
+        my @events;
+        for my $row ( $frame->{cfa_rows}->@* ) {
+            push @events,
+                {
+                offset => $row->{offset},
+                rank   => 0,
+                bytes  => "\x0C" . $self->_uleb( $self->dwarf_reg_num( $row->{reg} ) // 0 ) . $self->_uleb( $row->{cfa_offset} )
+                };
+        }
+        for my $reg ( $frame->{saved_regs}->@* ) {
+            my $reg_num = $self->dwarf_reg_num( $reg->{reg} );
+            next unless defined $reg_num;
+            my $factored = -$reg->{cfa_offset} / 8;
+            next unless $factored == int($factored) && $factored > 0;
+            push @events, { offset => $reg->{at} // 0, rank => 1, bytes => pack( 'C', 0x80 | $reg_num ) . $self->_uleb($factored) };
+        }
+        @events = sort { $a->{offset} <=> $b->{offset} || $a->{rank} <=> $b->{rank} } @events;
+        my $out      = '';
+        my $position = 0;
+        for my $event (@events) {
+            $out .= $self->_advance_loc( $event->{offset} - $position ) if $event->{offset} > $position;
+            $out .= $event->{bytes};
+            $position = $event->{offset} if $event->{offset} > $position;
+        }
+        return $out;
+    }
+
     # Call Frame Information (CFI) for stack unwinding.
     method build_debug_frame () {
 
@@ -420,17 +484,18 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
 
         # FDE (Frame Description Entry) per function
         for my $fn (@$func_ranges) {
+            my $instr = $self->_frame_cfi($fn);
+            unless ( defined $instr ) {
 
-            # DW_CFA_def_cfa FP, offset (context_size + 8)
-            my $instr           = "\x0C" . $self->_uleb($cie_fp) . $self->_uleb( $context_size + 8 );
-            my $offset_from_cfa = -16;
-
-            # Register preservation mapping
-            for my $r (@$preserved_regs) {
-                my $reg_num      = $self->dwarf_reg_num($r) // 0;
-                my $factored_off = $offset_from_cfa / -8;
-                $instr .= pack( 'C', 0x80 | $reg_num ) . $self->_uleb($factored_off);
-                $offset_from_cfa -= 8;
+                # Legacy fallback for callers that supply only function ranges and a flat context size.
+                $instr = "\x0C" . $self->_uleb($cie_fp) . $self->_uleb( $context_size + 8 );
+                my $offset_from_cfa = -16;
+                for my $r (@$preserved_regs) {
+                    my $reg_num      = $self->dwarf_reg_num($r) // 0;
+                    my $factored_off = $offset_from_cfa / -8;
+                    $instr .= pack( 'C', 0x80 | $reg_num ) . $self->_uleb($factored_off);
+                    $offset_from_cfa -= 8;
+                }
             }
             my $fde_body = pack( 'Q< Q<', $text_base + $fn->{start}, $fn->{end} - $fn->{start} ) . $instr;
             my $fde_pad  = ( 8 - ( ( length($fde_body) + 8 ) % 8 ) ) % 8;
@@ -440,21 +505,81 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
         return $data;
     }
 
-    # Exception Handling frame (LSDA compatible).
-    # Similar to .debug_frame but used at runtime for stack walking.
+    # Private LSDA consumed by Brocken::__eh_personality. This is deliberately not GCC's action-prefix encoding: the
+    # personality is generated from Brocken source and reads these fixed records directly. The linker builds this table
+    # twice so the second pass can use the real section base; the record sizes do not depend on those addresses, so the
+    # placeholder pass reserves the right amount of space.
+    #
+    # Every record still starts with 0xFF (DW_EH_PE_omit), the LPStart encoding a real LSDA would carry. LLVM
+    # libunwind (FreeBSD's system unwinder) logs "lsda at ... does not start with 0xFF" from
+    # _Unwind_GetLanguageSpecificData whenever it sees another first byte, which pollutes stderr for every caught
+    # exception. Seven reserved bytes follow so the 64-bit magic and site records stay naturally aligned; the
+    # personality skips all eight.
+    #
+    # Site ranges and landings are stored as signed offsets from this record. Absolute virtual addresses only work when
+    # the image loads at its link-time base; Haiku builds PIE executables, so the runtime address differs by the load
+    # bias. An offset from the record is bias-invariant because the personality adds it to the record's runtime address.
+    # Returns ($data, \%offsets_by_function), with offsets relative to .gcc_except_table.
+    method build_gcc_except_table () {
+        return ( '', {} ) unless $gcc_except_table_base && $personality_addr;
+        my $data = '';
+        my %offsets;
+        for my $fn (@$func_ranges) {
+            my $regions = $fn->{unwind}{regions} // [];
+            next unless @$regions;
+            my $off      = length($data);
+            my $record   = $gcc_except_table_base + $off;
+            my $sites    = '';
+            my $fn_start = $fn->{start} // 0;
+            for my $region (@$regions) {
+                for my $range ( $region->{ranges}->@* ) {
+                    my $action = $region->{has_catch} ? 1 : ( $region->{has_finally} ? 2 : 0 );
+                    next unless $action;
+
+                    # Codegen records these as offsets inside the function blob; expand them to virtual addresses here,
+                    # then rebase them onto the record so a PIE load bias cancels out when the personality adds them.
+                    my $start   = $text_base + $fn_start + $range->{start} - $record;
+                    my $end     = $text_base + $fn_start + $range->{end} - $record;
+                    my $landing = $text_base + $fn_start + ( $region->{landing} // 0 ) - $record;
+                    $sites .= pack( 'q< q< q< L< L<', $start, $end, $landing, $action, 0 );
+                }
+            }
+            next unless length $sites;
+            my $count = length($sites) / 32;
+            $data .= "\xFF" . ( "\0" x 7 ) . pack( 'L< L<', 0x424B4C53, $count ) . $sites;
+            $data .= "\0" x ( ( 8 - ( length($data) % 8 ) ) % 8 );
+            $offsets{ $fn->{name} } = $off;
+        }
+        return ( $data, \%offsets );
+    }
+
+    # Exception Handling frame used by libgcc's unwinder.
     # Returns ($data, \@fde_offsets) where fde_offsets are byte offsets within .eh_frame.
-    method build_eh_frame () {
+    method build_eh_frame ( $lsda_offsets = {} ) {
         return ( '', [] ) unless $eh_frame_base;
-        my $reg = $arch =~ /aarch64|arm64/i ? 30 : ( $arch eq 'riscv64' ? 1 : 16 );
-        my $cfa = $arch =~ /aarch64|arm64/i ? 31 : ( $arch eq 'riscv64' ? 2 : 7 );
-        my $fpr = $arch =~ /aarch64|arm64/i ? 29 : ( $arch eq 'riscv64' ? 8 : 6 );
+        my $reg             = $arch =~ /aarch64|arm64/i ? 30 : ( $arch eq 'riscv64' ? 1 : 16 );
+        my $cfa             = $arch =~ /aarch64|arm64/i ? 31 : ( $arch eq 'riscv64' ? 2 : 7 );
+        my $fpr             = $arch =~ /aarch64|arm64/i ? 29 : ( $arch eq 'riscv64' ? 8 : 6 );
+        my $has_personality = $personality_addr ? 1 : 0;
 
-        # CIE with 'zR' augmentation for pcrel FDE encoding
-        my $cie_body = pack( 'C', 1 ) . "zR\0" . $self->_uleb(1) . $self->_sleb(-8);
-        $cie_body .= pack( 'C', $reg );
+        # CIE. Without a generated personality this stays 'zR' for the synthetic DWARF tests and the metadata-only
+        # phase. The native dispatcher uses 'zPLR': P describes the pcrel personality pointer, L the LSDA encoding,
+        # and R the pcrel FDE/initial-location encoding.
+        my $cie_body;
+        if ($has_personality) {
 
-        # Augmentation data length + FDE encoding (pcrel|sdata4 = 0x1B)
-        $cie_body .= $self->_uleb(1) . "\x1B";
+            # Augmentation data is the pcrel personality pointer followed by the LSDA pointer encoding. `R` needs no
+            # data byte: it only tells the unwinder how the FDE's initial location is encoded. The personality uses the
+            # direct pcrel form (0x1B), not the GOT-indirect form, so libgcc calls the function at the resolved address.
+            my $prefix     = pack( 'C', 1 ) . "zPLR\0" . $self->_uleb(1) . $self->_sleb(-8) . pack( 'C', $reg ) . $self->_uleb(7);
+            my $pers_field = $eh_frame_base + 8 + length($prefix) + 1;
+            $cie_body = $prefix . "\x1B" . pack( 'l<', $personality_addr - $pers_field ) . "\x1B\x1B";
+        }
+        else {
+            $cie_body = pack( 'C', 1 ) . "zR\0" . $self->_uleb(1) . $self->_sleb(-8);
+            $cie_body .= pack( 'C', $reg );
+            $cie_body .= $self->_uleb(1) . "\x1B";
+        }
 
         # Initial instructions: def_cfa SP+8, offset ra at cfa-8
         $cie_body .= "\x0C" . $self->_uleb($cfa) . $self->_uleb(8);
@@ -466,40 +591,71 @@ class Brocken::Jenny::Linker::DWARF v0.0.1 : isa(Brocken::Jenny::Linker) {
         for my $fn (@$func_ranges) {
             my $fn_start = $fn->{start};
             my $fn_len   = ( $fn->{end} // $fn->{start} + 1 ) - $fn->{start};
-            my $instr    = "\x0C" . $self->_uleb($fpr) . $self->_uleb( $context_size + 8 );
-            for my $r (@$preserved_regs) {
-                my $reg_num      = $self->dwarf_reg_num($r) // 0;
-                my $factored_off = -16 / -8;
-                $instr .= pack( 'C', 0x80 | $reg_num ) . $self->_uleb($factored_off);
+            my $instr    = $self->_frame_cfi($fn);
+            unless ( defined $instr ) {
+                $instr = "\x0C" . $self->_uleb($fpr) . $self->_uleb( $context_size + 8 );
+                for my $r (@$preserved_regs) {
+                    my $reg_num      = $self->dwarf_reg_num($r) // 0;
+                    my $factored_off = -16 / -8;
+                    $instr .= pack( 'C', 0x80 | $reg_num ) . $self->_uleb($factored_off);
+                }
             }
+            my $fde_offset = length($data);
 
-            # pcrel initial_location: the file-relative offset to fn_start
-            my $fde_body = pack( 'L<', $fn_start ) . pack( 'L<', $fn_len ) . $instr;
+            # The CIE declares pcrel|sdata4 (0x1B), so initial_location is relative to the address of the field that
+            # holds it, not a raw file offset. For .eh_frame the CIE pointer is the positive distance from the CIE to
+            # this field. With the z augmentation the augmentation field follows the address range.
+            # Layout after the length word: CIE pointer(4), pcrel start(4), range(4), augmentation length(1),
+            # optional pcrel LSDA pointer(4), CFI.
+            my $initial_loc_field = $eh_frame_base + $fde_offset + 8;
+            my $pcrel_start       = ( $text_base + $fn_start ) - $initial_loc_field;
+
+            # A CIE that declares L makes libgcc read a pcrel LSDA word from every FDE, even when the frame has no
+            # handler table. Encode a null LSDA for those frames; omitting the word makes libgcc decode the first CFI
+            # bytes as the LSDA pointer and hand the personality garbage. Without a personality the CIE stays zR and
+            # the augmentation is empty, as it was before the native dispatcher was introduced.
+            my $augmentation = "\0";
+            if ($has_personality) {
+                my $aug_field = $eh_frame_base + $fde_offset + 17;
+                my $lsda_addr = 0;
+                if ( exists $lsda_offsets->{ $fn->{name} } ) {
+                    $lsda_addr = $gcc_except_table_base + $lsda_offsets->{ $fn->{name} };
+                }
+                $augmentation = $self->_uleb(4) . pack( 'l<', $lsda_addr - $aug_field );
+            }
+            my $fde_body = pack( 'l<', $pcrel_start ) . pack( 'L<', $fn_len ) . $augmentation . $instr;
             my $fde_pad  = ( 4 - ( ( length($fde_body) + 4 ) % 4 ) ) % 4;
             $fde_body .= "\0" x $fde_pad;
-
-            # CIE_pointer = offset of CIE_pointer_field - CIE_offset
-            my $fde_offset = length($data);
             push @fde_offsets, $fde_offset;
             $data .= pack( 'L<', length($fde_body) + 4 ) . pack( 'L<', $fde_offset + 4 ) . $fde_body;
         }
+
+        # A zero-length record closes the table. The PT_GNU_EH_FRAME lookup uses the header's FDE count and never
+        # needs it, but __register_frame walks the records linearly until it sees this terminator. NetBSD and Haiku
+        # rely on that registered path because their libgcc has no dl_iterate_phdr lookup.
+        $data .= pack( 'L<', 0 );
         return ( $data, \@fde_offsets );
     }
 
     # .eh_frame_hdr: binary search index for .eh_frame FDEs.
-    # Uses absolute-pointer encoding (DW_EH_PE_absptr) for all pointers.
+    # Uses the LSB-native encodings gcc emits so readelf and glibc's unwinder can decode it: pcrel|sdata4 for the
+    # .eh_frame pointer, udata4 for the count, and datarel|sdata4 for both columns of the search table. The previous
+    # absptr (0x00) encoding produced 64-bit pointers that binutils rejects with "unable to read eh_frame_ptr field".
     method build_eh_frame_hdr ($fde_offsets) {
         return '' unless $eh_frame_base;
         my @table;
         for my $i ( 0 .. $#$func_ranges ) {
             my $fn = $func_ranges->[$i];
-            push @table, { initial_loc => $text_base + $fn->{start}, fde_addr => $eh_frame_base + $fde_offsets->[$i], };
+
+            # The search table's FDE address points at the FDE's length field, matching GCC/libgcc. Pointing at the CIE
+            # word four bytes later makes libgcc read the CIE pointer as the FDE length and walk corrupted CFI.
+            push @table, { initial_loc => $text_base + $fn->{start}, fde_addr => $eh_frame_base + $fde_offsets->[$i] };
         }
         @table = sort { $a->{initial_loc} <=> $b->{initial_loc} } @table;
-        my $hdr = pack( 'C4', 1, 0x00, 0x03, 0x00 );
-        $hdr .= pack( 'Q<',    $eh_frame_base );
+        my $hdr = pack( 'C4', 1, 0x1B, 0x03, 0x3B );
+        $hdr .= pack( 'l<',    $eh_frame_base - ( $eh_frame_hdr_base + 4 ) );
         $hdr .= pack( 'L<',    scalar @table );
-        $hdr .= pack( 'Q< Q<', $_->{initial_loc}, $_->{fde_addr} ) for @table;
+        $hdr .= pack( 'l< l<', $_->{initial_loc} - $eh_frame_hdr_base, $_->{fde_addr} - $eh_frame_hdr_base ) for @table;
         return $hdr;
     }
 };

@@ -3,6 +3,28 @@ use feature qw[class];
 no warnings qw[experimental::class];
 use Scalar::Util qw[weaken];
 
+# A defining instruction is owned by the block that holds it. When another instruction names it as an SSA operand, that
+# edge is a use, not ownership: keeping it strong would make ordinary loops (a phi whose incoming value is the add that
+# consumes the phi) into a reference cycle that Perl's refcounting cannot collect. Literal values such as constants and
+# rodata references have no defining instruction, so the using instruction remains their owner and those stay strong.
+sub Brocken::Lindsay::IR::_weaken_ir_use {
+    my ( $values, $i ) = @_;
+    my $value = $values->[$i];
+    weaken( $values->[$i] ) if ref $value && $value->isa('Brocken::Lindsay::IR::Instruction');
+    return;
+}
+
+# A call to a module-owned function is a use: the module already owns the function, and a strong edge would let mutually
+# recursive functions keep each other alive. Synthetic extern declarations are not in any module, though, so the call
+# that names one is its only owner and that edge must stay strong.
+sub Brocken::Lindsay::IR::_weaken_function_use {
+    my ($slot) = @_;
+    my $function = $$slot;
+    return unless ref $function && $function->isa('Brocken::Lindsay::IR::Function');
+    weaken($$slot) if $function->module_owned;
+    return;
+}
+
 # Types
 class Brocken::Lindsay::IR::Type v0.0.1 {
     field $kind           : reader : param;            # 'int', 'float', 'ptr', 'void', 'dynamic', 'struct'
@@ -91,18 +113,31 @@ class Brocken::Lindsay::IR::RodataRef v0.0.1: isa(Brocken::Lindsay::IR::Value) {
     method as_string() {$label}
 };
 
+# A captured variable's storage. Instead of a stack alloca, a variable some nested closure closes over lives in a
+# heap cell whose payload sits at offset 0, so the closure keeps it alive after the declaring scope has returned.
+# `name` is the SSA value that holds the cell pointer, so `_lower_opnd` resolves it to that register exactly like an
+# alloca, and `allocated_type` is the payload type the cell holds, so `build_load`/`build_store` read and write the
+# payload with no extra indirection.
+class Brocken::Lindsay::IR::CellRef v0.0.1 : isa(Brocken::Lindsay::IR::Value) {
+    field $allocated_type : reader : param = undef;
+};
+
 class Brocken::Lindsay::IR::Instruction v0.0.1: isa(Brocken::Lindsay::IR::Value) {
     field $opcode   : reader : param;
     field $operands : reader : param = [];
     field $parent   : reader : param = undef;    # The Basic Block
+    field $file     : reader : param = '';
     field $line     : reader : param = 0;
     field $col      : reader : param = 0;
 
-    # `parent` points back at the block that owns this instruction, but the block already keeps the instruction alive
-    # through its instruction list. A strong reference here would close a cycle and keep the whole IR graph alive
-    # after the module is dropped, so every compile would leak the runtime it built. Weaken it to keep ownership
-    # one-way: the block owns the instruction.
-    ADJUST { weaken($parent) if defined $parent }
+    # `parent` points back at the block that owns this instruction, so it is weak. SSA operands are uses of other
+    # instructions rather than ownership of them, so instruction-valued operands are weak too; literal operands stay
+    # strong because this instruction is their only owner. Both rules keep the graph acyclic by construction.
+    ADJUST {
+        weaken($parent) if defined $parent;
+        Brocken::Lindsay::IR::_weaken_ir_use( $operands, $_ ) for 0 .. $#$operands;
+    }
+    method _set_parent($p) { $parent = $p; weaken($parent) if defined $parent; return; }
 
     method render() {
         my $res = $self->type->kind eq 'void' ? '' : ( $self->name // '%<anon>' ) . ' = ';
@@ -162,6 +197,10 @@ class Brocken::Lindsay::IR::Instruction::Ret v0.0.1: isa(Brocken::Lindsay::IR::I
 class Brocken::Lindsay::IR::Instruction::Call v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
     field $callee : reader : param;    # Brocken::Lindsay::IR::Function
 
+    # A module-owned callee is only used here; a strong edge would let mutually recursive functions keep each other
+    # alive. An extern declaration has no module, so this call remains its owner.
+    ADJUST { Brocken::Lindsay::IR::_weaken_function_use(\$callee) }
+
     method render() {
         my $args = join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
         my $res  = $self->type->kind eq 'void' ? '' : ( $self->name // '%<anon>' ) . ' = ';
@@ -169,8 +208,25 @@ class Brocken::Lindsay::IR::Instruction::Call v0.0.1: isa(Brocken::Lindsay::IR::
     }
 };
 
-class Brocken::Lindsay::IR::Instruction::Syscall v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+# An indirect call through a runtime function pointer -- the code pointer a closure value carries. `callee` is the IR
+# value holding the function address; `operands` are the arguments. There is no `Function` object, so the caller owns
+# arity and parameter typing (the closure pre-pass records them).
+class Brocken::Lindsay::IR::Instruction::CallIndirect v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    field $callee : reader : param;    # Brocken::Lindsay::IR::Value holding the function address
 
+    # An instruction-valued address is defined by some other block, which owns it; literal addresses stay strong.
+    ADJUST {
+        weaken($callee) if defined $callee && ref $callee && $callee->isa('Brocken::Lindsay::IR::Instruction');
+    }
+
+    method render() {
+        my $args = join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+        my $res  = $self->type->kind eq 'void' ? '' : ( $self->name // '%<anon>' ) . ' = ';
+        return sprintf '  %scall_indirect %s %s(%s)', $res, $self->type->as_string, $callee->as_string, $args;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::Syscall v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
     method render() {
         my $args = join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
         my $res  = $self->name // '%<anon>';
@@ -191,6 +247,29 @@ class Brocken::Lindsay::IR::Instruction::Unbox v0.0.1 : isa(Brocken::Lindsay::IR
     method render() {
         my $val = $self->operands->[0];
         return sprintf '  %s = unbox %s %s to %s', ( $self->name // '%<anon>' ), $val->type->as_string, $val->as_string, $self->type->as_string;
+    }
+};
+
+# Join two 64-bit halves into one 128-bit SSA value. A target's wide values are always represented as a `%name_lo` /
+# `%name_hi` pair, so each lowerer only has to get the two incoming words into those registers; this is not a numeric
+# operation and must not go through the ordinary widen/extend paths, which only know how to grow one scalar at a time.
+class Brocken::Lindsay::IR::Instruction::BuildI128 v0.0.1 : isa(Brocken::Lindsay::IR::Instruction) {
+
+    method render() {
+        my ( $lo, $hi ) = $self->operands->@*;
+        return sprintf '  %s = build_i128 %s %s, %s %s', ( $self->name // '%<anon>' ), $lo->type->as_string, $lo->as_string,
+            $hi->type->as_string, $hi->as_string;
+    }
+};
+
+# The mirror of BuildI128: expose one word of a wide SSA value as an ordinary i64 so it can be passed to a scalar runtime
+# helper. Word 0 is the low half, word 1 the high half. Like BuildI128 this is register plumbing, not arithmetic.
+class Brocken::Lindsay::IR::Instruction::I128Word v0.0.1 : isa(Brocken::Lindsay::IR::Instruction) {
+    field $word : reader : param;
+
+    method render() {
+        my ($wide) = $self->operands->@*;
+        return sprintf '  %s = i128_word %d, %s', ( $self->name // '%<anon>' ), $word, $wide->as_string;
     }
 };
 
@@ -233,8 +312,11 @@ class Brocken::Lindsay::IR::Instruction::FPToSI v0.0.1: isa(Brocken::Lindsay::IR
 class Brocken::Lindsay::IR::Instruction::Incref v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
 
     method render() {
-        my $val = $self->operands->[0];
-        return sprintf '  incref %s %s', $val->type->as_string, $val->as_string;
+        my $val  = $self->operands->[0];
+        my $heap = $self->operands->[1];
+        my $s    = sprintf '  incref %s %s', $val->type->as_string, $val->as_string;
+        $s .= sprintf ' [heap_base=%s]', $heap->as_string if $heap;
+        return $s;
     }
 };
 
@@ -252,6 +334,8 @@ class Brocken::Lindsay::IR::Instruction::Decref v0.0.1: isa(Brocken::Lindsay::IR
 class Brocken::Lindsay::IR::Instruction::FiberCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
     field $callee : reader : param;    # Brocken::Lindsay::IR::Function
 
+    ADJUST { Brocken::Lindsay::IR::_weaken_function_use(\$callee) }
+
     method render() {
         my $args = join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
         return sprintf '  %s = fiber_create @%s(%s)', ( $self->name // '%<anon>' ), $callee->name, $args;
@@ -260,6 +344,8 @@ class Brocken::Lindsay::IR::Instruction::FiberCreate v0.0.1: isa(Brocken::Lindsa
 
 class Brocken::Lindsay::IR::Instruction::IsolateCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
     field $callee : reader : param;    # Brocken::Lindsay::IR::Function
+
+    ADJUST { Brocken::Lindsay::IR::_weaken_function_use(\$callee) }
 
     method render() {
         my $args = join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
@@ -272,6 +358,333 @@ class Brocken::Lindsay::IR::Instruction::IsolateJoin v0.0.1: isa(Brocken::Lindsa
     method render() {
         my $isolate = $self->operands->[0];
         return sprintf '  isolate_join %s %s', $isolate->type->as_string, $isolate->as_string;
+    }
+};
+
+# Shared-memory threads reuse the isolate backend shape, so these subclass the isolate operations. Existing `isa`
+# checks keep emitting the native thread trampoline while the render spellings stay distinct in IR snapshots and tests.
+class Brocken::Lindsay::IR::Instruction::ThreadCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction::IsolateCreate) {
+    method render() {
+        my $args = join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+        return sprintf '  %s = thread_create @%s(%s)', ( $self->name // '%<anon>' ), $self->callee->name, $args;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::ThreadJoin v0.0.1: isa(Brocken::Lindsay::IR::Instruction::IsolateJoin) {
+    method render() {
+        my $thread = $self->operands->[0];
+        return sprintf '  %s = thread_join %s %s', ( $self->name // '%<anon>' ), $thread->type->as_string, $thread->as_string;
+    }
+};
+
+# The checked form of join writes the worker's raw result word and optional exception box into caller-provided slots
+# instead of returning the raw thread status word. It stays a ThreadJoin subclass so native backends keep the shared
+# record path while Wasm rejects it with the same shared-memory diagnostic.
+class Brocken::Lindsay::IR::Instruction::ThreadJoinResult v0.0.1: isa(Brocken::Lindsay::IR::Instruction::ThreadJoin) {
+    method render() {
+        my ( $thread, $value_slot, $exception_slot ) = $self->operands->@*;
+        return sprintf '  thread_join_result %s %s, %s, %s', $thread->type->as_string, $thread->as_string,
+            $value_slot->as_string, $exception_slot->as_string;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::ThreadDetach v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method render() {
+        my $thread = $self->operands->[0];
+        return sprintf '  thread_detach %s %s', $thread->type->as_string, $thread->as_string;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::ThreadId v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method render() {
+        return sprintf '  %s = thread_id', ( $self->name // '%<anon>' );
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::ThreadYield v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method render() {
+        return '  thread_yield';
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::ThreadSleep v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method render() {
+        my $args = join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+        return sprintf '  thread_sleep %s', $args;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::ThreadIsAlive v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method render() {
+        my $thread = $self->operands->[0];
+        return sprintf '  %s = thread_is_alive %s %s', ( $self->name // '%<anon>' ), $thread->type->as_string, $thread->as_string;
+    }
+};
+
+# Process-owned mutex handles. A distinct instruction family keeps hand-built IR rejectable on Wasm in the same place
+# as the other shared-memory operations, while native backends lower all three to the platform sync primitives.
+class Brocken::Lindsay::IR::Instruction::MutexOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method _render_operands() {
+        return join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::MutexCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction::MutexOp) {
+    method render() {
+        return sprintf '  %s = mutex_create', ( $self->name // '%<anon>' );
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::MutexAcquire v0.0.1: isa(Brocken::Lindsay::IR::Instruction::MutexOp) {
+    method render() {
+        return sprintf '  mutex_acquire %s', $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::MutexRelease v0.0.1: isa(Brocken::Lindsay::IR::Instruction::MutexOp) {
+    method render() {
+        return sprintf '  mutex_release %s', $self->_render_operands;
+    }
+};
+
+# Process-owned condition variables. The distinct instruction family lets Wasm reject the whole condvar domain before
+# opcode dispatch, while native backends lower create/wait/signal/broadcast to the platform's condition-variable calls.
+# Wait carries both the condvar and the exact mutex handle held by the enclosing `lock`.
+class Brocken::Lindsay::IR::Instruction::CondvarOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method _render_operands() {
+        return join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::CondvarCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction::CondvarOp) {
+    method render() {
+        return sprintf '  %s = condvar_create', ( $self->name // '%<anon>' );
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::CondvarWait v0.0.1: isa(Brocken::Lindsay::IR::Instruction::CondvarOp) {
+    method render() {
+        return sprintf '  condvar_wait %s', $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::CondvarSignal v0.0.1: isa(Brocken::Lindsay::IR::Instruction::CondvarOp) {
+    method render() {
+        return sprintf '  condvar_signal %s', $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::CondvarBroadcast v0.0.1: isa(Brocken::Lindsay::IR::Instruction::CondvarOp) {
+    method render() {
+        return sprintf '  condvar_broadcast %s', $self->_render_operands;
+    }
+};
+
+# Process-owned reader-writer locks. A separate instruction family keeps Wasm rejection total and lets native backends
+# choose the shared or exclusive primitive from the opcode without carrying source types into code generation.
+class Brocken::Lindsay::IR::Instruction::RwLockOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method _render_operands() {
+        return join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::RwLockCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction::RwLockOp) {
+    method render() {
+        return sprintf '  %s = rwlock_create', ( $self->name // '%<anon>' );
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::RwLockReadLock v0.0.1: isa(Brocken::Lindsay::IR::Instruction::RwLockOp) {
+    method render() {
+        return sprintf '  rwlock_read_lock %s', $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::RwLockReadUnlock v0.0.1: isa(Brocken::Lindsay::IR::Instruction::RwLockOp) {
+    method render() {
+        return sprintf '  rwlock_read_unlock %s', $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::RwLockWriteLock v0.0.1: isa(Brocken::Lindsay::IR::Instruction::RwLockOp) {
+    method render() {
+        return sprintf '  rwlock_write_lock %s', $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::RwLockWriteUnlock v0.0.1: isa(Brocken::Lindsay::IR::Instruction::RwLockOp) {
+    method render() {
+        return sprintf '  rwlock_write_unlock %s', $self->_render_operands;
+    }
+};
+
+# Process-owned barriers. A separate instruction family keeps Wasm rejection total and lets native backends choose
+# the platform primitive from the opcode while carrying the participant count on create.
+class Brocken::Lindsay::IR::Instruction::BarrierOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method _render_operands() {
+        return join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::BarrierCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction::BarrierOp) {
+    method render() {
+        return sprintf '  %s = barrier_create %s', ( $self->name // '%<anon>' ), $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::BarrierWait v0.0.1: isa(Brocken::Lindsay::IR::Instruction::BarrierOp) {
+    method render() {
+        return sprintf '  barrier_wait %s', $self->_render_operands;
+    }
+};
+
+# Typed once objects. A distinct instruction family keeps Wasm rejection total and lets native backends lower the
+# claim/publish protocol to mutex/condvar calls without importing a platform-specific once primitive.
+class Brocken::Lindsay::IR::Instruction::OnceOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method _render_operands() {
+        return join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::OnceCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction::OnceOp) {
+    method render() {
+        return sprintf '  %s = once_create', ( $self->name // '%<anon>' );
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::OnceEnter v0.0.1: isa(Brocken::Lindsay::IR::Instruction::OnceOp) {
+    method render() {
+        return sprintf '  %s = once_enter %s', ( $self->name // '%<anon>' ), $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::OnceFinish v0.0.1: isa(Brocken::Lindsay::IR::Instruction::OnceOp) {
+    method render() {
+        return sprintf '  once_finish %s', $self->_render_operands;
+    }
+};
+
+# Typed semaphores. Create carries the initial permit count; wait and post carry only the process-owned handle.
+class Brocken::Lindsay::IR::Instruction::SemaphoreOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    method _render_operands() {
+        return join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::SemaphoreCreate v0.0.1: isa(Brocken::Lindsay::IR::Instruction::SemaphoreOp) {
+    method render() {
+        return sprintf '  %s = semaphore_create %s', ( $self->name // '%<anon>' ), $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::SemaphoreWait v0.0.1: isa(Brocken::Lindsay::IR::Instruction::SemaphoreOp) {
+    method render() {
+        return sprintf '  semaphore_wait %s', $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::SemaphorePost v0.0.1: isa(Brocken::Lindsay::IR::Instruction::SemaphoreOp) {
+    method render() {
+        return sprintf '  semaphore_post %s', $self->_render_operands;
+    }
+};
+
+# Shared-memory atomic scalar operations. The order is part of the IR value rather than encoded in the opcode so a
+# backend can lower relaxed/acquire/release/acq_rel/seq_cst independently while snapshots stay readable.
+class Brocken::Lindsay::IR::Instruction::AtomicOp v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    field $order : reader : param;
+    field $element_type : reader : param = undef;
+
+    method _render_operands() {
+        return join ', ', map { $_->type->as_string . ' ' . $_->as_string } $self->operands->@*;
+    }
+
+    # Store/fence instructions are `void`, so their element type comes from the value operand (or i64 for a fence).
+    # This is also what the native emitter uses to pick load/store width and signedness.
+    method value_type() {
+        return $self->element_type if defined $self->element_type;
+        my $type = $self->type;
+        return $type if $type && $type->kind ne 'void';
+        my $value = $self->operands->[2];
+        return $value->type if $value && $value->type;
+        return Brocken::Lindsay::IR::Type::i64();
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicLoadI64 v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  %s = atomic_load_i64 %s, %s',
+            ( $self->name // '%<anon>' ), $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicStoreI64 v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  atomic_store_i64 %s, %s', $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicExchangeI64 v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  %s = atomic_exchange_i64 %s, %s',
+            ( $self->name // '%<anon>' ), $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicCmpxchgI64 v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  %s = atomic_cmpxchg_i64 %s, %s',
+            ( $self->name // '%<anon>' ), $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicFetchAddI64 v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  %s = atomic_fetch_add_i64 %s, %s',
+            ( $self->name // '%<anon>' ), $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicFence v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  atomic_fence %s', $self->order;
+    }
+};
+
+# Typed `Atomic<T>` counterparts. They share the lock-serialized native emitter with the six legacy i64 classes; the
+# element type is carried on the instruction result (or store value) so each backend can choose the right memory width.
+class Brocken::Lindsay::IR::Instruction::AtomicLoad v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  %s = atomic_load.%s %s, %s',
+            ( $self->name // '%<anon>' ), $self->value_type->as_string, $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicStore v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  atomic_store.%s %s, %s',
+            $self->value_type->as_string, $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicExchange v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  %s = atomic_exchange.%s %s, %s',
+            ( $self->name // '%<anon>' ), $self->value_type->as_string, $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicCmpxchg v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  %s = atomic_cmpxchg.%s %s, %s',
+            ( $self->name // '%<anon>' ), $self->value_type->as_string, $self->order, $self->_render_operands;
+    }
+};
+
+class Brocken::Lindsay::IR::Instruction::AtomicFetchAdd v0.0.1: isa(Brocken::Lindsay::IR::Instruction::AtomicOp) {
+    method render() {
+        return sprintf '  %s = atomic_fetch_add.%s %s, %s',
+            ( $self->name // '%<anon>' ), $self->value_type->as_string, $self->order, $self->_render_operands;
     }
 };
 
@@ -289,6 +702,25 @@ class Brocken::Lindsay::IR::Instruction::FiberYield v0.0.1: isa(Brocken::Lindsay
     method render() {
         my $val = $self->operands->[0];
         return sprintf '  %s = fiber_yield %s %s', ( $self->name // '%<anon>' ), $val->type->as_string, $val->as_string;
+    }
+};
+
+# Return from a fiber body. The operand is the boxed result handed to the parent; after the switch the instruction
+# yields the next value the parent transfers in, which lets a generated wrapper loop on `fiber_yield undef`.
+class Brocken::Lindsay::IR::Instruction::FiberReturn v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+
+    method render() {
+        my $val = $self->operands->[0];
+        return sprintf '  %s = fiber_return %s %s', ( $self->name // '%<anon>' ), $val->type->as_string, $val->as_string;
+    }
+};
+
+# Read the completion bit of a fiber. Used by the generated implementation of Brocken::fiber_await.
+class Brocken::Lindsay::IR::Instruction::FiberDone v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+
+    method render() {
+        my $fiber = $self->operands->[0];
+        return sprintf '  %s = fiber_done %s %s', ( $self->name // '%<anon>' ), $fiber->type->as_string, $fiber->as_string;
     }
 };
 
@@ -311,7 +743,8 @@ class Brocken::Lindsay::IR::Instruction::ChanCreate v0.0.1: isa(Brocken::Lindsay
 
     method render() {
         my $capacity = $self->operands->[0];
-        return sprintf '  %s = chan_create %s %s', ( $self->name // '%<anon>' ), $capacity->type->as_string, $capacity->as_string;
+        return sprintf '  %s = %s %s %s', ( $self->name // '%<anon>' ), ( $self->opcode // 'chan_create' ),
+            $capacity->type->as_string, $capacity->as_string;
     }
 }
 ;
@@ -362,13 +795,20 @@ class Brocken::Lindsay::IR::Instruction::FrameAddr v0.0.1: isa(Brocken::Lindsay:
         return sprintf '  %s = frame_addr %s', ( $self->name // '%<anon>' ), $self->type->as_string;
     }
 };
+class Brocken::Lindsay::IR::Instruction::FuncAddr v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
+    field $target : reader : param;    # function symbol name
 
+    method render() {
+        return sprintf '  %s = func_addr @%s', ( $self->name // '%<anon>' ), $target;
+    }
+};
 class Brocken::Lindsay::IR::Instruction::Phi v0.0.1: isa(Brocken::Lindsay::IR::Instruction) {
     field $incoming : reader : param = [];    # Array of [Value, Block]
 
     ADJUST {
         if ($incoming) {
             for my $i ( 0 .. $#{$incoming} ) {
+                Brocken::Lindsay::IR::_weaken_ir_use( $incoming->[$i], 0 );
                 weaken($incoming->[$i][1]) if defined $incoming->[$i][1];
             }
         }
@@ -380,8 +820,10 @@ class Brocken::Lindsay::IR::Instruction::Phi v0.0.1: isa(Brocken::Lindsay::IR::I
     }
 
     method add_incoming( $val, $block ) {
-        weaken($block) if defined $block;
-        push $incoming->@*, [ $val, $block ];
+        my $pair = [ $val, $block ];
+        Brocken::Lindsay::IR::_weaken_ir_use( $pair, 0 );
+        weaken($pair->[1]) if defined $pair->[1];
+        push $incoming->@*, $pair;
     }
 };
 
@@ -454,6 +896,7 @@ class Brocken::Lindsay::IR::Block v0.0.1 {
     # through its block list. Weaken it for the same reason as an instruction's parent: a strong back-reference would
     # leak the whole IR graph when the module is dropped.
     ADJUST { weaken($parent) if defined $parent }
+    method _set_parent($p) { $parent = $p; weaken($parent) if defined $parent; return; }
 
     method append_inst($inst) {
         push $instructions->@*, $inst;
@@ -512,8 +955,37 @@ class Brocken::Lindsay::IR::Function v0.0.1{
     # `params`, so the flag is what tells the x86-64 lowering to set `al`.
     field $variadic : reader : param = 0;
     field $blocks   : reader = [];
+
+    # Static unwinding facts attached by Katsuro and consumed by the native codegen/linker. Each region records the
+    # IR block names that make up a protected body plus its landing block and the lexical actions it reaches. Keeping
+    # the names rather than byte offsets here lets codegen resolve labels after register allocation and encoding.
+    field $unwind_regions : reader : param = [];
+
+    # Set by Katsuro when the source program uses a table-driven native dispatcher. The stack-guard cold path needs this
+    # to tell a compiler-generated program (which has the runtime's raise helper) from a hand-built IR function that must
+    # stay runtime-free and keep the SJLJ longjmp path.
+    field $native_eh : reader : param = 0;
+
+    # An Affix-style foreign binding. `is_foreign` makes a call site enforce CAP_FFI and unbox pointer arguments;
+    # `foreign_library` travels through Jenny into the linker so a symbol can be routed to the right shared library.
+    field $is_foreign      : reader : param = 0;
+    field $foreign_library : reader : param = undef;
+
+    # Set by Module::add_function. Call instructions use this to tell an owned function (weak use edge) from a synthetic
+    # extern declaration that nothing else owns (strong edge).
+    field $module_owned : reader = 0;
+    method mark_module_owned() { $module_owned = 1 }
+
     method set_return_type($t) { $return_type = $t }
     method set_blocks($b)      { $blocks      = $b }
+    method set_unwind_regions($r) { $unwind_regions = $r }
+    method set_native_eh($v)      { $native_eh = $v ? 1 : 0 }
+    method add_unwind_region($r)  { push $unwind_regions->@*, $r }
+    method add_block($block) {
+        $block->_set_parent($self);
+        push $blocks->@*, $block;
+        return $block;
+    }
 
     method append_block($name) {
         my $bb = Brocken::Lindsay::IR::Block->new( name => $name, parent => $self );
@@ -543,6 +1015,20 @@ class Brocken::Lindsay::IR::Function v0.0.1{
 class Brocken::Lindsay::IR::Module v0.0.1 {
     field $name : reader : param = 'main';
     field $functions : reader = [];
+
+    # A leading prefix of functions can be shared with other modules (the lowered core is one per process). Passes such
+    # as Perceus use this boundary to leave snapshot runtime IR untouched. It is no longer a teardown contract: the
+    # graph is acyclic, so ordinary refcounting decides the lifetime of every function.
+    field $_retained = 0;
+    method retained()        { return $_retained }
+    method retain_first($n)  { $_retained = $n }
+
+    # Middle-end ownership facts inferred by Katsuro's Perceus pass. They are metadata only: the pass has already
+    # rewritten the RC instructions by the time this is set, so later stages just see fewer incref/decref calls.
+    field $_perceus_annotations = {};
+    method perceus_annotations()          { return $_perceus_annotations }
+    method set_perceus_annotations($v)    { $_perceus_annotations = $v; return }
+
     field $_class_info = {};
     method class_info         { return $_class_info }
     method set_class_info($v) { $_class_info = $v }
@@ -554,40 +1040,16 @@ class Brocken::Lindsay::IR::Module v0.0.1 {
     method set_package_versions($v) { $_package_versions = $v }
 
     method add_function($func) {
+        $func->mark_module_owned;
         push $functions->@*, $func;
         return $func;
     }
+    method _set_functions($fns) { $functions = $fns; return; }
 
-    # Release the IR graph so Perl can reclaim it. Blocks point back at their function and instructions at their
-    # block, and a branch, call or phi instruction references other blocks and functions, so a finished module is a
-    # web of reference cycles that refcounting alone cannot collect. Every caller that builds a module in a loop (the
-    # test harness, the fuzzer) drops it through here once the module has been consumed, or each compiled program
-    # leaks its whole graph. The module itself stays usable for its class info, rodata and package versions.
-    method release() {
-        for my $func ( $functions->@* ) {
-            next unless $func;
-            for my $block ( $func->blocks->@* ) {
-                next unless $block;
-                my $insts = $block->instructions;
-                @$insts = ();
-            }
-            $func->set_blocks( [] );
-        }
-        return;
-    }
-
-    # A caller that keeps the module alive is unaffected, but one that only holds it for the duration of a compile --
-    # a test that inspects a single subtest and drops it, or any other short-lived use -- frees the graph here instead
-    # of leaking it. `release` is idempotent, so an explicit `release` before the drop is harmless.
-    #
-    # A module still referenced at program exit is torn down during global destruction, where the objects it points at
-    # may already be gone; traversing the graph then only warns, and the memory is about to be reclaimed regardless, so
-    # leave it alone there and only clean up on an ordinary scope exit.
-    method DESTROY() {
-        return if ${^GLOBAL_PHASE} eq 'DESTRUCT';
-        $self->release;
-        return;
-    }
+    # The graph is acyclic by construction: modules own functions, functions own blocks, and blocks own instructions,
+    # while every edge back into that tree (parents, branch targets, SSA uses, call targets and phi incoming blocks) is
+    # weak. Calls to unowned extern declarations stay strong because those declarations are not in the ownership tree.
+    # Perl therefore reclaims a finished module through ordinary refcounting; callers do not need to tear it down.
 
     method as_string() {
         my $out = "; ModuleID = '$name'\n\n";

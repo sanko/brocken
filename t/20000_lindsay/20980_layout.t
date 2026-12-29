@@ -131,7 +131,7 @@ subtest 'desc not present when omitted' => sub {
 # ICB field list produces expected layout
 subtest 'ICB layout matches committed offsets' => sub {
     require Brocken::ICB;
-    is Brocken::ICB::SIZE(), 168, 'ICB size=168';
+    is Brocken::ICB::SIZE(), 320, 'ICB size=320';
     my @expected = (
         [ 'HEAP_CURSOR',             0 ],
         [ 'CURRENT_FCB',             8 ],
@@ -153,7 +153,26 @@ subtest 'ICB layout matches committed offsets' => sub {
         [ 'THROWN_VALUE',            136 ],
         [ 'FREE_BIG_HEAD',           144 ],
         [ 'STACK_LIMIT',             152 ],
-        [ 'SUSPECT_COUNT',           160 ]
+        [ 'SUSPECT_COUNT',           160 ],
+        [ 'ARENA_SIZE',              168 ],
+        [ 'LOS_HEAD',                176 ],
+        [ 'PROCESS_ARGC',            184 ],
+        [ 'PROCESS_ARGV',            192 ],
+        [ 'PROCESS_ENVC',            200 ],
+        [ 'PROCESS_ENVP',            208 ],
+        [ 'PROCESS_ARGV_VALUE',      216 ],
+        [ 'PROCESS_ENV_VALUE',       224 ],
+        [ 'STATE_TABLE',             232 ],
+        [ 'UNWIND_IP',               240 ],
+        [ 'UNWIND_FP',               248 ],
+        [ 'UNWIND_LANDING',          256 ],
+        [ 'UNWIND_FRAME_SIZE',       264 ],
+        [ 'UNWIND_ACTION',           272 ],
+        [ 'UNWIND_EXCEPTION',        280 ],
+        [ 'SHARED_HEAP',             288 ],
+        [ 'SHARED_LOCK_OWNER',       296 ],
+        [ 'SHARED_LOCK_DEPTH',       304 ],
+        [ 'THREAD_ID',               312 ]
     );
     for my $e (@expected) {
         my ( $name, $offset ) = @$e;
@@ -161,11 +180,23 @@ subtest 'ICB layout matches committed offsets' => sub {
         my $val = &{"Brocken::ICB::$name"}();
         is $val, $offset, "ICB $name = $offset";
     }
-    is Brocken::ICB::ERR_OK(),       0, 'ERR_OK=0';
-    is Brocken::ICB::ERR_OOM(),      1, 'ERR_OOM=1';
-    is Brocken::ICB::ERR_NO_FUEL(),  2, 'ERR_NO_FUEL=2';
-    is Brocken::ICB::ERR_SECURITY(), 3, 'ERR_SECURITY=3';
-    is Brocken::ICB::ERR_THROW(),    5, 'ERR_THROW=5';
+    is Brocken::ICB::ERR_OK(),        0, 'ERR_OK=0';
+    is Brocken::ICB::ERR_OOM(),       1, 'ERR_OOM=1';
+    is Brocken::ICB::ERR_NO_FUEL(),   2, 'ERR_NO_FUEL=2';
+    is Brocken::ICB::ERR_SECURITY(),  3, 'ERR_SECURITY=3';
+    is Brocken::ICB::ERR_THROW(),     5, 'ERR_THROW=5';
+    is Brocken::ICB::ERR_CANCELLED(), 7, 'ERR_CANCELLED=7';
+
+    # The runtime's block geometry resolves to these through the Brocken::* intrinsics in the lowerer.
+    is Brocken::ICB::BLOCK_SIZE(),              32768, 'BLOCK_SIZE=32768';
+    is Brocken::ICB::BLOCK_LIVE_COUNT_OFFSET(), 32752, 'BLOCK_LIVE_COUNT_OFFSET=32752';
+    is Brocken::ICB::BLOCK_NEXT_FREE_OFFSET(),  32760, 'BLOCK_NEXT_FREE_OFFSET=32760';
+
+    # Shared state blocks reuse the header tail for the process mutex; re-entrancy state stays on each private ICB view.
+    is Brocken::ICB::SHARED_LOCK(),       184, 'SHARED_LOCK=184';
+    is Brocken::ICB::SHARED_LOCK_OWNER(), 296, 'SHARED_LOCK_OWNER=296';
+    is Brocken::ICB::SHARED_LOCK_DEPTH(), 304, 'SHARED_LOCK_DEPTH=304';
+    is Brocken::ICB::THREAD_ID(),         312, 'THREAD_ID=312';
 };
 
 # error on missing name/type

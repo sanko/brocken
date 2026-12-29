@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Lindsay;
 use Brocken::Jenny::Linker::MachO;
 no warnings qw[experimental::class experimental::builtin portable];
@@ -26,7 +27,7 @@ use feature qw[class];
     ok -e $output_file, 'Mach-O executable created successfully';
 SKIP: {
         skip 'Mach-O binary execution test requires macOS (x64 or ARM64)', 1 unless $platform->is_macos;
-        system($output_file);
+        run_status($output_file, expected_exit => 42);
         my $exit_code = $? >> 8;
         is $exit_code, 42, 'Standalone Mach-O binary executed natively and returned the correct exit code!';
     }
@@ -100,7 +101,7 @@ sub _macho_sections {
 }
 
 sub _macho_entry_exit_target {
-    my ( $path, $platform ) = @_;
+    my ( $path, $platform, $esize ) = @_;
     my $sec = _macho_sections($path);
     my ( $addr, $off ) = ( $sec->{__text}{addr}, $sec->{__text}{off} );
     open my $fh, '<:raw', $path or die $!;
@@ -108,19 +109,46 @@ sub _macho_entry_exit_target {
     my $d = <$fh>;
     close $fh;
     if ( $platform->is_arm64 ) {
-        my $adrp  = unpack 'V', substr( $d, $off + 12, 4 );
-        my $immlo = ( $adrp >> 29 ) & 3;
-        my $immhi = ( $adrp >> 5 ) & 0x7FFFF;
-        my $imm   = ( $immhi << 2 ) | $immlo;
+        my $adrp_off = $esize - 16;
+        my $ldr_off  = $esize - 12;
+        my $adrp     = unpack 'V', substr( $d, $off + $adrp_off, 4 );
+        my $immlo    = ( $adrp >> 29 ) & 3;
+        my $immhi    = ( $adrp >> 5 ) & 0x7FFFF;
+        my $imm      = ( $immhi << 2 ) | $immlo;
         $imm -= 0x200000 if $imm & 0x100000;
-        my $page  = ( ( $addr + 12 ) & ~0xFFF ) + ( $imm << 12 );
-        my $ldr   = unpack 'V', substr( $d, $off + 16, 4 );
+        my $page  = ( ( $addr + $adrp_off ) & ~0xFFF ) + ( $imm << 12 );
+        my $ldr   = unpack 'V', substr( $d, $off + $ldr_off, 4 );
         my $imm12 = ( $ldr >> 10 ) & 0xFFF;
         return $page + ( $imm12 << 3 );
     }
-    my $disp = unpack 'l<', substr( $d, $off + 24, 4 );
-    return $addr + 28 + $disp;
+    my $rip_off  = $esize - 2;
+    my $disp_off = $esize - 6;
+    my $disp     = unpack 'l<', substr( $d, $off + $disp_off, 4 );
+    return $addr + $rip_off + $disp;
 }
+# LC_MAIN invokes the entry point like C `main`, with argc/argv in registers. A stub that reads them from the initial
+# stack instead picks up garbage and later faults while it builds @ARGV or %ENV.
+subtest 'Mach-O entry stub reads argc/argv from the LC_MAIN registers' => sub {
+    my $tmp = Brocken->new->tmpdir;
+    require Brocken::Jenny::Codegen::ARM64::Inst;
+    my $arm = Brocken::Katsuro::Platform::parse('aarch64-apple-darwin-macho');
+    my $x64 = Brocken::Katsuro::Platform::parse('x86_64-apple-darwin-macho');
+
+    my $arm_stub = Brocken::Jenny::Linker::MachO->new->_build_entry_stub( $arm, {}, 0x1000, 0x4000 );
+    my @arm_words = unpack 'V13', $arm_stub;
+    is $arm_words[3], Brocken::Jenny::Codegen::ARM64::Inst::str_64( 0, 3, Brocken::ICB::PROCESS_ARGC() ),
+        'arm64 stores x0 as argc';
+    is $arm_words[4], Brocken::Jenny::Codegen::ARM64::Inst::str_64( 1, 3, Brocken::ICB::PROCESS_ARGV() ),
+        'arm64 stores x1 as argv';
+    is $arm_words[8], Brocken::Jenny::Codegen::ARM64::Inst::bl(20), 'arm64 calls the entry five words after the bl';
+
+    my $x64_stub = Brocken::Jenny::Linker::MachO->new->_build_entry_stub( $x64, {}, 0x1000, 0x4000 );
+    is substr( $x64_stub, 0, 6 ), pack( 'C6', 0x4C, 0x8B, 0xC7, 0x4C, 0x8B, 0xCE ),
+        'x86-64 saves rdi/rsi before reusing them';
+    like $x64_stub, qr/\x48\x89\x87/, 'x86-64 stores argc with [rdi+disp32]';
+    unlike $x64_stub, qr/\x49\x89\x87/, 'x86-64 does not store through r15';
+    unlink glob "$tmp/*";
+};
 subtest 'Mach-O entry-stub exit() GOT reference survives a .got shift' => sub {
     my $tmp = Brocken->new->tmpdir;
     for my $triple (qw[x86_64-apple-darwin-macho aarch64-apple-darwin-macho]) {
@@ -136,11 +164,11 @@ subtest 'Mach-O entry-stub exit() GOT reference survives a .got shift' => sub {
         # .__const (and hence .got) a page while the already-emitted entry stub still holds the pre-shift RVA.
         for my $pad ( ( $page - $esize - $stub - 2 ) .. ( $page - $esize + 2 ) ) {
             my $funcs
-                = [ { name => '_BROCKEN_ENTRY', bytes => "\x90" x $pad, fixups => [ { type => 'call_rel32', target => 'puts', offset => 0 } ], } ];
+                = [ { name => '_BROCKEN_ENTRY', bytes => "\x90" x $pad, fixups => [ { type => 'call_rel32', target => 'puts', offset => 0 } ] } ];
             my $lnk = Brocken::Jenny::Linker::MachO->new();
             $lnk->write_executable( $out, $funcs, $platform );
             my $sec    = _macho_sections($out);
-            my $target = _macho_entry_exit_target( $out, $platform );
+            my $target = _macho_entry_exit_target( $out, $platform, $esize );
             my $got    = $sec->{__got};
             push @bad, sprintf( 'pad=%#x target=%#x not in .got [%#x,%#x)', $pad, $target, $got->{addr}, $got->{addr} + $got->{size} )
                 unless $target >= $got->{addr} && $target < $got->{addr} + $got->{size};
@@ -148,6 +176,20 @@ subtest 'Mach-O entry-stub exit() GOT reference survives a .got shift' => sub {
         is \@bad, [], "$triple: entry exit() reference lands inside .got across the page boundary";
     }
     unlink glob "$tmp/entry_got_*";
+};
+subtest 'arbitrary Mach-O dylibs are rejected' => sub {
+    my $platform = Brocken::Katsuro::Platform::parse('x86_64-apple-darwin-macho');
+    my $linker   = Brocken::Jenny::Linker::MachO->new();
+    my $tmp      = Brocken->new->tmpdir . '/affix_dylib_macho';
+    my $funcs    = [
+        {   name   => '_BROCKEN_ENTRY',
+            bytes  => "\xE8" . ( "\0" x 4 ) . "\xC3",
+            fixups => [ { type => 'call_rel32', target => 'pow', offset => 1, library => 'libX.dylib' } ]
+        }
+    ];
+    eval { $linker->write_executable( $tmp, $funcs, $platform ) };
+    like( $@, qr/unsupported foreign library/, 'an unbound dylib fails instead of being bound to libSystem' );
+    unlink $tmp;
 };
 #
 done_testing;

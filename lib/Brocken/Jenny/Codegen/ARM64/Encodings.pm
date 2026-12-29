@@ -30,7 +30,7 @@ package Brocken::Jenny::Codegen::ARM64::Encodings v0.0.1 {
                 FLDR_32_REG FLDR_64_REG FSTR_32_REG FSTR_64_REG
                 CMP_REG CSINC
                 FABS_32 FNEG_32 FSQRT_32 FMOV_32
-                FMOV_GP2F_32 FMOV_GP2F_64
+                FMOV_GP2F_32 FMOV_GP2F_64 FMOV_F2GP_32 FMOV_F2GP_64
                 FCMP_32 FCMP_64 FP_SZ
                 FADD FSUB FMUL FDIV FMIN FMAX
                 SCVTF_D_X FCVTZS_X_D
@@ -197,6 +197,8 @@ package Brocken::Jenny::Codegen::ARM64::Encodings v0.0.1 {
         FMOV_32      => 0x1E204000,    # FMOV 32:  000 11110 00 10 0000 010000 Rn Rd
         FMOV_GP2F_32 => 0x1E270000,    # FMOV GP->FP (32): 000 11110 01 0 10001 0 Rm 00000 Rd
         FMOV_GP2F_64 => 0x9E670000,    # FMOV GP->FP (64): 100 11110 01 0 10001 0 Rm 00000 Rd
+        FMOV_F2GP_32 => 0x1E260000,    # FMOV FP->GP (32): 000 11110 01 1 10000 0 Rn 00000 Rd
+        FMOV_F2GP_64 => 0x9E660000,    # FMOV FP->GP (64): 100 11110 01 1 10000 0 Rn 00000 Rd
         FABS_32      => 0x1E20C000,    # FABS:  000 11110 00 10 0000 110000 Rn Rd
         FNEG_32      => 0x1E214000,    # FNEG:  000 11110 00 10 0001 010000 Rn Rd
         FSQRT_32     => 0x1E21C000,    # FSQRT: 000 11110 00 10 0011 110000 Rn Rd

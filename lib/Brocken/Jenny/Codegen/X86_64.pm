@@ -6,6 +6,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
     use List::Util ();
     use Brocken::Katsuro::Platform;
     use Brocken::Jenny::Lowerer::X86_64;
+    use Brocken::Jenny::Codegen ();
     use Brocken::Jenny::RegAlloc;
     use Brocken::Jenny::MIR;
     use Brocken::Jenny::StackGuard;
@@ -13,12 +14,30 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
     use Brocken::ICB;
     use Brocken::Jenny::Codegen::X86_64::Encodings qw[:all];
     field $platform : param;
+    field $output : param = {};
+    field $core_cache_token : param = '';
+
+    method set_core_cache_token ($token = '') { $core_cache_token = defined $token ? $token : ''; }
 
     sub _is_core_runtime_func($func) {
         my $name = ref($func) ? $func->name : $func;
         return 0 unless $name =~ /^Brocken::Runtime::/;
         return 0 if $name     =~ /^Brocken::Runtime::gc_(?:scan|restore|destroy)_class$/;
         return 1;
+    }
+
+    # ELF uses libgcc's personality; PE uses Windows SEH. Other x86-64 targets keep the SJLJ dispatcher, so their core
+    # runtime must not emit either family of native helpers.
+    method _native_eh_kind () {
+        return Brocken::Jenny::Codegen::_native_eh_kind($platform);
+    }
+
+    method _native_eh_active () {
+        return $self->_native_eh_kind ? 1 : 0;
+    }
+
+    method _is_native_eh_helper ($func) {
+        return Brocken::Jenny::Codegen::_is_native_eh_helper( $func, $platform );
     }
 
     sub _clone_x86_blob($blob) {
@@ -32,12 +51,95 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
             ],
             alloca_map => { $blob->{alloca_map}->%* },
             source_map => { $blob->{source_map}->%* },
+            label_map  => { ( $blob->{label_map} // {} )->%* },
+            unwind     => {
+                %{ $blob->{unwind} // {} },
+                frame => {
+                    %{ ( $blob->{unwind}{frame} // {} ) },
+                    cfa_rows => [
+                        map {
+                            {%$_}
+                        } ( $blob->{unwind}{frame}{cfa_rows} // [] )->@*
+                    ],
+                    saved_regs => [
+                        map {
+                            {%$_}
+                        } ( $blob->{unwind}{frame}{saved_regs} // [] )->@*
+                    ]
+                },
+                regions => [
+                    map {
+                        {
+                            %$_, ranges => [
+                                map {
+                                    {%$_}
+                                } $_->{ranges}->@*
+                            ]
+                        }
+                    } ( $blob->{unwind}{regions} // [] )->@*
+                ]
+            },
+            line_locs => [
+                map {
+                    {%$_}
+                } ( $blob->{line_locs} // [] )->@*
+            ]
         };
+    }
+
+    # Win64's language handler must restore caller-saved registers itself: UNWIND_INFO cannot describe them, yet a
+    # landing block can still hold one in a physical register across the throwing call. The same spill layout that ELF
+    # publishes as CFA saves is encoded into each PE scope site so the SEH helper can reload it.
+    # rax is the return register and is never spilled, so the allocator's saved list starts at rcx. The mask indices
+    # must match that list exactly or every restored register comes from its neighbour's slot.
+    my %X64_CALLER_REG_BIT = ( rcx => 1, rdx => 2, r8 => 4, r9 => 8, r10 => 16, r11 => 32 );
+
+    # Resolve Katsuro's block-name EH facts to machine-code offsets once encoding is complete. Keeping this separate
+    # from lowering matters because nested bodies can append blocks after the landing pad was allocated.
+    method _attach_unwind_regions( $blob, $ir_func ) {
+        my $regions = $ir_func->unwind_regions // [];
+        return unless @$regions;
+        my $labels   = $blob->{label_map}                         // {};
+        my $cs       = $blob->{unwind}{caller_save}               // {};
+        my $cs_base  = $cs->{base}                                // 0;
+        my $cs_shift = $blob->{unwind}{frame}{caller_stack_shift} // 0;
+        my $cs_mask  = 0;
+        for my $reg ( ( $cs->{regs} // [] )->@* ) {
+            $cs_mask |= $X64_CALLER_REG_BIT{$reg} // 0;
+        }
+        my @offsets = sort { $a <=> $b } values $labels->%*;
+        my @resolved;
+        for my $region (@$regions) {
+            my @ranges;
+            for my $name ( $region->{body_blocks}->@* ) {
+                next unless exists $labels->{$name};
+                my $start = $labels->{$name};
+                my ($end) = grep { $_ > $start } @offsets;
+                $end //= length( $blob->{bytes} );
+                push @ranges, { start => $start, end => $end } if $end > $start;
+            }
+            next unless @ranges;
+            push @resolved,
+                {
+                ranges      => \@ranges,
+                landing     => $labels->{ $region->{landing} },
+                merge       => $labels->{ $region->{merge} },
+                has_catch   => $region->{has_catch},
+                has_finally => $region->{has_finally},
+                frame_size  => $blob->{unwind}{frame}{frame_size} // 0,
+                cs_base     => $cs_base,
+                cs_shift    => $cs_shift,
+                cs_mask     => $cs_mask,
+                line        => $region->{line},
+                col         => $region->{col}
+                };
+        }
+        $blob->{unwind}{regions} = \@resolved if @resolved;
     }
 
     # Lower Lindsay IR to MIR, allocate registers, then encode to x86_64 machine code
     method emit_function($ir_func) {
-        my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => $platform );
+        my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => $platform, output => $output );
         my $mf      = $lowerer->lower($ir_func);
         my $alloc   = Brocken::Jenny::RegAlloc::LinearScan->new();
         my $int_res = $alloc->allocate( $mf, $platform, 0 );
@@ -89,7 +191,10 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
     # Emit multiple functions with cross-function call fixups
     method emit_functions($ir_funcs) {
         state %CORE_CACHE;
-        my $cache_key = $platform->os . '-' . $platform->arch;
+        my $strip     = Brocken::Jenny::Codegen::output_option( $output, 'strip_runtime_lines' );
+        my $dce       = Brocken::Jenny::Codegen::output_option( $output, 'dce' );
+        my $abi       = Brocken::Jenny::Codegen::runtime_abi_options( $output, $platform );
+        my $cache_key = Brocken::Jenny::Codegen::core_cache_key( $platform, $output, $core_cache_token );
         my @core_ir;
         my @user_ir;
         my $entry_index = -1;
@@ -100,6 +205,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         for my $i ( 0 .. $#$ir_funcs ) {
             my $func = $ir_funcs->[$i];
             next unless $func->blocks->@*;
+            next if $self->_is_native_eh_helper($func);
             if ( _is_core_runtime_func($func) ) {
                 push @core_ir, $func;
             }
@@ -111,36 +217,47 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
             }
         }
 
-        # 1. Obtain core runtime functions (cached per platform)
+        # Obtain core runtime functions (cached per platform in memory and on disk)
         my $cached_core = $CORE_CACHE{$cache_key};
         if ( !$cached_core && @core_ir ) {
-            my @built_core;
-            for my $func (@core_ir) {
-                my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => $platform );
-                my $mf      = $lowerer->lower($func);
-                push @built_core, $self->_emit_single_mf( $mf, $func->name );
+            $cached_core = Brocken::Jenny::Codegen::load_core_blobs_disk($cache_key) if length $core_cache_token;
+            if ( !$cached_core ) {
+                my @built_core;
+                for my $func (@core_ir) {
+                    my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => $platform, output => $output );
+                    my $mf      = $lowerer->lower($func);
+                    my $blob    = $self->_emit_single_mf( $mf, $func->name );
+                    $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $func, $blob, $strip );
+                    $self->_attach_unwind_regions( $blob, $func );
+                    push @built_core, $blob;
+                }
+                $cached_core = \@built_core;
+                Brocken::Jenny::Codegen::store_core_blobs_disk( $cache_key, $cached_core ) if length $core_cache_token;
             }
-            $cached_core = \@built_core;
-            $CORE_CACHE{$cache_key} = \@built_core;
+            $CORE_CACHE{$cache_key} = $cached_core;
         }
 
-        # 2. Lower and emit user functions (and dynamic dispatchers)
+        # Lower and emit user functions (and dynamic dispatchers)
         my @user_blobs;
         my @user_mfs;
         for my $pair (@user_ir) {
             my ( $fn_i, $func ) = @$pair;
-            my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => $platform );
+            my $lowerer = Brocken::Jenny::Lowerer::X86_64->new( platform => $platform, output => $output );
             my $mf      = $lowerer->lower($func);
             $has_fiber ||= $self->_has_fiber_ops_mf($mf);
-            push @user_mfs, [ $mf, $fn_i, $func->name ];
+            push @user_mfs, [ $mf, $fn_i, $func->name, $func ];
         }
         my $emit_init = $has_fiber && $entry_index >= 0;
         for my $entry (@user_mfs) {
-            my ( $mf, $fn_i, $fname ) = @$entry;
+            my ( $mf, $fn_i, $fname, $ir_fn ) = @$entry;
             if ( $emit_init && $fn_i == $entry_index ) {
                 $fname = '_real_main';
             }
-            push @user_blobs, $self->_emit_single_mf( $mf, $fname );
+            my @landing_blocks = map { $_->{landing} } ( $ir_fn->unwind_regions // [] )->@*;
+            my $blob           = $self->_emit_single_mf( $mf, $fname, \@landing_blocks );
+            $blob->{line_locs} = Brocken::Jenny::Codegen::_collect_line_locs( $ir_fn, $blob, $strip );
+            $self->_attach_unwind_regions( $blob, $ir_fn );
+            push @user_blobs, $blob;
         }
         my @result;
         if ($cached_core) {
@@ -170,11 +287,14 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         if ( $has_isolate && $platform->is_windows ) {
             push @result, $self->_build_create_thread_fn;
         }
+        if ( $dce || $abi->{abi_dce} || $abi->{runtime_mode} eq 'library' ) {
+            @result = Brocken::Jenny::Codegen::prune_runtime_blobs( \@result, $abi )->@*;
+        }
         return \@result;
     }
 
     # Encode a single MachineFunction through allocation and encoding
-    method _emit_single_mf( $mf, $fname = undef ) {
+    method _emit_single_mf( $mf, $fname = undef, $landing_blocks = [] ) {
         $fname //= $mf->name;
         my $alloc   = Brocken::Jenny::RegAlloc::LinearScan->new();
         my $int_res = $alloc->allocate( $mf, $platform, 0 );
@@ -217,9 +337,22 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         my @used_callee = sort keys %callee_seen;
         my %alloca_map;
         my %source_map;
-        my ( $bytes, $func_fixups ) = $self->_encode( $mf, \%assignment, \@used_callee, \%alloca_map, \%source_map );
+        my %label_map;
+        my %unwind_meta = (
+            caller_save    => { base => $caller_base, regs => \@gp_caller, fp_base => $caller_base + scalar(@gp_caller), fp_regs => \@fp_caller },
+            landing_blocks => $landing_blocks
+        );
+        my ( $bytes, $func_fixups ) = $self->_encode( $mf, \%assignment, \@used_callee, \%alloca_map, \%source_map, \%label_map, \%unwind_meta );
         $mf->release;
-        return { name => $fname, bytes => $bytes, fixups => $func_fixups, alloca_map => \%alloca_map, source_map => \%source_map };
+        return {
+            name       => $fname,
+            bytes      => $bytes,
+            fixups     => $func_fixups,
+            alloca_map => \%alloca_map,
+            source_map => \%source_map,
+            label_map  => \%label_map,
+            unwind     => \%unwind_meta
+        };
     }
 
     # Check if a MachineFunction contains ctx_save or ctx_restore instructions
@@ -232,12 +365,19 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         return 0;
     }
 
-    # Check if an IR function contains isolate operations
+    # Check if an IR function contains isolate or shared-memory thread operations. ThreadCreate/ThreadJoin subclass the
+    # isolate ops, and ThreadDetach/ThreadId stand alone; those four must trigger the trampoline/thunk path so their
+    # runtime imports survive. The newer yield/sleep/is_alive ops emit direct calls and need no trampoline.
     method _has_isolate_ops_ir($func) {
         for my $block ( $func->blocks->@* ) {
             for my $inst ( $block->instructions->@* ) {
                 return 1
-                    if $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate') || $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateJoin');
+                    if $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateCreate') ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::IsolateJoin')      ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadCreate')     ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadJoin')       ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadDetach')     ||
+                    $inst->isa('Brocken::Lindsay::IR::Instruction::ThreadId');
             }
         }
         return 0;
@@ -305,6 +445,12 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 comment => 'FCB.os_thread = ICB'
             )
         );
+
+        # The worker runs on this OS thread's stack, not in the creating frame. Reseed ICB.stack_limit from the
+        # thread's own stack pointer, the same `sp - STACK_BUDGET` seeding _BROCKEN_ENTRY uses. The creating frame's
+        # seed points at its private bookkeeping stack / main stack; on Linux and the BSDs a pthread stack sits below
+        # the main stack, so comparing against that seed trips the guard on the worker's first instruction.
+        Brocken::Jenny::StackGuard::seed_entry( $mbb, $icb_ptr, $platform );
 
         # r12 = fcb
         $mbb->add_instruction(
@@ -602,25 +748,16 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
             )
         );
 
-        # Allocate main Isolate Control Block (ICB) - thread-local state holder
+        # Forward the ICB the entry received from _start. _real_main's own prologue calls _init on this ICB, so the
+        # wrapper must not substitute a fresh stack-allocated one: it would leave the heap cursor and every other ICB
+        # field uninitialized, and bump_alloc would carve objects out of the entry stack over the return address.
         my $icb = Brocken::Jenny::MIR::MachineOperand->new( kind => 'virt_reg', value => '%init.icb', type => $ptr );
+        my ($arg0) = $platform->abi->argument_locations( ['int'] )->@*;
         $mbb->add_instruction(
             Brocken::Jenny::MIR::MachineInstruction->new(
-                opcode   => 'alloca',
-                operands => [ $icb, Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => Brocken::ICB::SIZE, type => $i64 ) ],
-                comment  => 'main thread ICB'
-            )
-        );
-
-        # Zero ICB.heap_cursor (offset 0) - marks "not yet initialized"
-        $mbb->add_instruction(
-            Brocken::Jenny::MIR::MachineInstruction->new(
-                opcode   => 'store_imm',
-                operands => [
-                    Brocken::Jenny::MIR::MachineOperand->new( kind => 'mem', value => { base => '%init.icb', disp => 0 }, type => $i64 ),
-                    Brocken::Jenny::MIR::MachineOperand->new( kind => 'imm', value => 0,                                  type => $i64 )
-                ],
-                comment => 'ICB.heap_cursor = NULL'
+                opcode   => 'mov',
+                operands => [ $icb, Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $arg0 ) ],
+                comment  => 'main thread ICB = incoming heap base'
             )
         );
 
@@ -672,8 +809,10 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
 
     # Encode MIR to x86_64 machine code bytes (registers pre-allocated)
     # Optional $alloca_map hashref is populated with {vreg_name => stack_offset} for debug info
-    # Optional $source_map hashref is populated with {ir_inst_idx => byte_offset} for source location tracking
-    method _encode( $mf, $assignment, $used_callee, $alloca_map = undef, $source_map = undef ) {
+    # Optional $source_map hashref is populated with {ir_inst_idx => byte_offset} for source location tracking. The
+    # $label_map and $unwind_meta hashrefs collect the facts the linker needs for table-driven unwinding.
+    method _encode( $mf, $assignment, $used_callee, $alloca_map = undef, $source_map = undef, $label_map = undef, $unwind_meta = undef ) {
+        $unwind_meta //= {};
         my $bytes        = '';
         my $alloca_frame = 0;
         my %reg_id_map   = ( rax => 0, rcx => 1, rdx => 2, rbx => 3, rsp => 4, rbp => 5, rsi => 6, rdi => 7 );
@@ -682,11 +821,18 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         my $spill_frame  = $self->_compute_spill_frame( $mf, 'rsp' );
         my $callee_size  = scalar(@$used_callee) * 8;
         my $is_leaf      = 1;
+        my $uses_fp      = 0;
         my $total_alloca = 0;
 
         for my $mbb ( $mf->blocks->@* ) {
             for my $inst ( $mbb->instructions->@* ) {
                 $is_leaf = 0 if $inst->opcode eq 'call_func' || $inst->opcode eq 'call_indirect';
+                if ( $inst->opcode eq 'mov' &&
+                    $inst->operands->[1] &&
+                    $inst->operands->[1]->kind eq 'phys_reg' &&
+                    $inst->operands->[1]->value eq 'rbp' ) {
+                    $uses_fp = 1;
+                }
                 if ( $inst->opcode eq 'alloca' ) {
                     my ( undef, $src ) = $inst->operands->@*;
                     $total_alloca += $src->value;
@@ -711,7 +857,15 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         # callee saves.
         $spill_frame += $call_arg_frame;
         my $total_frame = ( $callee_size + $spill_frame + $call_arg_frame + $total_alloca + 15 ) & ~15;
-        my $needs_frame = $total_frame > 0 || $used_callee->@* > 0 || $total_alloca > 0;
+        my $needs_frame = $total_frame > 0 || $used_callee->@* > 0 || $total_alloca > 0 || $uses_fp;
+        $unwind_meta->{frame} = {
+            frame_size         => $total_frame,
+            caller_stack_shift => $total_alloca + $call_arg_frame,
+            prolog_end         => 0,
+            alloc_end          => undef,
+            cfa_rows           => [ { offset => 0, reg => $platform->stack_reg, cfa_offset => 8 } ],
+            saved_regs         => []
+        };
         if ( $is_leaf && !$needs_frame ) {
 
             # Leaf function with no frame: skip all prologue bytes
@@ -719,7 +873,10 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         else {
             # X86_64 Standard Frame Pointer Prologue
             $bytes .= pack( 'C', PUSH_BASE + 5 );         # push rbp
+            push $unwind_meta->{frame}{cfa_rows}->@*, { offset => length($bytes), reg => $platform->stack_reg, cfa_offset => 16 };
+            push $unwind_meta->{frame}{saved_regs}->@*, { reg => 'rbp', cfa_offset => -16, at => length($bytes) };
             $bytes .= pack( 'CCC', 0x48, 0x89, 0xE5 );    # mov rbp, rsp
+            push $unwind_meta->{frame}{cfa_rows}->@*, { offset => length($bytes), reg => $platform->frame_reg, cfa_offset => 16 };
             if ( $total_frame > 0 ) {
 
                 # Windows x64 requires stack probing for frames > 4KB to
@@ -748,6 +905,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 else {
                     $bytes .= pack( 'CCCV', 0x48, 0x81, 0xEC, $total_frame );    # sub rsp, total_frame
                 }
+                $unwind_meta->{frame}{alloc_end} = length($bytes);
             }
             for my $i ( 0 .. $#$used_callee ) {
                 my $reg = $used_callee->[$i];
@@ -755,6 +913,29 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 my $off = $total_frame - $call_arg_frame - ( $i * 8 ) - 8;
                 my $rex = 0x48 | ( $rid >= 8 ? 4 : 0 );
                 $bytes .= pack( 'C', $rex ) . pack( 'CCCV', 0x89, ( 2 << 6 ) | ( ( $rid & 7 ) << 3 ) | 4, 0x24, $off );
+                push $unwind_meta->{frame}{saved_regs}->@*,
+                    { reg => $reg, cfa_offset => -( $call_arg_frame + ( $i * 8 ) + 24 ), stack_offset => $off, at => length($bytes) };
+            }
+            $unwind_meta->{frame}{prolog_end} = length($bytes);
+        }
+
+        # The native unwinder restores only registers described by its frame format. Caller-saved values live in fixed
+        # frame slots around every call, so expose those slots as CFA-relative saves on x86-64 ELF. This is what lets an
+        # unwind landing block recover the frame base register instead of reading a clobbered r10. Win64 unwind codes
+        # describe only nonvolatile registers, so PE keeps its original frame shape here.
+        if ( $platform->format eq 'elf' && $platform->is_x64 && $total_frame > 0 && $unwind_meta->{caller_save} ) {
+            my $cs          = $unwind_meta->{caller_save};
+            my $base        = $cs->{base} // 0;
+            my $stack_shift = $total_alloca + $call_arg_frame;
+            my $idx         = 0;
+            for my $reg ( $cs->{regs}->@* ) {
+
+                # MIR spill displacements are logical; mem_modrm adds the alloca/call-argument area before encoding them.
+                # The CFA is rbp+16 after the standard prologue, so subtract both the frame size and that 16-byte delta.
+                my $disp = ( $base + $idx ) * 8 + $stack_shift;
+                push $unwind_meta->{frame}{saved_regs}->@*,
+                    { reg => $reg, cfa_offset => $disp - $total_frame - 16, at => $unwind_meta->{frame}{prolog_end} // 0 };
+                $idx++;
             }
         }
         my $resolve = sub ($op) {
@@ -830,7 +1011,111 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
             my $rex_b = ( $bid >= 8 ) ? 1 : 0;
             return ( $modrm, \@extra, 0, $rex_b );
         };
+
+        # Hardware atomics are emitted as locked RMW instructions. The register operand names the source (and, after
+        # the instruction, the old memory value); CMPXCHG additionally uses RAX implicitly for expected/result. The
+        # memory operand keeps its IR element type so the same encoding covers byte, word, dword, and qword cells.
+        my $atomic_mem_bits = sub ($mem_op) {
+            my $type = $mem_op->type;
+            return 64 unless $type;
+            return 64 if $type->kind eq 'ptr';
+            return $type->bits if $type->kind eq 'int' && grep { $_ == $type->bits } 8, 16, 32, 64;
+            return 64;
+        };
+        my $emit_locked_rmw = sub ( $mem_op, $reg_op, $opcode_bytes, $byte_opcode_bytes = undef ) {
+            my $bits    = $atomic_mem_bits->($mem_op);
+            my $opcodes = $bits == 8 && defined $byte_opcode_bytes ? $byte_opcode_bytes : $opcode_bytes;
+            my $rid     = $reg_id->( $resolve->($reg_op) );
+            my ( $modrm, $extra, $rex_x, $rex_b ) = $mem_modrm->( $mem_op, $rid );
+            my $rex = 0x40 | ( $bits == 64 ? 0x08 : 0 ) | $rex_x | $rex_b | ( $rid >= 8 ? 0x04 : 0 );
+            $bytes .= pack( 'C', 0xF0 );                                    # LOCK
+            $bytes .= pack( 'C', 0x66 ) if $bits == 16;                     # operand-size prefix
+            $bytes .= pack( 'C', $rex ) . $opcodes . pack( 'C', $modrm );
+            $bytes .= join '', $extra->@*;
+        };
         my $alloca_top = $call_arg_frame;
+
+        # _Unwind restores only non-volatile registers when it transfers control to a landing pad. Every caller-saved
+        # register is therefore garbage at landing entry, including the ones the landing block spills on its way to the
+        # handler: those spills would otherwise save libgcc's scratch values and the handler would read addresses from
+        # them. Reload each caller-saved GPR from the same CFI-described slot the unwinder used, anchored on rbp, before
+        # any generated landing instruction runs.
+        if ( $self->_native_eh_active && $unwind_meta->{landing_blocks} && $unwind_meta->{landing_blocks}->@* ) {
+            my %landing       = map { $_ => 1 } $unwind_meta->{landing_blocks}->@*;
+            my $i64_ty        = Brocken::Lindsay::IR::Type::i64();
+            my $make_restores = sub () {
+                my @restore;
+                my %restored;
+                if ( $platform->format eq 'elf' && $total_frame > 0 && $unwind_meta->{caller_save} ) {
+                    my $cs          = $unwind_meta->{caller_save};
+                    my $base        = $cs->{base} // 0;
+                    my $stack_shift = $total_alloca + $call_arg_frame;
+                    my $idx         = 0;
+                    for my $reg ( $cs->{regs}->@* ) {
+                        my $disp = ( $base + $idx ) * 8 + $stack_shift - $total_frame;
+                        push @restore,
+                            Brocken::Jenny::MIR::MachineInstruction->new(
+                            opcode   => 'load',
+                            operands => [
+                                Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $reg, type => $i64_ty ),
+                                Brocken::Jenny::MIR::MachineOperand->new(
+                                    kind  => 'mem',
+                                    value => { base => 'rbp', disp => $disp, raw => 'entry' },
+                                    type  => $i64_ty
+                                )
+                            ],
+                            comment => 'EH landing caller-save restore'
+                            );
+                        $restored{$reg} = 1;
+                        $idx++;
+                    }
+                }
+
+                # The first alloca vreg is the frame-base register the body uses for stack slots. If that register is
+                # not one of the restored caller-saved GPRs, rebuild it from rbp as before.
+                my $frame_base_vreg;
+            BLOCK:
+                for my $bb ( $mf->blocks->@* ) {
+                    for my $inst ( $bb->instructions->@* ) {
+                        if ( $inst->opcode eq 'alloca' ) {
+                            $frame_base_vreg = $inst->operands->[0]->value;
+                            last BLOCK;
+                        }
+                    }
+                }
+                my $frame_base_reg = $frame_base_vreg ? $assignment->{$frame_base_vreg} : undef;
+                if ( $frame_base_reg && !$restored{$frame_base_reg} ) {
+
+                    # The first alloca is placed just above the outgoing-argument/shadow area, so its address is
+                    # RSP + call_arg_frame. RSP at the throw site is rbp - frame_size; rsp-relative spill slots are
+                    # shifted past the whole alloca area, but the frame-base alloca itself is not. ELF has no shadow
+                    # space and its first alloca starts at RSP.
+                    my $landing_base_disp = -$total_frame + ( $platform->format eq 'pe' ? $call_arg_frame : 0 );
+                    push @restore,
+                        Brocken::Jenny::MIR::MachineInstruction->new(
+                        opcode   => 'lea',
+                        operands => [
+                            Brocken::Jenny::MIR::MachineOperand->new( kind => 'phys_reg', value => $frame_base_reg, type => $i64_ty ),
+                            Brocken::Jenny::MIR::MachineOperand->new(
+                                kind  => 'mem',
+                                value => { base => 'rbp', disp => $landing_base_disp, raw => 'entry' },
+                                type  => $i64_ty
+                            )
+                        ],
+                        comment => 'EH landing frame base'
+                        );
+                }
+                return @restore;
+            };
+            for my $mbb ( $mf->blocks->@* ) {
+                next unless $landing{ $mbb->name };
+                my $instrs = $mbb->instructions;
+                my $pos    = 0;
+                $pos++ while $pos < @$instrs && $instrs->[$pos]->opcode ne 'label';
+                $pos++ if $pos < @$instrs && $instrs->[$pos]->opcode eq 'label';
+                splice @$instrs, $pos, 0, $make_restores->();
+            }
+        }
         for my $mbb ( $mf->blocks->@* ) {
             for my $inst ( $mbb->instructions->@* ) {
                 if ( $source_map && $inst->ir_inst_idx >= 0 && !exists $source_map->{ $inst->ir_inst_idx } ) {
@@ -1166,6 +1451,22 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                     my $rex = 0x48 | $rex_x | $rex_b | ( $did >= 8 ? 4 : 0 );
                     $bytes .= pack( 'C', $rex ) . pack( 'C', 0x8D ) . pack( 'C', $modrm );
                     $bytes .= join '', $extra->@*;
+                }
+                elsif ( $opcode eq 'atomic_hw_xchg' ) {
+                    my ( $mem, $reg ) = $inst->operands->@*;
+                    $emit_locked_rmw->( $mem, $reg, "\x87", "\x86" );    # LOCK XCHG r/m, r
+                }
+                elsif ( $opcode eq 'atomic_hw_cmpxchg' ) {
+                    my ( $mem, $accum, $reg ) = $inst->operands->@*;
+                    die 'CMPXCHG requires RAX as its implicit accumulator' unless $resolve->($accum) eq $platform->return_register;
+                    $emit_locked_rmw->( $mem, $reg, "\x0F\xB1", "\x0F\xB0" );    # LOCK CMPXCHG r/m, r
+                }
+                elsif ( $opcode eq 'atomic_hw_xadd' ) {
+                    my ( $mem, $reg ) = $inst->operands->@*;
+                    $emit_locked_rmw->( $mem, $reg, "\x0F\xC1", "\x0F\xC0" );    # LOCK XADD r/m, r
+                }
+                elsif ( $opcode eq 'atomic_hw_fence' ) {
+                    $bytes .= pack( 'CCC', 0x0F, 0xAE, 0xF0 );                   # MFENCE
                 }
                 elsif ( $opcode eq 'load' ) {
                     my $dst_r = $resolve->($dst);
@@ -1642,7 +1943,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 }
                 elsif ( $opcode eq 'call_func' ) {
                     my $func_name = $dst->value;
-                    push @func_fixups, { offset => $current_offset->(), type => 'call_rel32', target => $func_name };
+                    push @func_fixups, { offset => $current_offset->(), type => 'call_rel32', target => $func_name, library => $inst->ffi_library };
                     $bytes .= pack( 'C', 0xE8 ) . "\x00\x00\x00\x00";
                 }
                 elsif ( $opcode eq 'call_indirect' ) {
@@ -1689,6 +1990,7 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
                 substr $bytes, $fixup->{offset} + 2, 4, pack( 'V', $rel & 0xFFFFFFFF );
             }
         }
+        %$label_map = %labels if $label_map;
         return ( $bytes, \@func_fixups );
     }
 
@@ -1747,60 +2049,87 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
 
     # Builds DWARF debug sections from IR functions and emitted code.
     # Returns a hashref of section_name => bytes suitable for Linker::set_debug_data.
-    method build_debug_data( $ir_funcs, $func_blobs, $source_file = 'source.brocken', $text_base = 0, $class_info = {}, $debug_level = 0 ) {
+    method build_debug_data(
+        $ir_funcs, $func_blobs,
+        $source_file   = 'source.brocken',
+        $text_base     = 0,
+        $class_info    = {},
+        $debug_level   = 0,
+        $eh_frame_base = 0
+    ) {
         require Brocken::Jenny::Linker::DWARF;
         my @func_ranges;
         my @source_locs;
         my $text_offset = 0;
-        for my $i ( 0 .. $#$ir_funcs ) {
-            my $ir_fn      = $ir_funcs->[$i];
-            my $blob       = $func_blobs->[$i];
+        my %ir_by_name  = map { $_->name => $_ } @$ir_funcs;
+
+        # Debug ranges must follow emitted blobs, not the IR list: codegen skips empty functions and appends helper
+        # blobs (setjmp stubs, GC class trampolines) that have no matching IR function. Indexing the two arrays in
+        # lockstep used to misalign every range after the first extra blob, which made .eh_frame FDEs point at the
+        # wrong code.
+        for my $blob (@$func_blobs) {
             my $fname      = $blob->{name};
+            my $ir_name    = $fname eq '_real_main' ? '_BROCKEN_ENTRY' : $fname;
+            my $ir_fn      = $ir_by_name{$ir_name};
             my $fstart     = $text_offset;
             my $fend       = $text_offset + length( $blob->{bytes} );
             my $alloca_map = $blob->{alloca_map} // {};
 
             # Collect params from IR function
             my @params;
-            for my $p ( $ir_fn->params->@* ) {
-                next if $p->name && $p->name eq '%__heap_base';
-                my $vreg = '%' . $p->name . '.addr';
-                my $slot = $alloca_map->{$vreg};
-                push @params,
-                    { name => ( $p->name =~ s/^%//r ), type => 'Int', slot => defined $slot ? $slot : 0, line => 0, col => 0, artificial => 0 };
+            if ($ir_fn) {
+                for my $p ( $ir_fn->params->@* ) {
+                    next if $p->name && $p->name eq '%__heap_base';
+                    my $vreg = '%' . $p->name . '.addr';
+                    my $slot = $alloca_map->{$vreg};
+                    push @params,
+                        { name => ( $p->name =~ s/^%//r ), type => 'Int', slot => defined $slot ? $slot : 0, line => 0, col => 0, artificial => 0 };
+                }
             }
 
             # Collect locals from IR alloca instructions with debug metadata
             my @locals;
-            for my $block ( $ir_fn->blocks->@* ) {
-                for my $inst ( $block->instructions->@* ) {
-                    next unless $inst->isa('Brocken::Lindsay::IR::Instruction::Alloca') && $inst->debug_name;
-                    my $slot = $alloca_map->{ $inst->name };
-                    push @locals,
-                        {
-                        name       => $inst->debug_name,
-                        type       => $inst->debug_type_name // 'Int',
-                        slot       => defined $slot ? $slot : 0,
-                        line       => $inst->line // 0,
-                        col        => $inst->col  // 0,
-                        artificial => 0
-                        };
+            if ($ir_fn) {
+                for my $block ( $ir_fn->blocks->@* ) {
+                    for my $inst ( $block->instructions->@* ) {
+                        next unless $inst->isa('Brocken::Lindsay::IR::Instruction::Alloca') && $inst->debug_name;
+                        my $slot = $alloca_map->{ $inst->name };
+                        push @locals,
+                            {
+                            name       => $inst->debug_name,
+                            type       => $inst->debug_type_name // 'Int',
+                            slot       => defined $slot ? $slot : 0,
+                            line       => $inst->line // 0,
+                            col        => $inst->col  // 0,
+                            artificial => 0
+                            };
+                    }
                 }
             }
             my $func_source_file = $fname =~ /^Brocken::Runtime::/ ? '<runtime>' : $source_file;
             push @func_ranges,
-                { name => $fname, start => $fstart, end => $fend, params => \@params, locals => \@locals, source_file => $func_source_file, };
+                {
+                name        => $fname,
+                start       => $fstart,
+                end         => $fend,
+                params      => \@params,
+                locals      => \@locals,
+                source_file => $func_source_file,
+                unwind      => $blob->{unwind} // {}
+                };
 
             # Collect source_locs from IR instructions using precise byte offsets from source_map
             my $source_map = $blob->{source_map} // {};
             my $inst_idx   = 0;
-            for my $block ( $ir_fn->blocks->@* ) {
-                for my $inst ( $block->instructions->@* ) {
-                    if ( $inst->line ) {
-                        my $offset = defined( $source_map->{$inst_idx} ) ? $fstart + $source_map->{$inst_idx} : $fstart;
-                        push @source_locs, { offset => $offset, line => $inst->line, col => $inst->col, file => $func_source_file };
+            if ($ir_fn) {
+                for my $block ( $ir_fn->blocks->@* ) {
+                    for my $inst ( $block->instructions->@* ) {
+                        if ( $inst->line ) {
+                            my $offset = defined( $source_map->{$inst_idx} ) ? $fstart + $source_map->{$inst_idx} : $fstart;
+                            push @source_locs, { offset => $offset, line => $inst->line, col => $inst->col, file => $func_source_file };
+                        }
+                        $inst_idx++;
                     }
-                    $inst_idx++;
                 }
             }
             $text_offset = $fend;
@@ -1808,15 +2137,16 @@ class Brocken::Jenny::Codegen::X86_64 v0.0.1 {
         my %seen;
         my @uniq_files = grep { !$seen{$_}++ } map { $_->{source_file} // $source_file } @func_ranges;
         my $dwarf      = Brocken::Jenny::Linker::DWARF->new(
-            source_locs  => \@source_locs,
-            text_base    => $text_base,
-            source_file  => $source_file,
-            source_files => \@uniq_files,
-            func_ranges  => \@func_ranges,
-            class_info   => $class_info,
-            arch         => 'x64',
-            platform     => $platform,
-            debug        => $debug_level
+            source_locs   => \@source_locs,
+            text_base     => $text_base,
+            source_file   => $source_file,
+            source_files  => \@uniq_files,
+            func_ranges   => \@func_ranges,
+            class_info    => $class_info,
+            arch          => 'x64',
+            platform      => $platform,
+            debug         => $debug_level,
+            eh_frame_base => $eh_frame_base
         );
         return $dwarf->build_all;
     }

@@ -4,7 +4,8 @@ no warnings qw[experimental::class];
 #
 class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
     use Brocken::Katsuro::Platform;
-    use Fcntl qw[O_WRONLY O_CREAT O_EXCL O_TRUNC O_RDWR];
+    use Brocken::ICB ();
+    use Fcntl        qw[O_WRONLY O_CREAT O_EXCL O_TRUNC O_RDWR];
     field $_extern_got_offsets : reader = {};
 
     # Structurally compliant segment layout grouping all read-only sections in the RX segment, and keeping only writable
@@ -13,12 +14,26 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
 
         # Flags: 1=alloc, 2=write, 4=execute
         $layout->add_section( '.text', $text_size, 5 );    # RX (Alloc + Execute)
-        $layout->add_section( '.init', 16,         5 ) if $os eq 'dragonflybsd';
-        $layout->add_section( '.fini', 16,         5 ) if $os eq 'dragonflybsd';
+
+        # Runtime unwind tables have to live in a mapped read-only segment: PT_GNU_EH_FRAME exposes their virtual
+        # addresses to the unwinder, so placing them beside the non-alloc debug tables left that pointer unmapped.
+        # Single-blob callers pass raw bytes with no frame descriptors, so advertise the tables only when they exist.
+        my $dd = $self->debug_data;
+        if ( length( $dd->{'.eh_frame'} // '' ) ) {
+            $layout->add_section( '.eh_frame',     length( $dd->{'.eh_frame'} ),     2 );
+            $layout->add_section( '.eh_frame_hdr', length( $dd->{'.eh_frame_hdr'} ), 2 );
+            if ( length( $dd->{'.gcc_except_table'} // '' ) ) {
+                $layout->add_section( '.gcc_except_table', length( $dd->{'.gcc_except_table'} ), 2 );
+            }
+        }
+        $layout->add_section( '.init', 16, 5 ) if $os eq 'dragonflybsd';
+        $layout->add_section( '.fini', 16, 5 ) if $os eq 'dragonflybsd';
         my $rodata_size = length( join( '', map { $self->rodata->{$_} } sort keys $self->rodata->%* ) );
         $layout->add_section( '.rodata', $rodata_size || 1, 2 );
         my $brk_sym_size = $self->brk_sym_size();
-        $layout->add_section( '.brk_sym', $brk_sym_size, 2 ) if $brk_sym_size > 0;
+        $layout->add_section( '.brk_sym', $brk_sym_size || 4, 2 );
+        my $brk_line_size = $self->brk_line_size();
+        $layout->add_section( '.brk_line', $brk_line_size || 16, 2 );
 
         # Read-only metadata sections (strictly mapped to RX segment)
         $layout->add_section( '.interp',   512,  2 ) if $self->type eq 'exe';
@@ -34,14 +49,11 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         $layout->add_section( '.got',     512,        6 );    # RW
 
         # Non-alloc symbol and string tables for static linking/debugging (nm)
-        $layout->add_section( '.symtab',       4096, 0 );
-        $layout->add_section( '.strtab',       4096, 0 );
-        $layout->add_section( '.eh_frame',     4096, 0 );
-        $layout->add_section( '.eh_frame_hdr', 4096, 0 );
+        $layout->add_section( '.symtab', 4096, 0 );
+        $layout->add_section( '.strtab', 4096, 0 );
         #
         # Dynamic debug section sizing: compute actual size from debug_data, with a 256-byte margin to accommodate minor
         # payload growth (alignment padding, etc.).
-        my $dd = $self->debug_data;
         if ( $dbg >= 1 ) { $layout->add_section( '.debug_line', ( length( $dd->{'.debug_line'} // '' ) + 256 ) || 16384, 0 ); }
         if ( $dbg >= 2 ) {
             $layout->add_section( '.debug_info',   ( length( $dd->{'.debug_info'}   // '' ) + 256 ) || 16384, 0 );
@@ -57,42 +69,143 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         }
     }
 
-    method _build_entry_stub( $platform, $func_offsets, $text_rva, $got_exit, $got_init_tls = undef, $got_rtld_call_init = undef ) {
+    # Emit .eh_frame from the frame descriptors attached to emitted code blobs. The same routine is called twice: once
+    # with a placeholder base so _setup_layout can reserve enough space, then again once the real section addresses
+    # are known so the pcrel FDE fields and the header's pcrel/datarel pointers are correct.
+    method _generate_unwind_sections(
+        $code_data, $func_offsets, $platform, $entry_stub_len, $text_base, $eh_frame_base,
+        $eh_frame_hdr_base = 0,
+        $gcc_except_table_base = 0
+    ) {
+        # Only the x86-64 codegen currently emits the frame descriptors this builder consumes. Other targets would fall
+        # through to DWARF's legacy guessed CFI, which is worse than omitting the table during the metadata phase.
+        return unless $platform->is_x64;
+        return unless ref $code_data eq 'ARRAY' && @$code_data;
+        my @ranges;
+        for my $fd ( $code_data->@* ) {
+            my $len = length( $fd->{bytes} );
+            next unless $len;
+            push @ranges,
+                {
+                name   => $fd->{name},
+                start  => $entry_stub_len + ( $func_offsets->{ $fd->{name} } // 0 ),
+                end    => $entry_stub_len + ( $func_offsets->{ $fd->{name} } // 0 ) + $len,
+                unwind => $fd->{unwind} // {}
+                };
+        }
+        return unless @ranges;
+        require Brocken::Jenny::Linker::DWARF;
+        my $personality_addr
+            = exists $func_offsets->{'Brocken::Runtime::__eh_personality'} ?
+            $text_base + $entry_stub_len + $func_offsets->{'Brocken::Runtime::__eh_personality'} :
+            0;
+        my $dwarf = Brocken::Jenny::Linker::DWARF->new(
+            source_locs           => [],
+            func_ranges           => \@ranges,
+            text_base             => $text_base,
+            eh_frame_base         => $eh_frame_base || 1,
+            eh_frame_hdr_base     => $eh_frame_hdr_base,
+            gcc_except_table_base => $gcc_except_table_base || 1,
+            personality_addr      => $personality_addr,
+            platform              => $platform,
+            arch                  => $platform->arch,
+            debug                 => 0
+        );
+        my ( $lsda,     $lsda_offsets ) = $dwarf->build_gcc_except_table;
+        my ( $eh_frame, $fde_offsets )  = $dwarf->build_eh_frame($lsda_offsets);
+        return unless length $eh_frame;
+        my %sections = ( '.eh_frame' => $eh_frame, '.eh_frame_hdr' => $dwarf->build_eh_frame_hdr($fde_offsets) );
+        $sections{'.gcc_except_table'} = $lsda if length $lsda;
+        return \%sections;
+    }
+
+    method _build_entry_stub(
+        $platform, $func_offsets, $text_rva, $got_exit, $got_init_tls = undef, $got_rtld_call_init = undef,
+        $eh_rva = undef, $got_register = undef
+    ) {
         if ( $platform->is_arm64 ) {
             require Brocken::Jenny::Codegen::ARM64::Inst;
+            my $add_imm = \&Brocken::Jenny::Codegen::ARM64::Inst::add_imm;
+            my $ldr_64  = \&Brocken::Jenny::Codegen::ARM64::Inst::ldr_64;
+            my $str_64  = \&Brocken::Jenny::Codegen::ARM64::Inst::str_64;
+            my $save_sp = $add_imm->( 19, 31, 0 );                                         # mov x19, sp
             my $sub     = 0xD1000000 | ( 1 << 22 ) | ( 0x100 << 10 ) | ( 31 << 5 ) | 31;
-            my $add     = Brocken::Jenny::Codegen::ARM64::Inst::add_imm( 0, 31, 0 );
+            my $add     = $add_imm->( 3, 31, 0 );                                          # mov x3, sp -- ICB base
+            my $argc    = $ldr_64->( 1, 19, 0 );                                           # ldr x1, [x19]
+            my $argv    = $add_imm->( 2, 19, 8 );                                          # add x2, x19, #8
+            my $st_argc = $str_64->( 1,  3, Brocken::ICB::PROCESS_ARGC() );
+            my $st_argv = $str_64->( 2,  3, Brocken::ICB::PROCESS_ARGV() );
+            my $st_envc = $str_64->( 31, 3, Brocken::ICB::PROCESS_ENVC() );
+            my $st_envp = $str_64->( 31, 3, Brocken::ICB::PROCESS_ENVP() );
+            my $heap    = $add_imm->( 0, 3, 0 );                                           # mov x0, x3
+
+            # The instructions after the call are unchanged, so the branch displacement from the call to the entry is
+            # still the original 20 bytes past the entry offset. The ADRP page, however, is now at byte 44.
             my $bl_main = Brocken::Jenny::Codegen::ARM64::Inst::bl( 20 + ( $func_offsets->{_BROCKEN_ENTRY} // 0 ) );
-            my $adrp    = Brocken::Jenny::Codegen::ARM64::Inst::adrp( 8, $got_exit, $text_rva + 12 );
+            my $adrp    = Brocken::Jenny::Codegen::ARM64::Inst::adrp( 8, $got_exit, $text_rva + 44 );
             my $ldr     = Brocken::Jenny::Codegen::ARM64::Inst::ldr_64( 8, 8, $got_exit & 0xFFF );
             my $blr     = Brocken::Jenny::Codegen::ARM64::Inst::blr(8);
             my $brk     = Brocken::Jenny::Codegen::ARM64::Inst::brk(0);
-            return pack 'V7', $sub, $add, $bl_main, $adrp, $ldr, $blr, $brk;
+            return pack 'V15', $save_sp, $sub, $add, $argc, $argv, $st_argc, $st_argv, $st_envc, $st_envp, $heap, $bl_main, $adrp, $ldr, $blr, $brk;
         }
         if ( $platform->is_riscv64 ) {
-            my $auipc_pc = $text_rva + 16;
+            my $auipc_pc = $text_rva + 48;
             my $diff     = $got_exit - $auipc_pc;
             my $hi20     = ( $diff + 0x800 ) >> 12;
             my $lo12     = $diff & 0xFFF;
-            my $lui      = ( 256 << 12 ) | ( 5 << 7 ) | 0x37;
-            my $sub      = 0x40510133;
-            my $mv       = ( 0 << 20 ) | ( 2 << 15 ) | ( 0 << 12 ) | ( 10 << 7 ) | 0x13;
-            my $auipc    = ( ( $hi20 & 0xFFFFF ) << 12 ) | ( 5 << 7 ) | 0x17;
-            my $ld       = ( ( $lo12 & 0xFFF ) << 20 ) | ( 5 << 15 ) | ( 3 << 12 ) | ( 5 << 7 ) | 0x03;
-            my $jalr     = ( 0 << 20 ) | ( 5 << 15 ) | ( 0 << 12 ) | ( 0 << 7 ) | 0x67;
-            my $jal_ofs  = 20 + ( $func_offsets->{_BROCKEN_ENTRY} // 0 );
-            my $half     = $jal_ofs >> 1;
+            my $sd       = sub ( $rs2, $rs1, $imm ) {
+                return ( ( ( $imm >> 5 ) & 0x7F ) << 25 ) | ( $rs2 << 20 ) | ( $rs1 << 15 ) | ( 3 << 12 ) | ( ( $imm & 0x1F ) << 7 ) | 0x23;
+            };
+            my $save_sp = ( 2 << 15 ) | ( 8 << 7 ) | 0x13;                                               # mv s0, sp
+            my $lui     = ( 256 << 12 ) | ( 5 << 7 ) | 0x37;
+            my $sub     = 0x40510133;
+            my $heap    = ( 2 << 15 ) | ( 13 << 7 ) | 0x13;                                              # addi a3, sp, 0
+            my $argc    = ( 8 << 15 ) | ( 3 << 12 ) | ( 5 << 7 ) | 0x03;                                 # ld t0, 0(s0)
+            my $argv    = ( 8 << 20 ) | ( 8 << 15 ) | ( 6 << 7 ) | 0x13;                                 # addi t1, s0, 8
+            my $st_argc = $sd->( 5, 13, Brocken::ICB::PROCESS_ARGC() );
+            my $st_argv = $sd->( 6, 13, Brocken::ICB::PROCESS_ARGV() );
+            my $st_envc = $sd->( 0, 13, Brocken::ICB::PROCESS_ENVC() );
+            my $st_envp = $sd->( 0, 13, Brocken::ICB::PROCESS_ENVP() );
+            my $mv      = ( 13 << 15 ) | ( 10 << 7 ) | 0x13;                                             # mv a0, a3
+            my $auipc   = ( ( $hi20 & 0xFFFFF ) << 12 ) | ( 5 << 7 ) | 0x17;
+            my $ld      = ( ( $lo12 & 0xFFF ) << 20 ) | ( 5 << 15 ) | ( 3 << 12 ) | ( 5 << 7 ) | 0x03;
+            my $jalr    = ( 0 << 20 ) | ( 5 << 15 ) | ( 0 << 12 ) | ( 0 << 7 ) | 0x67;
+
+            # Four words still follow the call, so the original 20-byte displacement remains correct.
+            my $jal_ofs = 20 + ( $func_offsets->{_BROCKEN_ENTRY} // 0 );
+            my $half    = $jal_ofs >> 1;
             my $jal_imm
                 = ( ( $half >> 19 ) & 1 ) << 31 | ( ( $half & 0x3FF ) << 21 ) | ( ( $half >> 10 ) & 1 ) << 20 | ( ( $half >> 11 ) & 0xFF ) << 12;
             my $jal  = $jal_imm | ( 1 << 7 ) | 0x6F;
             my $ebrk = 0x00100073;
-            return pack 'V8', $lui, $sub, $mv, $jal, $auipc, $ld, $jalr, $ebrk;
+            return pack 'V16', $save_sp, $lui, $sub, $heap, $argc, $argv, $st_argc, $st_argv, $st_envc, $st_envp, $mv, $jal, $auipc, $ld, $jalr,
+                $ebrk;
         }
+        # FreeBSD, MidnightBSD and DragonFly share the FreeBSD rtld, which does not restore rsp to the initial stack before
+        # jumping to the entry point. It passes the original argv block (argc at [rdi], argv at [rdi+8]) in rdi instead.
+        # NetBSD and OpenBSD restore rsp, and Linux leaves argc at the top of the stack. Pick the register that actually
+        # holds the process stack for each target.
+        #
+        # Haiku is different again: its runtime_loader invokes the entry point as a C function with
+        # `(arg_count, args, env)`, so argc arrives as an int in edi and argv/env as pointers in rsi/rdx. Capture all
+        # three now because the heap setup below overwrites rdi. env must be passed explicitly here: Haiku keeps its
+        # environment in a separate array, so the POSIX trick of scanning past argv's NULL terminator would read
+        # unrelated memory.
+        my $rtld_block_in_rdi = $platform->is_freebsd || $platform->is_midnightbsd || $platform->is_dragonflybsd;
+        my $haiku_c_args      = $platform->is_haiku;
+        my $capture =
+            $haiku_c_args
+            ? pack 'C3 C3 C3', 0x41, 0x89, 0xFC,    # mov r12d, edi -- argc is a C int argument
+                                0x49, 0x89, 0xF5,   # mov r13, rsi  -- argv pointer
+                                0x49, 0x89, 0xD6    # mov r14, rdx  -- env pointer
+            : $rtld_block_in_rdi
+            ? pack 'C3', 0x49, 0x89, 0xFC           # mov r12, rdi -- BSD rtld hands the initial argv block over in rdi
+            : pack 'C3', 0x49, 0x89, 0xE4;          # mov r12, rsp -- the kernel leaves argc at the stack top
         my $HEAP_SIZE = 1048576;
-        my $stub      = pack 'C4 C3 V C3',    #
-            0x48, 0x83, 0xE4, 0xF0,           # and rsp, -16
-            0x48, 0x81, 0xEC, $HEAP_SIZE,     # sub rsp, HEAP_SIZE
-            0x48, 0x89, 0xE7;                 # mov rdi, rsp
+        my $stub      = $capture . pack 'C4 C3 V C3',    #
+            0x48, 0x83, 0xE4, 0xF0,              # and rsp, -16
+            0x48, 0x81, 0xEC, $HEAP_SIZE,        # sub rsp, HEAP_SIZE
+            0x48, 0x89, 0xE7;                    # mov rdi, rsp
 
         # DragonFly: call _init_tls and _rtld_call_init before main for TLS setup
         my $pre_main = '';
@@ -110,6 +223,44 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             $pre_main .= pack 'C4',    0x48, 0x83, 0xC4, 0x08;                     # add rsp, 8
         }
         $stub .= $pre_main;
+
+        # r12/r13/r14 or r12 now name the initial process state. Store argc and argv; `envc=0` selects the runtime's
+        # NULL-terminated env scan for the POSIX targets. Haiku supplied env explicitly, so store that pointer too.
+        if ($haiku_c_args) {
+            $stub .= pack 'C3 V', 0x4C, 0x89, 0xA7, Brocken::ICB::PROCESS_ARGC();    # mov [rdi+argc], r12
+            $stub .= pack 'C3 V', 0x4C, 0x89, 0xAF, Brocken::ICB::PROCESS_ARGV();    # mov [rdi+argv], r13
+            $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVC(), 0;
+            $stub .= pack 'C3 V', 0x4C, 0x89, 0xB7, Brocken::ICB::PROCESS_ENVP();    # mov [rdi+envp], r14
+        }
+        else {
+            $stub .= pack 'C4',     0x49, 0x8B, 0x04, 0x24;                            # mov rax, [r12]
+            $stub .= pack 'C5',     0x49, 0x8D, 0x54, 0x24, 0x08;                      # lea rdx, [r12+8]
+            $stub .= pack 'C3 V',   0x48, 0x89, 0x87, Brocken::ICB::PROCESS_ARGC();    # mov [rdi+argc], rax
+            $stub .= pack 'C3 V',   0x48, 0x89, 0x97, Brocken::ICB::PROCESS_ARGV();    # mov [rdi+argv], rdx
+            $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVC(), 0;
+            $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVP(), 0;
+        }
+
+        # NetBSD and Haiku build libgcc without the dl_iterate_phdr PT_GNU_EH_FRAME lookup, so the unwinder only finds
+        # frames that crtbegin registered at startup. This entry stub bypasses libc's startup path, so register the
+        # image's .eh_frame itself. Emit a fixed 19-byte block for these targets whether or not .eh_frame exists: without
+        # one the block jumps over the registration, which keeps every function offset stable for the frame descriptors.
+        if ( $platform->is_netbsd || $platform->is_haiku ) {
+            if ( defined $eh_rva && defined $got_register ) {
+                $stub .= pack 'C3', 0x49, 0x89, 0xFC;                        # mov r12, rdi -- keep the ICB pointer
+                my $lea_end   = length($stub) + 7;
+                my $lea_disp  = $eh_rva - ( $text_rva + $lea_end );
+                $stub .= pack 'C3 l<', 0x48, 0x8D, 0x3D, $lea_disp;         # lea rdi, [rip + .eh_frame]
+                my $call_end  = length($stub) + 6;
+                my $call_disp = $got_register - ( $text_rva + $call_end );
+                $stub .= pack 'C2 l<', 0xFF, 0x15, $call_disp;              # call [rip + __register_frame]
+                $stub .= pack 'C3', 0x4C, 0x89, 0xE7;                        # mov rdi, r12
+            }
+            else {
+                $stub .= pack 'C2', 0xEB, 17;                                # jmp over the registration block
+                $stub .= "\x90" x 17;                                        # fixed size keeps frame offsets stable
+            }
+        }
 
         # Calculate dynamic call target offset (call main)
         my $tail_len       = length($pre_main) + 5 + 3 + 6 + 2;                                  # pre_main + call(5) + mov(3) + call exit(6) + ud2(2)
@@ -154,8 +305,10 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         #   pthread_cond_broadcast = +104 (offset 13, index 13)
         #   _init_tls            = +112 (offset 14, index 14)
         #   _rtld_call_init      = +120 (offset 15, index 15)
+        #   pthread_detach       = +128 (offset 16, index 16)
+        #   pthread_self         = +136 (offset 17, index 17)
         # Slot 0-2 reserved (0, DYNAMIC, LINK_MAP).
-        # Dynamically registered extern functions get slots starting at +128.
+        # Dynamically registered extern functions get slots starting at +144.
         my $fixed_imports = {
             dlopen                 => 24,
             dlsym                  => 32,
@@ -170,7 +323,9 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             pthread_cond_signal    => 96,
             pthread_cond_broadcast => 104,
             _init_tls              => 112,
-            _rtld_call_init        => 120
+            _rtld_call_init        => 120,
+            pthread_detach         => 128,
+            pthread_self           => 136
         };
         my $got_base = $self->layout->get('.got')->{rva};
         return $got_base + $fixed_imports->{$name}       if exists $fixed_imports->{$name};
@@ -303,6 +458,13 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
 
     method write_executable ( $output_file, $code_data, $platform, $shared = false, $debug_bytes = undef ) {
         $platform = Brocken::Katsuro::Platform::parse($platform) unless ref $platform;
+
+        # Every image has its own GOT, import stubs, and relocations. The offsets below are assigned from a fresh base
+        # each build, so a linker reused across compilations must forget the previous image's dynamically discovered
+        # externs first. Leaving them behind left stale names holding slots that the new image then reassigned (for
+        # example fflush kept slot 18, free was moved onto it, and write was left with a slot no relocation filled),
+        # which crashed the first call through the unrelocated slot.
+        $_extern_got_offsets = {};
         my @func_fixups;
         my %func_offsets;
         my $code_bytes;
@@ -326,29 +488,80 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             $code_bytes = $code_data;
         }
         my $entry_stub_len = $self->entry_stub_len($platform);
+        if ( ref $code_data eq 'ARRAY' ) {
+            my ( @ranges, @lines );
+            for my $fd ( $code_data->@* ) {
+                my $fstart = $entry_stub_len + $func_offsets{ $fd->{name} };
+                my $flen   = length( $fd->{bytes} );
+                push @ranges, { name => $fd->{name}, start => $fstart, end => $fstart + $flen };
+                for my $loc ( ( $fd->{line_locs} // [] )->@* ) {
+                    push @lines, { offset => $fstart + $loc->{offset}, file => $loc->{file}, line => $loc->{line}, col => $loc->{col} };
+                }
+            }
+            $self->set_func_ranges( \@ranges );
+            $self->set_line_entries( \@lines );
+            $self->set_anchor_offset(
+                exists $func_offsets{'Brocken::Runtime::_bt_anchor'} ? $entry_stub_len + $func_offsets{'Brocken::Runtime::_bt_anchor'} : 0 );
+        }
+        my $is_pie = $platform->is_haiku && !$shared;
+        my $base   = $is_pie ? 0 : $self->image_base;
+
+        # Reserve .eh_frame space from a placeholder build before layout; its byte length does not depend on the base,
+        # only the pcrel values do. The real pointers are filled in once the section addresses are known below.
+        my $unwind_sections = $self->_generate_unwind_sections( $code_data, \%func_offsets, $platform, $entry_stub_len, 0, 1, 0, 1 );
+        if ($unwind_sections) {
+            my %debug_data = %{ $self->debug_data };
+            @debug_data{ keys $unwind_sections->%* } = values $unwind_sections->%*;
+            $self->set_debug_data( \%debug_data );
+        }
+        my $extra_data = $platform->is_bsd ? 32 : ( $platform->is_haiku ? 8 : 0 );
+        my $text_len   = length($code_bytes) + $entry_stub_len;
         if ( !defined $self->layout ) {
-            my $extra_data = $platform->is_bsd ? 32 : ( $platform->is_haiku ? 8 : 0 );
-            $self->pre_layout( length($code_bytes) + $entry_stub_len, $extra_data, $platform, $self->debug_level );
+            $self->pre_layout( $text_len, $extra_data, $platform, $self->debug_level );
         }
         else {
-            # Update text size and recalculate layout so all subsequent RVA lookups (e.g. import_rva, got_rva) reflect
-            # the current code size.
-            $self->layout->get('.text')->{size} = length($code_bytes) + $entry_stub_len;
+            my $dd = $self->debug_data;
 
-            # Update .rodata size to match current rodata content.  Without this, stale size=0 from a prior empty-rodata
-            # compilation causes .calculate() to place .interp (and other sections) at the same offset as .rodata.
-            # The section-output loop then writes .rodata payload first, then .interp overwrites it, making string
-            # constants read as the dynamic linker path.
-            my $_rd = $self->layout->get('.rodata');
-            if ($_rd) {
-                my $_rodata_size = length( join( '', map { $self->rodata->{$_} } sort keys $self->rodata->%* ) );
-                $_rd->{size} = $_rodata_size || 1;
+            # A reused linker must rebuild the layout whenever this image's unwind-section set differs from the one
+            # the layout was built for. Checking only for .eh_frame is not enough: a later image can introduce
+            # .gcc_except_table when it gains its first landing pad. A section that is not in the layout is never
+            # written to the file, so every FDE still names an LSDA and the unwinder faults on the first throw.
+            my @unwind_names = qw[.eh_frame .eh_frame_hdr .gcc_except_table];
+            my $want_unwind  = join ',', grep { length( $dd->{$_} // '' ) } @unwind_names;
+            my $have_unwind  = join ',', grep { $self->layout->get($_) } @unwind_names;
+            if ( $want_unwind ne $have_unwind ) {
+                $self->clear_layout;
+                $self->pre_layout( $text_len, $extra_data, $platform, $self->debug_level );
             }
-            $self->layout->calculate( $self->layout->section_align );
+            else {
+                # Update text size and recalculate layout so all subsequent RVA lookups (e.g. import_rva, got_rva)
+                # reflect the current code size.
+                $self->layout->get('.text')->{size} = $text_len;
+
+                # Update .rodata size to match current rodata content.  Without this, stale size=0 from a prior
+                # empty-rodata compilation causes .calculate() to place .interp (and other sections) at the same
+                # offset as .rodata. The section-output loop then writes .rodata payload first, then .interp
+                # overwrites it, making string constants read as the dynamic linker path.
+                my $_rd = $self->layout->get('.rodata');
+                if ($_rd) {
+                    my $_rodata_size = length( join( '', map { $self->rodata->{$_} } sort keys $self->rodata->%* ) );
+                    $_rd->{size} = $_rodata_size || 1;
+                }
+                if ( my $_bs = $self->layout->get('.brk_sym') )  { $_bs->{size} = $self->brk_sym_size()  || 4; }
+                if ( my $_bl = $self->layout->get('.brk_line') ) { $_bl->{size} = $self->brk_line_size() || 16; }
+
+                # The unwind tables are regenerated from the current image's frame descriptors on every write, so a
+                # linker reused across compilations must not keep the size reserved for the first image. A later
+                # image with more functions would otherwise die writing its own .eh_frame payload.
+                for my $name ( '.eh_frame', '.eh_frame_hdr', '.gcc_except_table' ) {
+                    my $sec = $self->layout->get($name);
+                    next unless $sec;
+                    $sec->{size} = length( $dd->{$name} // '' ) || 1;
+                }
+                $self->layout->calculate( $self->layout->section_align );
+            }
         }
         my $l          = $self->layout;
-        my $is_pie     = $platform->is_haiku && !$shared;
-        my $base       = $is_pie ? 0 : $self->image_base;
         my $elf_type   = $shared ? 3 : ( $is_pie ? 3 : 2 );    # ET_DYN (3) for PIE, ET_EXEC (2) for static
         my $text_rva   = $self->layout->get('.text')->{rva};
         my $got_rva    = $self->layout->get('.got')->{rva};
@@ -356,6 +569,34 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         my $text       = $code_bytes;
         my $entry_stub = '';
 
+        my ( $eh_rva, $got_register );
+        if ($unwind_sections) {
+            my $eh_sec   = $l->get('.eh_frame');
+            my $hdr_sec  = $l->get('.eh_frame_hdr');
+            my $lsda_sec = $l->get('.gcc_except_table');
+            my $real     = $self->_generate_unwind_sections(
+                $code_data, \%func_offsets, $platform, $entry_stub_len,
+                $base + $text_rva,
+                $base + $eh_sec->{rva},
+                $base + $hdr_sec->{rva},
+                $lsda_sec ? $base + $lsda_sec->{rva} : 0
+            );
+            if ($real) {
+                my %debug_data = %{ $self->debug_data };
+                @debug_data{ keys $real->%* } = values $real->%*;
+                $self->set_debug_data( \%debug_data );
+            }
+
+            # NetBSD and Haiku have no working PT_GNU_EH_FRAME lookup in libgcc, so their unwinder relies on
+            # __register_frame having been called (normally from crtbegin). The entry stub registers the image's frame
+            # table itself, so reserve slot 144 for the call before the stub is built. Slot 144 is where the dynamic
+            # extern region starts; the GOT allocator below starts after whatever is already reserved.
+            if ( $self->type eq 'exe' && ( $platform->is_netbsd || $platform->is_haiku ) ) {
+                $eh_rva                     = $eh_sec->{rva};
+                $_extern_got_offsets->{'__register_frame'} = 144;
+                $got_register               = $self->import_rva('__register_frame');
+            }
+        }
         if ( $self->type eq 'exe' ) {
             my $got_exit = $self->import_rva('exit');
             my ( $got_init_tls, $got_rtld_call_init );
@@ -363,17 +604,30 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 $got_init_tls       = $self->import_rva('_init_tls');
                 $got_rtld_call_init = $self->import_rva('_rtld_call_init');
             }
-            $entry_stub = $self->_build_entry_stub( $platform, \%func_offsets, $text_rva, $got_exit, $got_init_tls, $got_rtld_call_init );
+            $entry_stub = $self->_build_entry_stub(
+                $platform, \%func_offsets, $text_rva, $got_exit, $got_init_tls, $got_rtld_call_init, $eh_rva, $got_register );
             $text       = $entry_stub . $code_bytes;
             $self->layout->get('.text')->{size} = length($text);
         }
 
-        # Pre-scan fixups to discover extern functions not defined in compiled code
+        # Pre-scan fixups to discover extern functions not defined in compiled code. An Affix declaration records its
+        # library on the fixup, so libm symbols can get their own DT_NEEDED entry instead of relying on libc to export
+        # them. ELF's flat symbol namespace needs no per-import routing beyond that.
         my %extern_seen;
+        my %extern_library;
         for my $ff (@func_fixups) {
             next if $ff->{type} eq 'lea_rodata_rel32' || $ff->{type} eq 'lea_rodata_adr';
             next if exists $func_offsets{ $ff->{target} };
-            $extern_seen{ $ff->{target} } = 1;
+            my $name    = $ff->{target};
+            my $library = $ff->{library};
+            if ( defined $library && $library ne 'libc' && $library ne 'libm' && $library !~ /\.so(?:\.\d+)*\z/ ) {
+                die "write_executable: unsupported foreign library '$library' for ELF target";
+            }
+            if ( defined $library && exists $extern_library{$name} && $extern_library{$name} ne $library ) {
+                die "write_executable: conflicting foreign libraries for '$name'";
+            }
+            $extern_library{$name} = $library if defined $library;
+            $extern_seen{$name}    = 1;
         }
 
         # Generate inline setjmp/longjmp stubs (skip libc import)
@@ -384,13 +638,14 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             if ( $platform->is_x64 ) {
 
                 # x64 System V ABI: rdi = buf, rsi = val (longjmp)
-                # Callee-saved: rbx, rbp, r12-r15; also save rdi, rsi, rsp, ret-addr
+                # Callee-saved: rbx, rbp, r12-r15; save rsp and the return address too. rsi is deliberately left
+                # alone: longjmp returns its second argument in rax, so restoring a saved rsi here would make
+                # setjmp come back with the caller's stale rsi (usually 0) and the handler would never dispatch.
                 if ( grep { $_ eq 'setjmp' } keys %extern_seen ) {
 
                     # setjmp(buf): save callee-saved + rsp + ret addr, return 0
                     $text .= pack( 'C3', 0x48, 0x89, 0x3F );          # mov [rdi], rbx
                     $text .= pack( 'C4', 0x48, 0x89, 0x6F, 0x08 );    # mov [rdi+0x08], rbp
-                    $text .= pack( 'C4', 0x48, 0x89, 0x77, 0x10 );    # mov [rdi+0x10], rsi
                     $text .= pack( 'C4', 0x4C, 0x89, 0x67, 0x18 );    # mov [rdi+0x18], r12
                     $text .= pack( 'C4', 0x4C, 0x89, 0x6F, 0x20 );    # mov [rdi+0x20], r13
                     $text .= pack( 'C4', 0x4C, 0x89, 0x77, 0x28 );    # mov [rdi+0x28], r14
@@ -410,7 +665,6 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                     $text .= pack( 'C4', 0x4C, 0x8B, 0x47, 0x40 );    # mov r8, [rdi+0x40]  (return addr)
                     $text .= pack( 'C3', 0x48, 0x8B, 0x1F );          # mov rbx, [rdi]
                     $text .= pack( 'C4', 0x48, 0x8B, 0x6F, 0x08 );    # mov rbp, [rdi+0x08]
-                    $text .= pack( 'C4', 0x48, 0x8B, 0x77, 0x10 );    # mov rsi, [rdi+0x10]
                     $text .= pack( 'C4', 0x4C, 0x8B, 0x67, 0x18 );    # mov r12, [rdi+0x18]
                     $text .= pack( 'C4', 0x4C, 0x8B, 0x6F, 0x20 );    # mov r13, [rdi+0x20]
                     $text .= pack( 'C4', 0x4C, 0x8B, 0x77, 0x28 );    # mov r14, [rdi+0x28]
@@ -506,9 +760,15 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             delete $extern_seen{$_} for grep { $_ eq 'setjmp' || $_ eq 'longjmp' } keys %extern_seen;
         }
 
-        # Allocate GOT slots for extern functions starting at +128 (slot 16+)
-        my $next_got_offset = 128;
+        # Allocate GOT slots for extern functions after the fixed imports (slot 18+, +144). The two shared-memory
+        # thread imports above occupy the first two slots past the old dynamic-extern region. A registration slot may
+        # already be reserved at +144 for NetBSD/Haiku, so start after the highest preassigned slot.
+        my $next_got_offset = 144;
+        for my $off ( values %$_extern_got_offsets ) {
+            $next_got_offset = $off + 8 if $off >= $next_got_offset;
+        }
         for my $name ( sort keys %extern_seen ) {
+            next if exists $_extern_got_offsets->{$name};
             $_extern_got_offsets->{$name} = $next_got_offset;
             $next_got_offset += 8;
         }
@@ -547,13 +807,11 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             $func_offsets{ $ff->{target} } = $stub_ofs - $entry_size;
         }
         $self->layout->get('.text')->{size} = length($text);
-        if ( my $rodata_sec = $self->layout->get('.rodata') ) {
-            my $text_sec      = $self->layout->get('.text');
-            my $section_align = $self->layout->section_align;
-            my $rva           = $text_sec->{rva} + ( ( $text_sec->{size} + $section_align - 1 ) & ~( $section_align - 1 ) );
-            $rva += 2 * $section_align if $platform->is_dragonflybsd;
-            $rodata_sec->{rva} = $rva;
-        }
+
+        # The entry stub and import stubs have grown .text since the layout was first calculated. Recalculate through the
+        # layout rather than assigning RVAs by hand: on x86-64 the mapped .eh_frame sections sit between .text and .rodata,
+        # and a hand-rolled "rodata immediately after text" address made every lea_rodata fixup point into .eh_frame.
+        $self->layout->calculate($page_align);
 
         # Resolve cross-function call fixups at link time
         for my $ff (@func_fixups) {
@@ -561,49 +819,49 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             die "fixup offset $src_pos out of bounds" if $src_pos + 4 > length($text);
 
             # rodata-relocated fixups are resolved first (no function target needed)
-            if ( $ff->{type} eq 'lea_rodata_rel32' ) {
-                my $rodata_sec = $self->layout->get('.rodata') or die "no .rodata section for lea_rodata_rel32";
-                my $rodata_rva = $rodata_sec->{rva};
-                my $label_off  = 0;
-                for my $key ( sort keys $self->rodata->%* ) {
-                    last if $key eq $ff->{target};
-                    $label_off += length( $self->rodata->{$key} );
+            if ( $ff->{type} eq 'lea_rodata_rel32' || $ff->{type} eq 'lea_rodata_adr' ) {
+                my $target_rva;
+                if ( $ff->{target} eq '__brk_sym_table' ) {
+                    $target_rva = $self->layout->get('.brk_sym')->{rva};
                 }
-                my $target_rva = $rodata_rva + $label_off;
-                my $text_rva   = $self->layout->get('.text')->{rva};
-                my $rel        = $target_rva - ( $text_rva + $src_pos + 4 );
-                substr( $text, $src_pos, 4, pack( 'V', $rel & 0xFFFFFFFF ) );
-                next;
-            }
-            if ( $ff->{type} eq 'lea_rodata_adr' ) {
-                my $rodata_sec = $self->layout->get('.rodata') or die "no .rodata section for lea_rodata_adr";
-                my $rodata_rva = $rodata_sec->{rva};
-                my $label_off  = 0;
-                for my $key ( sort keys $self->rodata->%* ) {
-                    last if $key eq $ff->{target};
-                    $label_off += length( $self->rodata->{$key} );
+                elsif ( $ff->{target} eq '__brk_line_table' ) {
+                    $target_rva = $self->layout->get('.brk_line')->{rva};
                 }
-                my $target_rva = $rodata_rva + $label_off;
-                my $text_rva   = $self->layout->get('.text')->{rva};
-                my $src_rva    = $text_rva + $src_pos;
-                my $rel        = $target_rva - $src_rva;
-                if ( $platform->is_arm64 ) {
-                    my $word = unpack( 'V', substr( $text, $src_pos, 4 ) );
-                    my $rd   = $word & 0x1F;
-                    my $lo   = $rel & 3;
-                    my $hi   = ( $rel >> 2 ) & 0x7FFFF;
-                    $word = 0x10000000 | ( $lo << 29 ) | ( $hi << 5 ) | $rd;
-                    substr( $text, $src_pos, 4, pack( 'V', $word ) );
+                else {
+                    my $rodata_sec = $self->layout->get('.rodata') or die "no .rodata section for $ff->{type}";
+                    my $label_off  = 0;
+                    for my $key ( sort keys $self->rodata->%* ) {
+                        last if $key eq $ff->{target};
+                        $label_off += length( $self->rodata->{$key} );
+                    }
+                    $target_rva = $rodata_sec->{rva} + $label_off;
                 }
-                elsif ( $platform->is_riscv64 ) {
-                    my $auipc = unpack( 'V', substr( $text, $src_pos, 4 ) );
-                    my $rd    = ( $auipc >> 7 ) & 0x1F;
-                    my $hi    = ( ( $rel + 0x800 ) >> 12 ) & 0xFFFFF;
-                    $auipc = ( $hi << 12 ) | ( $rd << 7 ) | 0x17;
-                    substr( $text, $src_pos, 4, pack( 'V', $auipc ) );
-                    my $lo   = $rel & 0xFFF;
-                    my $addi = ( $lo << 20 ) | ( $rd << 15 ) | ( 0 << 12 ) | ( $rd << 7 ) | 0x13;
-                    substr( $text, $src_pos + 4, 4, pack( 'V', $addi ) );
+                my $text_rva = $self->layout->get('.text')->{rva};
+                if ( $ff->{type} eq 'lea_rodata_rel32' ) {
+                    my $rel = $target_rva - ( $text_rva + $src_pos + 4 );
+                    substr( $text, $src_pos, 4, pack( 'V', $rel & 0xFFFFFFFF ) );
+                }
+                else {
+                    my $src_rva = $text_rva + $src_pos;
+                    my $rel     = $target_rva - $src_rva;
+                    if ( $platform->is_arm64 ) {
+                        my $word = unpack( 'V', substr( $text, $src_pos, 4 ) );
+                        my $rd   = $word & 0x1F;
+                        my $lo   = $rel & 3;
+                        my $hi   = ( $rel >> 2 ) & 0x7FFFF;
+                        $word = 0x10000000 | ( $lo << 29 ) | ( $hi << 5 ) | $rd;
+                        substr( $text, $src_pos, 4, pack( 'V', $word ) );
+                    }
+                    elsif ( $platform->is_riscv64 ) {
+                        my $auipc = unpack( 'V', substr( $text, $src_pos, 4 ) );
+                        my $rd    = ( $auipc >> 7 ) & 0x1F;
+                        my $hi    = ( ( $rel + 0x800 ) >> 12 ) & 0xFFFFF;
+                        $auipc = ( $hi << 12 ) | ( $rd << 7 ) | 0x17;
+                        substr( $text, $src_pos, 4, pack( 'V', $auipc ) );
+                        my $lo   = $rel & 0xFFF;
+                        my $addi = ( $lo << 20 ) | ( $rd << 15 ) | ( 0 << 12 ) | ( $rd << 7 ) | 0x13;
+                        substr( $text, $src_pos + 4, 4, pack( 'V', $addi ) );
+                    }
                 }
                 next;
             }
@@ -661,9 +919,8 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         # Deterministic OSABI and ABI notes explicitly defined per platform.
         # OSABI constants: 0=ELFOSABI_NONE, 2=ELFOSABI_NETBSD, 9=ELFOSABI_FREEBSD
         # Note format: namesz, descsz, type=NT_VERSION(1), name, desc (OS version integer)
-        my $osabi        = 0;
-        my $note_data    = '';
-        my $has_pintable = 0;
+        my $osabi     = 0;
+        my $note_data = '';
         if ( $platform->is_freebsd ) {
             $osabi     = 9;
             $note_data = pack 'L<3 a8 L<', 8, 4, 1, "FreeBSD\0", 1400097;
@@ -679,35 +936,14 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 4, 4, 3, "PaX\0",      0x0a;
         }
         elsif ( $platform->is_openbsd ) {
-            $osabi        = 0;
-            $note_data    = pack 'L<3 a8 L<', 8, 4, 1, "OpenBSD\0", 0;
-            $has_pintable = 1;
+            $osabi     = 0;
+            $note_data = pack 'L<3 a8 L<', 8, 4, 1, "OpenBSD\0", 0;
         }
         elsif ( $platform->is_dragonflybsd ) {
             $osabi     = 0;
             $note_data = pack 'L<3 a12 L< L<3 a12 L<',    #
                 10, 4, 1,  "DragonFly\0\0\0", 600401,     #
                 10, 4, 32, "DragonFly\0\0\0", 1;          # DF_FEATURE_PTHREAD
-        }
-        my $pintable_data = '';
-        if ( $has_pintable && $platform->is_openbsd ) {
-            my $pos             = 0;
-            my $text_rva_actual = $self->layout->get('.text')->{rva};
-            my $exit_sys        = $platform->syscall('exit') // 1;
-            if ( $platform->is_x64 ) {
-                while ( ( my $idx = index( $text, "\x0F\x05", $pos ) ) != -1 ) {
-                    my $vaddr = $base + $text_rva_actual + $idx;
-                    $pintable_data .= pack( 'Q< L< x4', $vaddr, $exit_sys );
-                    $pos = $idx + 2;
-                }
-            }
-            else {
-                while ( ( my $idx = index( $text, "\x01\x00\x00\xd4", $pos ) ) != -1 ) {
-                    my $vaddr = $base + $text_rva_actual + $idx;
-                    $pintable_data .= pack( 'Q< L< x4', $vaddr, $exit_sys );
-                    $pos = $idx + 4;
-                }
-            }
         }
         my $interp     = '';
         my $has_interp = 0;
@@ -721,13 +957,16 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         }
         my @exports = @{ $self->exported_funcs // [] };
         my @imports = (
-            'dlopen',              'dlsym',              'pthread_create',       'pthread_join',
-            $platform->exit_name,  'pthread_mutex_lock', 'pthread_mutex_unlock', 'pthread_cond_wait',
-            'pthread_cond_signal', 'pthread_cond_broadcast'
+            'dlopen',               'dlsym',             'pthread_create',      'pthread_join',
+            'pthread_detach',       'pthread_self',      $platform->exit_name,  'pthread_mutex_lock',
+            'pthread_mutex_unlock', 'pthread_cond_wait', 'pthread_cond_signal', 'pthread_cond_broadcast'
         );
         push @imports, 'sched_setaffinity' if $platform->needs_sched_setaffinity;
         push @imports, '_init_tls', '_rtld_call_init' if $platform->is_dragonflybsd;
 
+        # mmap/munmap are deliberately not in the fixed set above: only isolate code calls them, so they travel through
+        # the dynamic-extern merge below. Declaring them unconditionally made every ELF link resolve an import its
+        # fixups never referenced, which broke the linker unit tests that build images without isolate ops.
         # Merge dynamically discovered extern functions into @imports
         for my $name ( sort keys %$_extern_got_offsets ) {
             next if grep { $_ eq $name } @imports;
@@ -739,7 +978,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         if ( $platform->is_native ) {
             my @search_paths = (
                 '/usr/lib', '/lib', '/lib64', '/usr/lib64',
-                '/usr/lib/x86_64-linux-gnu', '/usr/lib/aarch64-linux-gnu', '/usr/lib/riscv64-linux-gnu',
+                '/usr/lib/x86_64-linux-gnu', '/usr/lib/aarch64-linux-gnu', '/usr/lib/riscv64-linux-gnu'
             );
             my @found;
             for my $dir (@search_paths) {
@@ -816,6 +1055,33 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             push @libs, $libpthread;
         }
         push @libs, $libc;
+
+        # Math imports are the one foreign library ELF needs to name explicitly. The loader resolves symbols by name
+        # once libm is loaded, so no separate relocation table is required for them.
+        if ( grep { ( $extern_library{$_} // '' ) eq 'libm' } keys %extern_seen ) {
+            my $libm = $platform->libm_name;
+            push @libs, $libm if defined $libm && length $libm && !grep { $_ eq $libm } @libs;
+        }
+
+        # A shared runtime is named directly by an ABI-DCE fixup. ELF resolves its symbols by flat name, so a DT_NEEDED
+        # entry is all the routing this import needs; arbitrary non-ELF library names are still rejected above.
+        for my $name ( sort keys %extern_library ) {
+            my $library = $extern_library{$name};
+            next unless defined $library && $library ne 'libc' && $library ne 'libm';
+            push @libs, $library unless grep { $_ eq $library } @libs;
+        }
+
+        # Native EH links the unwinder even for programs with no landing pads: the runtime helpers that call _Unwind_*
+        # are emitted with every native-EH image, so an otherwise valid program without .gcc_except_table still needs
+        # the unwind library at load time. Most ELF platforms get GCC's runtime; OpenBSD has no libgcc and names
+        # libc++abi (which embeds libunwind) instead.
+        if (    length( $self->debug_data->{'.gcc_except_table'} // '' )
+            || scalar( grep {/^_Unwind_/} @imports )
+            || exists $_extern_got_offsets->{'__register_frame'} )
+        {
+            my $unwind = $platform->unwind_library_name;
+            push @libs, $unwind if defined $unwind && length $unwind && !grep { $_ eq $unwind } @libs;
+        }
         my $dynstr = "\0";
         my %str_off;
         for my $s ( @libs, @imports, @exports ) {
@@ -954,6 +1220,10 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         push @rela_entries, [ 'pthread_cond_wait',      $sym_indices{'pthread_cond_wait'} ];
         push @rela_entries, [ 'pthread_cond_signal',    $sym_indices{'pthread_cond_signal'} ];
         push @rela_entries, [ 'pthread_cond_broadcast', $sym_indices{'pthread_cond_broadcast'} ];
+
+        # Shared-memory thread runtime calls use the same GOT/PLT path as pthread_create/pthread_join.
+        push @rela_entries, [ 'pthread_detach', $sym_indices{'pthread_detach'} ];
+        push @rela_entries, [ 'pthread_self',   $sym_indices{'pthread_self'} ];
         if ( $platform->is_dragonflybsd ) {
             push @rela_entries, [ '_init_tls',       $sym_indices{'_init_tls'} ];
             push @rela_entries, [ '_rtld_call_init', $sym_indices{'_rtld_call_init'} ];
@@ -991,7 +1261,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         # GOT layout: [0]=reserved, [1]=DT_DEBUG, [2]=LINK_MAP, [3]=dlopen, [4]=dlsym, [5]=pthread_create, [6]=exit,
         # [7]=pthread_join, [8]=sched_setaffinity, [9]=pthread_mutex_lock, [10]=pthread_mutex_unlock,
         # [11]=pthread_cond_wait, [12]=pthread_cond_signal, [13]=pthread_cond_broadcast, [14]=_init_tls,
-        # [15]=_rtld_call_init, [16+]=dynamic extern functions
+        # [15]=_rtld_call_init, [16]=pthread_detach, [17]=pthread_self, [18+]=dynamic extern functions
         # Compute total GOT slots needed: 3 reserved + max slot index from all imports
         my $max_got_offset = 0;
         for my $name (@imports) {
@@ -1096,8 +1366,16 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 $got_init_tls       = $self->import_rva('_init_tls');
                 $got_rtld_call_init = $self->import_rva('_rtld_call_init');
             }
+            my ( $final_eh_rva, $final_got_register );
+            if ( ( $platform->is_netbsd || $platform->is_haiku ) && exists $_extern_got_offsets->{'__register_frame'} ) {
+                my $eh_sec = $self->layout->get('.eh_frame');
+                if ($eh_sec) {
+                    $final_eh_rva       = $eh_sec->{rva};
+                    $final_got_register = $self->import_rva('__register_frame');
+                }
+            }
             my $stub = $self->_build_entry_stub( $platform, \%func_offsets, $self->layout->get('.text')->{rva},
-                $got_exit, $got_init_tls, $got_rtld_call_init );
+                $got_exit, $got_init_tls, $got_rtld_call_init, $final_eh_rva, $final_got_register );
             substr( $text, 0, length($stub), $stub );
         }
         for my $pad (@import_patches) {
@@ -1168,6 +1446,28 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         $self->layout->get('.dynamic')->{size} = length($dynamic);
         $self->layout->calculate($page_align);
 
+        # Building the dynamic table can grow .dynstr/.dynsym and move .eh_frame after the earlier metadata pass. The
+        # unwind pcrel fields must be baked against the final section addresses, so regenerate them once more now; their
+        # byte lengths are base-independent and layout no longer changes after this point.
+        if ($unwind_sections) {
+            my $final_text   = $self->layout->get('.text');
+            my $final_eh     = $self->layout->get('.eh_frame');
+            my $final_hdr    = $self->layout->get('.eh_frame_hdr');
+            my $final_lsda   = $self->layout->get('.gcc_except_table');
+            my $final_unwind = $self->_generate_unwind_sections(
+                $code_data, \%func_offsets, $platform, $entry_stub_len,
+                $base + $final_text->{rva},
+                $base + $final_eh->{rva},
+                $base + $final_hdr->{rva},
+                $final_lsda ? $base + $final_lsda->{rva} : 0
+            );
+            if ($final_unwind) {
+                my %debug_data = %{ $self->debug_data };
+                @debug_data{ keys $final_unwind->%* } = values $final_unwind->%*;
+                $self->set_debug_data( \%debug_data );
+            }
+        }
+
         # The layout is final now, so the data symbols that carry a `.data` address can be given their real values. The
         # `.data` payload itself is written from the same final RVA further down, so the symbol and the pointer it holds
         # agree.
@@ -1207,7 +1507,10 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 $s->{size} = length($payload);
             }
             elsif ( $s->{name} eq '.brk_sym' ) {
-                $payload = $self->build_brk_sym();
+                $payload = $self->build_brk_sym() || ( "\0" x 4 );
+            }
+            elsif ( $s->{name} eq '.brk_line' ) {
+                $payload = $self->build_brk_line() || ( "\0" x 16 );
             }
             elsif ( $s->{name} eq '.interp' ) {
                 $payload = $interp;
@@ -1246,7 +1549,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                     $payload = pack( 'L< L<', 4, 0 );
                 }
             }
-            elsif ( $s->{name} =~ /^\.(debug|eh_frame)/ ) {
+            elsif ( $s->{name} =~ /^\.(debug|eh_frame|gcc_except_table)/ ) {
                 $payload = $self->debug_section( $s->{name} ) || "\0";
             }
             if ( length($payload) > $s->{size} ) {
@@ -1256,7 +1559,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             $payload .= ( "\0" x ( $s->{size} - length($payload) ) ) if length($payload) < $s->{size};
             seek( $fh, $s->{off}, 0 );
             print $fh $payload;
-            $s->{size} = $actual_len if $s->{name} =~ /^\.(debug|eh_frame)/;
+            $s->{size} = $actual_len if $s->{name} =~ /^\.(debug|eh_frame|gcc_except_table)/;
         }
         my $shstrtab_off = tell($fh);
         print $fh $shstrtab;
@@ -1283,7 +1586,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 $type  = 1;
                 $flags = 2;
             }
-            elsif ( $s->{name} eq '.brk_sym' ) {
+            elsif ( $s->{name} eq '.brk_sym' || $s->{name} eq '.brk_line' ) {
                 $type  = 1;
                 $flags = 2;
             }
@@ -1345,7 +1648,10 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 $flags      = 3;
                 $sh_entsize = 8;
             }
-            elsif ( $s->{name} =~ /^\.(debug|eh_frame)/ ) {
+            elsif ( $s->{name} =~ /^\.eh_frame/ || $s->{name} eq '.gcc_except_table' ) {
+                $flags = 2;
+            }
+            elsif ( $s->{name} =~ /^\.debug/ ) {
                 $flags = 0;
             }
             push @shdrs,
@@ -1365,7 +1671,6 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
         my $num_ph          = $separate_rodata ? 6 : 5;
         $num_ph++ if $has_interp;
         $num_ph++ if $note_data;
-        $num_ph++ if $pintable_data;
         $num_ph++ if $is_pie;
         my $eh_frame_hdr_sec = $self->layout->get('.eh_frame_hdr');
         $num_ph++ if $eh_frame_hdr_sec;
@@ -1443,13 +1748,6 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
                 4 );
             $extra_off += length($note_data);
         }
-        if ($pintable_data) {
-
-            # PT_OPENBSD_PINTABLE=0x65a3dbe9: system call pinning table
-            push @phdrs, pack 'L< L< Q< Q< Q< Q< Q< Q<', 0x65a3dbe9, 4, $extra_off, $base + $extra_off, $base + $extra_off, length($pintable_data),
-                length($pintable_data), 4;
-            $extra_off += length($pintable_data);
-        }
         if ($eh_frame_hdr_sec) {
 
             # PT_GNU_EH_FRAME=0x6474e550: points to .eh_frame_hdr index for binary FDE lookup
@@ -1481,7 +1779,7 @@ class Brocken::Jenny::Linker::ELF64 v0.0.1 : isa(Brocken::Jenny::Linker) {
             ( $platform->is_arm64 ? 183 : ( $platform->is_riscv64 ? 243 : 62 ) ), 1, $entry_point, 64, $shoff,
             ( $platform->is_riscv64 ? 0x0004 : 0 ), 64, 56, $num_ph, 64, scalar(@shdrs), $shstrtab_idx;
         seek $fh, 0, 0;
-        print $fh $ehdr, @phdrs, $note_data, $pintable_data;
+        print $fh $ehdr, @phdrs, $note_data;
         close $fh;
         chmod 0755, $output_file;
         return $output_file;

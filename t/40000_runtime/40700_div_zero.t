@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 subtest 'signed div by zero sets err_code=4 and returns 0' => sub {
@@ -15,12 +16,12 @@ use feature 'brocken_native_types';
 my i64 $x = 10;
 my i64 $y = 0;
 my i64 $r = $x / $y;
-return $r;
+exit $r;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_div_zero_s' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         my $exit = $? >> 8;
         is( $exit, 0, 'signed div-by-zero returns 0 (not SIGFPE)' );
         unlink $file;
@@ -42,12 +43,12 @@ sub do_div() :returns(i64) {
 my ptr $hb = Brocken::heap_base();
 my i64 $_r = do_div();
 my i64 $err = Brocken::load_i64(Brocken::ptr_add($hb, 72));
-return $err;
+exit $err;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_div_zero_err' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 4);
         my $exit = $? >> 8;
         is( $exit, 4, 'signed div-by-zero sets err_code=4' );
         unlink $file;
@@ -63,12 +64,12 @@ use feature 'brocken_native_types';
 my u64 $x = 10;
 my u64 $y = 0;
 my u64 $r = $x / $y;
-return $r;
+exit $r;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_div_zero_u' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         my $exit = $? >> 8;
         is( $exit, 0, 'unsigned div-by-zero returns 0 (not SIGFPE)' );
         unlink $file;
@@ -84,12 +85,12 @@ use feature 'brocken_native_types';
 my i64 $x = 10;
 my i64 $y = 0;
 my i64 $r = $x % $y;
-return $r;
+exit $r;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_rem_zero_s' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         my $exit = $? >> 8;
         is( $exit, 0, 'signed rem-by-zero returns 0 (not SIGFPE)' );
         unlink $file;
@@ -105,12 +106,12 @@ use feature 'brocken_native_types';
 my i64 $x = 42;
 my i64 $y = 7;
 my i64 $r = $x / $y;
-return $r;
+exit $r;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_div_norm' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42 / 7);
         my $exit = $? >> 8;
         is( $exit, 42 / 7, 'normal division still works' );
         unlink $file;
@@ -125,12 +126,12 @@ SKIP: {
 use feature 'brocken_native_types';
 my i64 $x = 10;
 my i64 $r = $x / 0;
-return $r;
+exit $r;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_div_const0' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 0);
         my $exit = $? >> 8;
         is( $exit, 0, 'constant zero divisor handled safely' );
         unlink $file;

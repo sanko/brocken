@@ -4,7 +4,7 @@
 **Version:** v0.0.1
 **Status:** Active Development
 
-> **Implementation Note:** This document specifies the target language and is written ahead of the implementation. Brocken is under active development, so sections below range from fully shipped and covered by the test suite to planned or partially implemented. Read it as the design of record, not a status report; see [`TODO.md`](../TODO.md) for what is shipped versus outstanding.
+> **Implementation Note:** This document specifies the target language and compiler architecture. Brocken is under active development. Sections below describe the authoritative design and current implementation invariants. For outstanding milestones and known gaps, refer to [`TODO.md`](../TODO.md).
 
 ---
 
@@ -14,81 +14,75 @@
 
 Brocken is a systems programming language with the ergonomics and expressiveness of modern Perl. The Brocken compiler parses this Perl-like syntax and compiles it Ahead-Of-Time (AOT) directly into standalone native machine code (Linux ELF, Windows PE, macOS Mach-O, and WebAssembly) for x86_64, ARM64, and RISC-V architectures.
 
-**Brocken relies on no external C runtime (libc), no GCC, and no LLVM.** Everything from the instruction encoders to the linker is written from scratch in Perl 5.
+**Brocken's compiler and self-hosted runtime are written in Perl 5 and Brocken rather than C; it uses no GCC and no LLVM.** Everything from the instruction encoders to the linker is written from scratch. Native images may still use linker-resolved OS imports and, on x86-64 ELF, libgcc for unwinding; a freestanding no-libc mode remains a milestone.
 
 ### 1.2 Core Pillars
 
-- **Zero-Dependency AOT Execution:** Output binaries are 100% standalone. I/O and threading are implemented via direct kernel system calls or linker-resolved OS-level dynamic imports.
-- **Self-Hosted Runtime (`core.brocken`):** The garbage collector, memory allocator, fiber scheduler, and channels are not written in C. They are written in Brocken using a special "Unsafe Native Subset" of the language.
+- **Zero-Dependency AOT Execution:** Output binaries need no Brocken runtime interpreter. I/O and threading are implemented via direct kernel system calls or linker-resolved OS-level dynamic imports; a fully freestanding no-libc configuration is still outstanding.
+- **Self-Hosted Runtime (`core.brocken`):** The garbage collector, memory allocator, fiber scheduler, and channels are not written in C. They are written in Brocken using the Unsafe Native Subset (`use feature 'brocken_native_types';` and `Brocken::*` intrinsics).
 - **Share-Nothing Concurrency:** Concurrency relies on independent OS threads (Isolates) with strict thread-local heaps. Because heaps are isolated, **reference counting requires zero atomic locks**.[^rcgc]
-- **Deterministic Memory:** Memory is managed by Immediate Reference Counting utilizing an Immix Bump-Allocator[^immix] and segregated free lists. Circular references are handled by Bacon & Rajan trial deletion.[^trialdeletion]
-- **Ultra-Modern Perl Ergonomics:** Brocken adopts modern Perl idioms while shedding historical parsing ambiguities: invariant sigils, post-dereference syntax, Corinna-style classes with `ADJUST`/`DESTROY`, compile-time attributes, strict lexical scoping, and zero-cost exceptions.[^perldocs]
+- **Deterministic Memory:** Memory is managed by Immediate Reference Counting utilizing an Immix Bump-Allocator[^immix] and segregated free lists (`free16_head` and `free_big_head`). Circular references are handled by Bacon & Rajan trial deletion.[^trialdeletion]
+- **Ultra-Modern Perl Ergonomics:** Brocken adopts modern Perl idioms while shedding historical parsing ambiguities: invariant sigils, Corinna-style classes with `ADJUST`/`DESTROY`, compile-time attributes, strict lexical scoping, and structured exception handling.[^perldocs]
 
 ### 1.3 Known Incomplete
 
-This is the design of record, written ahead of the implementation (see the note at the top). The largest shipped-versus-planned gaps at v0.0.1:
+This is the design of record. Several items originally listed as future work have shipped; [`TODO.md`](../TODO.md) remains the authoritative tracker for what is still outstanding.
 
-- **Cycle collection (10.3):** Immediate reference counting, the Immix bump allocator, and segregated free lists are shipped, and cycle *scanning* walks lists, hashes, and class instances. Wiring the collector to a full suspect buffer and running `DESTROY` on a reclaimed cycle are still outstanding.
-- **Perceus (10.1):** Borrow inference, RC elision, and reuse analysis are not implemented; the Caller-Borrows contract is today a manual convention rather than an inferred one.
-- **Concurrency (11):** Isolates, the fiber scheduler, and thread-local heaps are shipped. The bounded channel ring buffer, inlined mutex/condvar synchronization, and zero-copy affine moves are not.
-- **Exceptions (9.2):** `try`/`catch`/`finally` parse, but the unified landing dispatcher for `return`, `last`/`next`, and `throw`/`die` is not yet lowered, so zero-cost exceptions are partial.
-- **Containers (6):** Arrays are shipped, and so is the O(1) open-addressing hash table (linear probing, power-of-two capacity) with recursive hash ownership (a displaced or released value is `decref`d).
-- **Language surface:** Postfix dereferencing (5), strict double-quote interpolation (4.3), compound assignments (4.6), anonymous subs and closures (7.3), range induction loops (4.5), Perl special variables (2.3), and `undef`/`defined` (3.3) are specified but not implemented. `:isa`, versioned classes, and `SUPER::` (8) are likewise planned, and `my Int $x = 10` still lowers like `i64` rather than boxing.
-- **Backends:** x86_64 is the reference backend; ARM64 and RISC-V are supported, but RISC-V 128-bit signed `div`/`rem` miscompiles. The WebAssembly generator has no rodata/data-segment handling, so boxing a string literal does not work there.
+- **Perceus (10.1):** Borrow annotations, RC-pair elision, and terminal affine moves are inferred in the middle end; general reuse analysis is still future work, and the Caller-Borrows contract remains enforced by the lowering conventions.
+- **Concurrency (11):** Isolates, the fiber scheduler, thread-local heaps, bounded channels, and inlined mutex/condvar synchronization are shipped. Channel aggregates are deep-copied across heap boundaries. The gated shared-memory thread model in 11.4 ships with typed mutexes, `lock` sugar, typed reader-writer locks, typed barriers, typed one-time initialization, typed semaphores, lock-serialized atomic intrinsics, and a work-stealing job demo. Safe-tier `channel`, `guard`, `handoff`, `parallel`, and `rendezvous` scopes provide structured cleanup, scoped state, cross-worker guarded copies, and member-derived collectives without exposing raw handles; `cancellation` and `cancel` add cooperative safepoints over the same typed atomic machinery.
+- **Exceptions (9.2):** `try`/`catch`/`finally` use zero-cost unwinding on x86-64 ELF (DWARF `.eh_frame` through libgcc) and x86-64 PE (Windows SEH). Other native targets and WebAssembly retain the ICB SJLJ dispatcher. `finally` runs for `last`, `next`, and `return`.
+- **Language Surface:** Invariant postderef tokens (`->$*`, `->@*`, `->%*`) (5), anonymous closures (7.3), role flattening, and versioned packages are shipped. The special-variable registry covers the supported punctuation variables; other spellings are reserved with explicit diagnostics. The v5.4x compatibility track supports `use VERSION`/pragmas, `our`, `local`, `const`, string interpolation, postfix modifiers on declarations, and `STDOUT`/`STDERR` selection on `say`/`print`. File I/O through `open`/`close`, `print $fh`/`say $fh`, `<$fh>`, `readline`, and `eof` is available on native targets. Literal `m//` matching with `=~`/`!~` and edge anchors (`^`, `$`) is available as a compatibility slice, along with quantifiers, dot, character classes, the ASCII `\d`/`\D`/`\w`/`\W`/`\s`/`\S` shorthands, alternation, capturing `(...)` and non-capturing `(?:...)` groups, the `i`, `m`, `s`, and `x` modifiers, literal and non-global substitution, reusable `qr//` descriptors in native `ptr` or untyped `Any` scalars, and the match variables `$1`..`$9`, `$&`, ``$` ``, `$'`, and `$+`; string `eval` remains outside the current surface.
+- **Backends:** x86_64 is the reference backend; ARM64 and RISC-V are fully supported. WebAssembly rodata and data segments are implemented and validated in CI. Native images still depend on OS imports, and a freestanding no-libc configuration remains open.
 
-This list names the headline gaps, not every one; [`TODO.md`](../TODO.md) is the authoritative tracker.
+[`TODO.md`](../TODO.md) is the authoritative tracker for work in progress.
 
 ---
 
 ## 2. Lexical Structure, Variables & Sigils
 
-### 2.1 Invariant Sigils
+### 2.1 Element Sigils
 
-Unlike older versions of Perl where sigils change based on context (e.g., `$arr[0]` vs `@arr`), Brocken enforces **invariant sigils**. The sigil dictates the container type and never changes.
+Brocken follows Perl's element sigils: a single element is read with `$`, a whole array or a slice with `@`, and a whole hash with `%`. The sigil on an access names what the expression yields, while the bracket picks the container: `$arr[0]` and `$map{"key"}` are elements, `@arr[LIST]` and `@map{KEYS}` are slices, and `%map` is the whole table.
 
-| Sigil | Container | Access / Dereference | Reference |
-|---|---|---|---|
-| `$` | Scalar / Object / Reference | `$x` | `\$x` |
-| `@` | Array | `@arr[0]` | `\@arr` |
-| `%` | Hash | `%map{"key"}` | `\%map` |
+| Sigil | Container | Whole container | Single element | Slice |
+|---|---|---|---|---|
+| `$` | Scalar / Object / Reference | `$x` | — | — |
+| `@` | Array | `@arr` | `$arr[0]` | `@arr[LIST]` |
+| `%` | Hash | `%map` | `$map{"key"}` | `@map{KEYS}` |
 
-### 2.2 Scoping and Declarations
+The declaration sigil is fixed: `my @arr` and `my %map` always name an array and a hash. For compatibility the older `@arr[0]` and `%map{"key"}` element spellings are still accepted, but `$` is the form to write. A reference is taken with `\$x`, `\@arr`, or `\%map`.
 
-Variables are lexically scoped.
+### 2.2 Scoping, Declarations & Special Constants
+
+Variables are lexically scoped:
 - `my` - Lexical variable declaration.
 - `our` - Package-scoped global variable.
-- `state` - Persistent lexical variable (initialized once). **Planned, not yet implemented** — the keyword is reserved but there is no writable program-global storage yet (TODO §3).
-- `const` - Compile-time constant (emitted into the `.rodata` section).
+- `local` - Temporarily save and replace a declared package global for the current dynamic extent. The restored value is shared with every callee and closure that reads the same package cell. The current subset accepts one scalar `our` global, restores on normal block exit, loop exit/back edge, `return`, `last`/`next`, same-frame `try`/`catch`/`finally` exit, and exceptions that unwind out of the declaring frame into a caller handler. Native x86-64 uses a hidden cleanup-only unwind region, with active `try` scopes pushing a marker so a bare throw with no user handler still falls through; SJLJ targets use a cleanup-kind handler that is skipped for unhandled throws. Active flags prevent double restoration and skip saves that were never executed. The subset rejects arrays, special variables, lexical targets, postfix modifiers, and compound initializers.
+- `state` - Persistent lexical variable. Each declaration has one cell in a lazily allocated table on its isolate's control block; a plain `=` initializer runs once per isolate, while `//=` and `||=` re-check the persistent value on every execution.
+- `const` - Compile-time constant (emitted into `.rodata`).
+
+**Compile-Time Pseudo-Constants:**
+- `__PACKAGE__` - String name of the enclosing package (defaults to `"main"`).
+- `__CLASS__` - String name of the enclosing class within a method or class body.
+- `__FILE__` - String literal of the current compilation unit filename.
+- `__LINE__` - Integer constant of the current source line.
 
 ### 2.3 Perl Special Variables
 
-**Planned, not yet implemented** (TODO §3). Brocken reserves Perl's punctuation variables and will give the ones that
-fit a compiled, isolate-based runtime heap-backed storage. A punctuation variable outside the set below is a compile
-error, never a silent `undef`.
+Brocken reserves Perl's punctuation variables and routes every one through a single registry
+(`Brocken::Katsuro::Special`) that decides what a reserved spelling means. An *implemented* variable lowers to real
+behavior; a *planned* one is reserved but a compile error until its runtime backing exists, never a silent `undef`.
 
-| Variable | Meaning |
-|---|---|
-| `$_` | The default argument: the loop variable of a bare `for`/`foreach` (with no `my`), and the element name inside a `map`/`grep` block. |
-| `@_` | The arguments of the running `sub`/`method`, in call order. |
-| `$a`, `$b` | The two package variables `sort` compares; writing them anywhere else is an error. |
-| `@ARGV` | The arguments the program was invoked with, as `String`s. |
-| `$ARGV` | The name of the file `<>` is currently reading. |
-| `%ENV` | The process environment, read and written through one hash. |
-| `@INC`, `%INC` | The module search path and the table of loaded modules (gated on the module system, §17.4). |
-| `$$` / `$PID` | The isolate (or process) id. |
-| `$0` / `$PROGRAM_NAME` | The program name. |
-| `$?` / `$CHILD_ERROR` | The status of the last `system` or backtick. |
-| `$!` / `$ERRNO` | The C `errno` of the last failing call. |
-| `$@` / `$EVAL_ERROR` | The error from the last `try`/`eval`. |
-| `$1`..`$n`, `$&`, `$'`, `@-`, `@+`, `%+` | Regex capture and match state, once the regex engine exists; `` $` `` is the pre-match text. |
-
-`use English;` spellings (`$ARG`, `$LIST_SEPARATOR`, `$PROGRAM_NAME`, ...) name the same storage.
-
-**Automatic `shift` from `@_`.** Inside a `sub`/`method`, the container mutators `shift`, `unshift`, `push`, and `pop`
-with no argument — or an explicit `@_` — operate on the call's argument list. This is what makes the untyped
-`sub f { my $x = shift; ... }` spelling work beside a typed parameter list: a declaration like `sub f(i64 $x)` binds its
-parameters from `@_` in order, so both styles observe the same arguments. The mutators themselves are not yet language
-builtins (TODO §5).
+| Variable | Status | Meaning |
+|---|---|---|
+| `$_` | implemented | The implicit `for`/`foreach` loop variable and the `map`/`grep` block parameter. |
+| `@_` | implemented | The arguments of a variadic `sub`/`method` (one written without a parameter list), in call order; a bare `shift`/`pop` operates on it. |
+| `$a`, `$b` | implemented | The comparison variables for `sort { ... }`. |
+| `$@` / `$EVAL_ERROR` | implemented | Error payload from the last failing `try` block. |
+| `@ARGV` | supported | Command-line invocation arguments (excluding the program name). |
+| `%ENV` | supported | Process environment hash. |
+| `$$` / `$PID` | implemented | Isolate or process ID (a `getpid` syscall on POSIX, `GetCurrentProcessId` on Windows, zero on Wasm). |
+| `$!` / `$ERRNO` | implemented | Host platform system call error code (`errno`) through the platform's per-thread errno accessor. |
 
 ---
 
@@ -98,23 +92,40 @@ Brocken maintains a strict syntactic and physical separation between **managed/n
 
 ### 3.1 Unboxed Machine Types (The Unsafe Subset)
 
-Enabled via `use feature 'brocken_native_types';`, these types bypass Fat Scalar overhead and do not participate in reference counting. They live directly in CPU registers or raw stack slots.
+Enabled via `use feature 'brocken_native_types';`, these bypass Fat Scalar overhead and do not participate in reference counting:
 
+* `i1` (Native 1-bit integer; a wider value stored in it is masked to bit 0)
 * `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `i128`, `u128` (Integers)
 * `f32`, `f64` (IEEE 754 Floating Point)
-* `bool` (Native boolean, `1` or `0`)
+* `bool` (Logical boolean; promoted to `Any` when handed a value a one-bit slot cannot hold -- see below)
 * `ptr` (Opaque 64-bit machine pointer)
+* `chan` (Typed channel-control-block handle; lowers to the same 64-bit pointer representation as `ptr`)
 * `int` (Alias for `i64` on all current targets)
+* `void` (Zero-width unit return type)
+
+`chan` is the exception to the feature gate in this section: it is an ordinary typed handle, not an unchecked numeric representation, so a declaration such as `my chan $queue` is always accepted. `thread` and `shared` are also pointer-shaped handles, but they belong to the separate shared-memory domain and require `use feature 'brocken_shared_threads';`.
+
+**`bool` vs `i1`:** `i1` is the raw one-bit integer, and storing a wider value in it masks to bit 0 (`my i1 $b = 24;` yields `0`, because `24 & 1` is `0`). `bool` is *logical*: a `bool` local that is assigned a value a one-bit slot cannot hold is instead **promoted to `Any`** for the whole function, so the value survives (`my bool $b = false; $b = $b || -26;` leaves `$b` holding `-26`, matching Perl). The compiler warns when it promotes. A `bool` that is only ever assigned genuine booleans -- comparisons, `!`/`not`, `true`/`false`, or the literals `0`/`1` -- stays an `i1`.
+
+**Native types are advisory hints.** A native type name describes how a value is *stored* -- it buys speed by skipping the Fat Scalar -- not a promise about what the variable holds. A native local handed a value its kind cannot represent is **promoted to `Any`** for the whole function so the value survives, and the compiler warns; nothing is silently truncated. Kinds that are mutually representable never promote:
+
+* an `int` or `float` destination accepts any integer, any float, or a `ptr`;
+* a `ptr` destination accepts an `int`, another `ptr`, a `String`, or a class instance (a `ptr` holds a machine address, so `my ptr $p = 0;` is fine);
+* a `bool` destination accepts only a genuine boolean (`bool`, `Bool`, or `i1`), so any wider integer, float, or reference promotes it.
+
+Integers and floats interconvert at any width, so `my i8 $x = $some_i64;` and `my f64 $x = 5;` keep their slot. Narrow float-to-integer assignments convert through the full 64-bit integer result first and only then mask to the destination, so an out-of-range `f64 -> i32` follows the hardware `fptosi` result rather than a wrapped 32-bit conversion; `fptosi` truncates toward zero rather than rounding to nearest. Unsigned integer sources are zero-extended before an int-to-float conversion; for a `u64` source the compiler uses a `2**64` bias/select correction so values above `i64::MAX` keep the right floating-point value. A 128-bit integer is converted as `high * 2**64 + low`, with both words converted as unsigned magnitudes when their top bit is set and the high word kept signed for `i128`; tag-6 boxes use the same rule. A signed negative pair uses the algebraically equivalent `(high + 1) * 2**64 + (low - 2**64)` form so small negatives do not cancel to `0.0` (for example, unary negation promotes `u64 19` to `i128 -19`, which converts to `-19.0`). A float converted to `i128`/`u128` uses both words: the value is split at the `2**64` boundary, truncated toward zero, and recombined as `high * 2**64 + low` with the low word held as unsigned bits. Values outside the destination range saturate to its minimum or maximum, and NaN becomes zero. A literal is converted exactly from its IEEE fields before saturation, so `my u128 $x = 18446744073709551616.0;` keeps the full `2**64`.
+
+`bool` promotion is decided from the assignment's **static type**, not its observed runtime value. Arithmetic, comparisons, negation, ternary expressions, and numeric conversions whose result type is known to be non-boolean promote the destination; a statically boolean RHS does not. Read results whose type is not statically known -- array elements, object fields, and calls -- keep the native `bool` slot and truncate to its low bit, so an unknown box holding `2` still stores `0`. Managed types (`Any`, `Int`, `String`, classes) are never promoted.
 
 **Nullability:** Unboxed machine types **cannot be `undef`**. If uninitialized, they default to `0`, `0.0`, or `false`.
 
 ### 3.2 Managed Perl Containers (Fat Scalars)
 
-If a variable type is omitted, it defaults to `Any`. Managed types are dynamically allocated on the thread-local Immix heap[^immix] and tracked via reference counting.[^rcgc]
+Variables without an explicit type default to `Any`. Managed types are dynamically allocated on the thread-local Immix heap[^immix] and tracked via reference counting.[^rcgc]
 
-* `Any` - The universal dynamic 16-byte Fat Scalar.
-* `Int` - Boxed integer.
-* `Float` - Boxed float.
+* `Any` - Universal dynamic 16-byte Fat Scalar.
+* `Int` - Boxed integer (`i64`).
+* `Float` - Boxed float (`f64`).
 * `Bool` - Boxed boolean.
 * `String` - Managed pointer to UTF-8 length-prefixed, NUL-terminated bytes.
 * `Class` - Managed heap object instance pointer.
@@ -123,28 +134,47 @@ If a variable type is omitted, it defaults to `Any`. Managed types are dynamical
 ```
 Offset  Size  Field
 0       2     Reference Count (u16, max 65535 pins the object)
-2       1     GC Flags (u8: Cycle Suspect, Buffered, Leaf, BRC Color)
-3       1     Type Tag (u8: 0=Undef, 1=Int, 3=Float, 4=Ptr, 5=Dynamic, 7=List, 8=Hash)
-4       4     Auxiliary Data / Padding (u32)
+2       1     GC Flags (u8: Bit 0=Suspect, Bit 1=Buffered, Bit 2=Leaf, Bits 3..4=Color)
+3       1     Type Tag (u8: see Tag table below)
+4       4     Auxiliary Data: Cached String Byte-Length or Class ID (u32)
 8       8     Payload (u64 / f64 / ptr)
 ```
 
-A **class instance** reuses this 8-byte header but stores its field block from offset 8 instead of a single
-payload word. It carries type tag `4` (shared with a boxed `ptr`) and, unlike a boxed `ptr`, a nonzero class
-id in the 4-byte auxiliary word. The runtime's cycle collector reads that id to reach the compiler-generated
-`Class::__scan` / `Class::__restore` methods for the instance; a class with no owned dynamic field against
-its whole ancestor chain is marked Leaf, so it is never buffered as a cycle suspect.
+**Type Tags:**
+- `0` = Undef / Null
+- `1` = Int (narrow integers, `i1`..`i32`)
+- `2` = Int (`i64`)
+- `3` = Float (`f64`)
+- `4` = Ptr (Boxed `String` or Class Instance)
+- `5` = Dynamic Variant Container
+- `6` = Int128 (`i128` / `u128`)
+- `7` = List (Immutable / fixed list buffer)
+- `8` = Hash (Open-addressing table)
+- `9` = Array (Heap-promoted growable array)
+
+**String vs. Class Disambiguation (Tag 4):**
+For Tag 4, Offset 4 stores:
+- **String:** The cached `u32` byte length of the string.
+- **Class Instance:** A non-zero `u32` Class ID. Class instances place fields starting at Offset 8.
+
+**Wide Scalar Boxes (Tag 6):** A tag-6 scalar is a 32-byte extension of the Fat Scalar: the standard 8-byte header is followed by the low word at `+8`, the high word at `+16`, and the allocation's size key at `+24`, which lets `bump_alloc` reclaim the slot from `free_big`. When a wide box is freed, `+16` is zeroed so array/hash allocators (which size their slabs by the field at `+16`) skip it; they do not need a tag check in their hot recycle loops. Bit 32 of the header is the signedness key (`0` = `i128`, `1` = `u128`); bits 24..31 still hold the type tag. An untyped `Any` local assigned an integer literal that does not fit in `i64` is promoted to a tag-6 box rather than truncated to its low word, so `my $x = 18446744073709551617;` prints its full value. Wide boxes are never placed on the 16-byte free list.
 
 **Nullability:** Managed containers **default to `undef`** (Type Tag 0, Payload 0).
 
+**String to Numeric Coercion:**
+When a `String` (managed Fat Scalar or string literal) is assigned to or returned as an unboxed numeric type (`i64`, `f64`, etc.):
+- The value does not evaluate to its memory pointer.
+- The string is coerced numerically following Perl semantics: leading digits are parsed, and if the string contains non-numeric characters or has no digits, a runtime warning is emitted to `stderr` (`Argument "%s" isn't numeric in numeric conversion`) and non-numeric values yield `0` (or `0.0`).
+- Raw machine pointers (`ptr`) created via `ptr_add`, syscalls, or `0` remain raw pointers and may be bitcast to `i64` without string inspection.
+
 ### 3.3 `undef` and `defined`
 
-- **As a Value Literal:** `$var = undef;` resets a managed variable to the undefined state and drops the refcount of its previous value.
+- **As a Value Literal:** `$var = undef;` resets a managed variable to the undefined state (Tag 0, Payload 0) and decrefs its previous value.
 - **As a Mutator Builtin:**
   - `undef($var);` (Same as `$var = undef;`)
-  - `undef(@arr);` (Empties the array, decrefs all elements)
-  - `undef(%hash);` (Empties the hash, decrefs all keys/values)
-- **The `defined` Builtin:** `if (defined $var) { ... }` checks if a managed container has a Type Tag `!= 0`.
+  - `undef(@arr);` (Empties array elements in-place)
+  - `undef(%hash);` (Empties hash keys and values in-place)
+- **The `defined` Builtin:** `if (defined $var)` checks if a managed container has Type Tag `!= 0`. For raw native types (`i64`, `f64`, `bool`), `defined` evaluates to compile-time constant `true`.
 
 ---
 
@@ -158,264 +188,373 @@ In Brocken, exactly four conditions evaluate to **false**:
 3. `""` (Empty string)
 4. `undef` (Null pointer / Uninitialized managed variable)
 
-All other values including `0.5`, `-1`, `"00"`, `"false"`, and any object pointer evaluate to **true**.
-When a dynamic `Any` variable is evaluated in a conditional (`if ($x)`), the compiler invokes a runtime helper `is_truthy(ptr)` that enforces these exact rules without blindly truncating payloads.
+All other values—including `0.5`, `-1`, `"00"`, `"false"`, and any object pointer—evaluate to **true**.
+In conditionals (`if ($x)`), dynamic `Any` variables invoke the runtime helper `is_truthy(ptr)`.
 
 ### 4.2 Stringification
 
-The `say()`, `print()`, and concatenation (`.`) operators automatically stringify values.
-- `Int` and `i64` invoke the `i64_to_str` runtime helper.
-- `Float` and `f64` invoke `sprintf("%f")` (or equivalent runtime float-to-string helper).
-- `Bool` stringifies to `"1"` or `""`.
-- Classes and Arrays stringify to `"ClassName=ptr:0x..."` unless the class implements a custom stringify method.
+The `say()`, `print()`, and concatenation (`.`) operators automatically stringify values:
+- `Int` and `i64` invoke `i64_to_str` / `u64_to_str`.
+- `i128` and `u128` invoke `i128_to_str` / `u128_to_str`. These operate on the full 128-bit register pair, so values above `2**64` and below `-2**64` keep their magnitude. `i128_to_str` negates the minimum value in unsigned arithmetic to avoid an overflowing negation.
+- A boxed `Any` selects at runtime: tag 3 goes through `unbox_f64`, tag 4 is the string pointer itself, tag 2 and narrower integer tags use `unbox_i64`, and tag 6 calls `i128_box_to_str`, which reads both payload words and honors the header's signedness bit.
+- `Float` and `f64` invoke runtime `sprintf("%f")`.
+- Native `bool`/`i1` slots stringify to `"1"` or `""` (the promoted `Any` form of `bool` keeps its full numeric text).
+- Classes and Arrays stringify to `"ClassName=ptr:0x..."`.
+
+`say` and `print` are variadic: every argument is stringified and the pieces are concatenated, so `say('a', 'b')` prints `ab`. A `String` argument is passed through unchanged. A bare `STDOUT` or `STDERR` handle may select the output stream (`print STDERR "oops";`); `STDIN` is rejected for output. Internally each handle is a 32-byte descriptor holding fd, mode flags, and a latched error word; `STDOUT` keeps the portable `puts` path while `STDERR` and file handles write through the descriptor's fd. Both retain Brocken's trailing newline.
+
+On native targets `open(MODE, PATH)` returns an opaque descriptor stored in a native `ptr` local, and `print $fh`/`say $fh` write through it; `close($fh)` releases its fd. `MODE` is a compile-time literal (`r`, `r+`, `w`, `w+`, `a`, `a+`, `x`, `x+`) folded into POSIX/CRT open flags. `<$fh>`, `readline($fh)`, `<STDIN>`, and `<>` read one line (including its newline) as a String box, or return undef at EOF; `eof($fh)` reports true only after buffered bytes drain and a refill returns no data. Read-capable descriptors own a fixed 4 KiB raw read-ahead record outside the managed heap, with its pointer packed above the latched error byte; no new runtime helper or source-level `Handle` type is introduced. Named input builtins default to STDIN and yield to a user sub of the same name, while `<$fh>` is syntax. Wasm rejects file-backed handles and input handles until WASI `fd_read`/`fd_write` imports exist. Configurable buffering and text mode remain tracked under Brocken I/O in [`TODO.md`](../TODO.md).
+
+The string comparison operators `eq`, `ne`, `lt`, `gt`, `le`, `ge`, and `cmp` stringify both operands and compare the bytes with the runtime helper `str_cmp` (unsigned order, so a proper prefix sorts first and a null `String` compares equal to `""`); `cmp` yields `-1`, `0`, or `1`.
+
+The compatibility match operators `=~` and `!~` accept a compile-time literal `m/PATTERN/[imsx]`, a direct `qr//` value, or a scalar holding a `qr//` descriptor on the right. The left operand is stringified by the same path as the string comparisons, so the result is `Bool`. Plain patterns and edge anchors use the existing `str_index`, `str_rindex_end`, `str_len`, and `str_cmp` helpers: `^P` searches from offset zero, `P$` checks a rightmost match against the end, and `^P$` compares the whole string. Quantifiers, dot, character classes, alternation, and capturing `(...)` or non-capturing `(?:...)` groups compile into a printable byte program interpreted by the single `regex_match` helper. Capture groups emit `G` open/close records and quantified groups emit `C` clear records with a nine-bit capture mask that reset their captures per iteration; the helper keeps working offsets separate from committed offsets and writes the latter only after an overall match succeeds, so failed backtracking and a failed match never disturb the match variables. Modifiers are canonicalized to `imsx`: `/i` folds ASCII case in literals and classes, `/m` lets edge anchors match around embedded newlines, `/s` lets dot match newline, and `/x` ignores unescaped whitespace and `#` comments outside character classes. `$1`..`$9`, `$&`, ``$` ``, `$'`, and `$+` read the committed match record through one `match_var` helper and are empty strings before the first match; `$+` names the highest-numbered group that participated. At most nine captures are accepted. Delimiters may be paired or repeated as in Perl's quote-like operators; an escaped metacharacter or delimiter stands for its literal byte, including escaped anchors. Interior or repeated anchors, string-pattern interpolation, group modifiers, and more than nine captures remain explicit compile errors.
+
+`qr/PATTERN/[imsx]` compiles the same literal byte program into an immutable descriptor pointer. It may be used directly on the right of `=~`/`!~` or stored in a native `ptr` scalar and reused. A descriptor boxed in an untyped `Any` scalar is unwrapped before matching, so a plain scalar can hold it too when its value provably came from `qr//`. A copied or later-assigned descriptor keeps that provenance; an ordinary string or other unknown dynamic value is a compile-time error rather than a silent non-match. The runtime helper still validates the descriptor magic as a backstop. A compiled matcher unpacks the descriptor and delegates to `regex_match`, so captures and match variables work at every use. The same descriptor may be named by a simple `$name` on the pattern side of `s///`. Pattern interpolation remains unsupported until runtime regex compilation exists.
+
+Non-global `s/PATTERN/REPLACEMENT/` binds with `=~` to a scalar `String` or untyped variable. `PATTERN` is either a compile-time literal using the same paired or repeated delimiters as `m//`, or a simple stored `$name` holding a `qr//` descriptor in a native `ptr` or untyped `Any` scalar. The replacement stays a compile-time literal; unescaped `$` and `@` in it are rejected, while `\$` and `\@` stand for those literal bytes. A literal pattern reuses the byte program and hidden match record through `regex_substitute`; a stored descriptor uses `regex_substitute_compiled`, which unpacks the same program, anchors, entry, and modifier bits through `regex_match_compiled`. In both cases `$1`..`$9`, `$&`, ``$` ``, `$'`, and `$+` describe the original subject; the target is rewritten only when the match succeeds. A failed substitution leaves the target and the previous match variables unchanged. `!~`, non-scalar targets, string-pattern interpolation, modifiers on a stored pattern name, numeric pattern variables, `/g`, `/e`, NUL bytes in the replacement, and numeric typed targets are explicit compile errors.
 
 ### 4.3 String Interpolation (Strict)
 
-To prevent grammatical ambiguity and eliminate arbitrary-lookahead lexer hacks, Brocken strictly enforces interpolation rules inside double quotes (`"..."`):
-
+Inside double quotes (`"..."`):
 1. **Scalars interpolate:** `say("Hello, $name!");`
 2. **Disambiguated Scalars:** `say("Total: ${count}kg");`
 3. **Container Elements interpolate:** `say("Item: $arr[0]");` and `say("Value: $map{key}");`
 4. **Method calls DO NOT interpolate:**
    ```perl
-   # The following DOES NOT call ->x()!
-   say("Point: ($pt->x)"); # Prints literally: "Point: (Point=ptr:0x1234->x)"
-   ```
-   *Method calls must be concatenated explicitly using the `.` operator:*
-   ```perl
-   say("Point: (" . $pt->x . ")");
+   say("Point: (" . $pt->x . ")"); # Correct concatenation
    ```
 
 ### 4.4 Auto-Increment (`++`) and Decrement (`--`)
 
-Brocken supports numeric pre- and post-increment/decrement (`$i++`, `--$i`).
-
-**Magical String Increment (Perl 5 Compatibility):**
-If `++` is applied to a String, Brocken uses Perl's ASCII-carry increment rules:
-- Applies strictly to strings matching `/^[a-zA-Z]*[0-9]*\z/` (e.g., `"az"++` $\rightarrow$ `"ba"`, `"99"++` $\rightarrow$ `"100"`).
-- If the string contains non-ASCII characters or symbols, it falls back to numeric coercion (the string becomes numeric `0`, and `0++` becomes `1`).
-- String decrement (`--`) is **never magical**. It always coerces to numeric and subtracts 1.
+- Applied to numbers, steps values in place.
+- Applied to a `String` (ptr), invokes `str_inc_bytes` (magical ASCII alphanumeric carry) or `str_dec_bytes` (numeric decrement).
+- Applied to an `Any` slot, invokes `inc_slot` / `dec_slot` to manage reference counting and box allocation.
 
 ### 4.5 Ranges (`..`)
 
-The range operator generates sequences. When used directly in a `for` loop header:
+The range operator in a `for` loop header lowers to a **zero-allocation induction loop**:
 ```perl
 for my $i (0 .. 1000) { ... }
 ```
-The compiler optimizes this into a **zero-allocation induction loop** (`$i = 0; while ($i <= 1000) { ... $i++; }`) rather than allocating a 1000-element array in memory.
 
-### 4.6 Compound Assignment
+### 4.6 Binary and Compound Assignment Operators
 
-Brocken evaluates target addresses exactly once during compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `.=`).
-```perl
-%map{"total"} += 5; # The hash key "total" is looked up only once.
-```
+Compound assignments (`+=`, `-=`, `*=`, etc.) lower to `$target = $target OP $expr`.
 
-#### Defined-or and logical-or (`//`, `//=`, `||=`)
+**128-bit mixed signedness:** There is no bidirectional rank promotion for `i128`/`u128`. The comparison predicate is
+chosen from the **left operand's** type: `i128` comparisons are signed, `u128` comparisons are unsigned, and the right
+operand is reinterpreted at that width. Thus `my u128 $a = 5; my i128 $b = -82; say($a < $b);` prints `1`, because the
+left operand makes the comparison unsigned and `-82` is read as `2**128 - 82`. Reversing the operands makes the
+comparison signed and prints `0`. The fuzzer oracle uses the same rule. Division and remainder follow a related rule:
+the wider operand decides the operation's signedness (the left operand on a tie), and the narrower operand is extended
+to that width first. Thus `my u64 $u = 5; my i128 $i = -3; say($u / $i);` prints `-1` because the wider signed
+`i128` makes the division signed, while `my i64 $i = -5; my u128 $u = 3; say($i / $u);` divides the sign-extended `-5`
+as unsigned and prints a huge positive quotient.
 
-`//` is the defined-or operator: it yields its left operand when that is **defined** and its right operand otherwise.
+**Shift counts:** `<<` and `>>` keep the left operand's width and signedness; the right operand is converted to a signed `i64` count and does not participate in width promotion. A count in `[0, width)` shifts normally (`>>` is arithmetic for signed left operands and logical for unsigned ones). A negative count or a count at least as large as the left width is out of range: `<<` and unsigned `>>` yield `0`, while signed `>>` sign-fills, yielding `-1` for a negative left operand and `0` otherwise. The low-level `Brocken::shl` and `Brocken::shr` intrinsics follow the same rule (`Brocken::shr` is always logical), so runtime helpers cannot accidentally inherit the hardware's masked count. This is deterministic on every backend and is what the fuzzer oracle computes.
 
-```perl
-my $first = $earnings // $reserve // 0;   # the first of the three that is defined
-```
+#### Defined-or, Logical-or, and Logical-and (`//`, `||`, `&&`)
 
-`//=` (defined-or assign) and `||=` (logical-or assign) are the corresponding assignments. Both keep the value
-already in the slot when that value counts as "present" and store the right operand otherwise, but they differ in what
-"present" means:
+- `//` yields its left operand when **defined** (non-null for pointers and `Any` boxes) and its right operand otherwise.
+- `||` yields its left operand when **true** and its right operand otherwise.
+- `&&` yields its left operand when **false** and its right operand otherwise.
+- `//=` assigns only if the destination is **undefined** (null). Degrades to `=` on native types.
+- `||=` assigns if the destination evaluates to **false** via `is_truthy(ptr)`.
 
-* `//=` fires when the slot is **undefined** — for a `ptr` or an untyped `Any` that is a null pointer / null box. A
-  native `int`/`float`/`bool` can never be undefined, so `//=` on one has no test to make and degrades to a plain `=`
-  store.
-* `||=` fires when the slot is **false**: a native `0` / `0.0`, or a null `ptr` / `Any`. On an `Any` box, `||=` currently
-  tests the box pointer for null only, so a *boxed* `0` is not yet treated as false (see TODO §4).
+**Evaluation Semantics:**
+`//`, `||`, and `&&` all **short-circuit**: the right operand is not evaluated when the left already decides the result, so `false && $x` and `$x || $y` never read the side they do not need (a division by zero in the skipped operand is harmless).
 
-```perl
-my Any $name;      # starts undefined
-$name //= 'John';  # 'John'
-$name //= 'Jane';  # still 'John' -- the slot is now defined
-
-my i64 $count = 0;
-$count ||= 3;      # 3 -- zero is false, so the RHS is stored
-```
-
-In a `my` declaration the conditional form is accepted but behaves exactly like `=`, because a fresh variable has no
-prior value to test. `state $x //= EXPR` — the form whose condition can actually be observed on a variable that
-persists across calls — is **not implemented yet**, because writable program-global storage is still missing (TODO §3).
-
-Like `&&` and `||`, `//` is **eager**: both operands are evaluated, there is no short-circuit.
+`||` and `&&` follow Perl's *value* semantics, not a boolean one: the expression yields whichever operand decides it. So `0 || -26` is `-26`, `3 && 4` is `4`, and `$b = false; $b || -26;` leaves `$b` holding `-26`. Truthiness is Perl's (§4.1) -- an integer is true when non-zero, a float when non-zero (not when it truncates), and a box through `is_truthy(ptr)`. The result type unifies the two operands: the widest integer type of the two (at least `i64`, unsigned when either operand is unsigned) when both are integers, `f64` when either is a float, `ptr` when both are pointers, and a box otherwise. This is what lets a native `bool` (or any advisory native slot) that receives a `||`/`&&` result be promoted to `Any` rather than truncated (see §3.1). The conditional operator `?:` uses the same value semantics and result unification; it never narrows a selected arm to the other arm's type. Two arms of the same float width keep that width (an `f32`/`f32` select stays `f32`), since the IR has no float widening or narrowing.
 
 ---
 
-## 5. Postfix Dereferencing & References
-
-Brocken discards traditional circumfix/prefix dereferencing (`$$ref`, `@$ref[0]`) in favor of strict, left-to-right **postfix dereferencing** (`postderef`).
+## 5. References & Postfix Syntax
 
 ```perl
 # References
-my $arr_ref = [ 10, 20, 30 ];
-my $hash_ref = { name => "Alice", age => 30 };
 my $scalar_ref = \"Hello";
+my @arr = (10, 20, 30);
+my $arr_ref = \@arr;
 
-# Element dereferencing
-say( $arr_ref->[0] );         # Array element: 10
-say( $hash_ref->{"name"} );   # Hash element: "Alice"
-say( $scalar_ref->$* );       # Scalar deref: "Hello"
+# Hash Literals use parentheses and fat commas:
+my %config = (host => "localhost", port => 8080);
+my $hash_ref = \(host => "localhost", port => 8080);
 
-# Full container dereferencing
-foreach my $val ( $arr_ref->@* ) { say($val); }
-my @keys = $hash_ref->%*;
+# Anonymous list and code references:
+my $list_ref = \(10, 20, 30);
+my $code_ref = \(sub { return 7; });
+$code_ref->();
 
-# Slices
-my @subset = $arr_ref->@[ 0, 2 ];
-my @vals   = $hash_ref->@{ "name", "age" };
+# Element Access
+say( $arr[0] );
+say( $config{"host"} );
 ```
+
+A reference is a raw pointer: the shape of the pointee is compile-time metadata, not a runtime tag. Postfix dereference
+reads that metadata with `->$*`, `->@*`, `->%*`, `->@[...]`, and `->@{...}`; `$r->[i]` and `$r->{"key"}` are the
+arrow-element spellings of the same paths. A sub or method that postdereferences a reference parameter must declare the
+shape with a trailing annotation, so the callee knows how to interpret the pointer and every call site can validate the
+argument:
+
+```perl
+sub read_i64(ptr $r :ref_scalar(i64)) :returns(i64) { return $r->$*; }
+sub sum_growable(ptr $r :ref_array(i64)) :returns(i64) { my $n = 0; for my $v ($r->@*) { $n += $v; } return $n; }
+sub read_fixed(ptr $r :ref_array(i64, 3)) :returns(i64) { return $r->@[2]; }
+sub read_key(ptr $r :ref_hash) :returns(i64) { return $r->{"key"}; }
+```
+
+`:ref_scalar(T)` names the pointee type, `:ref_array(T[,N])` names the element type and optionally a fixed element count
+(omitting `N` declares a growable array), and `:ref_hash` declares a hash-table reference. Annotations may be written on
+`ptr` or `Any` parameters; an annotated `Any` still travels as a raw pointer. The ABI is unchanged -- only a pointer is
+passed -- and metadata follows a copy of the reference into another `$` variable.
+
+`\(1,2,3)` materializes a growable `Any` array and returns a reference to its first element; `\(sub {...})` stores the
+closure in a scalar cell. A code reference recovers the closure with `->$*` and calls it through `$r->()`, the same
+indirect-call path a closure-valued `$c()` uses. Code references need a native target: the Wasm backend has no
+`call_indirect`.
 
 ---
 
 ## 6. Containers & Built-in Functions
 
-Hashes and Arrays are not objects; they are manipulated via built-in keywords.
-
 ### 6.1 Arrays
+
+Arrays are declared with explicit types:
+```perl
+my [i64; 10] @fixed;   # Stack-allocated array of 10 elements
+my [i64] @growable;     # Heap-promoted growable array (Tag 9)
+```
+
+A bare `@arr` is its element count in scalar context (`my $n = @arr;`, `@_`) and its elements in list context (a `for`
+iterable, an argument list). A constant-sized stack array folds to a constant count; a growable array reads the count
+field of its tag-9 header at runtime.
+
+**Array Builtins:**
 - `push @arr, $val` (Appends, returns new length)
 - `pop @arr` (Removes and returns last element)
 - `shift @arr` (Removes and returns first element)
 - `unshift @arr, $val` (Prepends, returns new length)
+- `splice @arr, $offset, $length, @list` (Removes `$length` elements from `$offset` and replaces them with the list, returning the last removed element; `$length` is optional and defaults to "to the end", a negative `$offset` counts from the end, and a negative `$length` leaves that many elements at the end)
+
+`push`, `pop`, `shift` and `unshift` work on both `i64` and managed (`Any`) element arrays; for an `Any` array the array
+owns a reference to each stored box, so `push`/`unshift` take one and `pop`/`shift` hand the removed box's reference to
+the caller. `splice` is `i64`-only for now.
+
+- `@arr[LIST]` - An array slice: in list context it returns a Tag 7 List of the selected elements, in subscript order (not array order); in scalar context it is the slice's last element. `LIST` is a comma list of indices (`@arr[3, 0]`), a `from .. to` range (`@arr[1..3]`), or a single local array of indices (`@arr[@idx]`). A lone ordinary index (`@arr[3]`, `@arr[$i]`) is still plain element access. Assignment `@arr[LIST] = @values` stores each value into its subscript; a subscript past the end of the values is set to `undef`, and an extra value is ignored. The right side is read in full before any store, so `@arr[0,1] = @arr[1,0]` swaps. Only plain `=` is a slice store. A range must fold to constant integer bounds.
+
+**Tag 9 Array Layout (Heap):**
+```
+Offset  Size  Field
+0       8     Header (RC: u16, Flags: u8, Tag: 9)
+8       8     Element Count N (i64)
+16      8     Capacity bytes (capacity * elem_size, >= N * elem_size)
+24      ...   Element array data
+```
+The capacity field is the block's true allocation size and the size key the runtime's free list matches on; `push`, `unshift` and `splice` grow it geometrically (doubling), so a run of appends is amortized O(1) rather than reallocating the block every time.
 
 ### 6.2 Hashes (O(1) Linear Probing)
-Hashes in `core.brocken` use an **O(1) Open Addressing with Linear Probing** architecture.[^hashing]
-- Capacity is always a power of two.
-- Non-string keys (integers, objects) are automatically stringified upon insertion.
-- **Ownership:** Hashes take ownership (`incref`) of stored values.
-- **Destruction:** Hash destruction recursively `decref`s all stored keys and values.
+
+Hashes in `core.brocken` use open addressing with linear probing and power-of-two capacities.[^hashing]
+- Keys are borrowed NUL-terminated strings. Values take refcount ownership (`incref`).
+- Displaced values are automatically `decref`d. Table release recursively decrefs all values.
+
+**Tag 8 Hash Layout:**
+```
+Offset  Size  Field
+0       8     Header (RC: u16, Flags: u8, Tag: 8)
+8       8     Live Entry Count (i64)
+16      8     Bucket Area Size in Bytes (capacity * 32)
+24      8     Tombstone Count (i64)
+32      8     Insertion-Order Head Bucket Index (i64, -1 if empty)
+40      8     Insertion-Order Tail Bucket Index (i64, -1 if empty)
+48      8     `each` Cursor Bucket Index (i64, -1 = start from the head, -2 = exhausted)
+56      ...   Buckets Array (capacity * 32 bytes)
+```
+
+**Bucket Geometry (32 bytes):**
+```
+Offset  Size  Field
+0       8     Key Pointer (ptr; 0 = empty, 1 = tombstone)
+8       8     Value Pointer (ptr / i64)
+16      8     Prev Bucket Index in Insertion Order (i64)
+24      8     Next Bucket Index in Insertion Order (i64)
+```
 
 **Hash Builtins:**
-- `keys %hash` (Returns a list of string keys)
-- `values %hash` (Returns a list of values)
-- `exists %hash{"key"}` (Returns `bool`)
-- `delete %hash{"key"}` (Removes the entry and returns the deleted value)
+- `keys %hash` - Returns a Tag 7 List of string keys in insertion order.
+- `values %hash` - Returns a Tag 7 List of values in insertion order.
+- `exists $hash{"key"}` - Returns boolean `i1`.
+- `delete $hash{"key"}` - Removes entry and transfers value ownership to caller.
+- `@hash{@keys}` - A hash slice: returns a Tag 7 List of the values for `@keys`, in the keys' order. A key the hash does not hold yields `undef`. The keys are a comma list (`@h{"a", "b"}`) or a single local array (`@h{@keys}`). Assignment `@hash{@keys} = @values` stores each value under its key; a key past the end of the values is set to `undef`, and an extra value is ignored.
+- `each %hash` - Returns the next `(key, value)` pair in insertion order as a Tag 7 List of two boxes, or an empty list once the walk has passed the last entry. A per-table cursor remembers the position; the walk restarts from the head after it is exhausted, and `keys`/`values` reset it. The idiomatic loop is `for my ($k, $v) (each %h) { ... }`.
 
-### 6.3 The `builtin::` Namespace
+**Hash Assignment:** A whole-hash assignment is a copy, never an alias.
+- `%h = %g` copies every entry of `%g` into a fresh table; afterwards `%h` and `%g` are independent.
+- `%h = (%a, %b, key => value, ...)` merges the named sources (hash variables or literals), in order, into a fresh table that replaces the old contents. A later source overwrites a duplicate key's value while the key keeps the position of its first insertion. A source may be `%h` itself.
 
-`builtin::NAME(...)` calls mirror Perl's `builtin` pragma: utility functions present in the interpreter and callable by
-their fully-qualified name. They share the `Brocken::` intrinsic-call node but are dispatched separately, and may
-operate on a variable's ownership rather than its value. The implemented set is:
+### 6.3 Context Introspection (`want`)
+
+Subroutines query calling context via `want`:
+```perl
+if (want('list'))   { return (1, 2, 3); }
+if (want('scalar')) { return 42; }
+if (want('void'))   { return; }
+```
+Functions receive a hidden `%__want` argument (0 = void, 1 = scalar, 2 = list). A position that consumes a list tells the call sitting directly in it `want('list')`: the iterable of a `for`/`foreach` loop, and every element of an argument list, since Perl evaluates arguments in list context. The override is scoped to that call; an operator between the list and a nested call imposes its own scalar context.
+
+### 6.4 The `builtin::` Namespace
 
 | Builtin | Semantics |
-|---------|-----------|
-| `builtin::true()` / `builtin::false()` | The boolean constants, lowered to an `i1` literal. |
-| `builtin::is_tainted(EXPR)` | Always `false`; Brocken has no taint model. The argument is still evaluated for side effects. |
-| `builtin::weaken($v)` | Drops the reference the local `$v` holds and marks it weak (see 7.4). |
-| `builtin::unweaken($v)` | Re-takes a reference for a weak local `$v`. |
-| `builtin::is_weak($v)` | Whether `$v` is weak; folds to a compile-time boolean. |
-| `builtin::is_bool($v)` | Whether `$v` is a boolean. A static `bool` answers directly; an `Any` box answers from its header tag. |
-| `builtin::created_as_string($v)` | Whether `$v` was created as a string: a static `String`, or an `Any` box with the pointer tag. |
-| `builtin::created_as_number($v)` | Whether `$v` was created as a number: a static `int`/`float`, or an `Any` box with a numeric tag. |
-| `builtin::stringify($v)` | Renders `$v` to a `String`. A String (static or boxed) is already a string; numbers use the same integer/`%f` conversions as interpolation. |
-| `builtin::numify($v)` | Converts `$v` to an `f64`. An `int`/`float` converts directly, and a `String` parses its leading number through the C library's `strtod`. |
-| `builtin::refaddr($v)` | The address of a boxed value or pointer as a `u64` (`0` for a non-reference). |
-| `builtin::reftype($v)` | The reference class name — `SCALAR`, `ARRAY`, `HASH`, or `OBJECT`. |
-| `builtin::blessed($v)` | The class name of a statically-known instance, or a null pointer (undef) otherwise. |
-| `builtin::ceil($v)` / `builtin::floor($v)` | Rounds a number to an `i64` toward `+∞` / `-∞`. An integer passes through unchanged; a float is truncated with `fptosi` and corrected by one only when the truncation landed on the wrong side. |
-| `builtin::inf(SIGN)` | The `f64` positive infinity, or negative infinity when the sign argument is negative. |
-| `builtin::nan(SIGN)` | The `f64` quiet NaN. The sign argument is evaluated but ignored, since every NaN compares unequal to itself. |
-| `builtin::trim($v)` | A fresh `String` with leading and trailing whitespace removed. The original is left untouched. |
-| `builtin::indexed(EXPR, ...)` | The flat `(index, value, ...)` list Perl's `indexed` returns: each argument, or each element of a single list/array argument, is paired with its zero-based position. `for my ($i, $v) (builtin::indexed(@a))` iterates a list by index. The pair list is unrolled at compile time, so a runtime-sized array argument is rejected. |
+|---|---|
+| `builtin::true()` / `builtin::false()` | Emits constant `i1` (`1` / `0`). |
+| `builtin::is_tainted(EXPR)` | Evaluates for side effects; returns `false`. |
+| `builtin::weaken($v)` / `unweaken($v)` | Modifies variable ownership tracking. |
+| `builtin::is_weak($v)` | Compile-time check if `$v` is `:weak`. |
+| `builtin::is_bool($v)` | Checks for native `i1`/`bool` or boxed Tag 1. |
+| `builtin::created_as_string($v)` | Checks for string provenance (Tag 4, Class ID 0). |
+| `builtin::created_as_number($v)` | Checks for numeric provenance (Tag 1, 2, 3, or 6). |
+| `builtin::stringify($v)` | Renders `$v` as a `String` pointer. |
+| `builtin::numify($v)` | Converts `$v` to `f64`. |
+| `builtin::refaddr($v)` | Yields address of container/pointer as `u64`. |
+| `builtin::reftype($v)` | Returns `"SCALAR"`, `"ARRAY"`, `"HASH"`, or `"OBJECT"`. |
+| `builtin::blessed($v)` | Returns class name string, or `undef`. |
+| `builtin::ceil($v)` / `floor($v)` | Rounds `$v` to `i64` via SSA instructions. |
+| `builtin::inf(SIGN)` / `nan()` | Returns IEEE 754 infinity or NaN as `f64`. |
+| `builtin::trim($v)` | Strips leading/trailing ASCII whitespace. |
+| `builtin::indexed(@arr)` | Unrolls array into flat `(index, value)` lists. |
+| `builtin::caller([FRAME])` / `caller([FRAME])` | Perl-style frame introspection (see below); the unqualified spelling requires parentheses. |
+| `builtin::backtrace([SKIP[, MAX]])` | Returns a flat tag-7 list, five fields per non-runtime frame. |
+| `builtin::backtrace_string([SKIP[, MAX]])` | Returns the same frames in `rt_print_backtrace`'s text format. |
 
-Reflection answers a static value at compile time from its IR type (a pointer with a statically-known class is `OBJECT`)
-and reads an `Any` box's header tag at runtime. A box sheds the fine-grained Perl provenance: a bool box and a
-narrow-integer box both carry tag 1, so `is_bool` is true for any boxed narrow integer, and a String box and a boxed
-class instance both carry tag 4, so `created_as_string` cannot separate them and `reftype` reports a boxed instance
-as `SCALAR`. `builtin::blessed` of a boxed instance is undef because the runtime carries no class-id-to-name table,
-and `builtin::refaddr` uses the one pointer-to-integer conversion the front end has (a store and a re-load, there
-being no `ptrtoint`), so it reports identity rather than a number to compute with.
+`caller(FRAME)` is context-sensitive, as in Perl. In scalar context it returns the package name of the frame's caller, or
+`undef` when the frame does not exist. In list context it returns all eleven documented fields as a fixed-width list:
+`($package, $filename, $line, $subroutine, $hasargs, $wantarray, $evaltext, $is_require, $hints, $bitmask, $hinthash)`.
+Frame 0 is the current subroutine: field 3 names that subroutine and fields 0-2 describe where it was called from.
+Runtime frames are skipped when numbering. Brocken has no string `eval`, `require`, lexical hint, or per-frame
+`wantarray` metadata, so fields 4 through 10 are present but `undef`; an out-of-range frame yields an empty result.
 
-The rest of Perl's `builtin` set — `export_lexically` and `load_module` — is **not yet implemented** (see
-[`class_roadmap.md`](class_roadmap.md) and `TODO.md`); an unknown `builtin::` name is a compile error.
-
-`ceil`/`floor` answer an `i64`, so a magnitude beyond the `i64` range is undefined, exactly as for any integer
-conversion. The rounding is emitted in the IR (`fptosi`/`sitofp`/`fcmp`) rather than through a libm `ceil`/`floor`
-call, so the linker needs no `-lm`. `inf`/`nan` are `f64` values, and `trim` operates on bytes, so the Unicode
-whitespace Perl's `trim` also strips is out of reach.
+`builtin::backtrace()` returns subroutine, package, file, line, and column for each frame, innermost first, as five
+consecutive elements per frame. `builtin::backtrace_string()` renders the same frames as `Stack trace:\n` followed by
+`  at SUB (FILE line N, col M)\n` lines, exactly like the runtime's own backtrace printer. Both accept an optional
+frame `SKIP` and a `MAX` capped at 64. Native frame pointers, function symbols, and line tables back these helpers; on
+Wasm the frame helpers degrade to `undef`/empty results. Source-level `warn` and `die` keep their existing messages and
+do not append a location suffix. Inside a shared-memory worker, runtime and compiler-emitted diagnostics prefix their
+first line with `[thread ID] `; the main thread, isolates, and single-thread programs keep byte-identical text.
 
 ---
 
-## 7. Subroutines, Attributes & Closures
+## 7. Subroutines, Attributes & Signatures
 
-### 7.1 Signatures & Returns
+### 7.1 Signatures & Calling Conventions
 
-Return types are declared using the `:returns(...)` attribute. Subroutines can return multi-value tuples which map directly to multiple hardware registers (`rax:rdx` on x86_64, `x0:x1` on ARM64) enabling **zero-allocation tuple returns**.
+A sub or method can return a typed tuple with `:returns(A, B, ...)`. The callee writes each value into a hidden caller-stack slot and returns `void`; the ABI needs no multi-register return convention. A tuple-returning call is a list expression: in list context it materializes a tag-7 list, so `my (i64 $a, i64 $b) = pair();` unpacks the values. Using a tuple call in scalar context is a compile error. Anonymous subs keep the uniform boxed closure ABI and do not declare tuple returns.
 
 ```perl
-sub divide(i64 $num, i64 $denom) :returns(i64, bool) {
-    return (0, false) if $denom == 0;
-    return ($num / $denom, true);
+sub pair(i64 $x) :returns(i64, bool) {
+    return ($x + 1, $x > 0);
 }
-my ($result, $ok) = divide(10, 2);
+my (i64 $n, bool $ok) = pair(2);
 ```
 
-**Positional parameter defaults.** Typed positional parameters may carry a default (`sub add(i64 $a = 1, i64 $b = 2)`), and omitted *trailing* arguments take their default. The default is then lowered and filled at the call site, so it may reference any earlier parameter — including one that was itself defaulted (`sub pair(i64 $a = 3, i64 $b = $a + 1)`). Filling stops at the first omitted parameter that has no default. Defaults evaluate in the caller's context, so they can use caller-scope variables but not the callee's fields or `$self`. (M0, shipped; see [`class_roadmap.md`](class_roadmap.md) §1.3.)
+**Hidden Parameters:**
+- Free functions receive `%__heap_base` (`ptr`) and `%__want` (`i64`).
+- Methods receive `%__heap_base` (`ptr`), `%__want` (`i64`), and `%self` (`ptr`).
+- A capturing closure additionally receives `%__env` (`ptr`), and a variadic sub or method (see below) receives
+  `%__args` (`ptr`), a growable array of its boxed arguments. Each is appended after the parameters listed above.
+- A tuple-returning callable receives one hidden `%__ret0..N` (`ptr`) result slot per returned value. These are appended
+  **after** every hidden and user parameter, so all other parameter positions stay stable.
+- An `:affix` foreign declaration receives **none** of these hidden parameters; its signature is the foreign ABI exactly.
 
-### 7.2 Named Parameters
-
-**Planned.** Named parameters are prefixed with `:` and passed via `name => value` pairs.
+**Forward Prototypes:**
 ```perl
-sub configure(String $host, :i64 $port = 5432, :bool $ssl = true) { ... }
-configure("localhost", port => 8080);
+sub calculate(i64 $x) :returns(i64);
 ```
 
-### 7.3 Anonymous Subs & Closures
+**Foreign Functions (Affix style):**
+A prototype carrying `:affix` binds a typed signature to a foreign symbol. The library is `libc()`, `libm()`, or a
+string literal DLL name on PE; the symbol defaults to the sub name and may be renamed with a second string or identifier.
+The return type and every parameter type are explicit, so pointer arguments are unboxed at the call site and floating-point
+ABIs are preserved. `Brocken::libc(...)` has been removed. On Wasm there is no CRT routing: calls to `libc()`/`libm()`
+declarations fold to a zero value so the runtime's managed-arena fallbacks continue to work; importing native symbols into
+a Wasm module is not supported yet.
 
-Anonymous subroutines are first-class values.
-- **Function Pointers:** If an anonymous sub does not capture any variables from its outer scope, it is emitted as a raw code address in the `.text` segment (zero allocation overhead).
-- **True Closures:** If a sub captures lexical variables from its outer scope, the compiler allocates an **Environment Record** on the Immix heap. The sub becomes a Fat Closure (`{ code_ptr, env_ptr }`). The environment is refcounted and kept alive as long as the closure reference exists.
+```perl
+sub abs(i64 $value) :returns(i64) :affix(libc());
+sub absolute(i64 $value) :returns(i64) :affix(libc(), 'abs');
+sub pow(f64 $base, f64 $exp) :returns(f64) :affix(libm(), 'pow');
+```
 
-### 7.4 Attribute Dictionary
+**Optional Parentheses:**
+A call to a known sub may omit its parentheses. The name is a list operator followed by a comma-separated argument
+list that runs to the end of the statement (or the enclosing delimiter):
+```perl
+sub render2(String $name) :returns(String) { return 'Hi, ' . $name; }
+say render2 'Alex';          # same as say( render2('Alex') )
+```
+A comma immediately after the name ends its (empty) argument list, so `say render, render2 'Alex'` is
+`say( render(), render2('Alex') )`. The argument list is syntactic, not inferred from the signature: `render 'Test'` on a
+zero-parameter sub is an ordinary arity error. A type keyword may be a sub name (`sub i64() { ... }`) and follows the
+same rules.
 
-Attributes provide compile-time metadata for the optimizer and linker:
+A known sub followed by `[...]` uses Perl's bracketed array-reference call form: `Mutex[i64]` is `Mutex([i64()])`, and
+`RwLock[Array[i64]]` nests the same way. The brackets are an anonymous arrayref argument rather than a subscript on
+the bareword; the callee decides what the argument means, so no type syntax is added to the parser. A known sub name
+stays a bareword before `(`, `->`, `{`/`}`, and `=>`; a `]` ends a bracketed argument list and makes a known sub a
+zero-argument call, as with `i64` inside `Mutex[i64]`. `say`/`print` may likewise drop their parentheses and take a
+bare list.
 
-**Subroutine & Method Attributes:**
-- `:returns(Type, ...)` - Defines return type or tuple.
-- `:export` - Emits the symbol into the binary’s export table for FFI/C interop.
-- `:inline` / `:noinline` - Direct optimization hint.
-- `:pure` - Guarantees no side effects (eligible for CSE and Dead Code Elimination).
+**Parameter Defaults:**
+```perl
+sub connect(String $host, i64 $port = 8080) { ... }
+```
 
-**Variable Attributes:**
-- `:const` - Immutable after initialization; re-assignment is a compile error.
-- `:aligned(N)` - Enforces N-byte memory alignment (useful for SIMD arrays).
-- `:weak` - Declares a non-owning local: it stores without taking a refcount reference and is skipped by the scope-exit release, exactly like a `:weak` field. The referent must outlive the local (the slot may dangle otherwise). Weakening can also be toggled at runtime with `builtin::weaken`/`unweaken`/`is_weak` (6.3).
+**Named Parameters:**
+A parameter prefixed with `:` is a *named parameter*. A call site may fill it with a trailing fat-comma pair instead of
+by position; the pair's key is the parameter name. Positional arguments still fill the leading parameters in order, so a
+named parameter may also be supplied positionally, and a named parameter must follow the positional ones:
+```perl
+sub configure(String $host, :i64 $port = 8080) :returns(i64) { ... }
 
-**Class Field Attributes:**
-- `:param` - Generates constructor argument: `Class->new(field => $val)`. An explicit name may be given: `:param(name)`.
-- `:reader` - Generates accessor: `$obj->field()`. An explicit name may be given: `:reader(name)`.
-- `:writer` - Generates mutator: `$obj->set_field($val)`, which returns `$self` so calls can be chained. An explicit name may be given: `:writer(name)`.
-- `:accessor` - Generates both reader and writer; `:accessor(name)` names the reader (and the writer becomes `set_` + that name).
-- `:weak` - Stores the pointer without taking refcount ownership: the constructor, the generated writer, and a field assignment all store without an `incref` (and never release the value they displace), and the generated destructor and the cycle-scan hooks skip the field, so a weak edge cannot hold a reference cycle open. The referent must outlive the instance.
+configure('localhost');                 # $port takes its default
+configure('localhost', 9000);           # $port = 9000, positionally
+configure('localhost', port => 9000);   # $port = 9000, by name
+```
+An omitted named parameter takes its default. Naming a parameter the signature does not declare, or one already
+supplied positionally, is a compile error, as is a required parameter left unfilled. Named parameters are supported in
+`sub` and `method` signatures; an anonymous sub rejects them, because an indirect call has no signature to match names
+against.
 
-As in `perlclass`, when no explicit name is given, the generated name is the field name minus its sigil with
-exactly **one leading underscore removed**: `field $_foo :param;` is addressed by the caller as `new(foo => ...)`,
-`:reader` on `$_foo` generates `foo()`, and `:writer` on `$_foo` generates `set_foo()`. A field `$__bar` keeps one
-underscore (`_bar`), matching Perl's rule.
+**Variadic Subs (`@_`):**
+A `sub`/`method` written *without* a parameter list (`sub f { ... }`, `method f { ... }`) is variadic: it accepts any
+number of arguments, which are boxed into one growable `Any` array bound to `@_`. The array travels as the hidden
+`%__args` parameter and the callee owns it, releasing each element and then the array at scope exit. A bare `shift`
+or `pop` acts on `@_`, and `push`/`unshift` grow it:
+```perl
+sub first { return $_[0]; }        # any number of arguments, indexed by position
+sub take { return shift; }         # a bare shift takes the first argument
+```
+A declared parameter list keeps its fixed arity and does not expose `@_`: `sub f() {}` takes no arguments, and
+`sub f($x) {}` takes exactly one. Reading `@_` in either is a compile error, as is an implicit `shift` outside a
+variadic sub.
 
-A field may also hold several values. `field [T; N] $name` reserves `N` elements of `T` inline in the object, read
-in the class as `@name[i]` and outside it as `$obj->name[i]`; `field T @name` is a single pointer slot whose
-elements live elsewhere; and `field T %name` is an opaque pointer slot for hash data. A `:reader` on any of the
-three returns the element/hash base pointer, and `:param`/`:writer` on the pointer forms take a `ptr`. The inline
-count must be a compile-time constant, and an inline array cannot be `:param` because there is no whole-array value
-to pass. Indexing a pointer form does not follow a heap header — the slot is the element base itself.
+### 7.2 Variable & Field Attributes
+
+- `:weak` - Disables refcount ownership on variables/fields, breaking reference cycles.
+- `:param` - Generates constructor arguments for fields: `Class->new(field => $val)`.
+- `:reader` - Generates getter accessor methods: `$obj->field()`.
+- `:writer` - Generates mutators returning `$self`: `$obj->set_field($val)`.
+- `:accessor` - Combines `:reader` and `:writer`.
+
+Accessor names strip **exactly one leading underscore** (`field $_id :reader;` generates `$obj->id()`).
 
 ---
 
 ## 8. Object-Oriented Programming (Classes)
 
-Brocken uses Corinna-style classes with strict encapsulation. Fields are strictly private unless exposed via attributes.
-
-**Implementation status.** The class system is being brought up in two milestones. v0.0.1 targets parity with Perl's core `class` feature (`perlclass`); v0.0.2 adds selected `Object::Pad` features. Today the front end implements `class` (block form, with an optional version and attributes) and the `class NAME;` statement form, typed `field` with the `:param`/`:reader`/`:writer`/`:accessor` attributes, inline/pointer array fields (`field [T; N] $x`, `field T @x`) and opaque hash fields (`field T %x`), `=`/`//=`/`||=` field defaults (an initializer sees the earlier fields and may use `$self`/`__CLASS__`), `method`, positional parameter defaults (`method greet(String $name = "someone")`), any number of `ADJUST` blocks (run in declaration order), single inheritance via `:isa(CLASS)`, `SUPER::`, and `DESTROY`; writers return `$self` so calls can be chained. Method resolution and dispatch are static (compile-time): `$obj->m` walks the receiver's ancestor chain, so an inherited method is callable and fields remain lexical to the class that declares them. `DESTROY` runs derived-to-root when called. A non-escaping `Class->new` local is reclaimed at scope exit through a generated `Class::__destroy` thunk that runs `DESTROY` exactly once, releases the owned dynamic fields, and frees the instance (an instance that escapes, or whose local is later bound to a non-fresh value, leaks by design). The cycle collector can scan class instances through generated per-class `__scan` / `__restore` methods, selected by the class id in the header. Roles, the optional `:isa` version argument, and `__CLASS__`'s value are **planned, not yet implemented** — the `DatabaseConnection::Static` example below is forward-looking. See [`class_roadmap.md`](class_roadmap.md) for the full shipped-versus-planned breakdown.
-
 ```perl
 class DatabaseConnection {
-    field ptr $handle   :param :reader;
-    field bool $is_open = true;
+    field ptr  $handle   :param :reader;
+    field bool $is_open  = true;
 
     ADJUST {
         if (Brocken::ptr_cmp_eq($handle, 0)) {
@@ -435,60 +574,73 @@ class DatabaseConnection {
         }
     }
 }
+```
 
-# Planned (v0.0.1): :isa, versioned classes, and SUPER:: are not yet implemented.
-class DatabaseConnection::Static :isa(DatabaseConnection) {
-    field bool $toggle = true;
+### 8.1 Destructor (`DESTROY`) & Field Teardown Semantics
 
-    method commit( String $sql ) :returns(ptr) {
-        return $self->SUPER::commit( $sql ) if $toggle;
+1. **Release Site:** When an instance's refcount reaches zero via `decref_obj`, execution routes to `Class::__destroy`.
+2. **Object Resurrection:** Inside `DESTROY`, storing `$self` increments its refcount. If `RC > 0` after `DESTROY`, teardown is aborted and the object survives.
+3. **LIFO Field Teardown:** If `RC == 0`, fields are decref'd in **LIFO** (reverse declaration) order before the memory slab is recycled via `free_obj`.
+
+### 8.2 Roles (Compile-Time Flattening)
+
+A role is a reusable fragment of fields, methods, and method requirements. It is declared like a class but is not a
+type and cannot be instantiated. A class composes one or more roles with `adjoin RoleName;`; roles may also adjoin
+other roles.
+
+```perl
+role Printable {
+    field i64 $width :param :reader;
+    requires describe() :returns(ptr);
+
+    method render() :returns(ptr) {
+        return $self->describe();
     }
+}
+
+class Report {
+    adjoin Printable;
+    method describe() :returns(ptr) { return "report"; }
 }
 ```
 
-### 8.1 Destructor (`DESTROY`) Semantics
+Before layout or code generation, the lowerer appends each role's fields and methods to the consuming class in
+deterministic order: class-local members first, then each adjoined role's own members, then that role's adjoined
+roles. A shared base role is copied once. No `Role::` functions, class IDs, struct layouts, or GC dispatch entries
+are emitted, so dispatch stays zero-cost and static.
 
-1. **Release Site:** A compiled site that drops an instance's last reference calls the runtime's `decref_obj`, which returns the new count without freeing; when that count is zero the site branches to the statically-known `Class::__destroy` thunk. (Boxed scalars keep the single runtime `decref`; the split exists so the class's destructor is chosen at compile time rather than through runtime dispatch.)
-2. **Cascading Field Teardown:** The user only writes code to clean up external OS resources (file handles, sockets). After `DESTROY` finishes, the generated `Class::__destroy` thunk `decref`s every field containing a managed type (Strings, Arrays, Hashes, other Objects) and then calls `free_obj` to return the instance to the allocator.
-3. **Destructor Panics:** Throwing an unhandled exception inside `DESTROY` during stack unwinding is illegal and triggers a hard runtime abort.
+`requires NAME;` asserts that the class supplies a method of that name. An optional signature, as in
+`requires compare(Any $other) :returns(i64);`, also checks arity, parameter types, and return type. Requirements may
+be satisfied by explicit methods, inherited methods, or generated readers and writers. Duplicate field names,
+duplicate method names, conflicting generated accessor names, a role field shadowing an inherited field, an unknown
+role, or a role cycle are compile-time errors. Role bodies may not contain anonymous subs or `state` declarations,
+because a role's AST is shared between every class that adjoins it. For the same reason, a role and its consuming
+class (or parent role) must be declared in the same package.
 
 ---
 
 ## 9. Control Flow & Error Handling
 
-### 9.1 Postfix Modifiers
+### 9.1 Control Flow Statements
 
-Postfix conditionals are supported for concise guard clauses:
-```perl
-return 0 if $n <= 0;
-die "File not found" unless defined $fh;
-next if $item == 0;
-last if $done;
-```
+- `if`, `elsif`, `else`, `unless`
+- `while`, `for`, `foreach`
+- `last`, `next`
+- Postfix modifiers: `return $x if $cond;`
 
-#### `for` / `foreach`
-
-`for` and `foreach` are the same statement. The loop variable is declared with `my`; the implicit `$_` target of Perl's
-bare `for` is not supported yet (planned, §2.3):
+Simple statements end with `;`. As in Perl, the `;` is optional on the **last** statement of a block: a statement whose next token is a closing `}` (or the end of the file) may drop its terminator. A statement in the middle of a block still needs it, because without the `;` the parser cannot tell where one statement ends and the next begins (`my $x = 1 return $x` is an error). This applies to `return`, assignment, `say`/`print`, `last`/`next`, and postfix modifiers; compound statements never required a `;`. `my` and `state` declarations currently require a terminator, and accepting postfix modifiers on declarations is tracked in [`TODO.md`](../TODO.md).
 
 ```perl
-for my $x (1, 2, 3) { ... }                       # one variable walks every element
-for my ($i, $v) (builtin::indexed(@a)) { ... }    # two variables consume the list a pair at a time
+sub render() { return 'blah' }   # no `;` before the closing brace
 ```
 
-The list is evaluated once, before the first pass. With one loop variable the body runs for every element. With
-several, the body consumes that many elements per pass, and the loop stops once fewer than a full group remain, so a
-trailing partial group is ignored. `last` leaves the loop and `next` advances to the next group and runs the body
-again. A bare local array may be iterated directly (`for my $x (@a)`), unrolled from its compile-time length; a
-runtime-sized array or an opaque field array is not unrolled yet. A `String` (or class) loop variable receives the
-pointer payload stored in the slot, while an untyped (`Any`) variable receives the box itself. The loop variables
-borrow from the list rather than owning their values, so the boxes they see are not released per pass.
+### 9.2 Exceptions (`try / catch / finally`)
 
-### 9.2 Exceptions & The Landing Dispatcher (`try / catch / finally`)
+On x86-64 ELF and PE, exceptions use zero-cost table-driven unwinding; other native targets and WebAssembly use landing pads backed by an SJLJ (`setjmp`/`longjmp`) handler chain on the ICB (`ICB::EXCEPTION_HANDLER_STACK`):
 
 ```perl
 try {
-    die "Something broke" if $failed;
+    die "Fatal error";
 }
 catch ($err) {
     warn("Recovered: $err");
@@ -498,421 +650,370 @@ finally {
 }
 ```
 
-**v0.0.1 Implementation:** Brocken implements exceptions via `setjmp`/`longjmp` (SJLJ) managed on the Isolate Control Block (ICB).
-- **The Landing Dispatcher:**[^landing] To guarantee `finally` blocks execute exactly once under all conditions, the compiler lowers the `try` block into a state machine.
-- Whether the block exits normally, catches an exception, encounters an early `return`, or hits a `last`/`next`, execution jumps to a unified dispatcher that pops the exception handler from the ICB and executes the `finally` code before resuming the targeted branch or returning the value.
+The thrown value is carried as a boxed `Any`, so `catch ($err)` binds a dynamic value: an integer `throw` unboxes back to its number, and the message from `die` (or a `throw` of a string) reads back as that string.
 
-*(Note: Zero-cost DWARF `.eh_frame` and Windows SEH unwinding are planned for v0.0.2).*
+### 9.3 Process & Diagnostic Builtins
 
-### 9.3 Process & Error Builtins
-- `exit($code = 0)`: Lowered directly to the kernel `exit` syscall. Terminates the process.
-- `warn(@msgs)`: Concatenates arguments, appends `" at file line N.\n"` if missing a trailing newline, and writes directly to `stderr` (FD 2). Does not abort.
-- `die(@msgs)`: Emits an automatic `throw` with a formatted error string. Caught by `catch ($err)`. If uncaught, writes to `stderr` and exits with code 255.
+- `exit($code = 0)`: Flushes stdio and terminates via kernel exit.
+- `warn(@msgs)`: Writes formatted text to `stderr` (FD 2).
+- `die(@msgs)`: Formats error and raises an exception (exits with 255 if uncaught).
 
 ---
 
-## 10. The Memory Model: RC & Immix
-
-Brocken operates on a **thread-local heap model**. There are no atomic locks required for reference counting or allocation because OS threads (Isolates) do not share memory.
+## 10. Memory Model: Reference Counting & Immix
 
 ### 10.1 The Caller-Borrows Contract
 
-To eliminate massive Reference Counting churn, Brocken strictly enforces a **Caller-Borrows** convention:
-- When passing a variable to a function, the caller passes the reference without incrementing the refcount.
-- The callee *borrows* the parameter and is strictly forbidden from decrementing it upon exit.
-- The callee only emits `incref` if it explicitly stores the value into an array, hash, class field, or global variable.
+- Callers pass references without incrementing refcounts.
+- Callees borrow arguments and must not decrement them on exit.
+- Returning a field promotes it to an **owned** reference (`incref` on return).
 
-Return ownership is the mirror image. A callee that constructs the value it returns hands back an owned reference and the caller consumes it, so the caller releases it exactly once at scope exit. A dynamic (`Any`) return is classified per function: it is *owned* unless every dynamic return is a bare, never-reassigned `Any` parameter, in which case the caller's own box is passed straight back. Class instances use a stricter classification: a function that returns a class is owned only when every class-typed return is a fresh `Class->new`, a never-reassigned local that a fresh construction initialized, or a call to a function already known owned. A return of `$self`, of a parameter, or of a field is a borrow, and the caller keeps the reference it was handed. The verdict is deliberately conservative — an unprovable case leaks rather than hands the caller a reference it must not release.
+The Katsuro middle end now infers the corresponding ownership facts from lowered IR: borrowed parameters are recorded on the module, redundant return-affine `incref`/`decref` pairs on the same lexical slot are cancelled, and a terminal use of a local transfers its existing reference to the caller instead of incrementing and immediately releasing it.
 
-### 10.2 Immix Bump Allocator (Layer 1)
+### 10.2 Immix Bump Allocator, Compaction & Large Object Space
 
-Objects are allocated using the Immix algorithm:[^immix]
-- Memory is managed in 32KB blocks, sub-divided into 256-byte lines.
-- **Hot Path:** Freed 16-byte fat scalars are immediately pushed to a segregated singly-linked list (`free16_head`) threaded directly through the freed payload slots. `bump_alloc` consumes this list first.
-- **Cold Path:** Line-aware bump allocation using a 128-bit availability bitmap stored in the header of the 32KB block.
-- **Block Ownership:** Blocks tile a single `BLOCK_SIZE` grid anchored at the first block (`heap_base + ICB::SIZE`). A freed object is charged to the block that contains its address, so `live_count` is always decremented on the owning block regardless of which block is currently allocating.
+Heap memory is divided into 32 KiB blocks containing 256-byte lines.[^immix]
 
-### 10.3 Trial Deletion (Bacon & Rajan Cycle Detection) (Layer 2)
+- **Block Layout (32 KiB):**
+  - `[block + 0..31]`: 256-bit line state bitmap (2 bits per line: `0`=Free, `1`=Live, `2`=Pinned).
+  - Line 0: bytes `32..255` usable (224 bytes).
+  - Lines 1..126: 256 bytes usable each.
+  - Line 127: bytes `32512..32751` usable (240 bytes).
+  - `[block + 32752..32759]`: `live_count` (`i64`).
+  - `[block + 32760..32767]`: `next_free` (`i64`).
+- **Two-Bit Line States:** Each line tracks whether it is *Free*, *Live*, or *Pinned*. Multi-line spans and evacuated objects mark all lines they occupy as *Pinned* (state `2`) to prevent line-level reuse during sweep cycles.
+- **Opportunistic Line Compaction:** Fragmented blocks with sparse live counts can evacuate surviving live objects to contiguous free lines via `evacuate_obj`, freeing entire blocks for recycling into `free_blocks`.
+- **Large Object Space (LOS):** Allocations $\ge 4\text{ KiB}$ bypass the 32 KiB tiled Immix grid and are allocated out-of-line in Large Object Space (LOS) bumping downward from the ceiling of the arena via `ICB::los_head` (or via OS virtual memory mappings). The runtime helper `block_of($hb, $addr)` inspects `ICB::los_head` and the arena boundary to distinguish Immix blocks from LOS memory, bypassing block metadata and live-count operations for large objects.
+- **Segregated Free Lists:**
+  - `ICB::free16_head` (offset 48): Recycles 16-byte Fat Scalars.
+  - `ICB::free_big_head` (offset 144): Recycles variable-sized Tag 8 and Tag 9 slabs.
 
-To collect circular references without a tracing pause, Brocken uses Bacon & Rajan trial deletion.[^trialdeletion]
-- When `decref` leaves an object with `RC > 0` (and it is not marked as a Leaf), it is pushed to a suspect ring buffer on the ICB.
-- When the buffer fills, `gc_drain()` executes a local sub-graph trace: marking nodes Purple -> Gray -> White, scanning, and collecting isolated cycles.
-- Arrays and hashes are scanned by the runtime (`gc_scan_list` / `gc_scan_hash`). Class instances are scanned through per-class `__scan` / `__restore` methods the compiler emits; `gc_scan_obj` / `gc_restore_refs` select them by the class id in the object header (tag `4` with a nonzero auxiliary word, which is how a class instance is told apart from a boxed `ptr`).
+### 10.3 Cycle Collection (Bacon & Rajan Trial Deletion)
+
+Cyclic references are collected via Bacon & Rajan trial deletion.[^trialdeletion]
+- `decref` and `decref_obj` enqueue non-leaf objects with $RC > 0$ onto the suspect buffer.
+- `maybe_gc_drain` automatically triggers `gc_drain` when `suspect_count >= 256`.
+- `suspect_count` is set to `-1` during drains to prevent recursive re-entry.
+- Four-phase drain: MarkGray, ScanBlack, Destroy, and Collect.
 
 ---
 
-## 11. Concurrency: Isolates, Fibers, and Channels
+## 11. Concurrency: Isolates, Fibers, Threads, and Channels
+
+### 11.0 Model Contract
+
+Brocken keeps three concurrency domains distinct. The compiler and runtime enforce the boundaries; a handle from one domain is not implicitly valid in another.
+
+| Domain | Execution owner | Heap and metadata | Teardown | Explicit handoff |
+|---|---|---|---|---|
+| Isolate | One OS thread with a private pinned ICB | Private Immix heap; reference counting needs no allocator lock | `isolate_join` waits and reclaims the private arena | Named capture-free worker, or inline worker whose named lexicals are passed explicitly as up to five narrow integer or typed `chan` arguments |
+| Fiber | The OS thread that created it; never migrates | Uses its owner's heap and ICB; owns only a 64 KiB stack and FCB | Explicit `fiber_call`/`fiber_yield`/`fiber_await`; a hidden managed record frees the stack/FCB block when unreachable | One boxed `Any` payload per transfer, plus the target handle for `fiber_await` |
+| Thread | One OS thread with a private ICB view of process-owned state | Process shared heap under `use feature 'brocken_shared_threads';` and the fine-grained `CAP_THREAD_CREATE`/`CAP_SHARED_MEMORY` gates | `thread_join` reaps the worker record; `thread_detach` releases it without waiting | Named worker or inline worker with explicit narrow integer or typed `shared` captures only; ordinary isolate-local `ptr`/`Any` values are rejected |
+
+Isolates remain the default because private heaps keep the ordinary reference-counting paths lock-free. A fiber is a thread-local execution context, not a second heap domain: it borrows its owner's ICB and heap and cannot cross a thread boundary. A shared-memory thread is the explicitly gated second domain for workloads that need shared memory; it does not convert an isolate heap into a shared heap, and an isolate does not inherit any shared capability bit automatically.
+
+The v1 non-goals are part of this contract:
+
+- **No implicit variable cloning.** Isolate, fiber, and thread entry bodies are static. Fibers stay capture-free and parameterless. An isolate or thread inline worker may name a lexical only when that same lexical is also passed explicitly as a boundary-safe typed argument; there is no implicit environment, clone, or shared-cell promotion. Values cross a boundary only through those explicit arguments, typed channel/shared handles, or the single fiber handoff payload.
+- **No automatic shared state.** Managed objects stay in the heap that created them unless they are explicitly allocated or published through the gated shared model. Ordinary `ptr`/`Any` values cannot cross a `thread_create` boundary, and shared channels carry immediate scalars only.
+- **No implicit exception rethrow at `join`.** `isolate_join` and `thread_join` return raw result/status words; `thread_join_result` returns an explicit `(Any $value, Any $exception)` pair whose exception slot is null on success. No exception crosses a thread boundary implicitly: a checked join never sets `$@` or resumes the worker's unwind, scalar join and detach drop any unconsumed exception box, and detach suppresses the worker's exit status entirely. Fiber completion likewise carries a value rather than exception cargo, and ordinary `throw`/unwind stays in the current fiber.
+- **No migrating suspended fiber stacks.** An FCB and its 64 KiB stack stay on the thread that created them. `eg/work_stealing.bkn` may steal queued job descriptors, but each worker creates and runs its own fibers.
+- **No ambient scheduler or policy.** The fiber intrinsics stop at creation, explicit transfer, yield, and completion. Timers, cancellation tokens, nurseries, I/O integration, and generic `Future`/`Monitor` objects are policies for Brocken source or an embedder, not native ABI promises.
 
 ### 11.1 Isolates (OS Threads)
-An Isolate is a heavy, share-nothing OS thread with an independent Immix heap and Isolate Control Block (ICB) pinned to a hardware register (`r14` on x86_64, `x28` on ARM64, `s11` on RISCV64).[^isolate]
+
+An Isolate is a share-nothing OS thread with an independent Immix heap and Isolate Control Block (ICB) pinned to a hardware register (`r14` on x86_64, `x28` on ARM64, `s11` on RISCV64).[^isolate]
+
+#### 11.1.1 Public isolate API
+
+Native targets expose two `Brocken::*` intrinsics. Wasm rejects them with an explicit diagnostic because it has no OS-thread or private-heap primitive.
+
+| Intrinsic | Result | Behavior |
+|---|---|---|
+| `Brocken::isolate_create(worker, ...)` | Opaque `i64` handle | Starts a statically named sub (bare name or string literal) or an inline `sub { ... }` on a new OS thread with its own ICB and arena. Up to five 64-bit-or-narrow integer or typed `chan` arguments are forwarded; an inline body names its captures as those arguments, and the worker must return an i64-compatible integer scalar. |
+| `Brocken::isolate_join($handle)` | Raw `i64` | Waits for the isolate, reclaims its private heap, and returns the worker's single result word. Pointers into that heap dangle after the join. |
+
+The lowerer synthesizes a static wrapper so a source-level worker keeps its ordinary hidden `%__heap_base`/`%__want` ABI: the isolate ICB becomes the heap base, the wanted context is scalar, and the configured fuel, memory limit, and capability mask are seeded into the private ICB before the worker's own entry checks run. The wrapper forwards its own parameters, so variables and channel handles created in the parent reach the worker as the same bits rather than as undefined parent-block values. On Windows the join result is an OS thread exit code and therefore carries only 32 bits; treat it as a status word, not a full-width pointer.
+
+An inline worker body has no parameter list and no private closure environment. Every scalar lexical it reads must also appear as a trailing argument, in the same order, and each such argument must be a simple scalar variable naming a free lexical whose source type is a narrow integer or a typed `chan` handle; a missing, non-variable, unused, repeated, or non-boundary-safe capture is a compile-time error. The hoist pass turns the named captures into typed parameters of a hidden static function, so nothing allocated in the parent heap is silently retained. Typed channels keep using the existing shared-CCB or deep-copy receive path; ordinary strings, arrays, hashes, `Any` boxes, and isolate-local pointers are not implicit capture candidates.
+
+```perl
+use feature 'brocken_native_types';
+sub worker(i64 $value) :returns(i64) {
+    return $value + 1;
+}
+my i64 $iso = Brocken::isolate_create(worker, 41);
+my i64 $ret = Brocken::isolate_join($iso);   # 42
+```
 
 ### 11.2 Fibers (Green Threads)
-Fibers are M:N cooperative coroutines multiplexed inside an Isolate. They share the Isolate's heap and are scheduled via explicit `ctx_swap` instructions managed by a Fiber Control Block (FCB).[^ctxswitch]
+
+Fibers are cooperative coroutines multiplexed inside an Isolate. Each fiber maintains a 64 KiB stack and a Fiber Control Block (FCB) swapped via assembly `ctx_swap`.[^ctxswitch]
+
+#### 11.2.1 Public fiber API
+
+The supported source-level surface is four `Brocken::*` intrinsics on native targets. Wasm rejects them with an explicit diagnostic because it has no native stack-switching primitive.
+
+| Intrinsic | Result | Behavior |
+|---|---|---|
+| `Brocken::fiber_create(sub { ... })` | Opaque fiber handle | Compiles an inline anonymous sub into a static wrapper and initializes its FCB. The body must have no captures and no parameters; both restrictions are compile-time errors. The handle is a hidden GC-managed record whose destructor frees the fiber's process-owned stack/FCB block. |
+| `Brocken::fiber_call($fiber, $value)` | Boxed `Any` | Starts a new fiber or resumes a suspended one, transferring exactly one value. The result is the value yielded by the fiber, or its return value on the final transfer. |
+| `Brocken::fiber_yield($value)` | Boxed `Any` | Suspends the running fiber, hands one value to its resume parent, and later returns the value supplied by the call that resumes it. |
+| `Brocken::fiber_await($fiber)` | Boxed `Any` | Transfers `undef` repeatedly until `FCB.done` is set, then returns the fiber's final value. |
+
+Every switch carries one boxed `Any` payload. Typed `i128`/`u128` values are promoted to 32-byte tag-6 boxes on the way in and unboxed by typed assignment on the way out, so full-width values such as `i128::MIN` and `u128::MAX` survive calls, yields, returns, and `await`. Applications that need multiple values pass a list or hash aggregate; the switch ABI deliberately has one payload register. The lower-level `fiber_transfer` remains the primitive underneath `fiber_call` and `fiber_await`, but it is not part of the stable surface.
+
+Returning from a fiber body lowers to `FiberReturn`: it publishes the boxed result, sets `FCB.done`, and switches back to the resume parent. `FCB.parent` is dynamic: every `fiber_transfer` overwrites it with the fiber that is resuming the target, so a target created by main can be awaited from inside another fiber and still return to its awaiter. The synthesized wrapper then loops, yielding `undef`; a later `fiber_call` therefore sees `undef` rather than re-running the body. `fiber_await` observes the done flag and returns the `FiberReturn` value without consuming an extra undefined yield. Each stack and FCB is one `malloc` block owned by a hidden managed record, so `fiber_create` is safe inside a fiber body, a nested closure, or a helper called from one: no child stack is carved out of the parent's fixed frame.
+
+```perl
+use feature 'brocken_native_types';
+my $worker = Brocken::fiber_create(sub {
+    my i128 $w = -170141183460469231731687303715884105728;
+    my $reply  = Brocken::fiber_yield($w);
+    return $reply;
+});
+my $yielded = Brocken::fiber_call($worker, 0);
+my $replied = Brocken::fiber_call($worker, 7);
+my $final   = Brocken::fiber_await($worker);   # already done; returns undef
+```
+
+#### 11.2.2 How Brocken differs from Acme::Parataxis
+
+Brocken borrows the semantic shape of Acme::Parataxis[^parataxis] -- a stackful `yield($value)`, a call/transfer distinction, and `await` as a convenience -- but not its hosted runtime. The differences are deliberate:
+
+| Concern | Acme::Parataxis | Brocken | Why |
+|---|---|---|---|
+| Scheduling | `fiber`/`spawn` creates a fiber and enqueues it on a scheduler with an event loop and native worker pool. | `fiber_create` creates a fiber but does not schedule it; `fiber_call` is an explicit parent-to-child switch and `fiber_yield` returns to the resume parent. | Brocken compiles to standalone code with no interpreter or ambient scheduler. AOT code needs an explicit transfer edge so ownership and stack-limit swaps are visible at the call site. |
+| `await` | Awaits any fiber, `Future`, or `Monitor`; may suspend across timers, I/O, and thread-pool work, and rethrows target exceptions. | `fiber_await($fiber)` loops on one handle's `FCB.done` bit and returns its boxed final value, including nested awaits from another fiber. | There is no generic completion object, event loop, or cross-fiber exception cargo in the native ABI. The loop is lowered to a few `fiber_transfer`/`fiber_done` instructions, and each transfer reparents the target to the awaiter. |
+| Values | Perl scalars and list context pass arbitrary arguments and return values. | One boxed `Any` value in and one out, with tag-6 wide boxes for `i128`/`u128`. | The context switch has one payload register. A fixed-size box is also what lets typed assignments recover native wide values without a runtime interpreter. |
+| Lifecycle | Fibers are scheduler objects with futures, cancellation tokens, `nursery`, timeouts, and async I/O helpers. | A fiber is a static wrapper plus FCB; there is no nursery, cancellation token, timer, or I/O integration in the intrinsic API. | Those are policies that can be built in Brocken or an embedder. The compiler contract stops at creation, handoff, yield, and completion so the runtime stays share-nothing and deterministic. |
+| Fiber bodies | Any callable Perl code, including closures and parameter lists. | Inline, capture-free, parameterless anonymous subs only. Hidden entry arguments are synthesized and reloaded on every switch. | Native `ctx_swap` must save ABI-saved registers and hidden entry state explicitly; keeping the entry a known static wrapper avoids passing a heap closure box as the C-level fiber entry. Nested creation is safe because the child stack comes from a process-owned allocation, not the parent's fixed frame. |
+| Stack protection | Guard pages are allocated with `mmap` around each C stack. | Fixed 64 KiB fiber stacks with compiled stack-limit checks seeded into the FCB and swapped with the ICB limit on each switch. | Brocken owns its stack bounds in generated code; it does not depend on host `mmap` guard pages or a C-level fiber library. |
+| Exceptions | A fiber's death is stored and rethrown by `await`. | `throw`/unwind operates in the current fiber; completion carries a value, not an exception object. | The done bit and payload are single native words. Exception policy remains part of Brocken's existing SJLJ/DWARF/SEH machinery rather than the fiber ABI. |
+
+Both projects trace their stackful-coroutine shape to Wren's concurrency model; Brocken implements only the primitive context-switch layer and leaves scheduling, cancellation, and I/O policy to higher layers. `eg/work_stealing.bkn` is a source-level scheduling policy built on that primitive: shared workers queue job descriptors, claim them with atomic cursors, and create each fiber locally on the worker that runs it.
 
 ### 11.3 CSP Channels
-Channels (`chan_create`, `chan_send`, `chan_recv`) provide thread-safe communication between Isolates. They are bounded ring buffers protected by a global `.data` mutex and condition variable.[^csp]
 
-**v0.0.1 Ownership Semantics (Erlang Model):**
-Because heaps are strictly thread-local, passing pointers between Isolates is fatal. In v0.0.1, channels accept primitives (`i64`, `f64`, `bool`). If an aggregate (Hash, Array, Class) is sent across a channel, the runtime automatically executes a **Deep-Copy Serialization** into the receiving Isolate's heap.
+Channels provide synchronized communication between Isolates. A source declaration spells the control-block handle `chan`, which lowers to the same 64-bit pointer IR value as `ptr`; `chan_create`, `chan_send`, `chan_recv`, `chan_try_send`, `chan_try_recv`, and `chan_close` all require a pointer-shaped first argument. A handle created in the parent can be passed through `isolate_create` to a named worker or named as an explicit capture of an inline worker. On native targets the CCB is always process-owned: a failed `malloc` fails the create rather than placing a shareable handle in one isolate's private arena, which `isolate_join` would unmap. Wasm keeps the linear-heap fallback because its single heap is shared by every logical thread.
 
-*(Note: Zero-copy ownership transfer using a `move $var` affine scope checker and a Global Message Arena is planned for v0.0.2).*
+`Brocken::chan_create_shared($capacity)` creates a CCB marked for cross-isolate use. A shared channel refuses pointer-shaped payloads: `chan_send` drops them and `chan_try_send` returns false. Only immediate scalar values cross, so no sender heap needs to outlive the worker that produced a message. An ordinary `chan_create` channel still deep-copies aggregates into the receiving heap for same-heap or carefully lifetime-managed use, but class instances and unknown tags remain shared raw pointers and are not safe across an isolate teardown. There is deliberately no `chan_destroy` yet: native CCBs remain process-owned for the process lifetime because the runtime has no `mutex_destroy` or `cond_destroy` intrinsics. `eg/isolate_channels.bkn` shows the scalar handoff with deterministic collected results, including receiving after both workers have been joined. The safe-tier `handoff` scope builds on that same ordinary-channel deep-copy path while keeping the mutex in the parent that seeds it.
+
+### 11.4 Shared-Memory Threads
+
+The eight `thread_*` intrinsics, six `atomic_*` scalar intrinsics, three typed mutex intrinsics plus scoped `lock`, four typed condvar intrinsics, five typed rwlock intrinsics plus scoped `read_lock`/`write_lock`, two typed barrier intrinsics, one typed once constructor plus two internal once intrinsics with scoped `once`, and three typed semaphore intrinsics plus scoped `permit` are implemented on native targets under explicit gates. Share-nothing isolates remain the default concurrency primitive; this is a second, explicitly gated domain for workloads that need shared memory. `Brocken::shared_alloc` remains design-only.
+
+| Intrinsic | Result | Behavior |
+|---|---|---|
+| `Brocken::thread_create(worker, ...)` | Typed `thread` handle | Starts a static named or explicitly capturing inline worker on a process-owned record. |
+| `Brocken::thread_join($handle)` | Raw `i64` | Reaps the worker, releases the record, and returns the worker result word. |
+| `Brocken::thread_join_result($handle)` | `(Any $value, Any $exception)` | Reaps the worker and returns a boxed result plus an explicit exception box; must be used in list context. |
+| `Brocken::thread_detach($handle)` | `void` | Releases the record without waiting and suppresses the detached worker's exit status. |
+| `Brocken::thread_id()` | `i64` | Returns the calling OS thread's platform id. |
+| `Brocken::thread_yield()` | `void` | Gives up the current time slice; no handle or payload crosses a boundary. |
+| `Brocken::thread_sleep($duration_ms)` | `void` | Sleeps in milliseconds; negative durations clamp to zero. POSIX uses `nanosleep` with a stack-local two-word `timespec`, Windows uses `Sleep`. |
+| `Brocken::thread_is_alive($handle)` | `i64` | Reads the record release state: join-owned (`0`) and detach-requested (`1`) are alive, worker-finished (`2`) and released (`3`) are not. `join`/`join_result`/`detach` consume the handle, so source lowering rejects any later query or consumption of that handle. |
+
+- **Process shared heap.** A `thread` uses process-owned heap and allocator state, not a private mapped arena. Every thread sees the same Immix/free-list heap and the same reference-count metadata. The ICB carries a `SHARED_HEAP` tail pointer: zero for the main ICB and every isolate, so allocator accessors alias the ICB itself, while a shared worker keeps its control words private and points the field at a shared state block published by `thread_shared_state_init`. A nonzero state block carries a process-owned mutex at `+184` (64 bytes); `shared_heap_attach` zeroes and initializes it before publication. Re-entrancy owner/depth words are appended to each private ICB view (`+296`/`+304`), so checking the owner before taking the mutex is not itself a race. Allocator, free-list, suspect-buffer, sweep, reclamation, and reference-count boundaries acquire the process lock at their outer edges; compiled dynamic stores call `incref_shared` with the current ICB view, while private-heap calls keep the one-argument `incref` fast path. With `SHARED_HEAP == 0` every guard is a no-op, so single-heap programs keep the old lock-free paths. GC restore paths call plain `incref` because `gc_drain` already holds the enclosing boundary. The worker's record and control block are process-owned malloc storage: the worker publishes completion on exit, and join/detach converge with it in `thread_record_release`, which frees the record exactly once under the state block's process mutex. Typed condvar, rwlock, barrier, once, and semaphore creates instead allocate zeroed process-lifetime platform blocks from the shared arena through the existing `bump_alloc` helper, passing the caller's hidden `%__heap_base` as the first argument; mutex handles stay malloc-backed. There is no sync-handle destroy intrinsic in v1, so these arena blocks live for the process lifetime without a new runtime export or ABI change. No isolate arena reclamation runs for a shared thread. Native `atomic_*` intrinsics reuse this process lock by default rather than issuing hardware atomics; opt-in x86-64 hardware instructions are an output-option optimization, not a correctness prerequisite for this lock-serialized design.
+- **Explicit source gate and type.** Source opts in with `use feature 'brocken_shared_threads';`; without it, `thread`, `shared`, `mutex`, `condvar`, `rwlock`, `barrier`, `once`, `semaphore`, and `Atomic<T>` are not types. They lower to pointer bits like `chan`. `thread_create` accepts only 64-bit-or-narrow integer scalars or typed `shared`/`Atomic<T>` handles; an ordinary `ptr`, `Any`, isolate-local reference, or other typed handle is a compile-time error at that boundary. `thread_join`, `thread_join_result`, `thread_detach`, and `thread_is_alive` likewise accept only a typed `thread` handle; `thread_sleep` accepts only a 64-bit-or-narrow integer duration. `thread_join_result` is a list-producing intrinsic and is a compile error in scalar context. `thread_join`, `thread_join_result`, and `thread_detach` are compile-time consumers of a typed handle: after one consumer lowers, any other consumer or any `thread_is_alive` on the same source handle is rejected with `Brocken::$op expects an unconsumed thread handle`; `thread_is_alive` itself is non-consuming. The lowerer keys this by the handle's variable storage (or the direct-create IR result), snapshots alternate branch states and merges them at the join point, and allows a synthesized finally's same source consumer node to be lowered on both its exception and normal paths. Reassigning a typed thread slot installs a fresh unconsumed handle, while a typed copy of a handle shares its consumption state with the original.
+- **Acyclic shared values (v1).** Shared cycles are forbidden: there is no shared-object header bit, shared refcount domain, or shared-cycle collector yet. A typed `shared` local/parameter, a typed `shared` thread argument, and an atomic cell accept only raw process-owned handles or immediate scalar cells. The lowerer rejects a managed `Any` box, class instance, array, hash, reference, or closure at those boundaries with `Brocken::shared storage cannot hold a managed box, object, or aggregate at ...`; the existing ordinary-`ptr`/`Any` thread-boundary diagnostics are unchanged. `Brocken::shared_alloc` and zero-copy shared-box handoff remain future work; hardware atomics are now an opt-in x86-64 lowering whose values still obey this acyclic boundary.
+- **Capability gate.** `$Brocken::CAP_SHARED_THREADS = 32` remains the legacy shared-domain enable ICB bit. When a policy mask is normalized, bit 32 enables the shared domain: on its own it expands to `$Brocken::CAP_THREAD_CREATE = 64` and `$Brocken::CAP_SHARED_MEMORY = 128`, omitting it clears both fine-grained gates, and supplying it with just one fine-grained bit selects only that gate. Every `thread_*` intrinsic requires the source feature gate plus `CAP_THREAD_CREATE`, while mutex, condvar, rwlock, barrier, once, semaphore, atomic, and cancellation operations require `CAP_SHARED_MEMORY`. Each emits its single-bit check before the operation, so a removed gate records `ERR_SECURITY` (3) instead of spawning a worker or mutating shared state. The two gates are independent: `CAP_SHARED_MEMORY` alone cannot create a worker, and `CAP_THREAD_CREATE` alone cannot touch a shared cell. An isolate ICB clears all three shared bits, so a share-nothing worker can neither spawn shared threads nor acquire shared state. Wasm rejects both the source intrinsics and hand-built thread/mutex/condvar/rwlock/barrier/once/semaphore IR before any isolate stub is emitted, with the diagnostic prefix `Shared-memory threads are not supported on Wasm targets at `.
+- **Static worker shape.** `thread_create` keeps workers static: either a named sub with at most five scalar arguments or an inline body whose free lexicals are named as explicit trailing arguments. Inline bodies have no parameter list and no closure environment; every capture must be a simple scalar variable with a narrow integer or typed `shared`/`Atomic<T>` source type, and hidden parameters keep those declared types. It synthesizes a `__thread_N` wrapper that receives a hidden process-owned record, forwards a shared-heap ICB view as `%__heap_base`, seeds no private arena, and returns a typed `thread` handle. `thread_join` yields the worker's `i64`-compatible result; `thread_join_result` reads the worker's raw result word and optional exception box from the record, boxes the result on the joining ICB, and hands the pair to a list-context caller without rethrowing. `thread_detach` releases the process-owned record without waiting and suppresses the detached worker's return value so it cannot overwrite the process status; `thread_id` returns the platform thread id. `thread_yield` and `thread_sleep` are ambient calls with no worker handle; source lowering clamps the duration to non-negative milliseconds and emits seconds/remainder/nanoseconds so each backend only emits a call. `thread_is_alive` reads the same release word the worker and `thread_record_release` update, without consuming the handle.
+- **Atomic scalar access.** The `atomic_load_i64`, `atomic_store_i64`, `atomic_exchange_i64`, `atomic_cmpxchg_i64`, `atomic_fetch_add_i64`, and `atomic_fence` intrinsics operate on naturally aligned 64-bit `shared` cells with explicit string-literal orders. Loads accept `relaxed`, `acquire`, and `seq_cst`; stores accept `relaxed`, `release`, and `seq_cst`; exchange, cmpxchg, fetch_add, and fence accept all five orders. Source lowering publishes the shared state block with `thread_shared_state_init` before any atomic operation, and each atomic IR carries that state pointer as its first operand. By default, native backends take the process mutex around the ordinary load/store/ALU sequence, so every accepted order receives sequentially consistent behavior. `output => { hardware_atomics => 1 }` switches x86-64 to native sequences: relaxed/acquire/release loads and stores are plain MOV, a `seq_cst` store is `LOCK XCHG`, RMW operations use `LOCK XCHG`/`LOCK CMPXCHG`/`LOCK XADD`, and fences emit `MFENCE`; unsupported widths and all non-x86-64 backends keep the mutex path. Aggregates and boxed values are not atomic: publish an initialized shared pointer with release semantics and read it with acquire semantics. Ordinary reads or writes of a shared cell remain a non-atomic protocol.
+- **Typed atomic cells.** `Atomic<i64>`, `Atomic<u64>`, `Atomic<bool>`, and `Atomic<ptr>` are also feature-gated source types. Like `shared`, each lowers to pointer bits, but it carries its element spelling as source-type metadata and is accepted only by the generic `atomic_load`, `atomic_store`, `atomic_exchange`, `atomic_cmpxchg`, and `atomic_fetch_add` intrinsics. Loads and stores use the same order sets as their `i64` counterparts; RMW operations accept all five orders. `fetch_add` is restricted to `Atomic<i64>` and `Atomic<u64>`. Typed atomic IR carries the element type explicitly so all three native backends choose the correct load/store width. By default they take the shared process mutex; with `hardware_atomics` enabled, `Atomic<i64>`, `Atomic<u64>`, and `Atomic<ptr>` use the x86-64 native path while `Atomic<bool>` (an `i1` cell) keeps the mutex path. No runtime export is introduced by either path. Managed values remain rejected at every typed atomic boundary by the v1 acyclic-value rule.
+
+- **Typed mutexes and scoped locks.** `mutex` is a feature-gated source type that lowers to pointer bits. `Brocken::mutex_create()` allocates and initializes process-owned platform storage (zero-initialized `SRWLOCK` on Windows, `pthread_mutex_init` on POSIX); `Brocken::mutex_acquire($mu)` and `Brocken::mutex_release($mu)` accept only a typed `mutex` handle. All three intrinsics check `CAP_SHARED_MEMORY`, have distinct IR classes, and are rejected on Wasm at both source and IR lowering. `lock ($mu) { ... }` lowers the handle once, acquires it, and wraps the body in a hidden `try/finally` so the release runs on normal exit, `return`, `last`/`next`, and exception unwind. A compile-time active-lock depth rejects `fiber_yield`, `fiber_call`, and `fiber_await` inside the protected region; v1 does not serialize a suspended fiber while it owns a mutex. No runtime helper is exported and the ABI marker stays `Brocken::Runtime::abi_v1`.
+- **Typed condition variables.** `condvar` is a feature-gated source type that lowers to pointer bits. `Brocken::condvar_create()` allocates a zeroed block from the process shared arena via `bump_alloc` and initializes process-owned platform storage (zeroed and initialized `CONDITION_VARIABLE` on Windows, `pthread_cond_init` on POSIX); `Brocken::condvar_signal($cv)` and `Brocken::condvar_broadcast($cv)` accept only a typed `condvar` handle. `Brocken::condvar_wait($cv, $mu)` accepts a typed condvar plus a typed mutex and is a compile error unless a statically active `lock ($mu)` names that same mutex; the wait uses the exact handle captured by that lock. All four intrinsics check `CAP_SHARED_MEMORY`, have distinct IR classes, and are rejected on Wasm at both source and IR lowering. The raw `Brocken::cond_init/cond_wait/cond_signal/cond_broadcast` intrinsics remain ungated runtime plumbing for channels and are unchanged. No runtime helper is exported and the ABI marker stays `Brocken::Runtime::abi_v1`.
+- **Typed reader-writer locks.** `rwlock` is a feature-gated source type that lowers to pointer bits. `Brocken::rwlock_create()` allocates a zeroed block from the process shared arena via `bump_alloc` and initializes process-owned platform storage (zero-initialized `SRWLOCK` on Windows, `pthread_rwlock_init` on POSIX); `Brocken::rwlock_read_lock/read_unlock/write_lock/write_unlock` accept only a typed `rwlock` handle. `read_lock ($rw) { ... }` and `write_lock ($rw) { ... }` lower the handle once to shared or exclusive acquire/release pairs inside a hidden `try/finally`, so `return`, `last`/`next`, and exception unwind all release the lock. The compile-time active-lock depth rejects `fiber_yield`, `fiber_call`, and `fiber_await` in either scope; `condvar_wait` stays typed-mutex-only and rejects both read and write scopes. Every rwlock intrinsic and both scoped statements check `CAP_SHARED_MEMORY`, have a distinct IR family, and are rejected on Wasm at source and IR lowering. No runtime helper is exported and the ABI marker stays `Brocken::Runtime::abi_v1`.
+- **Typed barriers.** `barrier` is a feature-gated source type that lowers to pointer bits. `Brocken::barrier_create($count)` allocates and zeroes a shared-arena block via `bump_alloc`, then initializes it with `InitializeSynchronizationBarrier` on Windows, `pthread_barrier_init` on POSIX, or a `pthread_mutex_t`/`pthread_cond_t` pair with generation counters on macOS where Darwin never shipped the POSIX barrier API; `Brocken::barrier_wait($bar)` accepts only a typed `barrier` handle, passes an explicit zero flags word on Windows, and uses a generation-checked condvar rendezvous on macOS. Both intrinsics check `CAP_SHARED_MEMORY`, have a distinct `BarrierOp` IR family, and are rejected on Wasm at source and IR lowering. There is no standalone scoped barrier intrinsic: a raw barrier is a rendezvous, not an owned lock, so direct use requires the programmer to keep the participant count equal to the number of workers that will arrive. No runtime helper is exported and the ABI marker stays `Brocken::Runtime::abi_v1`.
+- **Typed once objects.** `once` is a feature-gated source type that lowers to pointer bits. `Brocken::once_create()` allocates and zeroes a shared-arena block via `bump_alloc`, holding a mutex, condvar, and state word (`0` uninitialized, `1` claimed, `2` published); `once_enter` returns `1` to the claiming thread and `0` to a thread that skips an already published body, blocking waiters on the condvar while a claim is active. `once_finish($o, $status)` publishes on success (`1`), resets the state to `0` and broadcasts on any nonzero non-success, and is a no-op for `0`. `once ($o) { ... }` lowers the handle once, keeps a hidden claim token plus failure flag and saved exception, and wraps the body in hidden `try`/`catch`/`finally` blocks: only the claimant runs the body, waiters skip it, a thrown value resets the object for a later retry and is rethrown after cleanup, and `return`/`last`/`next` still finish the claim. The claimant's finalizer publishes completion on success. The scope rejects `fiber_yield`, `fiber_call`, and `fiber_await` with a distinct `once initialization is active` diagnostic, but it is deliberately outside the tooling lock-order graph. `once` uses `pthread_mutex_*`/`pthread_cond_*` on POSIX and SRW locks plus `CONDITION_VARIABLE` on Windows, avoiding `pthread_once`; a distinct `OnceOp` IR family is rejected on Wasm. No runtime helper is exported and the ABI marker stays `Brocken::Runtime::abi_v1`.
+- **Typed semaphores.** `semaphore` is a feature-gated source type that lowers to pointer bits. `Brocken::semaphore_create($initial)` allocates and zeroes a shared-arena block via `bump_alloc`, holding a mutex, condvar, and i64 permit count; a literal negative count is a compile error. `Brocken::semaphore_wait($s)` decrements a positive count under the mutex and otherwise sleeps on the condvar until a post arrives, and `Brocken::semaphore_post($s)` increments the count and signals one waiter. `permit ($s) { ... }` lowers to a hidden wait plus a hidden `try`/`finally` post, so normal exit, `return`, `last`/`next`, and exception unwind all return the permit. The scope rejects `fiber_yield`, `fiber_call`, and `fiber_await` with a distinct `semaphore permit is active` diagnostic and is outside the tooling lock-order graph. The implementation uses `pthread_mutex_*`/`pthread_cond_*` on POSIX and SRW locks plus `CONDITION_VARIABLE` on Windows, avoiding POSIX `sem_*` and new PE imports; a distinct `SemaphoreOp` IR family is rejected on Wasm. No runtime helper is exported and the ABI marker stays `Brocken::Runtime::abi_v1`.
+
+- **Safe-tier scopes.** `channel ($c) { ... }` snapshots a typed `chan` handle into a hidden local and closes the snapshot in a hidden `try/finally`, so reassignment inside the body or an early exit cannot leak the wrong handle. `guard (TYPE $state = EXPR) { ... }` creates a hidden mutex, binds an immediate scalar payload inside the protected block, and reuses `lock` cleanup on every exit path. The payload is a lexical name of that block: reads after the block, shadowing an outer lexical, and later redeclarations are compile errors, and fiber suspension is rejected while the hidden mutex is active. `handoff (N, TYPE $state = EXPR) { ... }` (with N optional, defaulting to one) evaluates EXPR once under a parent-side hidden guard, copies it through an ordinary deep-copy `chan` into N share-nothing isolate workers, and binds each worker's owned copy to `$state` inside the body. The mutex stays in the parent because isolates deliberately clear every shared capability bit; the worker sees only its lexical payload and no raw channel or mutex handle. A hidden `try/finally` joins every worker and closes the channel. `parallel (N) { ... }` takes a positive integer literal group size, creates one barrier for exactly N static workers, and joins every handle in a hidden `try/finally`; `rendezvous()` is legal only inside that body and waits on the implicit barrier. Membership is therefore derived from the scope count rather than a user-maintained `barrier_create` argument. The worker bodies are generated top-level subs whose only parameters are the implicit channel or barrier. These constructs do not add runtime exports or change `Brocken::Runtime::abi_v1`, and Wasm rejects their generated shared-thread intrinsics at source lowering. Programmers still need `use feature 'brocken_shared_threads';` to spell the raw `thread`, `barrier`, `once`, `semaphore`, `mutex`, `condvar`, `rwlock`, and `Atomic<T>` primitives themselves; the safe forms opt their internals into the same gate.
+- **Structured cancellation.** `cancellation ($token) { ... }` allocates one hidden `Atomic<i64>` token in the shared heap and binds it to a lexical name for the body. `cancel()` requests the innermost active token and `cancel($token)` requests a named active token by publishing `1` with release order; tokens are never released because the shared allocator has no free operation. Loop back-edges, calls, channel operations, and thread creation acquire every active token and branch to the ordinary function exit on a request, writing `ERR_CANCELLED` (7) without disturbing an earlier error code. This is cooperative only: no worker is forcibly killed, and cancellation does not rethrow across a join. `parallel` passes the token to its static shared workers as a typed `Atomic<i64>` argument so they observe the same request; `handoff` is rejected inside a cancellation scope and cancellation is rejected inside a handoff body because isolates clear every shared capability bit. No ICB word is added, no runtime helper is exported, and `Brocken::Runtime::abi_v1` is unchanged. Wasm rejects the generated atomics through the shared-thread guard.
+- **Tooling lock-order diagnostics.** `tooling_build => 1` enables a compile-time, per-function lock-order graph over scoped `lock`, `read_lock`, `write_lock`, and generated `guard` acquisitions. Each nested acquisition adds an edge from every active lock to the new lock in source order; a cycle is reported as `Brocken tooling: deterministic lock-order cycle: ... at ...` with the source location of the acquisition that closes it. The flag defaults off for ordinary builds, is enabled by `Brocken::Tooling::diagnostics`, and is exposed as `bkn check --tooling-build`. It emits no IR, adds no runtime helper or export, and leaves `Brocken::Runtime::abi_v1` unchanged.
+- **Channels are notifications, not ownership.** A shared channel still carries only immediate scalars. It orders message delivery but does not make a boxed payload shared; use the atomic/shared-pointer rules for data and channels for wakeups.
+- **Work-stealing demo.** `eg/work_stealing.bkn` gives each shared worker a run queue of job descriptors: the owner claims from the head and a thief claims from the tail using atomic cursors. Fixed budgets make the split deterministic regardless of worker timing. Each claimed descriptor creates a fresh fiber on the claiming worker's ICB; no live FCB or fiber stack crosses a thread boundary.
+
+Implementation order: source types and capability constant (done), least-privilege shared capability split (done), ICB shared-state indirection (done), allocator/reference-count synchronization with private re-entrancy words and lock-serialized `incref_shared` (done), runtime thread primitives with boundary and capability enforcement (done), Wasm source and IR rejection (done), lock-serialized atomic intrinsics with native backend lowering (done), work-stealing job demo (done), checked boxed join result with explicit exception (done), v1 acyclic shared-value boundary (done), typed `Atomic<T>` cells with lock-serialized generic intrinsics (done), typed mutex handles with `lock` cleanup and fiber-suspension rejection (done), typed condvar handles with active-lock ownership checks (done), typed rwlock handles with scoped shared/exclusive cleanup (done), typed barrier handles with native rendezvous (done), typed once handles with scoped initialization, retry on failure, and exception rethrow (done), typed semaphore handles with scoped permits and cleanup (done), safe-tier channel cleanup and member-derived parallel rendezvous (done), safe-tier guarded scalar state with hidden mutex cleanup and lexical payload (done), safe-tier deep-copy handoff into isolate workers with parent-side guard and hidden cleanup (done), structured cooperative cancellation with typed tokens and safepoints (done), shared-arena allocation for typed condvar/rwlock/barrier/once/semaphore handles (done), compile-time thread-handle consumption enforcement (done), opt-in x86-64 hardware atomic instructions with mutex fallback (done). A live fiber stack must never migrate between threads; only queued job descriptors may be stolen.
 
 ---
 
 ## 12. Compilation Pipeline & Intrinsics
 
-1. **Katsuro (Frontend):** Lexer and Pratt Parser generate the AST.
-2. **Lindsay (Middle-end):** Lowers AST to architecture-agnostic Static Single Assignment (SSA) IR.[^ssa] Injects `incref`/`decref`, lowers `Brocken::` pseudo-namespaces to raw memory opcodes.
-3. **Jenny (Backend):**
-   - Lowers IR to Machine IR (MIR).
-   - **RegAlloc:** Linear Scan register allocation handling Spills and Caller-Saved registers dynamically.[^linearscan]
-   - **Linker:** Outputs raw machine code bytes to executable formats (`ELF64`, `PE32+`, `Mach-O`, `Wasm`), resolving cross-function RVAs and generating native OS entry stubs.[^linker]
-   - **DWARF v5:** Emits `.debug_line`, `.debug_info`, and `.debug_frame` for native GDB/LLDB debugging.[^dwarf]
+1. **Katsuro (Frontend):** Lexer and Pratt Parser build the AST.
+2. **Lindsay (Middle-end):** SSA IR lowering, reference count insertion, and constant folding.[^ssa]
+3. **Jenny (Backend):** Linear scan register allocation[^linearscan], machine code encoding, and format linking (ELF64, PE32+, Mach-O, Wasm).[^linker]
 
 ### 12.1 Intrinsics (`Brocken::*`)
 
-The `Brocken::` pseudo-namespace is the Unsafe Native Subset. It is how `core.brocken` manipulates raw memory and issues system calls without a C runtime. Every intrinsic lowers directly to MIR and none of them allocates.
-
-| Intrinsic | MIR output |
-|-----------|------------|
-| `Brocken::ptr_add(p, off)` | `add` |
-| `Brocken::ptr_sub(p, off)` | `sub` |
-| `Brocken::ptr_cmp_gt(a, b)` | `icmp sgt` |
-| `Brocken::ptr_cmp_lt(a, b)` | `icmp slt` |
-| `Brocken::ptr_cmp_ge(a, b)` | `icmp sge` |
-| `Brocken::ptr_cmp_le(a, b)` | `icmp sle` |
-| `Brocken::ptr_cmp_eq(a, b)` | `icmp eq` |
-| `Brocken::load_i64(ptr)` | `load i64` |
-| `Brocken::store_i64(ptr, val)` | `store i64` |
+| Intrinsic | MIR Output |
+|---|---|
+| `Brocken::ptr_add(p, off)` / `ptr_sub(p, off)` | `add` / `sub` (typed as `ptr`) |
+| `Brocken::ptr_cmp_gt(a, b)` / `_lt` / `_ge` / `_le` / `_eq` | `icmp ugt` / `ult` / `uge` / `ule` / `eq` |
+| `Brocken::load_i64(ptr)` / `store_i64(ptr, val)` | `load i64` / `store i64` |
 | `Brocken::load_i32(ptr)` / `store_i32(ptr, val)` | `load i32` / `store i32` |
 | `Brocken::load_i8(ptr)` / `store_i8(ptr, val)` | `load i8` / `store i8` |
-| `Brocken::load_u16(ptr)` / `store_u16(ptr, val)` | `load i16` / `store i16` |
+| `Brocken::load_u16(ptr)` / `store_u16(ptr, val)` | `load u16` / `store u16` |
 | `Brocken::load_f64(ptr)` / `store_f64(ptr, val)` | `load f64` / `store f64` |
 | `Brocken::i64_add(a, b)` / `i64_sub(a, b)` | `add` / `sub` |
-| `Brocken::band(a, b)` / `bor(a, b)` / `bxor(a, b)` | `and` / `or` / `xor` |
-| `Brocken::shl(a, b)` / `shr(a, b)` | `shl` / `lshr` |
-| `Brocken::syscall(n, ...)` | `syscall` instruction, guarded by `CAP_FFI` |
-| `Brocken::syscall_by_name(name, ...)` | `syscall` with the number resolved from the target platform, guarded by `CAP_FFI` |
-| `Brocken::libc(name, ...)` | `call` to a link-time-resolved symbol, guarded by `CAP_FFI` |
-| `Brocken::heap_base()` | load of `__heap_base` |
+| `Brocken::band` / `bor` / `bxor` / `shl` / `shr` | `and` / `or` / `xor` / `shl` / `lshr` |
+| `Brocken::syscall(n, ...)` | Raw platform `syscall` instruction |
+| `Brocken::syscall_by_name(name, ...)` | Platform-resolved syscall by string name |
+| `:affix(library, symbol)` on a typed sub | Native foreign binding; replaces the removed `Brocken::libc(...)` intrinsic |
+| `Brocken::heap_base()` | Load of the isolate's `%__heap_base` pointer |
+| `Brocken::fiber_create(sub { ... })` | `fiber_create` of a synthesized static wrapper (11.2.1) |
+| `Brocken::fiber_call($f, $value)` | `fiber_transfer` with one boxed payload |
+| `Brocken::fiber_yield($value)` | `fiber_yield` with one boxed payload |
+| `Brocken::fiber_await($f)` | `fiber_transfer`/`fiber_done` loop (11.2.1) |
+| `Brocken::isolate_create(worker, ...)` | `isolate_create` of a synthesized static wrapper (native only, 11.1.1) |
+| `Brocken::isolate_join($handle)` | `isolate_join` (native only, 11.1.1) |
+| `Brocken::thread_create(worker, ...)` | `thread_create` of a synthesized `__thread_N` wrapper with a process-owned shared state view (native only, 11.4) |
+| `Brocken::thread_join($handle)` | `thread_join` of a typed `thread` handle (native only, 11.4) |
+| `Brocken::thread_join_result($handle)` | `thread_join_result` with caller value/exception result slots (native only, 11.4) |
+| `Brocken::thread_detach($handle)` | `thread_detach` of a typed `thread` handle (native only, 11.4) |
+| `Brocken::thread_id()` | `thread_id` (native only, 11.4) |
+| `Brocken::thread_yield()` | `thread_yield`, lowered to `nanosleep({0,0})` or `Sleep(0)` (native only, 11.4) |
+| `Brocken::thread_sleep($duration_ms)` | `thread_sleep` with clamped milliseconds plus POSIX timespec operands, lowered to `nanosleep` or `Sleep` (native only, 11.4) |
+| `Brocken::thread_is_alive($handle)` | `thread_is_alive` of a typed `thread` handle, reading the record release state (native only, 11.4) |
+| `Brocken::atomic_load($cell, $order)` | Typed `atomic_load` on an `Atomic<T>` cell (native only, 11.4) |
+| `Brocken::atomic_store($cell, $value, $order)` | Typed `atomic_store` on an `Atomic<T>` cell (native only, 11.4) |
+| `Brocken::atomic_exchange($cell, $value, $order)` | Typed `atomic_exchange` on an `Atomic<T>` cell (native only, 11.4) |
+| `Brocken::atomic_cmpxchg($cell, $expected, $desired, $order)` | Typed `atomic_cmpxchg` on an `Atomic<T>` cell (native only, 11.4) |
+| `Brocken::atomic_fetch_add($cell, $value, $order)` | Typed `atomic_fetch_add` on `Atomic<i64>`/`Atomic<u64>` (native only, 11.4) |
+| `Brocken::atomic_load_i64($cell, $order)` | `atomic_load_i64` with an explicit order (native only, 11.4) |
+| `Brocken::atomic_store_i64($cell, $value, $order)` | `atomic_store_i64` with an explicit order (native only, 11.4) |
+| `Brocken::atomic_exchange_i64($cell, $value, $order)` | `atomic_exchange_i64` with an explicit order (native only, 11.4) |
+| `Brocken::atomic_cmpxchg_i64($cell, $expected, $desired, $order)` | `atomic_cmpxchg_i64` with an explicit order (native only, 11.4) |
+| `Brocken::atomic_fetch_add_i64($cell, $value, $order)` | `atomic_fetch_add_i64` with an explicit order (native only, 11.4) |
+| `Brocken::atomic_fence($order)` | `atomic_fence` with an explicit order (native only, 11.4) |
+| `Brocken::mutex_create()` | `mutex_create` with malloc-backed process-owned platform storage and a capability check (native only, 11.4) |
+| `Brocken::mutex_acquire($mu)` | `mutex_acquire` of a typed `mutex` handle (native only, 11.4) |
+| `Brocken::mutex_release($mu)` | `mutex_release` of a typed `mutex` handle (native only, 11.4) |
+| `lock ($mu) { ... }` | Hidden `try/finally` around the protected body, with acquire before and release after (native only, 11.4) |
+| `channel ($c) { ... }` | Hidden snapshot of a typed `chan` handle plus `try/finally` close (safe tier, 11.4) |
+| `guard (TYPE $state = EXPR) { ... }` | Hidden mutex plus a block-scoped immediate scalar payload, released by `lock` cleanup (safe tier, 11.4) |
+| `handoff (N, TYPE $state = EXPR) { ... }` | Parent guard over one seed, N deep-copy channel sends to static isolate workers, and a worker-local lexical payload (safe tier, native only, 11.4) |
+| `cancellation ($token) { ... }` | Hidden shared `Atomic<i64>` token plus cooperative safepoints at loops, calls, channel operations, and thread creation (safe tier, native only, 11.4) |
+| `cancel()` / `cancel($token)` | Release-store `1` to the innermost or named active cancellation token (safe tier, native only, 11.4) |
+| `Brocken::condvar_create()` | `condvar_create` with shared-arena platform storage and a capability check (native only, 11.4) |
+| `Brocken::condvar_wait($cv, $mu)` | `condvar_wait` on a typed condvar and the mutex held by the active `lock` (native only, 11.4) |
+| `Brocken::condvar_signal($cv)` | `condvar_signal` of a typed `condvar` handle (native only, 11.4) |
+| `Brocken::condvar_broadcast($cv)` | `condvar_broadcast` of a typed `condvar` handle (native only, 11.4) |
+| `Brocken::rwlock_create()` | `rwlock_create` with shared-arena platform storage and a capability check (native only, 11.4) |
+| `Brocken::rwlock_read_lock($rw)` / `rwlock_read_unlock($rw)` | Shared acquire/release of a typed `rwlock` handle (native only, 11.4) |
+| `Brocken::rwlock_write_lock($rw)` / `rwlock_write_unlock($rw)` | Exclusive acquire/release of a typed `rwlock` handle (native only, 11.4) |
+| `read_lock ($rw) { ... }` / `write_lock ($rw) { ... }` | Hidden `try/finally` around a shared or exclusive scope (native only, 11.4) |
+| `Brocken::barrier_create($count)` | `barrier_create` with shared-arena platform storage and a capability check (native only, 11.4) |
+| `Brocken::barrier_wait($barrier)` | `barrier_wait` on a typed barrier handle, with an explicit zero flags word on Windows and a generation-checked mutex/condvar rendezvous on macOS (native only, 11.4) |
+| `Brocken::once_create()` | `once_create` with shared-arena mutex/condvar/state storage and a capability check (native only, 11.4) |
+| `Brocken::once_enter($once)` / `once_finish($once, $status)` | Internal claim/publish intrinsics used by scoped `once`; both require the typed handle and capability (native only, 11.4) |
+| `once ($once) { ... }` | One-time initialization with hidden claim, failure, exception, and `try`/`catch`/`finally` cleanup (native only, 11.4) |
+| `Brocken::semaphore_create($initial)` | `semaphore_create` with shared-arena mutex/condvar/count storage and a capability check; rejects a negative literal count (native only, 11.4) |
+| `Brocken::semaphore_wait($semaphore)` / `semaphore_post($semaphore)` | Consume or publish one permit through a typed semaphore handle (native only, 11.4) |
+| `permit ($semaphore) { ... }` | Hidden `semaphore_wait` plus `try/finally` post around the protected scope (native only, 11.4) |
+| `parallel (N) { ... }` | N static workers sharing one implicit barrier, joined in a hidden `try/finally` (safe tier, native only, 11.4) |
+| `rendezvous()` | `barrier_wait` on the implicit barrier of the enclosing `parallel` scope (safe tier, native only, 11.4) |
+| `Brocken::chan_create($capacity)` | `chan_create` returning a typed `chan`/`ptr` handle |
+| `Brocken::chan_create_shared($capacity)` | `chan_create_shared`, a CCB that refuses boxed payloads so it is safe across isolate teardown |
+| `Brocken::chan_send($chan, $value)` / `chan_try_send` | `chan_send` / `chan_try_send` |
+| `Brocken::chan_recv($chan)` / `chan_try_recv` | `chan_recv` / `chan_try_recv`, deep-copying into the receiver heap |
+| `Brocken::chan_close($chan)` | `chan_close` |
+| `Brocken::icb_size()` | Compiled byte size of the ICB structure (320) |
+| `Brocken::block_size()` | Size of an Immix memory block (32768) |
 
-The FFI intrinsics are the only place the capability mask is consulted today (15.4). `syscall_by_name` and `libc` require a literal string for the name so it can be resolved before linking.
-
-### 12.2 Targets & Binary Formats
-
-A target is a normalized four-part triple, `arch-vendor-os-env` (`x86_64-pc-linux-gnu`, `aarch64-apple-darwin-macho`). `Brocken::Katsuro::Platform::parse` maps a triple to a platform class, and that class answers the register sets, the calling convention, the syscall numbers, and which code generator and linker to build. Host detection probes `clang`, then `gcc`, then falls back to Perl's `Config`.[^triple]
-
-The code generator and the binary format are independent axes: one generator serves several formats.
-
-| Architecture | Code generator | Notes |
-|---|---|---|
-| `x86_64`[^x86] | `Codegen::X86_64` | Complex addressing (SIB), `RDX:RAX` for `div`/`umulh` |
-| `aarch64`[^arm64] | `Codegen::ARM64` | Load/store architecture |
-| `riscv64`[^riscv] | `Codegen::RISCV64` | 12-bit immediates force scratch materialisation under pressure |
-| `wasm32`[^wasm] | `Codegen::Wasm` | Stack machine; no threads |
-
-| OS family | Format | Linker |
-|---|---|---|
-| Linux, the BSDs, Haiku, Solaris/illumos | ELF64[^elf] | `Linker::ELF64` |
-| macOS / Darwin | Mach-O[^macho] | `Linker::MachO` |
-| Windows | PE32+[^pe] | `Linker::PE` |
-| WASI | Wasm module[^wasm] | `Linker::Wasm` |
-
-An architecture with no code generator is refused with `Unsupported platform for Brocken: <friendly>`; the platform asks its own class for the backend rather than carrying a dispatch table.
-
-### 12.3 Cross-Compiling
-
-A cross compile is a platform passed to the constructor; every later call is unchanged.
-
-```perl
-my $brocken = Brocken->new(
-    platform => Brocken::Katsuro::Platform::parse('aarch64-unknown-linux-gnu')
-);
-```
-
-The linker writes a real executable for the other architecture. It does not run there; executing it needs an emulator or the real target. The test suite uses `BROCKEN_SYSROOT_AARCH64` / `BROCKEN_SYSROOT_RISCV64` to run foreign output under `qemu` and skips those tests when the sysroot is unset (17.3).
-
-### 12.4 Entry Point
-
-There is no special `sub main`. Top-level statements are compiled into an implicit `_BROCKEN_ENTRY`, which receives the heap base from the OS entry stub and returns the process exit status.
-
-```perl
-# This program:
-my i64 $x = 42;
-return $x;
-
-# Is equivalent to:
-sub _BROCKEN_ENTRY(i64 $__heap_base) :returns(i64) {
-    my i64 $x = 42;
-    return $x;
-}
-```
-
-The entry stub is OS-specific (it sets up the stack, the ICB, and the initial fiber) and is generated by the linker, not written in Brocken.
+The `thread_*`, `mutex_*`, `condvar_*`, `rwlock_*`, `barrier_*`, `once_*`, `semaphore_*`, and `atomic_*` intrinsics require `use feature 'brocken_shared_threads';`. `thread_*` checks `CAP_THREAD_CREATE` and the shared-state intrinsics check `CAP_SHARED_MEMORY`. The legacy `CAP_SHARED_THREADS` bit enables the shared domain when a policy mask is normalized: alone it expands to both gates, omitting it clears both, and supplying it with one fine-grained bit selects only that gate. Wasm rejects their source calls and hand-built thread, mutex, condvar, rwlock, barrier, once, semaphore, or atomic IR with `Shared-memory threads are not supported on Wasm targets at ...`, before the isolate stubs are emitted. By default atomics reuse the published shared state block's process mutex; opt-in x86-64 hardware atomics keep the same IR and capability checks without reading that lock. Neither path adds an exported runtime helper or changes `Brocken::Runtime::abi_v1`. The safe-tier `channel`, `guard`, `handoff`, `parallel`, `rendezvous`, `cancellation`, and `cancel` forms generate internals that satisfy the same gate and capability checks without letting the programmer spell those raw handles; they add no exports and leave the ABI marker unchanged.
 
 ---
 
-## 13. Building & Reproducible Builds
+## 13. Building & Reproducibility
 
-### 13.1 How a Build Is Driven
-
-The compiler is a Perl library (a `bkn` CLI is planned in 17.4). A build is four calls:
-
-```perl
-use Brocken;
-
-my $brocken = Brocken->new;
-my $module  = $brocken->compile($source);                      # front end + lowering
-my $funcs   = $brocken->codegen->emit_functions($module->functions);
-$brocken->linker->write_executable($file, $funcs, $brocken->platform);
-```
-
-`compile` reads `src/runtime/core.brocken` and merges its statements ahead of the caller's, so the allocator, collector, fibers, and exception support travel with every program. The constructor's options are:
-
-| Option | Meaning | Default |
-|---|---|---|
-| `platform` | target platform | host platform |
-| `fuel` | instruction budget per isolate (15.2) | 1,000,000 |
-| `mem_limit` | heap bytes per isolate, `0` = unlimited (15.3) | 0 |
-| `capabilities` | capability bitmask (15.4) | `~0` |
-| `stack_reserve` | initial thread stack reserve, PE only | 4 MiB |
-| `stack_commit` | initial thread stack commit, PE only | 2 MiB |
-| `runtime` | path to `core.brocken` | `src/runtime/core.brocken` |
-
-`Brocken->set_default_policy(%opts)` moves the defaults for every compiler built afterwards, and is equivalent to setting `$Brocken::default_fuel`, `$Brocken::default_mem_limit`, and `$Brocken::default_capabilities`. Debug information is enabled on the linker (`set_debug_level`, 14.2), not the constructor.
-
-### 13.2 Deterministic Output
-
-Builds are byte-reproducible. Perl randomizes hash iteration order once per process (`PERL_HASH_SEED`), and any pass that walks a hash and writes the result into the emitted artifact perturbs the object file from build to build. Every such walk is sorted:
-
-- **RegAlloc** sorts live sets and spill slots while building intervals and reloads.
-- **Codegen** sorts its scratch/reload sets and the Wasm source/offset maps.
-- **`Linker::ELF64`** sorts the names feeding the SYSV `.hash` chain.
-
-Compiling the identical module under two different `PERL_HASH_SEED` values now yields byte-identical objects and linked executables. Determinism here is a correctness property, not just convenience: an unsorted walk in the allocator was what made RISC-V i128 `udiv` correct under some seeds and wrong under others.[^repro]
-
-### 13.3 Timestamps
-
-The linker carries a `timestamp` (`set_timestamp`), defaulting to `effective_timestamp() = $timestamp // time()`. On PE32+ that value is written into the COFF header and the optional header; setting it explicitly, or exporting the conventional `SOURCE_DATE_EPOCH`, pins the bytes. ELF64 emits deterministic OSABI/ABI notes, so it has no equivalent knob.
-
-### 13.4 Seeded Inputs
-
-The test generator's reproducibility rests on a seed, not on program text. A `(seed, case_num, max_ops, max_vars)` tuple is packed into a compact, reversible hex `case_id` (`Brocken::Fuzz::encode_case_id`), and `Brocken::Fuzz::run_case_id($id)` re-seeds and replays exactly that input in any process, on any machine, days later (17.1).
+Builds are byte-reproducible. All hash walks in register allocation, code generation, and symbol tables are deterministically sorted. Setting `SOURCE_DATE_EPOCH` pins timestamps across Windows PE and native linkers.[^repro]
 
 ---
 
 ## 14. Debugging & Diagnostics
 
-Brocken exposes itself to debuggers two ways: standard DWARF v5 for source-level work, and a compact `.brk_sym` table for return-address symbolisation without DWARF. It also carries internal trace hooks for debugging the compiler itself.
-
-### 14.1 Debug Information (DWARF v5)
-
-Debug data is built by `Brocken::Jenny::Linker::DWARF`, assembled during codegen by each backend's `build_debug_data`, and linked into the final image.[^dwarf]
-
-| Section | Purpose |
-|---|---|
-| `.debug_line` | Machine-code offset to source line/column mapping |
-| `.debug_info` | Compile unit, subprograms, base types, struct types, variables |
-| `.debug_abbrev` | DIE tag/attribute declarations (ULEB128) |
-| `.debug_frame` | Call-frame information and frame-pointer recovery |
-| `.debug_aranges` | Address-range table for fast lookup |
-| `.debug_names` | DWARF v5 accelerated access index (case-folding DJB hash) |
-| `.debug_str` | String pool referenced by `.debug_names` |
-| `.eh_frame` / `.eh_frame_hdr`[^ehframe] | Unwind data, built when an `eh_frame_base` is supplied |
-
-Mach-O additionally carries `.debug_pubnames`, the pre-v5 public-names index its tooling expects.
-
-### 14.2 Debug Levels
-
-All debug output is gated by `debug_level` on the linker object:
-
-| Level | Emits |
-|---|---|
-| 0 | Nothing (default) |
-| 1 | `.debug_line` |
-| 2 | + `.debug_info`, `.debug_abbrev` |
-| 3 | + `.debug_frame`, `.debug_aranges` |
-| 4 | + `.debug_names`, `.debug_str`, struct DIEs (full DWARF) |
-| 5 | + COFF symbols and ASLR disabled (GDB breakpoints on PE) |
-
-At level 5 on PE the `IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE` bit is cleared and a COFF symbol table is emitted, so GDB's `break <funcname>` resolves to a stable address. At levels below 5 GDB can still enumerate functions via `.debug_names`, but cannot set breakpoints by name.
-
-### 14.3 Source-Location Pipeline
-
-1. **IR:** every `Brocken::Lindsay::IR::Instruction` carries `$line`/`$col`, and the builder's `build_*` methods accept them.
-2. **Lowerer:** `Brocken::Katsuro::Lowerer` threads `$ast->line`/`$ast->col` into each `build_*` call.
-3. **MIR:** each `MachineInstruction` records `ir_inst_idx`, the index of the originating IR instruction.
-4. **Encoding:** each encoder records `ir_inst_idx => byte_offset` into a `source_map` (first instruction per IR instruction wins).
-5. **DWARF:** `build_debug_data` turns `source_map` entries into per-instruction `.debug_line` rows. Functions named `Brocken::Runtime::*` are attributed to `<runtime>`; user functions to the compiled file.
-
-### 14.4 Variable, Struct and Subprogram DIEs
-
-Every user-visible `alloca` carries a `debug_name` and `debug_type_name`, set by the lowerer and attached to its variable DIE (`DW_AT_name`, `DW_AT_type`, `DW_AT_location` as `DW_OP_fbreg`, `DW_AT_decl_file/line/column`, and `DW_AT_artificial`; 0 for user variables, 1 for compiler temporaries). When `class_info` is present, `.debug_info` also emits `DW_TAG_structure_type` DIEs with `DW_TAG_member` children (offset, name, type) at level ≥ 4, and every function gets a `DW_TAG_subprogram` with its name and code range.
-
-### 14.5 Native Backtraces (`.brk_sym`)
-
-Every function saves its frame pointer (`rbp`, `x29`, or `s0`) and points it at the caller's saved frame pointer, so a backtrace is a pointer walk.[^backtrace] `.debug_frame` describes the same recovery for debuggers.
-
-Independently of DWARF, the linker can emit a `.brk_sym` ("Native Backtrace Info") section from `set_func_ranges([{ name => ..., start => ..., end => ... }, ...])`:
-
-```
-word    count
-count × { start_rva, end_rva, name_offset }
-byte[]  NUL-terminated name pool
-```
-
-This gives a minimal symbol table that resolves return addresses without any `.debug_*` sections. ELF64, Mach-O, and PE all emit it, and it is the mechanism behind the zero-cost native backtrace test.[^brksym]
-
-### 14.6 Using GDB / LLDB
-
-```bash
-# Linux: source-level breakpoints work from DWARF
-gdb -readnow -ex "break source.brocken:9" -ex run -ex bt ./brocken_out
-
-# Windows PE (level 5): break by function name, resolved from COFF
-gdb -readnow -ex "break _BROCKEN_ENTRY" -ex run -ex backtrace ./brocken_out.exe
-```
-
-`Test2::Tools::Brocken::run_exec($file, gdb => 1)` runs a compiled binary under GDB from the test suite.
-
-### 14.7 Compiler Trace Hooks
-
-Several environment variables expose compiler internals without changing the language:
-
-| Variable | Effect |
-|---|---|
-| `BROCKEN_DUMP_INTERVALS` | Dump block liveness and linear-scan intervals to stderr |
-| `BROCKEN_SKIP_PDATA` | Suppress the PE `.pdata` exception table |
-| `BROCKEN_SYSROOT_AARCH64` / `BROCKEN_SYSROOT_RISCV64` | Cross sysroots for executing foreign output under `qemu` |
-| `SOURCE_DATE_EPOCH` | Pin the PE link timestamp (13.3) |
-
-### 14.8 Compile-Time Diagnostics
-
-Every AST node carries `file`, `line`, and `col` from the token that introduces it, and the position propagates into parse/lower errors. A `# line "file" N [C]` directive overrides the reported position for subsequent tokens, so generated code can attribute itself to its origin. Runtime error messages follow the same convention: `die`/`warn` append `" at file line N.\n"` when the message lacks a trailing newline (9.3).
+- **DWARF v5:** Emits `.debug_line`, `.debug_info`, `.debug_abbrev`, `.debug_frame`, and accelerated `.debug_names` tables.[^dwarf]
+- **Native Backtraces (`.brk_sym`):** Emits a packed binary symbol table into ELF, PE, and Mach-O files to allow symbol resolution in stripped release binaries without external DWARF files.[^brksym]
+- **Thread Tags:** Shared-memory workers stamp `warn`, uncaught `die`, and stringified/printed backtraces with `[thread ID] ` from a private ICB word. Zero on the main ICB and every isolate leaves existing single-thread diagnostics unchanged. The word and its internal tag helper add no runtime export and leave `Brocken::Runtime::abi_v1` unchanged.
+- **Output Customization:** `Brocken->new(output => { ... })` groups image-shaping flags. `strip_runtime_lines` is enabled by default and removes runtime source locations from `.brk_line`; `.brk_sym` still carries runtime function names for the function-only backtrace fallback. `bkn build/run/check --no-strip-runtime-lines` restores the full table. Opt-in `dce` drops unreferenced `Brocken::Runtime::*` blobs after codegen: roots are every user/synthesized function plus exports, GC dispatch, backtrace anchors and native EH helpers, and edges come from emitted call/address fixups. `bkn build/run/check --dce` enables it; `--no-dce` is the default. User-defined exports are always retained. Opt-in `abi_dce` builds on blob DCE by importing a fixed allowlist of state-explicit runtime helpers from a shared ELF/PE library built with `bkn build-runtime` or `Brocken->build_runtime_library`; `runtime_library` names the imported image and `runtime_exports` may only narrow the allowlist. ELF adds a `DT_NEEDED` entry and PE uses its normal import table. The runtime exports a single published marker (`Brocken::Runtime::abi_v1`, covering the full state-explicit helper set: box/context readers, string scanners, unaligned payload readers, i128 word shifting, and i64 array/hash accessors) and each client imports it, so a stale library fails at load time; bump the marker only for a future real ABI change. Mach-O and Wasm reject this shared-runtime ABI. `hardware_atomics` is off by default; enabling it selects native x86-64 instructions for 8/16/32/64-bit atomic cells and leaves all other targets and widths on the process-lock path. Helpers that allocate or reclaim through a heap/ICB, touch GC/EH state, resolve image-relative rodata, class or backtrace tables, or call user closures remain client-owned until a shared-heap/thread ABI exists.
 
 ---
 
 ## 15. Sandboxing & Runtime Limits
 
-The Isolate Control Block (ICB) is pinned to a hardware register (`r14` on x86_64, `x28` on ARM64, `s11` on RISC-V), so every limit check is a single load and test with no memory indirection. The limits are fixed per build and set by the compiler, not by the compiled program.
-
 ### 15.1 ICB Layout
 
-The fields, in order, are generated from a single definition (`lib/Brocken/ICB.pm`) via `Brocken::Layout`, so the offsets below are a consequence of that list and not maintained by hand.
+The Isolate Control Block is pinned to a hardware register (`r14` on x86_64, `x28` on ARM64, `s11` on RISCV64). Generated from `Brocken::Layout`, its fields are:
 
-| Offset | Field | Offset | Field |
+| Offset | Field | Type | Description |
 |---|---|---|---|
-| 0 | `heap_cursor` | 80 | `current_block` |
-| 8 | `current_fcb` | 88 | `memory_limit` |
-| 16 | `fiber_head` | 96 | `memory_used` |
-| 24 | `immix_cursor` | 104 | `capabilities` |
-| 32 | `immix_limit` | 112 | `gate_table` |
-| 40 | `free_blocks` | 120 | `host_icb` |
-| 48 | `free16_head` | 128 | `exception_handler_stack` |
-| 56 | `suspect_buffer_head` | 136 | `thrown_value` |
-| 64 | `fuel` | 144 | `free_big_head` |
-| 72 | `err_code` | 152 | `stack_limit` |
+| 0 | `heap_cursor` | `ptr` | Legacy bump allocator pointer |
+| 8 | `current_fcb` | `ptr` | Active Fiber Control Block pointer |
+| 16 | `fiber_head` | `ptr` | Head of active fiber list |
+| 24 | `immix_cursor` | `ptr` | Immix line bump cursor |
+| 32 | `immix_limit` | `ptr` | Immix line allocation limit |
+| 40 | `free_blocks` | `ptr` | Head of reusable block list |
+| 48 | `free16_head` | `ptr` | Segregated 16-byte free list |
+| 56 | `suspect_buffer_head` | `ptr` | Bacon & Rajan cycle suspect ring |
+| 64 | `fuel` | `i64` | Remaining instruction step budget |
+| 72 | `err_code` | `i64` | Runtime abort code |
+| 80 | `current_block` | `ptr` | Active 32 KiB Immix block |
+| 88 | `memory_limit` | `i64` | Heap memory ceiling in bytes |
+| 96 | `memory_used` | `i64` | Active heap bytes allocated |
+| 104 | `capabilities` | `i64` | Permission capability bitmask |
+| 112 | `gate_table` | `ptr` | Host bind gate dispatch table |
+| 120 | `host_icb` | `ptr` | Host ICB reference during gate dispatch |
+| 128 | `exception_handler_stack` | `ptr` | Head of SJLJ `jmp_buf` handler chain |
+| 136 | `thrown_value` | `i64` | Payload passed to `throw`/`die` |
+| 144 | `free_big_head` | `ptr` | Segregated free list for large Tag 8 and Tag 9 slabs |
+| 152 | `stack_limit` | `ptr` | Floor stack limit threshold |
+| 160 | `suspect_count` | `i64` | Number of live entries in suspect buffer (-1 = drain active) |
+| 168 | `arena_size` | `i64` | Total bytes allocated for the isolate arena |
+| 176 | `los_head` | `ptr` | Top-of-arena downward bump cursor for Large Object Space (LOS) |
+| 184 | `process_argc` | `i64` | Cached process argument count |
+| 192 | `process_argv` | `ptr` | Cached process argument pointer table |
+| 200 | `process_envc` | `i64` | Cached environment entry count |
+| 208 | `process_envp` | `ptr` | Cached environment pointer table |
+| 216 | `process_argv_value` | `ptr` | Lazily materialised `@ARGV` table |
+| 224 | `process_env_value` | `ptr` | Lazily materialised `%ENV` table |
+| 232 | `state_table` | `ptr` | Persistent lexical state table |
+| 240 | `unwind_ip` | `ptr` | Saved instruction pointer for native unwind scratch |
+| 248 | `unwind_fp` | `ptr` | Saved frame pointer for native unwind scratch |
+| 256 | `unwind_landing` | `ptr` | Selected landing-pad address |
+| 264 | `unwind_frame_size` | `i64` | Frame size used to locate caller-saved spills |
+| 272 | `unwind_action` | `i64` | Selected LSDA action |
+| 280 | `unwind_exception` | `ptr` | In-flight exception wrapper |
+| 288 | `shared_heap` | `ptr` | Zero for single-heap ICBs; otherwise the process-shared heap state block |
+| 296 | `shared_lock_owner` | `ptr` | Private ICB view that currently holds the process lock |
+| 304 | `shared_lock_depth` | `i64` | This view's re-entrancy count for nested runtime boundaries |
+| 312 | `thread_id` | `i64` | Zero for the main ICB and isolates; a shared worker's private platform thread id for diagnostics |
 
-`ICB::SIZE` is 160 bytes. The initial heap (`HEAP_SIZE`) is 1 MiB.
+**Total ICB Size:** **320 bytes**.
 
-### 15.2 Fuel
+A process-shared heap state block reuses this same 320-byte header for allocator metadata. Its offsets 184..247 hold the 64-byte process mutex. Re-entrancy and thread-id state are not stored there: they live in the three appended private fields above, so a thread never reads a shared owner word before owning the mutex and diagnostics never race on shared allocator metadata. Normal ICB fields remain at their original offsets.
 
-Fuel is an `i64` at `ICB::FUEL`. The lowerer emits a decrement-and-test at function entry, at every loop back-edge, and before call sites; at zero it writes `ERR_NO_FUEL` and routes to an exit block. The default is 1,000,000 and it is set with `fuel =>` or `$Brocken::default_fuel`. A smaller budget makes a runaway loop fail fast rather than hang a test run.[^fuel]
+### 15.2 Sandboxing Flags
 
-### 15.3 Memory Limit
-
-`ICB::MEMORY_LIMIT` (`ICB::MEMORY_USED` tracks consumption) bounds heap bytes per isolate; `0` means unlimited. A Wasm target, whose memory must be reserved up front, forces the limit to `HEAP_SIZE` (1 MiB) when none is given. Exhaustion sets `ERR_OOM`.
-
-### 15.4 Capabilities
-
-`ICB::CAPABILITIES` is a bitmask checked before the FFI intrinsics (`syscall`, `syscall_by_name`, `libc`). A denied call sets `ERR_SECURITY` and aborts. The defined bits are:
-
-| Constant | Bit | Meaning |
-|---|---|---|
-| `CAP_FS_READ` | 1 | File-system read |
-| `CAP_FS_WRITE` | 2 | File-system write |
-| `CAP_NET` | 4 | Network access |
-| `CAP_SYSTEM` | 8 | `system()` / process spawn |
-| `CAP_FFI` | 16 | `syscall`, `libc`, raw FFI |
-
-The mask defaults to `~0`. Only `CAP_FFI` is consulted on the current path; the remaining bits are reserved for the filesystem, network, and process-spawn gates.[^caps]
-
-### 15.5 Stack Guard
-
-`ICB::STACK_LIMIT` is seeded at entry to `sp - STACK_BUDGET`, where `STACK_BUDGET` is a 2 MiB runway, and the PE stack reserve must stay above it. Each fiber seeds the same guard against its own 64 KiB stack. Overflow sets `ERR_STACK`.[^stackguard] Because ARM64 and RISC-V share a register between the first argument and the return value, a fresh fiber receives its ICB through an FCB transfer slot rather than the return register.
-
-### 15.6 Error Codes
-
-`ICB::ERR_CODE` records the reason a program aborted: `ERR_OK` (0), `ERR_OOM` (1), `ERR_NO_FUEL` (2), `ERR_SECURITY` (3), `ERR_DIV_ZERO` (4), `ERR_THROW` (5), `ERR_STACK` (6).
+- **Fuel:** `ICB::FUEL` decrements at function entry and loop back-edges; reaching zero halts with `ERR_NO_FUEL` (2).[^fuel]
+- **Capabilities:** `ICB::CAPABILITIES` gates privileged intrinsics (`CAP_FS_READ=1`, `CAP_FS_WRITE=2`, `CAP_NET=4`, `CAP_SYSTEM=8`, `CAP_FFI=16`; `CAP_SHARED_THREADS=32` is the legacy shared-domain enable bit for 11.4, expanding to `CAP_THREAD_CREATE=64` and `CAP_SHARED_MEMORY=128` when granted alone).[^caps]
+- **Stack Guards:** Monitored against `ICB::STACK_LIMIT`; overrun halts with `ERR_STACK` (6).[^stackguard]
+- **Cancellation:** A requested safe-tier token is observed at cooperative safepoints and records `ERR_CANCELLED` (7) in `ICB::ERR_CODE`. The token lives in a shared `Atomic<i64>` cell, so no new ICB field is introduced.[^cancel]
 
 ---
 
 ## 16. Security Considerations
 
-### 16.1 Hash Collision Resistance
-
-The v0.0.1 hash table uses linear probing over an identity hash and preserves insertion order. It is **not** collision-hardened: an attacker who controls keys (a web form, untrusted input) can force worst-case linear lookups. The planned replacement is **SipHash-2-4**, keyed per process from the OS CSPRNG, exposed as an intrinsic.[^siphash] (Planned for v0.0.2.)
-
-### 16.2 Randomness (CSPRNG)
-
-For secrets (tokens, nonces, hash seeds), v1 draws from the OS directly through `libc`:
-
-| OS | Call |
-|---|---|
-| Linux | `getrandom(buf, len, flags)` |
-| Windows | `BCryptGenRandom(NULL, buf, len, BCRYPT_USE_SYSTEM_PREFERRED_RNG)` |
-| macOS / BSD | `getentropy(buf, len)` |
-
-The planned v2 is a built-in ChaCha20 keystream in `core.brocken`, seeded from the OS once and reseeded periodically, exposed as `Brocken::Runtime::secure_rand` with an optional fixed-seed mode for tests.[^csprng]
-
-### 16.3 Host Bindings (Planned)
-
-The ICB already reserves `gate_table` and `host_icb`. The planned `bind` API enters a guest-visible gate, deep-copies arguments into the host heap, swaps the ICB register to the host's, runs the host closure, and deep-copies the result back, validating the gate ID and the capability mask, and using the stack guard to contain runaway recursion.
+- **Hash Collision Resistance:** v0.0.1 utilizes open addressing with identity hashes; keyed SipHash-2-4 is planned for v0.0.2 to prevent HashDoS attacks.[^siphash]
+- **CSPRNG:** System entropy is collected directly via kernel system calls (`getrandom`, `BCryptGenRandom`, `getentropy`).[^csprng]
 
 ---
 
 ## 17. Tooling & Ecosystem
 
-### 17.1 Fuzzer
-
-`Brocken::Fuzz` generates small random programs, compiles and runs them, and compares against an interpreted answer.[^fuzzing] Every case is identified by a `(seed, case_num, max_ops, max_vars)` tuple, encoded as a reversible hex `case_id`; `run_case_id($id)` replays a failing case exactly. `bin/fuzz_runner.pl` wraps it:
-
-```
--t, --time-limit SECS   run for at most SECS seconds (default 300)
--s, --seed N            use a specific random seed
--o, --max-ops N         maximum operations per program (default 20)
--v, --max-vars N        maximum variables per program (default 5)
--c, --count N           run exactly N iterations instead of time-limited
--i, --id HEXID          replay one case by its hex case_id
-```
-
-### 17.2 Test Harness
-
-`Test2::Tools::Brocken` provides `run_exec($file, %args)` for running a compiled binary and checking its exit code. `gdb => 1` runs it under GDB; `keep => 1` leaves the binary on disk; `platform =>` selects path separators. The suite is organized by band: `t/00000_basic`, `t/10000_katsuro`, `t/20000_lindsay`, `t/30000_jenny`, `t/40000_runtime`, `t/50000_fuzz`, `t/90000_diagnostics`.
-
-### 17.3 Cross-compilation & Execution
-
-Execution tests run the native target, and run a foreign one under `qemu` when the matching `BROCKEN_SYSROOT_AARCH64` / `BROCKEN_SYSROOT_RISCV64` is configured; otherwise they skip. Disassembling with `wasm2wat` / `objdump`, or dumping linear-scan intervals with `BROCKEN_DUMP_INTERVALS`, is the usual way to debug a miscompile.
-
-### 17.4 The `bkn` CLI (Planned)
-
-A unified front end is planned; today the compiler is driven as a library. Planned commands:
-
-| Command | Purpose |
-|---|---|
-| `bkn build` | Compile source to a binary |
-| `bkn run` | Compile and execute immediately |
-| `bkn test` | Run tests in TAP mode |
-| `bkn doc` | Extract Pod documentation |
-| `bkn fmt` | Format source |
-| `bkn deps` | Dependency management |
-| `bkn new` | Scaffold a project |
-
-Dependency handling is planned around a project-local `brocken.lock` plus a content-hashed `~/.brocken/cache/`, with `bkn deps vendor` for air-gapped builds.
-
-### 17.5 Formatter (Planned)
-
-`bkn fmt` is planned as an AST-based, zero-configuration formatter: 4-space indentation, K&R braces, spaces around binary operators, no trailing whitespace, one blank line between top-level definitions. Operating on the AST means it never changes semantics.
+- **Fuzzer (`Brocken::Fuzz`):** Replayable random differential program testing keyed by compact hex `case_id` strings.[^fuzzing]
+- **Test Harness (`Test2::Tools::Brocken`):** Native execution, TAP testing, and QEMU cross-architecture emulation runner.
 
 ---
 
@@ -920,6150 +1021,48 @@ Dependency handling is planned around a project-local `brocken.lock` plus a cont
 
 | Term | Definition |
 |---|---|
-| **Isolate**[^isolate] | An OS thread with its own Immix heap and ICB. No shared mutable state. |
-| **Fiber**[^ctxswitch] | A cooperative green thread within an isolate, scheduled by `ctx_swap`; shares the isolate's heap. |
-| **ICB**[^isolate] | Isolate Control Block, pinned to `r14`/`x28`/`s11`. Holds limit, fuel, capability, and GC state. |
-| **FCB**[^ctxswitch] | Fiber Control Block: spilled callee registers, saved stack pointer, resume PC, parent, and transfer slot. |
-| **CCB**[^csp] | Channel Control Block: a shared bounded ring buffer with a mutex and condition variable. |
-| **Reference counting**[^rcgc] | The primary reclamation strategy; increments and decrements under the Caller-Borrows contract. |
-| **Fat Scalar**[^fatscalar] | The 16-byte `Any` representation: refcount, GC flags, type tag, aux data, payload. |
-| **Immix**[^immix] | Bump allocator over 32 KiB blocks divided into 256-byte lines, with segregated free lists. |
-| **Perceus**[^perceus] | Compile-time RC optimization (borrow inference, RC elision, reuse). Planned. |
-| **Linear scan**[^linearscan] | The register allocator in `Brocken::Jenny::RegAlloc`. |
-| **MIR**[^pipeline] | Machine IR, the post-lowering architecture-specific instruction form. |
-| **Lindsay**[^pipeline] | The architecture-agnostic SSA middle-end IR. |
-| **Jenny**[^pipeline] | The backend: IR-to-MIR lowering, register allocation, encoding, linking. |
-| **Katsuro**[^pipeline] | The front end: platform abstraction, lexer, parser, AST, lowering to Lindsay. |
-| **Trial deletion**[^trialdeletion] | Bacon & Rajan cycle collection run from the ICB suspect buffer. |
-| **Landing dispatcher**[^landing] | The per-`try` state machine that guarantees `finally` runs exactly once. |
-| **Fuel**[^fuel] | An instruction budget in the ICB, decremented at entry, calls, and loop back-edges. |
-| **Capability**[^caps] | A bitmask in the ICB gating FFI; checked before `syscall`/`libc`. |
-| **Stack guard**[^stackguard] | The `sp - 2 MiB` runway in `ICB::STACK_LIMIT` that trips `ERR_STACK`. |
-| **Target triple**[^triple] | The normalized `arch-vendor-os-env` string selecting backend and format. |
-| **`.brk_sym`**[^brksym] | The Native Backtrace Info section: a packed function table for symbolising return addresses. |
-| **DWARF**[^dwarf] | The standard debug-information format emitted for GDB/LLDB. |
-| **SEH**[^seh] | Windows structured exception handling (`.pdata`/`.xdata`). Planned. |
-
----
-
-## 19. Index
-
-The footnotes referenced from the text and from the glossary are expanded here. Each entry states
-what the term or technique is (**Expansion**), where Brocken deliberately parts company with the
-cited work (**Divergence**), where it lives in this tree (**Implementation**), and what to watch
-when changing it (**Maintenance**). Each entry ends with the footnote that collects its links to
-papers and online documentation.
-
-### AArch64 (ARM64)
-**Expansion.** The 64-bit Arm instruction set and its ABI, AAPCS64.
-**Divergence.** We follow AAPCS64 (x0–x7 arguments, x8 indirect result, x29 frame pointer) but
-always save the frame pointer even where the ABI allows omission, and we do not emit the
-pointer-authentication (`paciasp`/`autiasp`) or BTI prologues that modern Apple/Android targets use.
-**Implementation.** `lib/Brocken/Jenny/Codegen/ARM64.pm`, `lib/Brocken/Jenny/Lowerer/ARM64.pm`.
-**Maintenance.** Branch reach (`adrp`/`add` pairs), the 4096-entry literal-pool windows, and the
-variadic register save area are the fragile spots; macOS ARM64 uses a different varargs path than
-Linux.
-**References.** [^arm64]
-
-### Backtraces & frame pointers
-**Expansion.** Walking saved frame pointers (or CFI) from a return address to a function name.
-**Divergence.** Brocken always saves a frame pointer rather than relying on DWARF CFI alone, so a
-backtrace is a plain pointer walk even in binaries built without debug info.
-**Implementation.** Frame set-up in `Codegen/{X86_64,ARM64,RISCV64}.pm`; `.debug_frame` in
-`linker/DWARF.pm`; `.brk_sym` emission via `set_func_ranges`.
-**Maintenance.** Every prologue that pushes a frame must update the chain in the same order the
-unwinder expects; a missed or reordered push silently truncates backtraces.
-**References.** [^backtrace]
-
-### `.brk_sym` (Native Backtrace Info)
-**Expansion.** A Brocken-specific packed symbol table: `{count, [start_rva, end_rva, name_off]…,`
-`string pool}`.
-**Divergence.** This section is not part of any standard; ELF, Mach-O, and PE all carry it anyway,
-so return addresses can be symbolized without shipping the much larger `.debug_*` sections.
-**Implementation.** Field layout in `Brocken/Jenny/Linker.pm` (`compare_func_ranges`,
-`build_brk_sym`); consumers in the backtrace tests.
-**Maintenance.** Keep the entry layout and endianness identical across the three emitters; a
-change to one must change `build_brk_sym` and every writer together.
-**References.** [^brksym]
-
-### Capabilities
-**Expansion.** A per-isolate permission bitmask (capability-based security).
-**Divergence.** Only `CAP_FFI` gates anything today. The filesystem, network, and process-spawn
-bits are defined and reserved, not yet enforced. This is coarser than a full object-capability
-system, where capabilities are unforgeable references rather than a global mask.
-**Implementation.** Bits in `lib/Brocken.pm`; field in `lib/Brocken/ICB.pm`; the check is
-`_emit_cap_check` in `lib/Brocken/Katsuro/Lowerer.pm`, wired to `syscall`, `syscall_by_name`, and
-`libc`.
-**Maintenance.** A new privileged intrinsic must call `_emit_cap_check` with the right bit, or it
-becomes an unguarded escape hatch. Update the bit table and this index together.
-**References.** [^caps]
-
-### Channels (CSP)
-**Expansion.** Bounded, mutex-protected ring buffers between isolates, after Hoare's CSP.
-**Divergence.** Brocken channels default to *deep-copying* aggregates rather than transferring
-ownership; affine `move` semantics are planned. Buffering is a fixed ring, not the unbounded
-mailbox an actor language would use.
-**Implementation.** `chan_create`/`chan_send`/`chan_recv`/`chan_try_send`/`chan_close` IR; CCB in
-`lib/Brocken/`; runtime in `core.brocken`.
-**Maintenance.** The mutex and condition variable live in `.data`, shared by all isolates; any
-change to the ring indices must stay under the mutex to avoid torn reads.
-**References.** [^csp]
-
-### CSPRNG
-**Expansion.** A cryptographically secure random source for secrets and hash seeds.
-**Divergence.** v1 draws from the OS through `libc` on every call; the ChaCha20 userspace generate
-to avoid per-call syscalls is planned, and no userspace buffering exists yet.
-**Implementation.** Runtime calls in `core.brocken`; documented in 16.2.
-**Maintenance.** Never fall back to a userspace PRNG when the OS call fails; that is the classic
-failure mode. Add a fixed-seed test mode when the ChaCha20 generator lands.
-**References.** [^csprng]
-
-### DWARF
-**Expansion.** The DWARF v5 debugging-information format.
-**Divergence.** We emit the v5 `.debug_names` index and a case-folding DJB hash rather than the
-older `.debug_pubnames`; Mac-O carries both. `.eh_frame` is built only when an `eh_frame_base` is
-supplied.
-**Implementation.** `lib/Brocken/Jenny/Linker/DWARF.pm`, driven by each backend's
-`build_debug_data`; `debug_level` gate in `lib/Brocken/Jenny/Linker.pm`.
-**Maintenance.** Section sizes and cross-references (`.debug_abbrev` codes, `.debug_str` offsets)
-must stay consistent; a new abbrev code needs a matching DIE emitter.
-**References.** [^dwarf]
-
-### `.eh_frame` / CFI
-**Expansion.** Compact unwind tables (`Call Frame Information`) consumed by libgcc/libunwind.
-**Divergence.** Emission is implemented but opt-in (`eh_frame_base`); full zero-cost exception
-unwinding is still planned for v0.0.2, so `.eh_frame` is not yet the primary unwind path.
-**Implementation.** `build_eh_frame`/`build_eh_frame_hdr` in `linker/DWARF.pm`; `.eh_frame` and
-`.eh_frame_hdr` sections and the `PT_GNU_EH_FRAME` program header in `linker/ELF64.pm`.
-**Maintenance.** FDE encoding is `pcrel` with the `zR` augmentation; relocation of the FDE address
-must track the final text layout.
-**References.** [^ehframe]
-
-### ELF64
-**Expansion.** The System V ELF object/executable format, including the SYSV `.hash` table.
-**Divergence.** We write the classic SYSV hash chain (sorted for reproducibility) rather than
-GNU hash, and we hand-roll the program headers rather than driving a system linker.
-**Implementation.** `lib/Brocken/Jenny/Linker/ELF64.pm`.
-**Maintenance.** Program-header and section-header counts must agree; `sort` the `.hash` chain
-names or reproducible builds break (see 13.2).
-**References.** [^elf]
-
-### Fat Scalar (`Any`)
-**Expansion.** A 16-byte tagged value: 2-byte refcount, 1-byte GC flags, 1-byte type tag, 4 bytes
-aux, 8-byte payload.
-**Divergence.** Similar in spirit to Perl's `SV` and Lua's `TValue`, but fixed at 16 bytes with no
-variant union beyond the payload, and with a refcount that saturates at 65535 (pinned) instead of
-widening.
-**Implementation.** Layout in 3.2; type tags and flags in `core.brocken`.
-**Maintenance.** The offset-3 tag byte and the refcount at offset 0 are read by generated code and
-the runtime; changing the layout means changing both, plus the allocator's 16-byte free list.
-**References.** [^fatscalar]
-
-### Fibers & context switching
-**Expansion.** Cooperative M:N green threads switched by an explicit `ctx_swap` that spills one
-FCB and restores another.
-**Divergence.** We switch through a generated register-save sequence rather than `ucontext` or
-Boost.Context's assembly; the FCB layout is derived once (`FCB.pm`) instead of being copied as
-bare offsets.
-**Implementation.** `ctx_swap` MIR; `lib/Brocken/Jenny/FCB.pm`; fiber lowering in
-`Katsuro/Lowerer.pm`; 64 KiB fiber stacks.
-**Maintenance.** The transfer value rides in the return register on x86-64 but through an FCB slot
-on ARM64/RISC-V (shared argument/return registers); the platform-specific spill order must match
-`FCB.pm`.
-**References.** [^ctxswitch]
-
-### Fuel
-**Expansion.** An instruction budget that bounds execution, after Wasmtime's fuel metering.
-**Divergence.** We decrement a counter in the ICB at function entry, loop back-edges, and calls,
-and abort with `ERR_NO_FUEL`, a whole-program budget rather than per-instruction metering with
-exact cost tables, and with no way for the program to top it up.
-**Implementation.** `ICB::FUEL`; `_emit_fuel_check` in `lib/Brocken/Katsuro/Lowerer.pm`; default
-`$Brocken::default_fuel`.
-**Maintenance.** Any new control-flow edge that can loop must decrement fuel, or a budgeted program
-can hang. Keep the check off the hot path where possible.
-**References.** [^fuel]
-
-### Fuzzing
-**Expansion.** Random program generation with an oracle, in the spirit of QuickCheck and libFuzzer.
-**Divergence.** `Brocken::Fuzz` generates typed Brocken programs and compares a compiled run
-against an interpreter, keyed by a reversible `case_id`; it is not coverage-guided.
-**Implementation.** `lib/Brocken/Fuzz.pm`, `bin/fuzz_runner.pl`, `t/50000_fuzz/`.
-**Maintenance.** A `case_id` must decode to the same `(seed, case_num, max_ops, max_vars)` forever,
-or old regression cases stop replaying; treat the encoding as frozen.
-**References.** [^fuzzing]
-
-### Hash tables
-**Expansion.** Open addressing with linear probing and power-of-two capacity.
-**Divergence.** Insertion order is preserved and keys are stringified; the hash is an identity hash
-with no per-process secret, so it is vulnerable to HashDoS until SipHash lands (16.1).
-**Implementation.** `core.brocken` hash builtins (`keys`, `values`, `exists`, `delete`).
-**Maintenance.** Probe sequences must stay deterministic (no hash-order-dependent output) for the
-reproducible-build guarantee.
-**References.** [^hashing]
-
-### Immix
-**Expansion.** A mark-region collector (Blackburn & McKinley, PLDI 2008): 32 KiB blocks, 256-byte
-lines, line-aware bump allocation.
-**Divergence.** Brocken implements the *allocator* only (bump allocation with per-block bitmaps
-and a 16-byte segregated free list) and collects cycles with trial deletion rather than the
-paper's mark-region tracing/evacuation. There is no opportunistic defragmentation or line
-evacuation, and the heap is single-threaded per isolate.
-**Implementation.** 10.2; allocator and block layout in `core.brocken`.
-**Maintenance.** Block ownership (`live_count` charged to the owning block) and the 256-byte line
-grid must stay in step; a mis-charged free corrupts neighbouring blocks.
-**References.** [^immix]
-
-### Isolates
-**Expansion.** Share-nothing OS threads, one thread-local heap and ICB each.
-**Divergence.** Like Erlang processes in philosophy but implemented as one OS thread per isolate
-(`pthread_create`/`CreateThread`) rather than a scheduler-multiplexed process; because heaps do not
-share, RC needs no atomics.
-**Implementation.** `isolate_create`/`isolate_join` IR; ICB pinned in a register; TLS on
-x86-64/ARM64.
-**Maintenance.** Never pass a heap pointer to another isolate; channels must deep-copy. The isolate
-trampoline and the main-fiber wrapper must build byte-identical ICB layouts.
-**References.** [^isolate]
-
-### Landing dispatcher
-**Expansion.** The per-`try` state machine that guarantees a single `finally`.
-**Divergence.** A Brocken-specific lowering: `try` becomes a dispatcher that pops the ICB exception
-handler and routes normal exit, catch, early `return`, `last`, and `next` to one place. There is no
-Itanium/MSVC-style table-driven unwinder yet.
-**Implementation.** Exception lowering in `lib/Brocken/Katsuro/Lowerer.pm`; handler stack in the
-ICB (`EXCEPTION_HANDLER_STACK`).
-**Maintenance.** Every new control-flow exit from a `try` body must route through the dispatcher;
-a direct jump out leaks the handler-stack entry.
-**References.** [^landing]
-
-### Linear scan
-**Expansion.** Linear-scan register allocation (Poletto & Sarkar, 1999).
-**Divergence.** We use a straightforward live-interval scan with dynamic spill and caller-save
-handling, not the SSA-based variant (Wimmer & Franz); the allocator operates on a simplified
-liveness model and reserves fixed registers.
-**Implementation.** `lib/Brocken/Jenny/RegAlloc.pm`; `BROCKEN_DUMP_INTERVALS` dumps intervals.
-**Maintenance.** Live sets and spill slots must be walked in sorted order for reproducibility; see
-the RISC-V wide-displacement load-scratch reuse for a subtle case where a destination register
-doubles as address scratch.
-**References.** [^linearscan]
-
-### Linkers & loaders
-**Expansion.** Turning relocatable code and data into a loadable image: symbol resolution,
-relocations, GOT/PLT, and the entry stub.
-**Divergence.** Brocken has no object-file layer and no system linker: the backend emits bytes and
-the linker places them directly, resolving labels and computing RVAs in-process.
-**Implementation.** `lib/Brocken/Jenny/Linker.pm` plus the per-format writers; import stubs and
-`.got` handling in `ELF64.pm`.
-**Maintenance.** Relocation offsets and the GOT layout must be finalized before the entry stub is
-emitted; Mach-O anchors the entry stub to the final GOT layout for this reason.
-**References.** [^linker]
-
-### Mach-O
-**Expansion.** Apple's object/executable format.
-**Divergence.** We emit `.debug_pubnames` for Mach-O in addition to the DWARF v5 `.debug_names`;
-the entry stub is anchored to the final GOT layout.
-**Implementation.** `lib/Brocken/Jenny/Linker/MachO.pm`.
-**Maintenance.** Load-command sizes feed the header size; a change to any command shifts every
-offset and must be reflected in the entry stub's GOT anchoring.
-**References.** [^macho]
-
-### MIR & the pipeline
-**Expansion.** The three-namespace compiler: Katsuro (front end), Lindsay (SSA middle end), Jenny
-(backend, MIR, regalloc, encoding, linking).
-**Divergence.** Brocken's IRs are purpose-built rather than LLVM IR or MLIR; the names are local.
-**Implementation.** `lib/Brocken/Katsuro/`, `lib/Brocken/Lindsay/`, `lib/Brocken/Jenny/`.
-**Maintenance.** The pipeline contract is positional: an IR instruction index flows to MIR
-(`ir_inst_idx`) and then to the encoder's `source_map`; breaking that chain silently degrades debug
-line info.
-**References.** [^pipeline]
-
-### PE32+ / COFF
-**Expansion.** The Windows Portable Executable (PE32+) format and its COFF symbol table.
-**Divergence.** At `debug_level` ≥ 5 we *disable ASLR* (clear
-`IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE`) and emit COFF symbols so GDB can set breakpoints by name,
-which is unusual for a modern toolchain.
-**Implementation.** `lib/Brocken/Jenny/Linker/PE.pm`; `.pdata` unless `BROCKEN_SKIP_PDATA`;
-timestamps from `SOURCE_DATE_EPOCH`.
-**Maintenance.** RVA/page rounding and the section table offsets; the `.pdata` exception table must
-be suppressed for targets that cannot use it.
-**References.** [^pe]
-
-### Perceus
-**Expansion.** Compile-time reference-counting optimization: borrow inference, RC elision, and
-reuse (Reinking et al., PLDI 2021).
-**Divergence.** Planned, not implemented. Today the **Caller-Borrows** contract is a manual,
-whole-program discipline (the caller does not increment; the callee may not decrement) rather than
-inferred Perceus annotations with reuse analysis.
-**Implementation.** Contract in 10.1; `incref`/`decref` injection in `Brocken::Katsuro::Lowerer`.
-**Maintenance.** The borrow contract is the correctness boundary: a callee that decrefs a borrowed
-parameter underflows the refcount. Any new escape path (field, global, container) must incref.
-**References.** [^perceus]
-
-### Perl language borrowings
-**Expansion.** The language deliberately reuses Perl's semantics (sigils, truthiness,
-stringification, references, post-deref, `class`/`ADJUST`/`DESTROY`, attributes).
-**Divergence.** Brocken *removes* Perl's parsing ambiguities and several pseudohashes/magic
-behaviours; e.g. `i128`/`u128` are named types and method calls never interpolate.
-**Implementation.** The front end (`Katsuro`) targets Perl 5.42 `feature 'class'` spellings.
-**Maintenance.** When Perl's own docs change, decide per feature whether Brocken follows; record
-the choice here so the divergence is intentional rather than accidental.
-**References.** [^perldocs]
-
-### Reference counting (RC)
-**Expansion.** Immediate reference counting as the primary reclamation strategy, with a
-Caller-Borrows contract to avoid RC churn.
-**Divergence.** We keep RC immediate and thread-local (no atomics) rather than a deferred or
-concurrent scheme; cycles are cleaned separately by trial deletion, mirroring the RC/tracing
-duality.
-**Implementation.** `incref`/`decref` injection in `Katsuro/Lowerer.pm`; refcount in the fat
-scalar.
-**Maintenance.** The refcount saturates at 65535 (object pinned); code must not assume it wraps.
-Every ownership transfer needs a matching release.
-**References.** [^rcgc]
-
-### Reproducible builds
-**Expansion.** Byte-identical output from identical input.
-**Divergence.** Reproducibility required sorting the hash-order-dependent walks inside our own
-passes (RegAlloc, codegen, ELF64 SYSV `.hash`), the canonical SOURCE_DATE_EPOCH guidance only
-covers timestamps. See 13.2–13.3.
-**Implementation.** Sorted walks; `Linker::ELF64`; `set_timestamp`/`effective_timestamp` and
-`SOURCE_DATE_EPOCH` in `linker/PE.pm`.
-**Maintenance.** Any new pass that iterates a hash and writes into the artifact must sort first, or
-`PERL_HASH_SEED` makes builds non-deterministic and reopens the RISC-V i128-style "seed-dependent"
-bugs.
-**References.** [^repro]
-
-### RISC-V
-**Expansion.** The RV64GC instruction set and its ELF psABI.
-**Divergence.** We emit no compressed instructions and no pseudo-instruction macros; with only a
-12-bit signed immediate, wide displacements force a scratch register, which is where our most
-subtle codegen bugs have occurred (RISC-V does not reserve a scratch the way ARM64's x16/x17 are
-dedicated).
-**Implementation.** `lib/Brocken/Jenny/Codegen/RISCV64.pm`,
-`lib/Brocken/Jenny/Lowerer/RISCV64.pm`.
-**Maintenance.** When a load needs an address scratch, it may reuse its own destination (gated to
-non-store, non-float); stores must not, because the destination is not otherwise free.
-**References.** [^riscv]
-
-### SEH
-**Expansion.** Windows structured exception handling: `.pdata`/`.xdata` unwind tables.
-**Divergence.** We emit `.pdata` for ARM64 (suppressible with `BROCKEN_SKIP_PDATA`) but zero-cost
-SEH unwinding is still planned; today exceptions use the landing dispatcher, not the OS unwinder.
-**Implementation.** `lib/Brocken/Jenny/Linker/PE.pm`.
-**Maintenance.** `.pdata` entries must be sorted by code address and stay in sync with function
-ranges.
-**References.** [^seh]
-
-### SipHash
-**Expansion.** A keyed short-input PRF for collision-resistant hashing (Aumasson & Bernstein).
-**Divergence.** Planned for v0.0.2; the v0.0.1 identity hash is not collision-hardened and is
-attacker-influenceable.
-**Implementation.** To be a per-process-seeded intrinsic; today only documented in 16.1.
-**Maintenance.** Seed from the OS CSPRNG per process, never a fixed constant; keep an escape hatch
-for deterministic tests without making it the default.
-**References.** [^siphash]
-
-### SSA
-**Expansion.** Static Single Assignment, the middle-end representation (Cytron et al., 1991).
-**Divergence.** Lindsay is SSA-with-explicit-`incref`; we do not build a full φ-node dominance
-frontier in one pass, and many passes work on a linearized form.
-**Implementation.** `lib/Brocken/Lindsay/`.
-**Maintenance.** Values are immutable once created; a pass that mutates a value in place breaks
-downstream users that still hold the old handle.
-**References.** [^ssa]
-
-### Stack guard
-**Expansion.** A hard limit below the entry stack that turns runaway recursion into a trap.
-**Divergence.** We compute `stack_limit = sp - 2 MiB` at entry and check it, rather than relying on
-OS guard pages; each 64 KiB fiber seeds its own limit. Windows PE stack reserve must exceed the
-budget.
-**Implementation.** `lib/Brocken/Jenny/StackGuard.pm`; `ICB::STACK_LIMIT`; `ERR_STACK`.
-**Maintenance.** Keep the budget below any real stack reserve, and keep the fiber growth path in
-step with the guard seed; the ARM64/RISC-V fiber handoff hides the ICB in an FCB slot.
-**References.** [^stackguard]
-
-### Target triples
-**Expansion.** `arch-vendor-os-env` strings selecting backend, ABI, syscalls, and format.
-**Divergence.** We normalize to exactly four parts and always keep a vendor (defaulting it), where
-LLVM and Zig accept several arities; we also map a few vendorless triples (e.g. MidnightBSD).
-**Implementation.** `lib/Brocken/Katsuro/Platform.pm` (`parse`, `gen_triple`, `normalize_triple`).
-**Maintenance.** A new OS/arch must supply a syscall table, register set, and linker; add a
-round-trip normalize test rather than relying on substring matching.
-**References.** [^triple]
-
-### Trial deletion
-**Expansion.** Bacon & Rajan cycle collection from a suspect buffer (ECOOP 2001).
-**Divergence.** We run the **synchronous** form: `decref` pushes a `RC > 0`, non-Leaf object onto
-an ICB suspect ring, and a full `gc_drain()` traces when the buffer fills; not the concurrent
-algorithm, and without a separate purple/gray/white header word.
-**Implementation.** 10.3; suspected-buffer head in the ICB; colors in the fat-scalar GC flags.
-**Maintenance.** The `Leaf` flag must be set correctly for acyclic types or the suspect buffer
-grows unbounded; the color transition order (Purple → Gray → White) is load-bearing.
-**References.** [^trialdeletion]
-
-### WebAssembly / WASI
-**Expansion.** The Wasm stack-machine target and its WASI syscall surface.
-**Divergence.** Threads and isolates are stubs (Wasm MVP has none), and the memory is reserved up
-front, so `mem_limit` is forced to the 1 MiB `HEAP_SIZE`.
-**Implementation.** `lib/Brocken/Jenny/Codegen/Wasm.pm`, `linker/Wasm.pm`.
-**Maintenance.** Wasm has no registers; the codegen's source/offset maps must be sorted for
-reproducibility like the native backends.
-**References.** [^wasm]
-
-### x86-64
-**Expansion.** The AMD64/Intel 64 instruction set and the System V AMD64 (and Windows x64) ABIs.
-**Divergence.** We hand-encode; complex addressing via SIB, and `div`/`umulh` use the fixed
-`RDX:RAX` pair, which constrains allocation around those instructions.
-**Implementation.** `lib/Brocken/Jenny/Codegen/X86_64.pm`, `Lowerer/X86_64.pm`.
-**Maintenance.** Fixed-register instructions must reserve their implicit operands in RegAlloc; the
-RIP-relative and SIB encodings are the usual source of wrong-bytes bugs.
-**References.** [^x86]
-
-#### Footnote links
-
-[^arm64]: Arm Architecture Reference Manual for A-profile (ARMv8-A) <https://developer.arm.com/documentation/ddi0487/latest> · AAPCS64 <https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst> · Apple arm64 ABI <https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms>.
-[^backtrace]: `backtrace_symbols(3)` <https://man7.org/linux/man-pages/man3/backtrace_symbols.3.html> · libunwind <https://www.nongnu.org/libunwind/> · GCC code-gen options (`-fno-omit-frame-pointer`) <https://gcc.gnu.org/onlinedocs/gcc/Code-Gen-Options.html> · GDB <https://sourceware.org/gdb/current/onlinedocs/gdb.html/>.
-[^brksym]: Brocken-specific; related symbolization: `backtrace_symbols(3)` <https://man7.org/linux/man-pages/man3/backtrace_symbols.3.html> · libunwind <https://www.nongnu.org/libunwind/> · DWARF `.debug_names` <https://dwarfstd.org/doc/DWARF5.pdf>.
-[^caps]: H. M. Levy, "Capability-Based Computer Systems" <https://homes.cs.washington.edu/~levy/capabook/> · Capability-based security <https://en.wikipedia.org/wiki/Capability-based_security> · WASI <https://github.com/WebAssembly/WASI> · Linux seccomp <https://man7.org/linux/man-pages/man2/seccomp.2.html> · OpenBSD `pledge(2)` <https://man.openbsd.org/pledge.2>.
-[^csp]: C. A. R. Hoare, "Communicating Sequential Processes", CACM 1978 <https://doi.org/10.1145/359576.359585> · CSP <https://en.wikipedia.org/wiki/Communicating_sequential_processes> · Go specification (channels) <https://go.dev/ref/spec> · Rust `mpsc` <https://doc.rust-lang.org/std/sync/mpsc/>.
-[^csprng]: `getrandom(2)` <https://man7.org/linux/man-pages/man2/getrandom.2.html> · `BCryptGenRandom` <https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptgenrandom> · `getentropy(2)` <https://man.openbsd.org/getentropy.2> · ChaCha20-Poly1305, RFC 8439 <https://www.rfc-editor.org/rfc/rfc8439> · NIST SP 800-90A <https://csrc.nist.gov/pubs/sp/800/90/a/r1/final>.
-[^ctxswitch]: Boost.Context <https://www.boost.org/doc/libs/release/libs/context/doc/html/index.html> · its `fcontext` layer <https://www.boost.org/doc/libs/release/libs/context/doc/html/context/ff.html> · Windows fibers <https://learn.microsoft.com/en-us/windows/win32/procthread/fibers> · POSIX `getcontext` <https://man7.org/linux/man-pages/man3/getcontext.3.html> · `setjmp`/`longjmp` <https://man7.org/linux/man-pages/man3/setjmp.3.html> · Fibers <https://en.wikipedia.org/wiki/Fiber_(computer_science)>.
-[^dwarf]: DWARF v5 <https://dwarfstd.org/doc/DWARF5.pdf> · dwarfstd.org <https://dwarfstd.org/> · LLVM source-level debugging <https://llvm.org/docs/SourceLevelDebugging.html> · GDB <https://sourceware.org/gdb/current/onlinedocs/gdb.html/> · DWARF overview <https://en.wikipedia.org/wiki/DWARF>.
-[^ehframe]: LSB exception frames <https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/ehframechpt.html> · Itanium C++ ABI exception handling <https://itanium-cxx-abi.github.io/cxx-abi/abi-eh.html> · I. L. Taylor on exception handling <https://www.airs.com/blog/archives/460>.
-[^elf]: System V gABI <https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html> · ELF overview <https://en.wikipedia.org/wiki/Executable_and_Linkable_Format> · GNU hash <https://flapenguin.me/elf-dt-gnu-hash>.
-[^fatscalar]: R. Ierusalimschy, L. H. de Figueiredo, W. Celes, "The Implementation of Lua 5.0" <https://www.lua.org/doc/jucs05.pdf> · R. Nystrom, "Crafting Interpreters" <https://craftinginterpreters.com/> · Perl internals (the `SV`) <https://perldoc.perl.org/perlguts>.
-[^fuel]: Wasmtime fuel (`Config`) <https://docs.wasmtime.dev/api/wasmtime/struct.Config.html> · Wasmtime `Store` fuel <https://docs.wasmtime.dev/api/wasmtime/struct.Store.html> · wasmi metering <https://github.com/wasmi-labs/wasmi> · Ethereum gas (Yellow Paper) <https://ethereum.github.io/yellowpaper/paper.pdf>.
-[^fuzzing]: K. Claessen, J. Hughes, "QuickCheck", ICFP 2000 <https://doi.org/10.1145/1806596.1806604> · libFuzzer <https://llvm.org/docs/LibFuzzer.html> · AFL <https://github.com/google/AFL> · Hypothesis <https://hypothesis.readthedocs.io/> · Test2 <https://metacpan.org/pod/Test2> · Test2::V0 <https://metacpan.org/pod/Test2::V0>.
-[^hashing]: Open addressing <https://en.wikipedia.org/wiki/Open_addressing> · Swiss Tables <https://abseil.io/about/design/swisstables> · HashDoS advisory <http://www.ocert.org/advisories/ocert-2011-003.html> · Perl data structures <https://perldoc.perl.org/perldata>.
-[^immix]: S. M. Blackburn, K. S. McKinley, "Immix: A Mark-Region Garbage Collector with Space Efficiency, Fast Collection, and Mutator Performance", PLDI 2008 <https://doi.org/10.1145/1375581.1375586> · MMTk <https://www.mmtk.io/> · <https://github.com/mmtk/mmtk-core> · The GC Handbook <https://gchandbook.org/>.
-[^isolate]: `pthread_create(3)` <https://man7.org/linux/man-pages/man3/pthread_create.3.html> · Windows `CreateThread` <https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createthread> · ELF TLS (Drepper) <https://www.akkadia.org/drepper/tls.pdf> · Erlang processes <https://www.erlang.org/doc/reference_manual/processes.html>.
-[^landing]: Brocken-specific; related: Itanium C++ ABI EH <https://itanium-cxx-abi.github.io/cxx-abi/abi-eh.html> · Microsoft C++ exceptions and stack unwinding <https://learn.microsoft.com/en-us/cpp/cpp/exceptions-and-stack-unwinding-in-cpp> · `setjmp`/`longjmp` <https://man7.org/linux/man-pages/man3/setjmp.3.html>.
-[^linearscan]: M. Poletto, V. Sarkar, "Linear Scan Register Allocation", TOPLAS 21(5), 1999 <https://www.cs.ucla.edu/~palsberg/course/cs132/linearscan.pdf> · C. Wimmer, M. Franz, "Linear Scan Register Allocation on SSA Form", CGO 2010 <https://doi.org/10.1145/1772954.1772979> · LLVM code generator <https://llvm.org/docs/CodeGenerator.html>.
-[^linker]: J. R. Levine, "Linkers and Loaders" <https://linker.iecc.com/> · I. L. Taylor, "Linkers" series <https://www.airs.com/blog/archives/38> · E. Bendersky, "Position Independent Code" <https://eli.thegreenplace.net/2011/11/03/position-independent-code-pic-in-shared-libraries/> · "Really Teensy ELF Executables" <https://www.muppetlabs.com/~breadbox/software/tiny/teensy.html> · "How programs get run" <https://lwn.net/Articles/631631/>.
-[^macho]: "OS X ABI Mach-O File Format Reference" <https://github.com/aidansteele/osx-abi-macho-file-format-reference> · Mach-O overview <https://en.wikipedia.org/wiki/Mach-O> · XNU `loader.h` <https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h>.
-[^pe]: PE Format <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format> · `.pdata` <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-pdata-section> · x64 software conventions <https://learn.microsoft.com/en-us/cpp/build/x64-software-conventions> · PE overview <https://en.wikipedia.org/wiki/Portable_Executable>.
-[^perceus]: A. Reinking, N. Xie, L. de Moura, D. Leijen, "Perceus: Garbage Free Reference Counting with Reuse", PLDI 2021 <https://doi.org/10.1145/3453483.3454032> · S. Ullrich, L. de Moura, "Counting Immutable Beans" <https://arxiv.org/abs/1908.05647> · Koka <https://koka-lang.github.io/koka/doc/index.html> · Lean 4 <https://lean-lang.org/>.
-[^perldocs]: `perlclass` <https://perldoc.perl.org/perlclass> · `feature` <https://perldoc.perl.org/feature> · `perlref` <https://perldoc.perl.org/perlref> · `perlop` <https://perldoc.perl.org/perlop> · `perlsub` <https://perldoc.perl.org/perlsub> · `perlobj` <https://perldoc.perl.org/perlobj> · `perlvar` <https://perldoc.perl.org/perlvar> · `perlfunc` <https://perldoc.perl.org/perlfunc> · `perlsyn` <https://perldoc.perl.org/perlsyn> · `perlguts` <https://perldoc.perl.org/perlguts>.
-[^pipeline]: LLVM code generator <https://llvm.org/docs/CodeGenerator.html> · MLIR <https://mlir.llvm.org/> · Cranelift <https://github.com/bytecodealliance/wasmtime/tree/main/cranelift>.
-[^rcgc]: G. E. Collins, "A Method for Overlapping and Erasure of Lists", CACM 3(12), 1960 <https://doi.org/10.1145/367390.367400> · D. F. Bacon, P. Cheng, V. T. Rajan, "A Unified Theory of Garbage Collection", OOPSLA 2004 <https://doi.org/10.1145/1028976.1028982> · The GC Handbook <https://gchandbook.org/> · Reference counting <https://en.wikipedia.org/wiki/Reference_counting>.
-[^repro]: SOURCE_DATE_EPOCH specification <https://reproducible-builds.org/specs/source-date-epoch/> · Reproducible Builds <https://reproducible-builds.org/docs/> · Debian <https://wiki.debian.org/ReproducibleBuilds> · Perl `PERL_HASH_SEED` <https://perldoc.perl.org/perlrun>.
-[^riscv]: The RISC-V Instruction Set Manual <https://github.com/riscv/riscv-isa-manual> · specifications <https://riscv.org/technical/specifications/> · RISC-V ELF psABI <https://github.com/riscv-non-isa/riscv-elf-psabi-doc> · RISC-V Assembly Programmer's Manual <https://github.com/riscv-non-isa/riscv-asm-manual> · Linux/RISC-V <https://www.kernel.org/doc/html/latest/arch/riscv/index.html> · toolchain <https://github.com/riscv-collab/riscv-gnu-toolchain>.
-[^seh]: Microsoft x64 exception handling <https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64> · Structured Exception Handling <https://learn.microsoft.com/en-us/windows/win32/debug/structured-exception-handling> · C++ exceptions and stack unwinding <https://learn.microsoft.com/en-us/cpp/cpp/exceptions-and-stack-unwinding-in-cpp> · SEH overview <https://en.wikipedia.org/wiki/Structured_Exception_Handling>.
-[^siphash]: J.-P. Aumasson, D. J. Bernstein, "SipHash: A Fast Short-Input PRF" <https://doi.org/10.1007/978-3-642-34931-7_28> · reference implementation <https://github.com/veorq/SipHash> · SipHash overview <https://en.wikipedia.org/wiki/SipHash> · author page <https://131002.net/siphash/>.
-[^ssa]: R. Cytron, J. Ferrante, B. Rosen, M. Wegman, F. K. Zadeck, "Efficiently Computing Static Single Assignment Form and the Control Dependence Graph", TOPLAS 1991 <https://doi.org/10.1145/115372.115320> · LLVM Language Reference <https://llvm.org/docs/LangRef.html>.
-[^stackguard]: Windows stack usage / stack probes <https://learn.microsoft.com/en-us/cpp/build/stack-usage> · GCC stack-clash protection <https://gcc.gnu.org/onlinedocs/gcc/Instrumentation-Options.html> · Qualys, "Stack Clash" <https://www.qualys.com/2017/06/19/stack-clash/stack-clash.txt>.
-[^triple]: LLVM `Triple` <https://llvm.org/doxygen/Triple_8h_source.html> · Clang cross-compilation <https://clang.llvm.org/docs/CrossCompilation.html> · OSDev target triplet <https://wiki.osdev.org/Target_Triplet> · "The trouble with target triples" <https://mcyoung.xyz/2025/04/14/target-triples/> · Zig targets <https://ziglang.org/documentation/master/>.
-[^trialdeletion]: D. F. Bacon, V. T. Rajan, "Concurrent Cycle Collection in Reference Counted Systems", ECOOP 2001 <https://doi.org/10.1007/3-540-45337-7_12> · "A Unified Theory of Garbage Collection" <https://doi.org/10.1145/1028976.1028982> · Tracing/RC <https://en.wikipedia.org/wiki/Tracing_garbage_collection>.
-[^wasm]: WebAssembly Core Specification <https://webassembly.github.io/spec/core/> · WebAssembly overview <https://en.wikipedia.org/wiki/WebAssembly> · WASI <https://github.com/WebAssembly/WASI>.
-[^x86]: Intel 64 and IA-32 Architectures SDM <https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html> · AMD64 APM <https://www.amd.com/en/support/tech-docs> · System V AMD64 ABI <https://gitlab.com/x86-psABIs/x86-64-ABI> · Linux x86-64 syscall table <https://github.com/torvalds/linux/blob/master/arch/x86/entry/syscalls/syscall_64.tbl> · ASLR <https://en.wikipedia.org/wiki/Address_space_layout_randomization>.
-
-
----
-
-# APPENDIX: Future Material from spec.future.md
-
-# The Brocken Language Specification (Future Edition)
-
-**Document:** `docs/spec.future.md`
-**Status:** Design Proposal & Target Architecture
-**Author:** Sanko Robinson & Contributors
-**Target Version:** v0.2.0+
-
-> **Implementation Note:** This is the forward-looking companion to [`spec.md`](spec.md), which
-> describes v0.0.1. It specifies the language and toolchain Brocken is building toward and is written
-> ahead of the implementation: some of what follows ships today, some is agreed but unbuilt, and some
-> is still a proposal. Read it as the design of record for the target architecture, not a status
-> report; [`TODO.md`](../TODO.md) is the shipped-versus-outstanding checklist.
-
----
-
-# Notation and Conformance
-
-This document is the design of record for Brocken v0.2.0 and later. It specifies both the language
-and the toolchain that compiles it.
-
-## Scope
-
-It specifies the surface syntax, the static semantics a conforming compiler **MUST** enforce, and the
-observable behavior of a compiled program. It does not specify the internals of the toolchain —
-which modules exist, how the register allocator picks a register, how a section is laid out — except
-where those internals are observable. The memory layouts, the calling conventions, the diagnostics,
-and the on-disk formats **are** part of this specification, because compiled programs, foreign code,
-and existing binaries depend on them.
-
-## Normative Language
-
-The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHOULD**, **SHOULD NOT**,
-**RECOMMENDED**, **MAY**, and **OPTIONAL** in this document are to be interpreted as described in
-RFC 2119.
-
-- Text marked *informative*, or shown in a note, is explanatory and imposes no requirement.
-- All other text is **normative**.
-- Code examples are illustrative unless the surrounding text states that a behavior is required.
-
-A conforming implementation **MUST** accept every program this document accepts, and **MUST** reject
-the programs it marks as ill-formed. Where this document leaves behavior unspecified, an
-implementation **MAY** choose any behavior, but **SHOULD** document the choice.
-
-## Grammar Notation
-
-Grammars in this document use an extended BNF (EBNF) with the following metasyntax:
-
-| Form | Meaning |
-|---|---|
-| `rule ::= ...` | Definition of a grammar rule |
-| `A \| B` | Alternation |
-| `( x )` | Grouping |
-| `x?` or `[ x ]` | Optional: zero or one |
-| `x*` or `{ x }` | Repetition: zero or more |
-| `x+` | Repetition: one or more |
-| `'text'` | A literal terminal |
-| `Ident` | A non-terminal or a lexical class defined in prose |
-
-Whitespace between tokens is not a token and carries no meaning outside string literals and
-comments. The grammar is a summary; the token-level rules in [Syntax](#syntax) refine it.
-
----
-
-# Development
-
-## Installation
-
-The Brocken toolchain (`bkn`) is distributed both as a standalone, zero-dependency static binary and
-as an installable Perl distribution for toolchain development. Brocken compiles Ahead-Of-Time (AOT)
-to native machine code without an external linker, GCC, LLVM, or C runtime (`libc`).
-
-Brocken is bootstrapped with Perl 5.42+ using the `class` feature; the standalone `bkn` build embeds
-the platform definitions and the self-hosted runtime (`src/runtime/core.brocken`), so an ordinary user
-never needs Perl.
-
-### Standalone Toolchain Binaries
-
-```bash
-# Unix-like (Linux, the BSDs, macOS)
-curl -fsSL https://brocken.dev/install.sh | sh
-
-# Windows (PowerShell 7+)
-irm https://brocken.dev/install.ps1 | iex
-```
-
-### Installation from Source (Bootstrapping Environment)
-
-```bash
-git clone https://github.com/sanko/brocken.git
-cd brocken
-
-# Validate the host environment and run the compiler test suite
-perl Makefile.PL
-make
-make test
-
-# Install the bootstrap compiler and the bkn driver onto PATH
-make install
-```
-
-### Verification
-
-```bash
-bkn --version
-bkn target list
-```
-
-Expected output:
-
-```text
-bkn v0.2.0 (x86_64-pc-linux-gnu)
-Host ABI: System V AMD64
-Runtime: Self-Hosted Immix + Fiber Scheduler (core.brocken)
-Toolchain Status: Independent (No GCC / No LLVM / No libc)
-```
-
-### The Compiler Pipeline
-
-```text
-       ┌────────────────────────────────────────────────────────┐
-       │               Host Bootstrap / `bkn` Driver            │
-       │      Perl 5.42+ bootstrap compiler or static binary    │
-       └──────────────────────────┬─────────────────────────────┘
-                                  │ Parses user source + core.brocken
-                                  ▼
-       ┌────────────────────────────────────────────────────────┐
-       │               Katsuro (Compiler Frontend)              │
-       │       Lexer ──▶ Pratt Parser ──▶ AST Construction      │
-       └──────────────────────────┬─────────────────────────────┘
-                                  │ Lowers to SSA
-                                  ▼
-       ┌────────────────────────────────────────────────────────┐
-       │               Lindsay (Middle-End Optimizer)           │
-       │    SSA ──▶ RC Insertion ──▶ Inlining ──▶ DCE           │
-       └──────────────────────────┬─────────────────────────────┘
-                                  │ Lowers to architecture MIR
-                                  ▼
-       ┌────────────────────────────────────────────────────────┐
-       │                 Jenny (Backend & Linker)               │
-       │     Linear-Scan RegAlloc ──▶ Machine-Code Encoders     │
-       │       ELF64 / PE32+ / Mach-O / Wasm Writers            │
-       └──────────────────────────┬─────────────────────────────┘
-                                  │ Emits
-                                  ▼
-                 Standalone native executable or Wasm module
-```
-
----
-
-## Quick Start
-
-### 1. Initialize a Project
-
-```bash
-bkn new telemetry_daemon
-cd telemetry_daemon
-```
-
-The scaffolding creates:
-
-```text
-telemetry_daemon/
-├── Brocken.toml         # Manifest, capabilities, and optimization profiles
-├── src/
-│   └── main.brocken     # Main compilation unit
-└── tests/
-    └── smoke.t          # Native TAP test suite
-```
-
-### 2. Write Application Code
-
-Edit `src/main.brocken`:
-
-```perl
-use feature 'class';
-
-class SensorNode {
-    field u64    $id      :param;
-    field String $name    :param :reader;
-    field f64    $reading :reader = 0.0;
-
-    ADJUST {
-        die("Invalid sensor ID: cannot be zero") if $id == 0;
-    }
-
-    method sample(f64 $value) :returns(void) {
-        $reading = $value;
-    }
-
-    method is_hot() :returns(bool) {
-        return $reading >= 80.0;
-    }
-}
-
-my SensorNode $node = SensorNode->new(id => 7, name => "reactor-core");
-$node->sample(94.5);
-
-if ($node->is_hot()) {
-    say($node->name . " is running hot at " . $node->reading . "C");
-}
-```
-
-### 3. Build and Run
-
-```bash
-# Compile and run immediately, in a temporary image
-bkn run
-
-# Compile to a standalone, stripped native binary
-bkn build --release
-
-# Confirm the binary has no runtime dependencies
-ldd bin/telemetry_daemon 2>&1 || true   # 'not a dynamic executable' on Linux
-```
-
----
-
-## Environment
-
-Brocken binaries interact directly with host kernels through raw system calls and register
-conventions; no runtime shim, dynamic loader, or C startup file (`crt1.o`) is used.
-
-### Target Triples
-
-A target is a normalized four-part triple,
-$\text{architecture}-\text{vendor}-\text{os}-\text{environment}$:
-
-```text
-x86_64-pc-linux-gnu
-x86_64-apple-darwin-macho
-x86_64-pc-windows-msvc
-aarch64-unknown-linux-gnu
-aarch64-apple-darwin-macho
-aarch64-pc-windows-msvc
-riscv64-unknown-linux-gnu
-wasm32-unknown-wasi
-```
-
-The code generator and the binary format are independent axes: one generator serves several formats.
-
-| Architecture | Code Generator | Binary Format | Calling Convention | Pointer Width |
-|---|---|---|---|---|
-| **x86_64** | `Codegen::X86_64` | ELF64 / PE32+ / Mach-O 64 | System V AMD64 / Microsoft x64 / Apple x86_64 | 64-bit |
-| **AArch64** | `Codegen::ARM64` | ELF64 / PE32+ / Mach-O 64 | AAPCS64 | 64-bit |
-| **RISC-V 64** | `Codegen::RISCV64` | ELF64 | LP64D | 64-bit |
-| **Wasm32** | `Codegen::Wasm` | Wasm Module | WASI Core | 32-bit index (64-bit types emulated) |
-
-### Register Roles and ABI Conventions
-
-The compiler maps parameters, returns, the isolate control block, and the current fiber to
-architecture-specific registers:
-
-| Semantic Role | x86_64 (SysV) | AArch64 (AAPCS64) | RISC-V 64 (LP64D) |
-|---|---|---|---|
-| **Return 0** | `rax` | `x0` | `a0` |
-| **Return 1** | `rdx` | `x1` | `a1` |
-| **FP Return** | `xmm0` | `v0` | `fa0` |
-| **Integer Arguments** | `rdi rsi rdx rcx r8 r9` | `x0`–`x7` | `a0`-`a7` |
-| **Float Arguments** | `xmm0`–`xmm7` | `v0`–`v7` | `fa0`–`fa7` |
-| **Frame Pointer** | `rbp` | `x29` | `s0` |
-| **Link Register** | (stack) | `x30` | `ra` |
-| **Link Register / SP** | `rsp` | `sp` | `sp` |
-| **Fiber Register** | `r12` | `x28` | `s11` |
-
-The **fiber register** holds the address of the currently running **Fiber Control Block (FCB)**.
-Because it is pinned, every isolate shares one control-block address convention across the runtime,
-the code generators, and the stack guards. On AArch64 and RISC-V the fiber register is the same as the
-one the OS uses to carry the isolate control block during a fiber switch; the FCB records the owning
-isolate in its `os_thread` field.
-
-### Environment Variables
-
-| Variable | Type | Purpose | Default |
-|---|---|---|---|
-| `BROCKEN_SYSROOT_AARCH64` | Path | Sysroot for emulating foreign AArch64 targets under QEMU | Unset |
-| `BROCKEN_SYSROOT_RISCV64` | Path | Sysroot for emulating foreign RISC-V targets under QEMU | Unset |
-| `BROCKEN_DUMP_INTERVALS` | Boolean | Emit live-interval ranges and spill decisions to `stderr` | `0` |
-| `SOURCE_DATE_EPOCH` | Integer | Fixed epoch timestamp for byte-reproducible output | Host clock |
-| `BROCKEN_DEFAULT_FUEL` | Integer | Instruction budget granted to a freshly spawned isolate | `1000000` |
-| `BROCKEN_MEM_LIMIT` | Bytes | Hard ceiling for an isolate's heap (`0` = unconstrained) | `0` |
-| `BROCKEN_LOG` | String | Log verbosity filter (`error`, `warn`, `info`, `trace`) | `warn` |
-
----
-
-## Configuration
-
-Project dependencies, compiler profiles, memory guarantees, and capability sandboxing live in
-`Brocken.toml`.
-
-```toml
-[package]
-name = "hyperion"
-version = "0.2.0"
-authors = ["Sanko Robinson <sanko@cpan.org>"]
-entry = "src/main.brocken"
-edition = "2026"
-
-[profile.release]
-opt_level = 3              # 0 = debug, 1 = size, 2 = speed, 3 = aggressive
-strip = true               # Strip local symbols and non-essential sections
-debug_level = 0            # 0 = none, 1 = line tables .. 4 = full DWARF v5
-reproducible = true        # Sort every hash traversal for bitwise-identical output
-lto = true                 # Cross-module SSA inlining and dead-code elimination
-
-[profile.debug]
-opt_level = 0
-strip = false
-debug_level = 4
-asan = false               # Memory-layout bounds checker
-stack_guard = true         # Emit prologue stack-limit checks
-
-[isolate.defaults]
-initial_fuel = 5_000_000   # Fuel decrements at entries, calls, and loop back-edges
-initial_heap = "2MB"       # First Immix block allocation
-max_heap = "512MB"         # Exceeding this raises ERR_OOM
-stack_budget = "2MB"       # Guard runway below the hardware stack pointer
-
-[capabilities]
-fs_read = true             # Permit filesystem reads
-fs_write = false           # Deny filesystem writes
-net = true                 # Permit socket operations
-system = false             # Forbid process spawns
-ffi = false                # Forbid raw syscall / libc imports
-```
-
----
-
-# Fundamentals
-
-## Syntax
-
-Brocken uses modern Perl syntax while removing historical parsing ambiguities and irregular
-grammatical forms.
-
-### Source Text
-
-A compilation unit is a sequence of Unicode scalar values encoded as UTF-8. A byte-order mark is
-permitted and ignored. Source files **MUST** be valid UTF-8; a byte sequence that is not is a
-well-formedness error reported before parsing. Tabs, carriage returns, and the several Unicode line
-separators are not significant except as whitespace.
-
-### Whitespace and Line Structure
-
-Brocken is newline-terminated, not newline-sensitive: a statement ends at its `;`, not at a line
-break, so an expression **MAY** span lines. Space, horizontal tab, carriage return, and newline
-separate tokens and are otherwise ignored.
-
-### Comments
-
-| Form | Scope |
-|---|---|
-| `# ...` | A line comment, to the end of the line. |
-| `=begin ... =end` | A block of embedded documentation (Pod6), discarded by the compiler. |
-| `#\| ...` | A declarator comment attached to the declaration that follows it. |
-
-```perl
-# A line comment.
-#| Attached to the next declaration; surfaced by the language server and `bkn fmt`.
-sub checksum(ptr $buffer, i64 $len) :returns(u32) { ... }
-```
-
-### Identifiers and Namespaces
-
-An identifier matches `/[a-zA-Z_][a-zA-Z0-9_]*/` and is case-sensitive. A qualified name uses the
-namespace separator `::` (`Net::HTTP::Client`). A leading underscore is a convention, not a rule: a
-single leading underscore is stripped when a field name is used to derive a constructor parameter or
-accessor name (see [Classes](#classes)).
-
-| Item | Convention |
-|---|---|
-| Types, classes, roles, packages | `UpperCamelCase` |
-| Subroutines, methods, fields, variables | `snake_case` |
-| Constants | `UPPER_SNAKE_CASE` |
-| Native machine types | `lowercase` (`i32`, `f64`, `ptr`) |
-| Managed scalar types | `Capitalized` (`Int`, `String`, `Any`) |
-
-### Punctuation and Separators
-
-Statements terminate with `;`. Blocks are delimited by `{ ... }`. Parentheses group expressions and
-delimit call arguments; brackets `[ ... ]` index arrays and construct array references; braces
-`{ ... }` index hashes and construct hash references. A comma `,` separates items in lists,
-arguments, and declarations.
-
-### Keywords
-
-Keywords are reserved and **MUST NOT** be used as identifiers.
-
-```text
-ADJUST  DESTROY  adjoin  and  as  async  await  catch  class  const
-decorator  defer  die  else  elsif  false  field  finally  for  foreach
-if  isolate  last  method  my  next  not  or  our  package  print  ptr
-redo  return  role  say  state  sub  throw  true  try  undef  unless
-until  use  while  xor  yield
-```
-
-The built-in type names are **not** keywords: they are ordinary identifiers in the type namespace
-and **MAY** be shadowed by a user declaration.
-
-```text
-i8   i16   i32   i64   i128      u8   u16   u32   u64   u128
-f32  f64   bool  int   ptr       Any  Int  Float  Bool  String  Array  Hash
-```
-
-`true`, `false`, and `undef` are keyword literals. `async` and `await` are reserved by the
-[execution policies](#execution-policies) surface.
-
-### Numeric Literals
-
-| Form | Example | Notes |
-|---|---|---|
-| Decimal | `1234` | |
-| Underscore-separated | `1_000_000` | Ignored; for readability only |
-| Hexadecimal | `0xDEAD_beef` | Case-insensitive digits |
-| Octal | `0o755` | A lone leading `0` is not octal |
-| Binary | `0b1010_0101` | |
-| Floating point | `3.14159` | A digit is required on both sides of `.` |
-| Scientific | `5e+10`, `1.5e-3` | The exponent sign is optional |
-| 128-bit | `170141183460469231731687303715884105727` | Typed by context |
-
-### String Literals and Escapes
-
-A double-quoted string is delimited by `"..."` and interpolates. The following escapes are
-recognized within it:
-
-| Escape | Meaning |
-|---|---|
-| `\n` `\r` `\t` `\f` `\b` | Newline, carriage return, tab, form feed, backspace |
-| `\a` `\e` `\0` | Alert, escape, NUL |
-| `\\` `\"` | Literal backslash, literal double quote |
-| `\$` `\@` `\%` | Suppress interpolation of the following sigil |
-| `\x{HH}` | A Unicode scalar by code point (1–6 hex digits) |
-| `\N{NAME}` | A named Unicode character |
-
-A single-quoted string (`'...'`) does not interpolate and recognizes only `\\` and `\'`. The exact
-interpolation rules are specified under [UTF8](#utf8).
-
-### Grammar (EBNF)
-
-```ebnf
-Program         ::= Declaration* Statement* EOF ;
-
-Declaration     ::= ClassDecl | SubDecl | PackageDecl | UseDecl | DecoratorDecl ;
-
-ClassDecl       ::= 'class' Ident ( Version )? ( ClassAttr )* '{' ClassBody '}' ;
-ClassBody       ::= ( FieldDecl | MethodDecl | AdjustDecl | DestroyDecl )* ;
-FieldDecl       ::= 'field' Type ( Sigil | '[' Type ';' Const ']' Sigil ) Ident
-                    ( FieldAttr )* ( FieldInit )? ';' ;
-FieldInit       ::= ( '=' | '//=' | '||=' ) Expr ;
-MethodDecl      ::= 'method' Ident Signature ( MethodAttr )* Block ;
-AdjustDecl      ::= 'ADJUST' Block ;
-DestroyDecl     ::= 'DESTROY' Block ;
-
-SubDecl         ::= 'sub' Ident Signature ( SubAttr )* Block ;
-Signature       ::= '(' ( ParamList )? ')' ;
-ParamList       ::= Param ( ',' Param )* ;
-Param           ::= ( ':' )? Type Sigil Ident ( '=' Expr )? ;
-
-Statement       ::= VarDecl | AssignStmt | IfStmt | WhileStmt | ForStmt
-                  | ReturnStmt | ThrowStmt | TryCatchStmt | LoopControlStmt
-                  | DeferStmt | ExprStmt | Block | ';' ;
-
-VarDecl         ::= 'my' ( Type )? Sigil Ident ( ( '=' | '//=' | '||=' ) Expr )? ';'
-                  | 'my' '(' TargetList ')' '=' Expr ';' ;
-AssignStmt      ::= Target ( '=' | '+=' | '-=' | '*=' | '/=' | '//=' | '||=' ) Expr ';' ;
-Target          ::= Var | FieldAccess | DerefExpr | IndexExpr ;
-
-IfStmt          ::= 'if' '(' Expr ')' Block ( 'elsif' '(' Expr ')' Block )* ( 'else' Block )? ;
-WhileStmt       ::= 'while' '(' Expr ')' Block ;
-ForStmt         ::= ( 'for' | 'foreach' ) 'my' ( '(' ( Type )? Sigil Ident ( ',' ( Type )? Sigil Ident )* ')' | ( Type )? Sigil Ident ) '(' Expr ')' Block ;
-ReturnStmt      ::= 'return' ( ExprList )? ';' ;
-ThrowStmt       ::= ( 'throw' | 'die' ) Expr ';' ;
-TryCatchStmt    ::= 'try' Block ( 'catch' '(' Sigil Ident ')' Block )? ( 'finally' Block )? ;
-LoopControlStmt ::= ( 'last' | 'next' | 'redo' ) ';' ;
-DeferStmt       ::= 'defer' Block ;
-
-Expr            ::= BinaryExpr | UnaryExpr | PrimaryExpr ;
-PrimaryExpr     ::= Const | Var | CallExpr | MethodCall | ConstructExpr | ParenExpr | Lambda ;
-Lambda          ::= 'sub' Signature Block | 'method' Signature Block ;
-```
-
-### Operator Precedence and Associativity
-
-Operators are listed from highest precedence (Level 1) to lowest (Level 20):
-
-| Level | Operator | Fixity | Associativity | Description |
-|---|---|---|---|---|
-| **1** | `->` `->[]` `->{}` `->$*` `->@*` `->%*` | Postfix | Left | Dereference, invocation, indexing |
-| **2** | `++` `--` | Postfix | Non-assoc | Post-increment / decrement |
-| **3** | `**` | Binary | Right | Exponentiation |
-| **4** | `!` `~` `\` `+` `-` | Prefix | Right | Logical/bitwise NOT, ref-take, unary signs |
-| **5** | `=~` `!~` | Binary | Left | Pattern binding |
-| **6** | `*` `/` `%` `x` | Binary | Left | Multiplicative, repetition |
-| **7** | `+` `-` `.` | Binary | Left | Additive, string concatenation |
-| **8** | `<<` `>>` | Binary | Left | Shifts |
-| **9** | `<` `>` `<=` `>=` `lt` `gt` `le` `ge` | Binary | Left | Relational comparisons |
-| **10** | `==` `!=` `<=>` `eq` `ne` `cmp` | Binary | Left | Equality and three-way comparisons |
-| **11** | `&` | Binary | Left | Bitwise AND |
-| **12** | `\|` `^` | Binary | Left | Bitwise OR / XOR |
-| **13** | `&&` | Binary | Left | Short-circuit AND |
-| **14** | `\|\|` `//` | Binary | Left | Short-circuit OR, defined-or |
-| **15** | `..` `...` | Binary | Non-assoc | Range / flip-flop |
-| **16** | `? :` | Ternary | Right | Conditional |
-| **17** | `=` `+=` `-=` `*=` `/=` `//=` `\|\|=` | Binary | Right | Assignment and compound assignment |
-| **18** | `not` | Prefix | Right | Low-precedence logical NOT |
-| **19** | `and` | Binary | Left | Low-precedence logical AND |
-| **20** | `or` `xor` | Binary | Left | Low-precedence logical OR / XOR |
-
----
-
-## Variables
-
-### Invariant Sigils
-
-Sigils are **invariant**: the sigil denotes the storage container and never mutates with access
-dimension or evaluation context.
-
-| Sigil | Container | Element Access | Reference | Full Deref |
-|---|---|---|---|---|
-| `$` | Scalar / native primitive / object | `$x` | `\$x` | `$ref->$*` |
-| `@` | Sequential indexed array | `@arr[0]` | `\@arr` | `$ref->@*` |
-| `%` | Associative dictionary | `%map{"key"}` | `\%map` | `$ref->%*` |
-
-```perl
-# Arrays keep their @ sigil on element access
-my @numbers = (10, 20, 30);
-my i64 $first = @numbers[0];     # correct
-@numbers[1] = 25;                # direct mutation
-
-# Hashes keep their % sigil on element access
-my %config = (host => "localhost", port => 8080);
-my String $host = %config{"host"};
-%config{"port"} = 9090;
-```
-
-### Storage Classes
-
-```perl
-# Lexical (register or local stack slot), dropped at block exit
-my i64 $counter = 0;
-
-# Persistent lexical: allocated once per isolate, survives scope exits
-state u64 $call_count = 0;
-$call_count++;
-
-# Package-scoped global: lives in the isolate-local .data segment
-our String $GLOBAL_NAME = "Primary Worker";
-
-# Compile-time constant: evaluated at compile time, emitted into .rodata
-const f64 $PI = 3.141592653589793;
-```
-
-### Truthiness
-
-A value is **false** if and only if it is one of:
-
-1. Numeric `0` or `0.0`
-2. The string `"0"`
-3. The empty string `""`
-4. Undefined (`undef`, a null pointer, or Type Tag 0)
-
-Everything else is **true**, including `"00"`, `"false"`, `0.5`, negative numbers, references, and
-object pointers. A dynamic `Any` in boolean context is routed through
-`Brocken::Runtime::is_truthy(ptr)` rather than being truncated blindly.
-
-### Defined-Or and Conditional Assignment
-
-```perl
-# `//` is defined-or: eager (both operands evaluate), no short-circuit
-my Any $a;
-my Any $b = $a // "default";
-
-# `//=` stores only when the slot is undefined (null pointer / null box)
-my String $token;
-$token //= generate_token();   # assigned
-$token //= generate_token();   # skipped: the slot is now defined
-
-# `||=` stores when the slot is false
-my i64 $retries = 0;
-$retries ||= 3;                # 3, because zero is false
-```
-
-On a native `int`/`float`/`bool`, which can never be `undef`, `//=` degrades to a plain `=`. In a
-`my` declaration the conditional forms take the initializer unconditionally, because a fresh variable
-has no prior value to test.
-
----
-
-## Functions
-
-Subroutines are declared with `sub` and require typed signatures. Return types are declared with the
-`:returns(...)` attribute.
-
-### Signatures and Register Tuples
-
-A subroutine may return several values as a tuple, mapped directly onto the architecture's return
-registers with no heap allocation:
-
-- **x86_64:** `rax`, then `rdx`
-- **AArch64:** `x0`, then `x1`
-- **RISC-V 64:** `a0`, then `a1`
-
-```perl
-sub divide(i64 $numerator, i64 $denominator) :returns(i64, bool) {
-    if ($denominator == 0) {
-        return (0, false);           # no allocation
-    }
-    return ($numerator / $denominator, true);
-}
-
-my ($quotient, $ok) = divide(42, 6);
-```
-
-### Typing Judgements
-
-Static typing is expressed with the usual inference relation $\Gamma \vdash e : \tau$:
-
-$$
-\frac{\Gamma(x) = \tau}{\Gamma \vdash x : \tau}\;[\text{Var}]
-\qquad
-\frac{\Gamma \vdash e_1 : \text{i64} \quad \Gamma \vdash e_2 : \text{i64}}{\Gamma \vdash e_1 + e_2 : \text{i64}}\;[\text{IntAdd}]
-$$
-
-$$
-\frac{\Gamma \vdash e_1 : \tau \quad \Gamma[x \mapsto \tau] \vdash e_2 : \tau'}{\Gamma \vdash (\text{my } \tau\ x = e_1;\ e_2) : \tau'}\;[\text{Let}]
-\qquad
-\frac{\Gamma \vdash f : (\tau_1,\dots,\tau_n) \to (\sigma_1,\dots,\sigma_m) \quad \Gamma \vdash a_i : \tau_i}{\Gamma \vdash f(a_1,\dots,a_n) : (\sigma_1,\dots,\sigma_m)}\;[\text{Call}]
-$$
-
-### Parameter Defaults
-
-Positional parameters may carry defaults. Omitted **trailing** arguments are filled at the call site,
-in the caller's scope; a default may reference any earlier parameter:
-
-```perl
-sub connect(String $host, i64 $port = 8080, i64 $timeout = $port > 1024 ? 30 : 60) :returns(ptr) {
-    # ...
-}
-
-my ptr $a = connect("127.0.0.1");        # port = 8080, timeout = 30
-my ptr $b = connect("127.0.0.1", 80);    # port = 80,   timeout = 60
-```
-
-### Named Parameters
-
-A parameter prefixed with `:` is passed at the call site by name with `=>`:
-
-```perl
-sub spawn_server(String $bind, :i64 $workers = 4, :bool $tls = false) :returns(void) {
-    # ...
-}
-
-spawn_server("0.0.0.0", workers => 8, tls => true);
-```
-
-### Closures and Environment Records
-
-A subroutine that captures no outer lexical lowers to a bare function pointer in `.text`. A
-capturing subroutine allocates an Immix-managed **Environment Record** holding the captured slots,
-passed to the closure as a hidden environment pointer and governed by the Caller-Borrows contract.
-
-```perl
-sub make_accumulator(i64 $start) :returns(ptr) {
-    my i64 $total = $start;
-    return sub (i64 $delta) :returns(i64) {
-        $total += $delta;
-        return $total;
-    };
-}
-```
-
----
-
-## Classes
-
-Brocken implements encapsulation through Corinna-style classes (`use feature 'class'`).
-
-### Fields, Attributes, and the Constructor
-
-```perl
-class BankAccount {
-    field u64    $account_id :param;
-    field String $owner_name :param :reader;
-    field i64    $balance    :reader = 0;
-    field bool   $is_frozen  = false;
-
-    ADJUST {
-        die("Invalid account ID: cannot be zero") if $account_id == 0;
-    }
-
-    method deposit(i64 $amount) :returns(i64) {
-        die("Account is frozen") if $is_frozen;
-        die("Amount must be positive") if $amount <= 0;
-        $balance += $amount;
-        return $balance;
-    }
-
-    DESTROY {
-        # Runs immediately when the reference count reaches zero
-    }
-}
-```
-
-`Class->new(...)` is synthesized from the `:param` fields. When no explicit name is given, `:param`,
-`:reader`, and `:writer` derive their name by stripping **exactly one** leading underscore:
-
-- `field $_timeout :param;`  $\Rightarrow$ `new(timeout => 30)`
-- `field $_timeout :reader;` $\Rightarrow$ `$obj->timeout()`
-- `field $_timeout :writer;` $\Rightarrow$ `$obj->set_timeout(60)`
-- `field $__private :reader;` $\Rightarrow$ `$obj->_private()` (one underscore remains)
-
-### Field Attributes
-
-| Attribute | Parameter | Semantics |
-|---|---|---|
-| `:param` | None or `(name)` | Exposes the field as a constructor argument. |
-| `:reader` | None or `(name)` | Synthesizes a getter `$obj->name()`. |
-| `:writer` | None or `(name)` | Synthesizes a chaining setter `$obj->set_name($v)` returning `$self`. |
-| `:accessor` | None or `(name)` | Combines a reader with a chaining writer. |
-| `:weak` | None | Stores the pointer without taking refcount ownership (breaks cycles). |
-
-### Inheritance and Static Dispatch
-
-Single inheritance is declared with `:isa(Parent)`. A subclass instance is the parent's field block
-followed by the child's:
-
-```perl
-class PremiumAccount :isa(BankAccount) {
-    field i64 $credit_limit :param = 1000;
-
-    method deposit(i64 $amount) :returns(i64) {
-        say("Premium deposit");
-        return $self->SUPER::deposit($amount);
-    }
-}
-```
-
-Method dispatch is resolved **statically** at compile time: no vtable, no runtime method lookup, no
-indirect branch. Fields are lexically private to the class that declares them and are **not**
-inherited; methods are public and are.
-
-### Physical Instance Layout
-
-A class instance is a contiguous Immix allocation. The 8-byte header packs the reference count and
-the type tag; fields begin at offset 8, in superclass-then-subclass order, with natural alignment:
-
-```text
-Offset  Size  Field
---------------------------------------------------------------------------------
- 0      2     Reference Count (u16, saturated at 65535 = pinned)
- 2      1     GC Flags (cycle suspect, buffered, leaf, BRC color)
- 3      1     Type Tag
- 4      4     Auxiliary / padding
- 8      8     Superclass field: $account_id (u64)
-16      8     Superclass field: $owner_name (managed string pointer)
-24      8     Superclass field: $balance (i64)
-32      1     Superclass field: $is_frozen (bool)
-33      7     Alignment padding
-40      8     Subclass field:   $credit_limit (i64)
-Total: 48 bytes (8-byte naturally aligned)
-```
-
----
-
-## Modules
-
-A module is a namespace that maps to a file on disk.
-
-```perl
-# lib/Math/Geometry.brocken
-package Math::Geometry 1.0.0;
-
-use feature 'brocken_native_types';
-
-sub distance(f64 $x1, f64 $y1, f64 $x2, f64 $y2) :export :returns(f64) {
-    my f64 $dx = $x2 - $x1;
-    my f64 $dy = $y2 - $y1;
-    return sqrt($dx * $dx + $dy * $dy);
-}
-```
-
-Consuming modules:
-
-```perl
-# src/main.brocken
-use Math::Geometry;
-
-my f64 $dist = Math::Geometry::distance(0.0, 0.0, 3.0, 4.0);
-```
-
-During the Lindsay middle-end pass, symbols that are neither exported nor referenced are pruned from
-the program (tree-shaking). A `package NAME;` declaration prefixes the declarations that follow, and
-`package NAME { ... }` scopes the prefix to the block; an optional version literal (`package NAME VERSION;`)
-is recorded as module metadata. Names that already contain `::` are treated as absolute. The special constant
-`__PACKAGE__` evaluates to the current package name (the same full name used for qualification); it behaves
-analogously to `__CLASS__` but refers to the current package, not the enclosing class. This allows modules
-to qualify symbols without repeatedly spelling the full name.
-
----
-
-## Attributes
-
-Attributes are compile-time directives to the parser, middle end, and code generator.
-
-### Subroutine Attributes
-
-- `:returns(Type, ...)` — Return type, or a tuple mapped to return registers.
-- `:inline` — Request inlining into caller blocks.
-- `:noinline` — Forbid inlining.
-- `:pure` — Guarantee no memory side effects (enables CSE).
-- `:export` — Emit the symbol in the dynamic symbol table for C ABI interop.
-
-### Variable Attributes
-
-- `:aligned(N)` — Enforce N-byte alignment on a stack slot or static address.
-- `:const` — Assert single assignment; mutation is a compile-time diagnostic.
-- `:weak` — Declare a non-owning local, like a `:weak` field (see 7.4).
-
----
-
-## Decorators
-
-Decorators are compile-time macro wrappers around subroutines, methods, and classes.
-
-```perl
-decorator timed(Sub $target) {
-    return sub (*@args) {
-        my i64 $start = Brocken::monotonic_clock();
-        my @res = $target->(@args);
-        my i64 $elapsed = Brocken::monotonic_clock() - $start;
-        say("" . $target->name . " took ${elapsed}ns");
-        return @res;
-    };
-}
-
-@timed
-sub execute_matrix_multiplication(ptr $a, ptr $b) :returns(ptr) {
-    # ...
-}
-```
-
----
-
-# Advanced
-
-## Concurrency
-
-Brocken's concurrency is modeled on Hoare's Communicating Sequential Processes and Plan 9's Alef. It
-has two layers: heavy **isolates** (OS threads with strictly disjoint heaps) and lightweight
-**fibers** (cooperative green threads multiplexed inside an isolate). They communicate over typed
-**channels**.
-
-```text
-┌─────────────────────────────────────────────────────────────┐
-│                         ISOLATE 1                           │
-│  OS Thread (pthread / CreateThread)                         │
-│  Pinned fiber register (r12 / x28 / s11) -> FCB              │
-│  Thread-Local Immix Heap (zero-lock reference counting)     │
-│                                                             │
-│   ┌──────────────┐   ctx_swap    ┌──────────────┐           │
-│   │   Fiber A    │ <===========> │   Fiber B    │           │
-│   │ Stack (64KB) │               │ Stack (64KB) │           │
-│   └──────────────┘               └──────────────┘           │
-└──────────────────────────────┬──────────────────────────────┘
-                               │
-                Bounded channel ring buffer (CCB)
-             deep-copy across the isolate boundary
-                               │
-┌──────────────────────────────┴──────────────────────────────┐
-│                         ISOLATE 2                           │
-│  Disjoint Immix heap and control block                      │
-└─────────────────────────────────────────────────────────────┘
-```
-
-### Isolates (Share-Nothing OS Threads)
-
-An isolate is an independent OS thread with its own heap and its own control block.
-Because heaps never overlap, reference counting is a local load-modify-store sequence: **no atomic
-instructions, no bus locks**. The isolate control block address is held in a pinned register for the
-duration of the thread.
-
-```perl
-my ptr $iso = isolate(sub () {
-    say("Running on an independent OS thread with its own heap");
-});
-
-isolate_join($iso);
-```
-
-### Fibers (Cooperative Coroutines)
-
-A fiber is an M:N cooperative coroutine with a private 64 KiB stack, switched with the
-architecture-specific `ctx_swap` sequence and recorded in a **Fiber Control Block** (FCB). The fiber
-register holds the address of the currently running FCB.
-
-```perl
-my ptr $worker = fiber(sub ($seed) {
-    say("Fiber step 1: received $seed");
-    my Any $reply = yield($seed * 10);
-    say("Fiber step 2: received $reply");
-    return $reply + 5;
-});
-
-my i64 $out1 = transfer($worker, 5);   # step 1; returns 50
-my i64 $out2 = transfer($worker, 15);  # step 2; returns 20
-```
-
-### Fiber Control Block (FCB) Layout
-
-`ctx_swap` spills one 8-byte slot per callee-saved register, in save order; the fiber register's slot
-doubles as `self`. Named fields follow the register region. The stack pointer keeps its place in the
-register region on AArch64 and RISC-V (which spill `sp`), and takes the first named slot on x86_64.
-
-```text
-Offset (AArch64 / RISC-V / x86_64)  Field          Description
--------------------------------------------------------------------------
- 0..              (13/14/6 slots)   saved_regs     Callee-saved register spill array
- self*8                              self           FCB self-pointer (fiber-register slot)
- 96 / 104 / 48   saved_sp           Hardware stack pointer at the last switch
-104 / 112 / 56   parent             FCB address of the parent / yielder fiber
-112 / 120 / 64   resume_pc          Code address to jump to on resumption
-120 / 128 / 72   os_thread          Owning isolate's control block
-128 / 136 / 80   stack_limit        Stack guard boundary for this fiber (sp - runway)
-136 / 144 / --   transfer_value     Fiber hand-off value (AArch64 and RISC-V only)
-144 / 152 / 88   size               FCB size for the architecture
-```
-
-### Channels (CSP)
-
-Channels are typed, synchronized, bounded ring buffers (`chan_create`, `chan_send`, `chan_recv`,
-`chan_close`):
-
-```perl
-my ptr $chan = chan_create(16);   # capacity 16
-
-isolate(sub () {
-    for my $i (1 .. 10) {
-        chan_send($chan, $i * 100);
-    }
-    chan_close($chan);
-});
-
-while (my ($value, $open) = chan_recv($chan)) {
-    last unless $open;
-    say("Received: $value");
-}
-```
-
-**Data-transfer invariants:**
-
-1. **Primitives** (`i8`..`i128`, `f32`, `f64`, `bool`) are copied by value through the ring buffer.
-2. **Aggregates** (Strings, arrays, hashes, objects) are deep-copied into the receiving isolate's
-   heap, preserving the thread-local heap invariant. Zero-copy ownership transfer (`move $var` with a
-   scoped affine checker and a global message arena) is a later optimization.
-
-### Primitive Reference
-
-The concurrency surface is a small set of intrinsics; everything in this section is defined in terms
-of them. They carry no hidden allocation and never block while holding the isolate lock.
-
-| Intrinsic | Signature | Semantics |
-|---|---|---|
-| `isolate` | `(Code) -> ptr` | Spawns an OS thread with a fresh heap and runs `Code` on it. Returns an opaque thread handle. |
-| `isolate_join` | `(ptr) -> Any` | Blocks the caller until the isolate finishes and returns its result; the heap is reclaimed afterwards. |
-| `fiber` | `(Code) -> ptr` | Creates a suspended fiber with a 64 KiB stack. Does not run until first `transfer`. |
-| `transfer` | `(ptr, Any) -> Any` | Switches to `fiber`, delivering the second argument as the value of that fiber's pending `yield`/`transfer`, and returns the value the fiber hands back. |
-| `yield` | `(Any) -> Any` | Suspends the running fiber and hands its value to the resumer; resumes with the value passed to `transfer`. |
-| `chan_create` | `(i64) -> ptr` | Allocates a bounded channel with the given capacity (must be `> 0`). |
-| `chan_send` | `(ptr, Any) -> bool` | Enqueues a value, blocking while the ring is full; returns false if the channel is closed. |
-| `chan_recv` | `(ptr) -> (Any, bool)` | Dequeues a value, blocking while the ring is empty; the flag is false once the channel is drained and closed. |
-| `chan_close` | `(ptr) -> bool` | Marks the channel closed; further sends fail and receives drain the remaining values before signaling closed. |
-
-### Scheduling and Memory Model
-
-- **Preemptive between isolates.** Isolates are OS threads scheduled by the kernel; the runtime does
-  not intervene.
-- **Disjoint heaps.** Each isolate owns an Immix heap. There is no shared mutable state, so
-  reference counting needs no atomics and cache lines are never shared across cores.
-- **Copy across boundaries.** Every value crossing an isolate boundary is deep-copied; pointers into
-  an isolate's heap **MUST NOT** be observed from another isolate. A channel is the only sanctioned
-  crossing point.
-- **Structured teardown.** An isolate that returns or is joined reclaims its heap. An isolate that
-  panics runs its deferred blocks and unwinds, and the handle reports the failure to `isolate_join`.
-
-The `async`/`await` surface is sugar over `fiber`/`transfer`; see
-[Execution Policies](#execution-policies) for how a program selects its scheduling discipline.
-
----
-
-## Exceptions
-
-Exceptions are zero-cost landing dispatchers backed by an SJLJ (`setjmp`/`longjmp`) handler chain
-recorded on the isolate control block (`ICB::EXCEPTION_HANDLER_STACK`).
-
-```perl
-try {
-    die("Database transaction aborted");
-}
-catch ($err) {
-    warn("Recovered from exception: $err");
-}
-finally {
-    say("Releasing transaction locks");
-}
-```
-
-### The Landing Dispatcher
-
-To guarantee that a `finally` block runs exactly once under every exit path — normal completion,
-caught exception, early `return`, `last`, or `next` — the compiler lowers `try` into a state machine:
-
-```text
-[try_setup]  ──▶ push the jmp_buf onto ICB::EXCEPTION_HANDLER_STACK
-      │
-[try_body]   ──▶ normal exit pops the handler ──▶ [finally] ──▶ [merge]
-      │
-      └── (throw / die)
-            │
-            ▼
-[landing]    ──▶ pop the handler, load the thrown value
-            │
-            ├──▶ [catch_body] ──▶ [finally] ──▶ [merge]
-            └──▶ (no catch)   ──▶ [finally] ──▶ rethrow
-```
-
-Because the `longjmp` path restores only callee-saved registers, the register allocator keeps
-caller-saved registers out of the pool for any function that calls `setjmp`, so a value live across
-the `setjmp` cannot be clobbered by the unwind.
-
----
-
-## Resources
-
-Deterministic cleanup is expressed with scope destructors and `defer`:
-
-```perl
-sub process_file(String $path) :returns(void) {
-    my ptr $fh = open_file($path);
-    defer { close_file($fh); }   # runs on every block exit
-
-    # ... use $fh ...
-}
-```
-
-The `defer` body runs when the enclosing block exits, whether by normal completion, `return`,
-`last`/`next`, or a thrown exception.
-
----
-
-## Iterators
-
-An iterator is a zero-allocation cursor object conforming to the iterator protocol: a `next` method
-returning a `(value, bool)` register tuple.
-
-```perl
-class NumberSequence {
-    field i64 $current :param = 0;
-    field i64 $limit   :param;
-
-    method next() :returns(i64, bool) {
-        return (0, false) if $current >= $limit;
-        my i64 $value = $current++;
-        return ($value, true);
-    }
-}
-
-for my $number (NumberSequence->new(limit => 5)) {
-    say("Sequence: $number");
-}
-```
-
-A range in a `for` header lowers to a zero-allocation register induction loop:
-
-```perl
-for my i64 $i (0 .. 1000) {
-    # $i is a register counter; no array is allocated
-}
-```
-
----
-
-## Type System
-
-Brocken separates **unboxed raw machine types** (lowercase) from **managed fat scalars**
-(capitalized), both syntactically and physically.
-
-```text
-                               Type Universe
-                                     │
-           ┌─────────────────────────┴─────────────────────────┐
-           ▼                                                   ▼
-Unboxed Machine Types                                Managed Fat Scalars
-(CPU registers / raw stack slots)                    (16-byte Immix fat scalar)
- - i8 .. i128  (signed integers)                      - Any
- - u8 .. u128  (unsigned integers)                    - Int, Float, Bool
- - f32, f64    (IEEE 754 floats)                      - String
- - bool        (1-bit flag)                           - Array, Hash
- - ptr         (64-bit address)                       - Class instances
-```
-
-### Unboxed Machine Types
-
-Enabled with `use feature 'brocken_native_types';`. These bypass the fat-scalar header, never
-participate in reference counting, and map directly to registers and machine instructions:
-
-```perl
-use feature 'brocken_native_types';
-
-my i32  $index    = 0;
-my f64  $pi       = 3.141592653589793;
-my bool $ready    = true;
-my ptr  $raw_addr = Brocken::heap_base();
-```
-
-Unboxed types **cannot be `undef`**; uninitialized, they default to `0`, `0.0`, or `false`.
-
-### Managed Fat Scalars (`Any`)
-
-A value without an explicit unboxed type defaults to `Any`, a 16-byte tagged scalar:
-
-```text
-Offset  Size  Field
---------------------------------------------------------------------------------
- 0      2     Reference Count (u16, saturated at 65535 = pinned)
- 2      1     GC Flags (cycle suspect, buffered, leaf, BRC color)
- 3      1     Type Tag (0=Undef, 1=Int, 3=Float, 4=Ptr, 5=Dynamic, 7=List, 8=Hash)
- 4      4     Auxiliary Data (e.g. cached UTF-8 length) / padding
- 8      8     Payload (raw bits of an i64, f64, or pointer)
-```
-
-The tag is read from the top byte of the header word. A class instance uses the same header encoding
-but places its fields at offset 8 instead of a payload word.
-
-Managed values **default to `undef`** (Type Tag 0, null payload).
-
-### Coercion and Unboxing
-
-- `unbox_i64(ptr)` — reads the tag; a float payload truncates toward zero, an int payload returns directly.
-- `unbox_f64(ptr)` — widens an int payload to a double, or returns a float payload directly.
-- `box(value)` — allocates a 16-byte slot via the Immix bump allocator, writes the tag, and stores the payload.
-
----
-
-## UTF8
-
-Strings are immutable, length-prefixed, NUL-terminated byte sequences guaranteed to contain valid
-UTF-8.
-
-```perl
-my String $greeting = "こんにちは世界";
-say(length($greeting));   # character count
-say(bytes($greeting));    # raw byte count
-```
-
-### Strict Interpolation
-
-Inside double quotes:
-
-1. Scalars interpolate: `"Value is $var"`
-2. Disambiguated scalars interpolate: `"Total: ${count}kg"`
-3. Container elements interpolate: `"Item: @arr[0]"`, `"Value: %map{key}"`
-4. **Method calls do not interpolate**: `"($obj->value)"` prints the stringified object followed by
-   the literal `->value`. Method calls must be concatenated: `"(" . $obj->value . ")"`.
-
-### ASCII-Magical String Increment
-
-Applying `++` to a string follows Perl's ASCII-carry rules:
-
-- Applies only to strings matching `/^[a-zA-Z]*[0-9]*\z/` (`"az"++` $\to$ `"ba"`, `"99"++` $\to$ `"100"`).
-- Otherwise the string coerces to numeric `0` and increments to `1`.
-- Decrement (`--`) is never magical: it coerces to numeric and subtracts `1`.
-
----
-
-## Execution Policies
-
-Execution boundaries are enforced by the capability bitmask and instruction budget carried in the
-isolate control block.
-
-### Isolate Control Block (ICB) Layout
-
-The ICB is a 160-byte structure at the base of an isolate's heap. Generated once from
-`Brocken::Layout`, it holds everything the runtime needs:
-
-```text
-Offset  Field                      Description
---------------------------------------------------------------------------------
-  0     heap_cursor                Bump pointer for legacy heap allocations
-  8     current_fcb                Currently running Fiber Control Block
- 16     fiber_head                 Head of the active fiber list (GC root)
- 24     immix_cursor               Bump pointer within the current Immix line
- 32     immix_limit                End of the usable region in the current line
- 40     free_blocks                Head of the reusable Block list
- 48     free16_head                Hot path: 16-byte segregated free list
- 56     suspect_buffer_head        Head of the suspect cycle ring buffer
- 64     fuel                       Remaining instruction budget
- 72     err_code                   Abort reason (see below)
- 80     current_block              Base of the active Immix block
- 88     memory_limit               Heap byte ceiling (0 = unlimited)
- 96     memory_used                Current heap byte consumption
-104     capabilities               Permission bitmask
-112     gate_table                 Gate check dispatch table
-120     host_icb                   Parent isolate's control block
-128     exception_handler_stack    Head of the SJLJ handler chain
-136     thrown_value               Payload carried by throw / die
-144     free_big_head              Reusable variable-sized array slabs
-152     stack_limit                Stack guard floor (sp - runway)
-160     SIZE                       Size to reserve for an isolate
-```
-
-### Error Codes
-
-| Code | Value | Meaning |
-|---|---|---|
-| `ERR_OK` | 0 | No error |
-| `ERR_OOM` | 1 | Out of memory against `MEMORY_LIMIT` |
-| `ERR_NO_FUEL` | 2 | Fuel exhausted |
-| `ERR_SECURITY` | 3 | A capability check refused the operation |
-| `ERR_DIV_ZERO` | 4 | Integer division by zero |
-| `ERR_THROW` | 5 | An uncaught `throw` / `die` reached the top |
-| `ERR_STACK` | 6 | Stack guard tripped |
-
-### Capabilities
-
-Privileged operations consult the bitmask at `ICB::CAPABILITIES`:
-
-| Capability | Bit | Guards |
-|---|---|---|
-| `CAP_FS_READ` | `1 << 0` | Filesystem reads |
-| `CAP_FS_WRITE` | `1 << 1` | Filesystem writes |
-| `CAP_NET` | `1 << 2` | Socket creation, bind, connect |
-| `CAP_SYSTEM` | `1 << 3` | Process spawning |
-| `CAP_FFI` | `1 << 4` | Raw `syscall`, `syscall_by_name`, `libc` |
-
-The FFI intrinsics are the only place the capability mask is consulted today. When fuel reaches zero,
-execution halts immediately with `ERR_NO_FUEL`.
-
----
-
-## Performance
-
-### Memory Management Architecture
-
-```text
-Layer 3: Perceus (compile-time IR)
-  ├── Borrow inference: drop redundant incref/decref at call boundaries
-  ├── RC elision: cancel adjacent incref/decref on local bindings
-  └── In-place reuse: mutate unique objects (RC == 1) without reallocating
-
-Layer 2: Bacon & Rajan trial deletion (runtime cycle collector)
-  ├── Suspect buffer: tracks non-leaf objects whose RC dropped but stayed > 0
-  └── 3-phase color sweep: purple (suspect) -> gray -> white (garbage) / black
-
-Layer 1: Reference counting + Immix bump allocation (hot path)
-  ├── Hot path: freed 16-byte scalars are pushed to a segregated free16 list
-  └── Immix: 32 KiB blocks divided into 256-byte lines
-```
-
-### The Caller-Borrows Contract
-
-Passing an argument does not touch a reference count. A callee borrows its parameters and must not
-decrement them on exit; it emits an `incref` only when it stores the value into an array, hash, class
-field, or global.
-
-### Immix Block Geometry
-
-A block is exactly 32768 bytes and begins on a 32 KiB boundary:
-
-```text
-[block + 0 .. 15]:      128-bit line-availability bitmap (bit N = line N in use)
-[block + 16 .. 255]:    Line 0   (240 usable bytes; first 16 hold the bitmap)
-[block + 256 .. 511]:   Line 1   (256 usable bytes)
-...
-[block + 32512..32751]: Line 127 (240 usable bytes)
-[block + 32752..7]:     live_count (i64) -- live object count in this block
-[block + 32760..767]:   next_free (i64) - scan cursor for the next free line
-```
-
-Blocks tile a single `BLOCK_SIZE` grid anchored at the first block; a freed object is charged to the
-block that *contains its address*, found by masking rather than by trusting the current allocator
-block:
-
-$$
-\text{block\_base} = \text{arena\_base} + ((\text{obj} - \text{arena\_base})\ \&\ \sim\text{0x7FFF})
-$$
-
-When a block's `live_count` reaches zero it is returned to `ICB::FREE_BLOCKS`.
-
----
-
-## Language Server
-
-The compiler integrates a Language Server Protocol daemon (`bkn lsp`) for diagnostics, completion,
-symbol navigation, and type inference.
-
-```bash
-bkn lsp --stdio
-```
-
-### DWARF v5 Debug Generation
-
-The backend emits DWARF v5 during binary generation:
-
-- **`.debug_line`** — machine-code offset to source line/column mapping.
-- **`.debug_info`** — compilation units, subprograms, variables, and class layouts.
-- **`.debug_names`** — DWARF v5 accelerated symbol lookup using case-folding DJB hashing.
-- **`.debug_frame`** — call-frame information for unwinding.
-
-### Native Backtraces (`.brk_sym`)
-
-The linker can also emit a compact `.brk_sym` section so a stripped release binary can produce
-backtraces without external debug files:
-
-```text
-word     count
-count ×  { start_rva, end_rva, name_offset }
-byte[]   NUL-terminated symbol name pool
-```
-
----
-
-## FFI
-
-The `Brocken::` pseudo-namespace is the unsafe native subset. Its intrinsics lower directly to MIR
-and never allocate:
-
-| Intrinsic | MIR output |
-|---|---|
-| `Brocken::ptr_add(p, off)` / `ptr_sub(p, off)` | `add` / `sub` |
-| `Brocken::ptr_cmp_gt(a, b)` / `_lt` / `_ge` / `_le` / `_eq` | `icmp sgt` / `slt` / `sge` / `sle` / `eq` |
-| `Brocken::load_i64(ptr)` / `store_i64(ptr, val)` | `load i64` / `store i64` |
-| `Brocken::load_i32(ptr)` / `load_i8(ptr)` / `load_u16(ptr)` | `load i32` / `i8` / `i16` |
-| `Brocken::load_f64(ptr)` / `store_f64(ptr, val)` | `load f64` / `store f64` |
-| `Brocken::i64_add(a, b)` / `i64_sub(a, b)` | `add` / `sub` |
-| `Brocken::band` / `bor` / `bxor` / `shl` / `shr` | `and` / `or` / `xor` / `shl` / `lshr` |
-| `Brocken::syscall(number, ...)` | `syscall` instruction, guarded by `CAP_FFI` |
-| `Brocken::syscall_by_name(name, ...)` | `syscall` with the number resolved for the target |
-| `Brocken::libc(name, ...)` | `call` to a link-time-resolved symbol |
-| `Brocken::heap_base()` | load of `__heap_base` |
-
-```perl
-use feature 'brocken_native_types';
-
-my ptr $addr;
-my i64 $value = Brocken::load_i64($addr);
-Brocken::store_i64($addr, $value + 1);
-
-my i64 $written = Brocken::syscall_by_name("write", 1, "hello\n", 6);
-my f64 $root    = Brocken::libc("sqrt", 144.0);
-```
-
-`syscall_by_name` and `libc` require a literal string, so the name resolves before linking.
-
-### Bind Gates
-
-Bind gates let guest Brocken code run inside a host process without corrupting memory:
-
-1. Arguments are deep-copied into the host's Immix heap.
-2. The pinned control-block register is swapped to the host's.
-3. The host function executes.
-4. The return value is deep-copied back to the guest heap, and the guest register is restored.
-
----
-
-# Toolkit
-
-The `bkn` executable is the consolidated toolchain driver: compiler, runtime, test harness,
-benchmarker, package manager, formatter, linter, task runner, and language server.
-
-## Commands
-
-```text
-bkn build [options] [path]    Compile source into a standalone native executable
-bkn run [options] [path]      Compile and execute the program
-bkn test [options] [path]     Run the test harness with native TAP output
-bkn bench [options] [path]    Run performance microbenchmarks
-bkn fmt [options] [files...]  Format sources according to the style spec
-bkn lint [options] [files...] Run static analysis and borrow checks
-bkn lsp                       Launch the language server
-bkn clean                     Clear build caches and temporary artifacts
-bkn new <project>             Scaffold a new project directory
-bkn target <cmd>              Query and install target triples
-bkn vendor                    Vendor dependencies for reproducible builds
-bkn task <name>               Execute a declared build task
-bkn upgrade                   Update the toolchain
-```
-
-### `bkn build`
-
-Compiles source into a standalone native executable. Runs the full pipeline: lex, parse, check,
-type, lower to Machine IR, optimize, allocate registers, emit, and link against the runtime archive.
-
-```text
---release                 Optimize and strip (profile.release)
---target <triple>         Cross-compile for a target triple
---opt-level <0..3>        Override the optimization level
---debug-level <0..4>      DWARF emission detail
---reproducible            Byte-identical output for a fixed SOURCE_DATE_EPOCH
---emit <kind>             Stop early: exe | obj | asm | mir
--o, --output <path>       Write the artifact to a specific path
---jobs <n>                Parallel codegen units (default: CPUs)
--v, --verbose             Print each pipeline stage and its timing
-```
-
-### `bkn run`
-
-Builds and immediately executes the program, passing any trailing arguments to it.
-
-```text
---release                 Run the optimized build
---emit <kind>             Interpret `mir` directly instead of native code
--v, --verbose             Print each pipeline stage
--- <args>...              Arguments forwarded to the program's ARGV
-```
-
-### `bkn test`
-
-Runs the test harness and reports native TAP to standard output.
-
-```text
---filter <pattern>        Only run tests whose path matches
---jobs <n>                Parallel test processes (default: CPUs)
---no-capture              Interleave test output with the harness
---target <triple>         Run tests under the target's emulator (qemu-user)
--v, --verbose             Show each harness invocation
-```
-
-### `bkn bench`
-
-Runs performance microbenchmarks and reports timing distributions.
-
-```text
---filter <pattern>        Only run matching benchmarks
---samples <n>             Samples per benchmark (default: 100)
---warmup <n>              Warm-up iterations before sampling (default: 10)
---json                    Emit machine-readable results
-```
-
-### `bkn fmt`
-
-Formats sources according to the [formatter](#formatter) style. Writes in place unless `--check`.
-
-```text
---check                   Exit non-zero if any file would change
---diff                    Print a unified diff instead of writing
---stdin                   Read from standard input, write to standard output
---edition <year>          Formatting rules for a language edition
-```
-
-### `bkn lint`
-
-Runs static analysis and the borrow/escape checks without producing an executable.
-
-```text
---deny <lint>             Promote a lint to an error (repeatable)
---allow <lint>            Silence a lint (repeatable)
---forbid <lint>           Forbid a lint even if a `deny` attribute allows it
---json                    Emit diagnostics as JSON for editor consumption
-```
-
-### `bkn lsp`
-
-Launches the [language server](#language-server) over the requested transport.
-
-```text
---stdio                   Speak LSP over standard input/output (default)
---socket <addr>           Listen on a TCP socket
---pipe <path>             Listen on a named pipe
---log-level <level>       trace | debug | info | warn | error
-```
-
-### `bkn clean`
-
-Removes build caches and intermediate artifacts.
-
-```text
---all                     Also remove downloaded toolchains and vendored sources
---target <triple>         Only clean the given target's cache
---dry-run                 Print what would be removed
-```
-
-### `bkn new`
-
-Scaffolds a new project directory with a manifest, a source tree, and a test directory.
-
-```text
---lib                     Create a library project (no main entry point)
---bin                     Create an executable project (default)
---vcs <system>            git | none (default: git)
---edition <year>          Language edition for the manifest
-```
-
-### `bkn target`
-
-Queries and installs cross-compilation target triples.
-
-```text
-bkn target list                    Show installed and available triples
-bkn target add <triple>            Register a sysroot for a triple
-bkn target install <triple>        Download and unpack a prebuilt runtime
-bkn target remove <triple>         Forget a registered triple
-```
-
-### `bkn vendor`
-
-Copies every dependency into `vendor/` so builds are reproducible without network access.
-
-```text
---path <dir>              Vendor directory (default: vendor/)
---frozen                  Fail if the lockfile would change
-```
-
-### `bkn task`
-
-Executes a task declared in `Brocken.toml` under `[tasks]`.
-
-```text
-bkn task <name>           Run the named task
-bkn task --list           List every declared task and its description
-```
-
-### `bkn upgrade`
-
-Updates the installed toolchain.
-
-```text
---version <x.y.z>         Install a specific version instead of the latest
---check                   Report whether a newer version exists, without installing
-```
-
-Every subcommand accepts `--help` for its own usage text; `bkn --version` prints the toolchain
-version and the supported target triples.
-
----
-
-## Runtime
-
-The runtime is written in Brocken's unsafe native subset (`src/runtime/core.brocken`). When a project
-compiles, `core.brocken` is parsed and its declarations are prepended to the user's AST. It provides
-the Immix allocator, the reference-counting helpers, the trial-deletion collector, the fiber
-scheduler, channels, and the intrinsics that the middle end lowers.
-
-```perl
-package Brocken::Runtime;
-
-use feature 'brocken_native_types';
-
-sub alloc_raw(ptr $hb, i64 $size) :returns(ptr) {
-    my ptr $cursor = Brocken::Runtime::get_immix_cursor($hb);
-    my ptr $next   = Brocken::ptr_add($cursor, $size);
-    if (Brocken::ptr_cmp_gt($next, Brocken::Runtime::get_immix_limit($hb))) {
-        return Brocken::Runtime::bump_alloc($hb, $size);
-    }
-    Brocken::Runtime::set_immix_cursor($hb, $next);
-    return $cursor;
-}
-```
-
----
-
-## Testing
-
-Brocken programs emit Test Anything Protocol (TAP) output natively:
-
-```perl
-# tests/math.t
-use Test::More;
-
-sub add(i64 $a, i64 $b) :returns(i64) {
-    return $a + $b;
-}
-
-ok(add(2, 3) == 5, "2 + 3 == 5");
-is(add(-1, 1), 0,  "-1 + 1 == 0");
-
-done_testing();
-```
-
-```bash
-bkn test
-```
-
-```text
-1..2
-ok 1 - 2 + 3 == 5
-ok 2 - -1 + 1 == 0
-# Result: PASS
-```
-
-The test harness builds each fixture once and runs it on every available backend. Cross-target
-fixtures are executed under QEMU when `BROCKEN_SYSROOT_AARCH64` or `BROCKEN_SYSROOT_RISCV64` is set,
-and skipped otherwise.
-
----
-
-## Benchmarking
-
-Microbenchmarks use high-resolution hardware timestamps:
-
-```perl
-# bench/allocation.brocken
-use Benchmark;
-
-timethis(1_000_000, sub () {
-    my Point $p = Point->new(x => 10, y => 20);
-});
-```
-
----
-
-## Bundler
-
-Dependencies are recorded in `Brocken.lock`, content-addressed by digest for reproducible, air-gapped
-builds:
-
-```toml
-[[package]]
-name = "Crypt::SipHash"
-version = "1.0.2"
-source = "registry+https://pkg.brocken.dev"
-digest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-```
-
-```bash
-bkn vendor   # copy dependencies into ./vendor
-```
-
----
-
-## Formatter
-
-`bkn fmt` operates on the parsed AST, so it is semantics-preserving. The canonical style:
-
-- 4-space indentation, no tabs
-- K&R braces
-- A single space around binary operators
-- A trailing comma in multi-line lists
-- One blank line between declarations
-
-```bash
-bkn fmt --check src/
-```
-
----
-
-## Linting
-
-`bkn lint` reports borrow-rule violations, unreachable code, unhandled tuple returns, implicit type
-narrowing, and other statically detectable hazards.
-
-```bash
-bkn lint src/
-```
-
----
-
-## Tasks
-
-Build automation is declared directly in `Brocken.toml`:
-
-```toml
-[tasks.generate_tables]
-command = "bkn run scripts/gen_tables.brocken"
-
-[tasks.pre_release]
-dependencies = ["lint", "test", "generate_tables"]
-```
-
-```bash
-bkn task pre_release
-```
-
----
-
-## Upgrade
-
-```bash
-bkn upgrade --channel stable
-```
-
----
-
-# Examples
-
-## Hello, World!
-
-```perl
-use feature 'class';
-
-class Application {
-    field String $message :param;
-
-    method run() :returns(i64) {
-        say($message);
-        return 0;
-    }
-}
-
-my Application $app = Application->new(message => "Hello, World!");
-exit($app->run());
-```
-
----
-
-## Fibonacci
-
-An iterative version that allocates nothing, and a recursive version for comparison:
-
-```perl
-sub fib_iterative(i64 $n) :returns(i64) {
-    my i64 $a = 0;
-    my i64 $b = 1;
-    for my i64 $i (0 .. $n - 1) {
-        my i64 $next = $a + $b;
-        $a = $b;
-        $b = $next;
-    }
-    return $a;
-}
-
-sub fib_recursive(i64 $n) :returns(i64) {
-    return 0 if $n <= 0;
-    return 1 if $n == 1;
-    return fib_recursive($n - 1) + fib_recursive($n - 2);
-}
-
-my i64 $n = 30;
-say("fib_iterative($n) = " . fib_iterative($n));
-say("fib_recursive($n) = " . fib_recursive($n));
-```
-
----
-
-## Leibniz
-
-The Gregory-Leibniz series converges to $\pi$:
-$\pi = 4 \sum_{k=0}^{\infty} \frac{(-1)^k}{2k+1}$.
-
-```perl
-use feature 'brocken_native_types';
-
-sub estimate_pi(i64 $terms) :returns(f64) {
-    my f64 $acc  = 0.0;
-    my f64 $sign = 1.0;
-
-    for my i64 $k (0 .. $terms) {
-        my f64 $denominator = 2.0 * $k + 1.0;
-        $acc  += $sign / $denominator;
-        $sign  = -$sign;
-    }
-
-    return $acc * 4.0;
-}
-
-my i64 $iterations = 10_000_000;
-my f64 $pi         = estimate_pi($iterations);
-
-say("Estimated value of PI over $iterations iterations: $pi");
-```
-
----
-
-# Glossary
-
-| Term | Definition |
-|---|---|
-| **Isolate** | An OS thread with its own Immix heap and its own ICB. Heaps never overlap, so no mutable state is shared. See [Concurrency](#concurrency). |
-| **Fiber** | A cooperative green thread inside an isolate, switched by `ctx_swap`; it shares the isolate's heap. See [Concurrency](#concurrency). |
-| **ICB** | Isolate Control Block: heap limit, fuel budget, capability bits, and the exception handler chain; addressed from a pinned register. See [Runtime](#runtime). |
-| **FCB** | Fiber Control Block: spilled callee-saved registers, saved stack pointer, resume PC, parent, and transfer slot. See [Concurrency](#concurrency). |
-| **CCB** | Channel Control Block: a shared, bounded ring buffer guarded by a mutex and condition variable. See [Concurrency](#concurrency). |
-| **Fat Scalar** | The 16-byte `Any` representation: a refcount word, GC flags, a type tag, and a payload. See [Type System](#type-system). |
-| **Immix** | A bump allocator over 32 KiB blocks divided into 256-byte lines, with segregated free lists. See [Performance](#performance). |
-| **Reference counting** | The primary reclamation strategy, performed without atomics because heaps are isolate-local. |
-| **Perceus** | Compile-time reference-count optimization (borrow inference, RC elision, allocation reuse). Planned. See [Performance](#performance). |
-| **Linear scan** | The register allocator used by the code generator. See [Performance](#performance). |
-| **MIR** | Machine IR: the target-independent IR between typing and instruction selection. See [Performance](#performance). |
-| **SJLJ** | `setjmp`/`longjmp` landing dispatch used to implement exceptions at zero steady-state cost. See [Exceptions](#exceptions). |
-| **Fuel** | A per-isolate step budget in the ICB, decremented at safepoints, used to bound runaway execution. See [Execution Policies](#execution-policies). |
-| **Capability bits** | Per-isolate bits in the ICB that gate privileged runtime operations (spawning, FFI, syscalls). See [Runtime](#runtime). |
-| **Attribute** | Compile-time metadata attached to a declaration with `:name(value)`. See [Attributes](#attributes). |
-| **Decorator** | A program transformation applied to the declaration that follows a `decorator` declaration. See [Decorators](#decorators). |
-| **Role** | An abstract, composable behavior fragment that a class `adjoin`s. See [Classes](#classes). |
-| **Profile** | A named bundle of build settings (`dev`, `release`) selected by `bkn build`. See [Commands](#commands). |
-| **Target triple** | An architecture/vendor/OS tuple such as `riscv64-unknown-linux-gnu`. See [Commands](#commands). |
-| **Edition** | A dated language version a project opts into via the manifest. See [Modules](#modules). |
-
----
-
-# Index
-
-| Topic | Where |
-|---|---|
-| ABI and calling conventions | [Functions](#functions), [FFI](#ffi), [Performance](#performance) |
-| Attributes and decorators | [Attributes](#attributes), [Decorators](#decorators) |
-| Bit-widths and native types | [Variables](#variables), [Type System](#type-system) |
-| Channels and message passing | [Concurrency](#concurrency) |
-| Classes, fields, methods, roles | [Classes](#classes) |
-| Command reference | [Toolkit](#toolkit), [Commands](#commands) |
-| Exceptions and unwinding | [Exceptions](#exceptions), [Performance](#performance) |
-| FFI and foreign calls | [FFI](#ffi) |
-| Fibers and scheduling | [Concurrency](#concurrency), [Execution Policies](#execution-policies) |
-| Formatter and linter | [Formatter](#formatter), [Linting](#linting) |
-| Grammar and notation | [Notation and Conformance](#notation-and-conformance), [Syntax](#syntax) |
-| Iterators and generators | [Iterators](#iterators) |
-| Manifest and profiles | [Modules](#modules), [Commands](#commands) |
-| Memory and garbage collection | [Type System](#type-system), [Performance](#performance) |
-| Modules and imports | [Modules](#modules) |
-| Operator precedence | [Syntax](#syntax) |
-| Resources and `defer` | [Resources](#resources) |
-| Reproducible builds | [Commands](#commands), [Bundler](#bundler) |
-| Testing and benchmarking | [Testing](#testing), [Benchmarking](#benchmarking) |
-| Unicode and strings | [UTF8](#utf8), [Syntax](#syntax) |
-| Language server | [Language Server](#language-server) |
-
-
----
-
-# APPENDIX: Future Material from spec.future2.md
-
-# The Brocken Language Specification
-
-**Document:** `docs/spec.future.md`
-**Status:** Definitive Standard Architecture & Specification
-**Author:** Sanko Robinson
-**Target Version:** v0.2.0+
-
-> **Implementation Note:** This document specifies the target language, its formal semantics, and the underlying compiler architecture. It serves as the design of record for Brocken v0.0.1 and later, unifying the conceptual language design with exact implementation details (byte layouts, IR lowerings, link-time behaviors, and target ABIs). See [`TODO.md`](../TODO.md) for the shipped-versus-outstanding checklist.
-
----
-
-# Notation and Conformance
-
-## Scope
-
-This document specifies the surface syntax, the static semantics a conforming compiler **MUST** enforce, the operational semantics, and the observable behavior of a compiled program. It dictates the memory layouts, execution machine models, calling conventions, DWARF diagnostics, and on-disk binary formats. Compliant toolchains, foreign code interop (FFI), and compiled binaries depend entirely on the invariants established here.
-
-## Normative Language
-
-The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHOULD**, **SHOULD NOT**, **RECOMMENDED**, **MAY**, and **OPTIONAL** in this document are to be interpreted as described in RFC 2119.
-
-- Text marked *informative*, or shown in a note, is explanatory and imposes no requirement.
-- All other text is **normative**.
-- Code examples are illustrative unless the surrounding text states that a behavior is required.
-
----
-
-# Development
-
-## Philosophy & Compiler Architecture
-
-### What This Compiler Does
-
-Brocken is a systems programming language with the ergonomics and expressiveness of modern Perl. The Brocken compiler parses this Perl-like syntax and compiles it Ahead-Of-Time (AOT) directly into standalone native machine code (Linux ELF, Windows PE, macOS Mach-O, and WebAssembly) for x86_64, ARM64, and RISC-V architectures.
-
-**Brocken relies on no external C runtime (libc), no GCC, and no LLVM.** Everything from the instruction encoders to the linker is written from scratch.
-
-### Core Pillars
-
-- **Zero-Dependency AOT Execution:** Output binaries are 100% standalone. I/O and threading are implemented via direct kernel system calls or linker-resolved OS-level dynamic imports.
-- **Self-Hosted Runtime (`core.brocken`):** The garbage collector, memory allocator, fiber scheduler, and channels are not written in C. They are written in Brocken using a special "Unsafe Native Subset" of the language.
-- **Share-Nothing Concurrency:** Concurrency relies on independent OS threads (Isolates) with strict thread-local heaps. Because heaps are isolated, **reference counting requires zero atomic locks**.[^rcgc]
-- **Deterministic Memory:** Memory is managed by Immediate Reference Counting utilizing an Immix Bump-Allocator[^immix] and segregated free lists. Circular references are handled by Bacon & Rajan trial deletion.[^trialdeletion]
-- **Ultra-Modern Perl Ergonomics:** Brocken adopts modern Perl idioms while shedding historical parsing ambiguities: invariant sigils, post-dereference syntax, Corinna-style classes with `ADJUST`/`DESTROY`, compile-time attributes, strict lexical scoping, and zero-cost exceptions.[^perldocs]
-
-## Installation
-
-The Brocken toolchain (`bkn`) is distributed both as a standalone, zero-dependency static binary and as an installable source distribution for toolchain development.
-
-### Standalone Toolchain Binaries
-
-```bash
-# Unix-like Platforms (Linux, FreeBSD, OpenBSD, NetBSD, macOS, illumos/Solaris)
-curl -fsSL https://brocken.dev/install.sh | sh
-
-# Windows (PowerShell 7+ / Windows Terminal)
-irm https://brocken.dev/install.ps1 | iex
-```
-
-### Installation from Source (Bootstrapping)
-
-Brocken is bootstrapped using an existing Perl 5.42+ interpreter with the `class` feature enabled.
-
-```bash
-git clone https://github.com/sanko/brocken.git
-cd brocken
-
-# Validate the host environment and execute the compiler test suite
-perl Makefile.PL
-make
-make test
-
-# Install the bootstrap compiler and the bkn driver onto PATH
-make install
-```
-
-### Verification
-
-```bash
-bkn --version
-bkn target info
-```
-
-## The Compilation Pipeline
-
-Brocken translates source code to executable machine bytes through a strictly defined pipeline.
-
-```text
-       ┌────────────────────────────────────────────────────────┐
-       │               Host Bootstrap / `bkn` Driver            │
-       │      CLI Orchestration & core.brocken Merging          │
-       └──────────────────────────┬─────────────────────────────┘
-                                  │
-                                  ▼
-       ┌────────────────────────────────────────────────────────┐
-       │               Katsuro (Compiler Frontend)              │
-       │       Regex Lexer ──▶ Pratt Parser ──▶ AST Lowering   │
-       └──────────────────────────┬─────────────────────────────┘
-                                  │ Lowered to Architecture-Agnostic SSA
-                                  ▼
-       ┌────────────────────────────────────────────────────────┐
-       │               Lindsay (Middle-End Optimizer)           │
-       │   SSA Form ──▶ Perceus RC Elision ──▶ Inlining & DCE  │
-       └──────────────────────────┬─────────────────────────────┘
-                                  │ Lowered to Architecture MIR
-                                  ▼
-       ┌────────────────────────────────────────────────────────┐
-       │                 Jenny (Backend & Linker)               │
-       │     Linear-Scan RegAlloc ──▶ Machine-Code Encoders    │
-       │       ELF64 / PE32+ / Mach-O / Wasm Writers            │
-       └──────────────────────────┬─────────────────────────────┘
-                                  │ Emits
-                                  ▼
-                 Standalone native executable or Wasm module
-```
-
----
-
-## Quick Start
-
-### 1. Initialize a Project
-
-```bash
-bkn new telemetry_daemon
-cd telemetry_daemon
-```
-
-### 2. Write Application Code
-
-Edit `src/main.brocken`:
-
-```perl
-use feature 'class';
-
-class SensorNode {
-    field u64    $id      :param;
-    field String $name    :param :reader;
-    field f64    $reading :reader = 0.0;
-
-    ADJUST {
-        die("Invalid sensor ID: cannot be zero") if $id == 0;
-    }
-
-    method sample(f64 $value) :returns(void) {
-        $reading = $value;
-    }
-
-    method is_hot() :returns(bool) {
-        return $reading >= 80.0;
-    }
-}
-
-my SensorNode $node = SensorNode->new(id => 7, name => "reactor-core");
-$node->sample(94.5);
-
-if ($node->is_hot()) {
-    say($node->name . " is running hot at " . $node->reading . "C");
-}
-```
-
-### 3. Build and Run
-
-```bash
-bkn run                   # Compile and run immediately in a temporary Isolate
-bkn build --release       # Compile an optimized standalone native binary
-ldd bin/telemetry_daemon  # Confirms no dynamic libraries are linked
-```
-
----
-
-## Environment
-
-### Target Triples
-
-A compilation target is a normalized four-part triple: $\text{Architecture} - \text{Vendor} - \text{OS} - \text{Environment}$ (`x86_64-pc-linux-gnu`, `aarch64-apple-darwin-macho`).[^triple]
-
-| Architecture | Code Generator | Binary Format | Calling Convention | Pointers |
-|---|---|---|---|---|
-| **x86_64**[^x86] | `Codegen::X86_64` | ELF64 / PE32+ / Mach-O | SysV AMD64 / Microsoft x64 / Apple x86_64 | 64-bit |
-| **AArch64**[^arm64] | `Codegen::ARM64` | ELF64 / PE32+ / Mach-O | AAPCS64 | 64-bit |
-| **RISC-V 64**[^riscv] | `Codegen::RISCV64` | ELF64 | LP64D | 64-bit |
-| **Wasm32**[^wasm] | `Codegen::Wasm` | Wasm Module | WASI Core Snapshot 1 | 32-bit (64-bit emulated)|
-
-### Register Roles and ABI Conventions
-
-The compiler maps parameters, returns, the Isolate Control Block, and the current fiber directly to hardware registers to eliminate memory indirection on hot paths.
-
-| Semantic Role | x86_64 (SysV) | x86_64 (Win64) | AArch64 (AAPCS64) | RISC-V 64 (LP64D) |
-|---|---|---|---|---|
-| **Return 0** | `rax` | `rax` | `x0` | `a0` |
-| **Return 1** | `rdx` | `rdx` | `x1` | `a1` |
-| **FP Return** | `xmm0` | `xmm0` | `v0` | `fa0` (`f10`) |
-| **Int Args 0-5** | `rdi, rsi, rdx, rcx, r8, r9` | `rcx, rdx, r8, r9` | `x0 .. x7` | `a0 .. a7` |
-| **FP Args 0-7** | `xmm0 .. xmm7` | `xmm0 .. xmm3` | `v0 .. v7` | `fa0 .. fa7` (`f10..f17`) |
-| **Frame Pointer** | `rbp` | `rbp` | `x29` | `s0` (`fp`) |
-| **Link Register** | (stack) | (stack) | `x30` (`lr`) | `ra` (`x1`) |
-| **Stack Pointer** | `rsp` | `rsp` | `sp` | `sp` |
-| **Pinned ICB** | `r14` | `r14` | `x28` | `s11` |
-| **Fiber Reg** | `r12` | `r12` | `x28` | `s11` |
-
-*(Note: On AArch64 and RISC-V 64, the fiber register and ICB register share the same hardware slot. The active Fiber Control Block retains a pointer to the Isolate Control Block via its `os_thread` field).*
-
-### Entry Point
-
-There is no special `sub main`. Top-level statements are compiled into an implicit `_BROCKEN_ENTRY`, which receives the heap base from the OS entry stub and returns the process exit status.
-
-```perl
-# This program:
-my i64 $x = 42;
-return $x;
-
-# Is equivalent to:
-sub _BROCKEN_ENTRY(ptr $__heap_base) :returns(i64) {
-    my i64 $x = 42;
-    return $x;
-}
-```
-
-The entry stub is OS-specific (it sets up the stack, the ICB, and the initial fiber) and is generated by the linker, not written in Brocken.[^linker]
-
-### Environment Variables
-
-| Variable | Description | Default |
-|---|---|---|
-| `BROCKEN_SYSROOT_AARCH64` | Path to sysroot for emulating foreign AArch64 targets under QEMU. | `undef` |
-| `BROCKEN_SYSROOT_RISCV64` | Path to sysroot for emulating foreign RISC-V targets under QEMU. | `undef` |
-| `BROCKEN_DUMP_INTERVALS` | Emits live-interval ranges and linear-scan spill decisions to `stderr`. | `0` |
-| `SOURCE_DATE_EPOCH` | Sets a fixed UNIX epoch timestamp to guarantee byte-reproducible binary output. | Host clock |
-| `BROCKEN_SKIP_PDATA` | Suppress the PE `.pdata` exception table emission. | `0` |
-
----
-
-## Configuration
-
-Project dependencies, compiler profiles, memory guarantees, and capability sandboxing live in `Brocken.toml`.
-
-```toml
-[package]
-name = "hyperion"
-version = "0.2.0"
-authors = ["Sanko Robinson <sanko@cpan.org>"]
-entry = "src/main.brocken"
-edition = "2026"
-
-[profile.release]
-opt_level = 3              # 0 = debug, 1 = size, 2 = speed, 3 = aggressive
-strip = true               # Strip local symbols and non-essential sections
-debug_level = 0            # 0 = none, 1 = line tables .. 4 = full DWARF v5
-reproducible = true        # Sort every hash traversal for bitwise-identical output
-lto = true                 # Cross-module SSA inlining and dead-code elimination
-
-[profile.debug]
-opt_level = 0
-strip = false
-debug_level = 4
-asan = false               # Memory-layout bounds checker
-stack_guard = true         # Emit prologue stack-limit checks
-
-[isolate.defaults]
-initial_fuel = 5_000_000   # Fuel decrements at entries, calls, and loop back-edges
-initial_heap = "2MB"       # First Immix block allocation
-max_heap = "512MB"         # Exceeding this raises ERR_OOM
-stack_budget = "2MB"       # Guard runway below the hardware stack pointer
-
-[capabilities]
-fs_read = true             # Permit filesystem reads
-fs_write = false           # Deny filesystem writes
-net = true                 # Permit socket operations
-system = false             # Forbid process spawns
-ffi = false                # Forbid raw syscall / dynamic library loading
-```
-
----
-
-# Fundamentals
-
-## 1. Syntax
-
-Brocken modernizes Perl semantics while stripping out historical parsing ambiguities, type ambiguity, and irregular grammatical forms.
-
-### Lexical Conventions & Source Position
-
-- **Character Set:** Source files must be valid UTF-8. A Byte Order Mark (BOM) is permitted but ignored.
-- **Identifiers:** Match `/[a-zA-Z_][a-zA-Z0-9_]*/` and are case-sensitive. Fully qualified namespaces use `::`.
-- **Separators:** Statements terminate with a semicolon `;`. Newlines do not terminate statements.
-- **Blocks:** Curly braces `{ ... }` delimit scope.
-- **Comments:** `#` runs to end-of-line.
-- **Pod6 Documentation:** Raku-style Pod6 is built natively into the parser. Paragraph blocks (`=begin ... =end`) are preserved in the AST. Declarator blocks attached to definitions via `#|` are exposed via the LSP server.
-- **Source Directives:** A `# line "file" N C` directive overrides the reported source file, line, and column for all subsequent tokens, allowing generated code or macros to attribute themselves to their origin source.
-
-### The Keyword Dictionary
-
-Keywords are reserved and **MUST NOT** be used as identifiers. Because Brocken maps closely to Perl semantics but strictly enforces AOT types, its keyword list is exhaustive. *(Note: `has` has been completely removed in favor of `field`)*.
-
-#### Declarations & Scoping
-* `my` — Lexical variable declaration, scoped to the enclosing block.
-* `our` — Package-scoped global variable, placed in `.data`.
-* `state` — Persistent lexical variable, initialized exactly once.
-* `const` — Immutable compile-time constant, emitted into `.rodata`.
-* `type` — Compile-time type alias.
-* `sub` — Subroutine declaration.
-* `package` — Declares the current namespace compilation unit.
-* `use`, `require` — Module and pragma inclusion.
-
-#### Control Flow & Iteration
-* `if`, `elsif`, `else` — Standard conditional branching.
-* `unless` — Inverted conditional (`if (!cond)`).
-* `while`, `until` — Standard and inverted loop constructs.
-* `for`, `foreach` — Iteration constructs over ranges, arrays, and iterators.
-* `next` — Jump to the next iteration of the enclosing loop.
-* `last` — Immediately terminate and exit the enclosing loop.
-* `redo` — Re-execute the current loop iteration without evaluating the condition.
-* `return` — Exit a subroutine or method, yielding a value or tuple.
-* `match` — Pattern matching sequence (lowers to type-tag checks and unbox operations).
-* `exit` — Terminate the process (lowers directly to the OS syscall).
-
-#### Object Orientation
-* `class` — Begins a Corinna-style class definition.
-* `role` — Defines an abstract, composable behavior fragment.
-* `adjoin` — Structural role composition (flattens a role into a class).
-* `method` — Declares a subroutine bound to an instance (`$self`).
-* `field` — Encapsulated instance state slot.
-* `ADJUST` — Post-construction initialization phaser.
-* `DESTROY` — Deterministic finalization phaser.
-* `__CLASS__` — Pseudo-constant evaluating to the current class symbol.
-* `__PACKAGE__` — Pseudo-constant evaluating to the current package name.
-* `package` — Namespace declaration setting the package for subsequent declarations (`package NAME;` or `package NAME { ... }`; optionally takes a version literal recorded as module metadata). Names already containing `::` are absolute.
-
-#### Concurrency & Asynchrony
-* `isolate` — Allocates a share-nothing OS thread with a disjoint Immix heap.
-* `fiber` — Allocates a cooperative green thread (Coroutine).
-* `yield` — Suspends fiber execution, handing a value to the resumer.
-* `transfer` — Resumes a fiber, passing a value to its pending yield.
-* `async`, `await` — Syntactic sugar over `fiber` and `transfer` for promise resolution.
-
-#### Exceptions & Resources
-* `try` — Establishes a `jmp_buf` landing dispatcher.
-* `catch` — Intercepts and binds a thrown exception payload.
-* `finally` — Guaranteed execution block on any exit path.
-* `throw`, `die` — Emits an exception payload and triggers an unwind.
-* `defer` — Enqueues a block to execute at the end of the lexical scope.
-
-#### Logical & Type Operators
-* `and`, `or`, `not`, `xor` — Low-precedence logical operators.
-* `as` — Explicit static type cast.
-
-#### Pseudo-Functions & Built-ins
-* `want` — Queries the calling context (returns `scalar`, `list`, or `void`).
-* `length` — Returns the character/element count of a string or array.
-* `map`, `grep` — Applies an expression or filter over a list.
-* `say`, `print` — Flushes stringified output to stdout.
-
-*(Note: Native types like `i64`, `f32`, and managed types like `Int`, `Any` are reserved identifiers in the Type namespace, but not strict keywords).*
-
-### Grammar Specification (EBNF)
-
-```ebnf
-Program         ::= Declaration* Statement* EOF ;
-
-Declaration     ::= ClassDecl | SubDecl | PackageDecl | UseDecl | DecoratorDecl ;
-
-ClassDecl       ::= 'class' Ident ( Version )? ( ClassAttr )* '{' ClassBody '}' ;
-ClassBody       ::= ( FieldDecl | MethodDecl | AdjustDecl | DestroyDecl )* ;
-FieldDecl       ::= 'field' Type ( Sigil | '[' Type ';' Const ']' Sigil ) Ident
-                    ( FieldAttr )* ( FieldInit )? ';' ;
-FieldInit       ::= ( '=' | '//=' | '||=' ) Expr ;
-MethodDecl      ::= 'method' Ident Signature ( MethodAttr )* Block ;
-AdjustDecl      ::= 'ADJUST' Block ;
-DestroyDecl     ::= 'DESTROY' Block ;
-
-SubDecl         ::= 'sub' Ident Signature ( SubAttr )* Block ;
-Signature       ::= '(' ( ParamList )? ')' ;
-ParamList       ::= Param ( ',' Param )* ;
-Param           ::= ( ':' )? Type Sigil Ident ( '=' Expr )? ;
-
-Statement       ::= VarDecl | AssignStmt | IfStmt | WhileStmt | ForStmt
-                  | ReturnStmt | ThrowStmt | TryCatchStmt | LoopControlStmt
-                  | DeferStmt | MatchStmt | ExprStmt | Block | ';' ;
-
-VarDecl         ::= 'my' ( Type )? Sigil Ident ( ( '=' | '//=' | '||=' ) Expr )? ';'
-                  | 'my' '(' TargetList ')' '=' Expr ';' ;
-AssignStmt      ::= Target ( '=' | '+=' | '-=' | '*=' | '/=' | '//=' | '||=' ) Expr ';' ;
-Target          ::= Var | FieldAccess | DerefExpr | IndexExpr ;
-
-IfStmt          ::= 'if' '(' Expr ')' Block ( 'elsif' '(' Expr ')' Block )* ( 'else' Block )? ;
-WhileStmt       ::= 'while' '(' Expr ')' Block ;
-ForStmt         ::= ( 'for' | 'foreach' ) 'my' ( '(' ( Type )? Sigil Ident ( ',' ( Type )? Sigil Ident )* ')' | ( Type )? Sigil Ident ) '(' Expr ')' Block ;
-ReturnStmt      ::= 'return' ( ExprList )? ';' ;
-ThrowStmt       ::= ( 'throw' | 'die' ) Expr ';' ;
-TryCatchStmt    ::= 'try' Block ( 'catch' '(' Sigil Ident ')' Block )? ( 'finally' Block )? ;
-LoopControlStmt ::= ( 'last' | 'next' | 'redo' ) ';' ;
-DeferStmt       ::= 'defer' Block ;
-
-Expr            ::= BinaryExpr | UnaryExpr | PrimaryExpr ;
-PrimaryExpr     ::= Const | Var | CallExpr | MethodCall | ConstructExpr | ParenExpr | Lambda ;
-Lambda          ::= 'sub' Signature Block | 'method' Signature Block ;
-```
-
-### Operator Precedence Matrix
-
-Operators are parsed via Pratt top-down precedence. From highest precedence (Level 1) to lowest (Level 20):
-
-| Level | Operator | Fixity | Associativity | Description |
-|---|---|---|---|---|
-| **1** | `->` `->[]` `->{}` `->$*` `->@*` `->%*` | Postfix | Left | Dereference, invocation, indexing |
-| **2** | `++` `--` | Postfix | Non-assoc | Post-increment / decrement |
-| **3** | `**` | Binary | Right | Exponentiation |
-| **4** | `!` `~` `\` `+` `-` | Prefix | Right | Logical/bitwise NOT, ref-take, unary signs |
-| **5** | `=~` `!~` | Binary | Left | Pattern binding |
-| **6** | `*` `/` `%` `x` | Binary | Left | Multiplicative, remainder, repetition |
-| **7** | `+` `-` `.` | Binary | Left | Additive, string concatenation |
-| **8** | `<<` `>>` | Binary | Left | Shifts (Logical/Arithmetic selected by type signedness) |
-| **9** | `<` `>` `<=` `>=` `lt` `gt` `le` `ge` | Binary | Left | Relational comparisons |
-| **10** | `==` `!=` `<=>` `eq` `ne` `cmp` | Binary | Left | Equality and three-way comparisons |
-| **11** | `&` | Binary | Left | Bitwise AND |
-| **12** | `\|` `^` | Binary | Left | Bitwise OR / XOR |
-| **13** | `&&` | Binary | Left | Short-circuit AND |
-| **14** | `\|\|` `//` | Binary | Left | Short-circuit OR, defined-or |
-| **15** | `..` `...` | Binary | Non-assoc | Range operator, flip-flop |
-| **16** | `? :` | Ternary | Right | Conditional ternary evaluation |
-| **17** | `=` `+=` `-=` `*=` `/=` `//=` `\|\|=` | Binary | Right | Assignment and compound assignment |
-| **18** | `not` | Prefix | Right | Low-precedence logical NOT |
-| **19** | `and` | Binary | Left | Low-precedence logical conjunction |
-| **20** | `or` `xor` | Binary | Left | Low-precedence logical disjunction |
-
----
-
-## 2. Variables & Sigils
-
-### Invariant Sigils
-
-Unlike older versions of Perl where sigils change based on context, Brocken enforces **invariant sigils**. They denote the architectural container and never mutate based on evaluation context, indexing, or dereference target.
-
-| Sigil | Container | Element Access | Reference | Full Deref |
-|---|---|---|---|---|
-| `$` | Scalar / Native primitive / Object ptr | `$x` | `\$x` | `$ref->$*` |
-| `@` | Sequential indexed array | `@arr[0]` | `\@arr` | `$ref->@*` |
-| `%` | Associative dictionary | `%map{"key"}` | `\%map` | `$ref->%*` |
-
-```perl
-# Arrays keep their @ sigil on element access
-my @numbers = (10, 20, 30);
-my i64 $first = @numbers[0];     # Correct
-@numbers[1] = 25;                # Direct mutation
-
-# Hashes keep their % sigil on element access
-my %config = (host => "localhost", port => 8080);
-my String $host = %config{"host"};
-```
-
-### Postfix Dereferencing (`postderef`)
-
-Brocken strictly uses postfix dereferencing. Traditional circumfix/prefix dereferencing (`$$ref`, `@$ref[0]`) is invalid.
-
-```perl
-my $arr_ref  = [ 10, 20, 30 ];
-my $hash_ref = { name => "Alice", age => 30 };
-my $scalar_ref = \"Hello";
-
-say( $arr_ref->[0] );         # Element: 10
-say( $hash_ref->{"name"} );   # Element: "Alice"
-say( $scalar_ref->$* );       # Scalar deref: "Hello"
-
-# Full container dereferencing
-foreach my $val ( $arr_ref->@* ) { say($val); }
-my @keys = $hash_ref->%*;
-```
-
-### MUMPS-Style Naked References
-
-When traversing deeply nested associative structures, postfix navigation avoids repetitive root qualification. The compiler reduces these to chained $GEP$ (GetElementPtr) lookups:
-
-```perl
-my $user_ref = \%database{"users"}{"104"};
-
-# Naked dereferencing directly into child leaves:
-my String $name  = $user_ref->{"profile"}{"name"};
-my i64    $login = $user_ref->{"security"}{"last_login"};
-```
-
----
-
-## 3. Type System & Nullability
-
-Brocken maintains a strict syntactic and physical separation between **unboxed raw machine types** (lowercase) and **managed fat scalars** (Capitalized).
-
-```text
-                          Type Universe
-                                │
-          ┌─────────────────────┴─────────────────────┐
-          ▼                                           ▼
- Unboxed Machine Types                       Managed Fat Scalars
- (Zero-overhead registers)                (16-byte Immix Fat Scalar)
- - i8 .. i128 (Signed Ints)               - Any
- - u8 .. u128 (Unsigned Ints)             - Int, Float, Bool
- - f32, f64 (IEEE Floats)                 - String
- - bool (i1)                              - Array, Hash
- - ptr (64-bit Address)                   - Class Objects
-```
-
-### Unboxed Machine Types (The Unsafe Subset)
-
-Enabled via `use feature 'brocken_native_types';`, these types bypass Fat Scalar overhead and do not participate in reference counting. They live directly in CPU registers or raw stack slots.
-
-* `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `i128`, `u128` (Integers)
-* `f32`, `f64` (IEEE 754 Floating Point)
-* `bool` (Native boolean, `1` or `0`)
-* `ptr` (Opaque 64-bit machine pointer)
-* `int` (Alias for `i64` on all current targets)
-
-**Nullability:** Unboxed machine types **cannot be `undef`**. If uninitialized, they default to `0`, `0.0`, or `false`.
-
-### Signedness & Lowering
-
-The `Brocken::Lindsay::IR::Type` carries a `signed` property. Addition and logical operations ignore it (they execute identically at the bit level), but right-shifts and division rely on this static typing to emit arithmetic vs. logical opcodes:
-- `>>` on `i64` emits `ashr` (Arithmetic shift, sign-extending).
-- `>>` on `u64` emits `lshr` (Logical shift, zero-extending).
-- `/` on `i64` emits `sdiv`. `/` on `u64` emits `udiv`.
-- `sext` (sign-extend) vs `zext` (zero-extend) when widening.
-
-### Managed Fat Scalars (`Any`)
-
-Variables declared without an explicit type default to `Any`, a 128-bit (16-byte) tagged value on the thread-local Immix heap.[^fatscalar]
-
-```text
- 0                   1                   2                   3
- 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|       Reference Count         |    GC Flags   |   Type Tag    |
-|            (u16)              |     (u8)      |     (u8)      |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                       Auxiliary / Length                      |
-|                             (u32)                             |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |
-|                        Payload Bits                           |
-|                       (u64 / f64 / ptr)                       |
-|                                                               |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-```
-
-#### Field Definitions:
-- **`Reference Count (bits 0..15)`:** 16-bit unsigned integer. Saturating arithmetic: incrementing past `0xFFFF` ($65,535$) pins the object permanently, exempting it from reclamation.
-- **`GC Flags (bits 16..23)`:**
-  - `Bit 0 [0x01]:` **Suspect** (Object queued for cycle detection).
-  - `Bit 1 [0x02]:` **Buffered** (Object currently present in ICB suspect ring).
-  - `Bit 2 [0x04]:` **Leaf** (Contains no outbound pointers; exempt from scan).
-  - `Bits 3..4 [0x18]:` **Bacon & Rajan Color**:
-    - `00b` = White (Candidate for reclamation)
-    - `01b` = Gray (Reachable, currently under traversal)
-    - `10b` = Purple (Suspected root of cyclic garbage)
-    - `11b` = Black (Confirmed live and fully traced)
-- **`Type Tag (bits 24..31)`:**
-  - `0x00:` Undef / Null
-  - `0x01:` Boxed Integer (`i64`)
-  - `0x03:` Boxed Float (`f64`)
-  - `0x04:` Raw Address (`ptr`)
-  - `0x05:` Dynamic Variant Container
-  - `0x06:` i128 (Planned)
-  - `0x07:` List Container (Points to a 16-byte aligned array slab)
-  - `0x08:` Hash Container (Points to an open-addressing table)
-
-**Nullability:** Managed containers **default to `undef`** (Type Tag 0, null payload).
-
-### `undef` and `defined`
-
-- **As a Value Literal:** `$var = undef;` resets a managed variable to the undefined state and drops the refcount of its previous value.
-- **As a Mutator Builtin:**
-  - `undef($var);` (Same as `$var = undef;`)
-  - `undef(@arr);` (Empties the array, decrefs all elements)
-  - `undef(%hash);` (Empties the hash, decrefs all keys/values)
-- **The `defined` Builtin:** `if (defined $var) { ... }` checks if a managed container has a Type Tag `!= 0`.
-
-### Coercion and Unboxing Mechanics
-
-- `unbox_i64(ptr)`: Inspects Type Tag. If `Float`, truncates the payload float toward zero. If `Int`, returns payload directly.
-- `unbox_f64(ptr)`: If tag is `Int`, converts payload integer to double. If `Float`, returns directly.
-- `box(val)`: Allocates 16-bytes via `bump_alloc`, writes the tag, stores value in payload slot.
-
----
-
-## 4. Operators, Strings & Truthiness
-
-### 4.1 Truthiness Rules (Perl Semantics)
-
-In Brocken, exactly four conditions evaluate to **false**:
-1. `0` (Integer `0` or Float `0.0`)
-2. `"0"` (String)
-3. `""` (Empty string)
-4. `undef` (Null pointer / Uninitialized managed variable)
-
-All other values including `0.5`, `-1`, `"00"`, `"false"`, and any object pointer evaluate to **true**.
-When a dynamic `Any` variable is evaluated in a conditional (`if ($x)`), the compiler invokes a runtime helper `is_truthy(ptr)` that enforces these exact rules without blindly truncating payloads.
-
-### 4.2 Stringification
-
-The `say()`, `print()`, and concatenation (`.`) operators automatically stringify values.
-- `Int` and `i64` invoke the `i64_to_str` runtime helper.
-- `Float` and `f64` invoke `sprintf("%f")` (or equivalent runtime float-to-string helper).
-- `Bool` stringifies to `"1"` or `""`.
-- Classes and Arrays stringify to `"ClassName=ptr:0x..."` unless the class implements a custom stringify method.
-
-### 4.3 String Interpolation (Strict)
-
-To prevent grammatical ambiguity and eliminate arbitrary-lookahead lexer hacks, Brocken strictly enforces interpolation rules inside double quotes (`"..."`):
-
-1. **Scalars interpolate:** `say("Hello, $name!");`
-2. **Disambiguated Scalars:** `say("Total: ${count}kg");`
-3. **Container Elements interpolate:** `say("Item: @arr[0]");` and `say("Value: %map{key}");`
-4. **Method calls DO NOT interpolate:**
-   ```perl
-   # The following DOES NOT call ->x()!
-   say("Point: ($pt->x)"); # Prints literally: "Point: (Point=ptr:0x1234->x)"
-   ```
-   *Method calls must be concatenated explicitly using the `.` operator:*
-   ```perl
-   say("Point: (" . $pt->x . ")");
-   ```
-
-### 4.4 Auto-Increment (`++`) and Decrement (`--`)
-
-Brocken supports numeric pre- and post-increment/decrement (`$i++`, `--$i`).
-
-**Magical String Increment (Perl 5 Compatibility):**
-If `++` is applied to a String, Brocken uses Perl's ASCII-carry increment rules:
-- Applies strictly to strings matching `/^[a-zA-Z]*[0-9]*\z/` (e.g., `"az"++` $\rightarrow$ `"ba"`, `"99"++` $\rightarrow$ `"100"`).
-- If the string contains non-ASCII characters or symbols, it falls back to numeric coercion (the string becomes numeric `0`, and `0++` becomes `1`).
-- String decrement (`--`) is **never magical**. It always coerces to numeric and subtracts 1.
-
-### 4.5 Ranges (`..`)
-
-The range operator generates sequences. When used directly in a `for` loop header:
-```perl
-for my $i (0 .. 1000) { ... }
-```
-The compiler optimizes this into a **zero-allocation induction loop** (`$i = 0; while ($i <= 1000) { ... $i++; }`) rather than allocating a 1000-element array in memory.
-
-### 4.6 Compound Assignment
-
-Brocken evaluates target addresses exactly once during compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `.=`).
-```perl
-%map{"total"} += 5; # The hash key "total" is looked up only once.
-```
-
-### 4.7 Defined-or and Logical-or (`//`, `//=`, `||=`)
-
-`//` is the defined-or operator: it yields its left operand when that is **defined** and its right operand otherwise. Like `&&` and `||`, `//` is **eager**: both operands are evaluated, there is no short-circuit.
-
-```perl
-my $first = $earnings // $reserve // 0;   # the first of the three that is defined
-```
-
-`//=` (defined-or assign) and `||=` (logical-or assign) are the corresponding assignments. Both keep the value
-already in the slot when that value counts as "present" and store the right operand otherwise, but they differ in what
-"present" means:
-
-* `//=` fires when the slot is **undefined** — for a `ptr` or an untyped `Any` that is a null pointer / null box. A
-  native `int`/`float`/`bool` can never be undefined, so `//=` on one has no test to make and degrades to a plain `=`
-  store.
-* `||=` fires when the slot is **false**: a native `0` / `0.0`, or a null `ptr` / `Any`. On an `Any` box, `||=` currently
-  tests the box pointer for null only, so a *boxed* `0` is not yet treated as false.
-
-**$\mu$-State Preservation (Defined-Or Evaluation):**
-
-$$\frac{\langle e_1, \sigma, \mu \rangle \Downarrow \langle v_1, \sigma_1, \mu_1 \rangle \quad v_1 \neq \mathbf{null} \wedge \text{Tag}(v_1) \neq 0}{\langle e_1 \mathbin{/\!\!/} e_2, \sigma, \mu \rangle \Downarrow \langle v_1, \sigma_1, \mu_1 \rangle}$$
-
-$$\frac{\langle e_1, \sigma, \mu \rangle \Downarrow \langle v_1, \sigma_1, \mu_1 \rangle \quad (v_1 = \mathbf{null} \vee \text{Tag}(v_1) = 0) \quad \langle e_2, \sigma_1, \mu_1 \rangle \Downarrow \langle v_2, \sigma_2, \mu_2 \rangle}{\langle e_1 \mathbin{/\!\!/} e_2, \sigma, \mu \rangle \Downarrow \langle v_2, \sigma_2, \mu_2 \rangle}$$
-
----
-
-## 5. Containers & Built-in Functions
-
-Hashes and Arrays are not objects; they are manipulated via built-in keywords.
-
-### 5.1 Arrays
-- `push @arr, $val` (Appends, returns new length)
-- `pop @arr` (Removes and returns last element)
-- `shift @arr` (Removes and returns first element)
-- `unshift @arr, $val` (Prepends, returns new length)
-
-### 5.2 Hashes (O(1) Linear Probing)
-Hashes in `core.brocken` use an **O(1) Open Addressing with Linear Probing** architecture.[^hashing]
-- Capacity is always a power of two.
-- Non-string keys (integers, objects) are automatically stringified upon insertion.
-- **Ownership:** Hashes take ownership (`incref`) of stored values.
-- **Destruction:** Hash destruction recursively `decref`s all stored keys and values.
-
-**Hash Builtins:**
-- `keys %hash` (Returns a list of string keys)
-- `values %hash` (Returns a list of values)
-- `exists %hash{"key"}` (Returns `bool`)
-- `delete %hash{"key"}` (Removes the entry and returns the deleted value)
-
-### 5.3 Pattern Matching (`match`)
-
-*(Planned)* `match` lowers to a sequence of type-tag checks, conditional branches, and unbox operations.
-
----
-
-## 6. Functions
-
-Subroutines are declared with `sub` and enforce strictly typed signatures.
-
-### 6.1 Static Typing Judgements
-
-Static semantics use formal mathematical deduction ($\Gamma \vdash e : \tau$). Let $\Gamma = (\text{Vars} \to \text{Type}) \times (\text{Classes} \to \text{ClassDef}) \times \text{CapMask}$:
-
-$$
-\frac{\Gamma(x) = \tau}{\Gamma \vdash x : \tau}\;[\text{Var}]
-\qquad
-\frac{\Gamma \vdash e_1 : \text{i64} \quad \Gamma \vdash e_2 : \text{i64}}{\Gamma \vdash e_1 + e_2 : \text{i64}}\;[\text{IntAdd}]
-$$
-
-$$
-\frac{\Gamma \vdash e_1 : \tau \quad \Gamma[x \mapsto \tau] \vdash e_2 : \tau'}{\Gamma \vdash (\text{my } \tau\ x = e_1;\ e_2) : \tau'}\;[\text{Let}]
-\qquad
-\frac{\Gamma \vdash f : (\tau_1,\dots,\tau_n) \to (\sigma_1,\dots,\sigma_m) \quad \Gamma \vdash a_i : \tau_i}{\Gamma \vdash f(a_1,\dots,a_n) : (\sigma_1,\dots,\sigma_m)}\;[\text{Call}]
-$$
-
-### 6.2 Zero-Allocation Register Tuples
-
-When a subroutine returns multiple values, they are mapped to hardware architecture registers. No heap allocation occurs.
-
-$$
-\frac{\Gamma \vdash e_i : \tau_i \quad i \in \{1,\dots,k\} \quad k \le |\text{ArchRegs}_{\text{ret}}|}{\Gamma \vdash (e_1, \dots, e_k) \Rightarrow \text{RegTuple}(\vec{r}_k, \vec{e}_k) : \prod_{i=1}^k \tau_i}
-$$
-
-```perl
-sub divide(i64 $num, i64 $denom) :returns(i64, bool) {
-    if ($denom == 0) {
-        return (0, false); # mapped directly to RAX, RDX
-    }
-    return ($num / $denom, true);
-}
-```
-
-### 6.3 Parameters (Defaults & Named)
-
-Positional parameters may define expression defaults evaluated at the call site in caller scope. Parameters prefixed with `:` are passed by name via `=>`.
-
-```perl
-sub configure(String $host, i64 $port = 8080, :bool $tls = false) :returns(ptr) { ... }
-
-my ptr $c1 = configure("127.0.0.1");                # port=8080, tls=false
-my ptr $c2 = configure("127.0.0.1", 80, tls=>true); # port=80, tls=true
-```
-
-### 6.4 Closures & Environment Records
-
-A subroutine capturing no outer lexicals lowers to a bare function pointer (`.text`). A capturing subroutine allocates an Immix-managed **Environment Record**, passed via a hidden pointer and governed by Caller-Borrows rules.
-
----
-
-## 7. Classes
-
-Brocken implements true encapsulation via Corinna-style classes (`use feature 'class'`).
-
-### 7.1 Fields, Attributes, and Constructors
-
-```perl
-class BankAccount {
-    field u64    $account_id :param;
-    field String $owner_name :param :reader;
-    field i64    $balance    :reader = 0;
-    field bool   $is_frozen  = false;
-
-    ADJUST {
-        die("Invalid account ID: cannot be zero") if $account_id == 0;
-    }
-
-    method deposit(i64 $amount) :returns(i64) {
-        die("Account is frozen") if $is_frozen;
-        die("Amount must be positive") if $amount <= 0;
-        $balance += $amount;
-        return $balance;
-    }
-
-    DESTROY {
-        # Execution guaranteed natively when Reference Count drops to 0
-    }
-}
-```
-
-`Class->new(...)` is synthesized from `:param` fields. The compiler strips **exactly one** leading underscore from field names to generate default public accessors:
-- `field $_timeout :param;` $\Rightarrow$ `new(timeout => 30)`
-- `field $_timeout :reader;` $\Rightarrow$ `$obj->timeout()`
-- `field $_timeout :writer;` $\Rightarrow$ `$obj->set_timeout(60)`
-- `field $__private :reader;` $\Rightarrow$ `$obj->_private()` (one underscore kept)
-
-A field may also hold several values. `field [T; N] $name` reserves `N` elements of `T` inline in the object, read in the class as `@name[i]` and outside it as `$obj->name[i]`; `field T @name` is a single pointer slot whose elements live elsewhere; and `field T %name` is an opaque pointer slot for hash data.
-
-### 7.2 Field Attributes Dictionary
-
-| Attribute | Parameter | Semantics |
-|---|---|---|
-| `:param` | None or `(name)` | Exposes the field as a constructor argument. |
-| `:reader` | None or `(name)` | Synthesizes a getter method `$obj->name()`. |
-| `:writer` | None or `(name)` | Synthesizes a chaining setter `$obj->set_name($v)` returning `$self`. |
-| `:accessor` | None or `(name)` | Combines a reader with a chaining writer. |
-| `:weak` | None | Stores the pointer without incrementing RC, breaking cyclic graphs. |
-
-### 7.3 Component Pascal Role Flattening
-
-To support complex composition without interface dispatch tables (vtable indirection), Brocken uses **Structural Role Flattening**.
-
-When a class consumes a role (`adjoin`), the Katsuro frontend inlines the role's field ASTs and method ASTs directly into the class prior to lowering into Lindsay SSA IR. This preserves static direct dispatch with zero indirect branch overhead.
-
-```perl
-role Serializable {
-    method to_json() :returns(String) { ... }
-}
-
-class PremiumAccount :isa(BankAccount) {
-    adjoin Serializable; # Flattens to_json directly into PremiumAccount
-    field i64 $credit_limit :param = 1000;
-}
-```
-
-### 7.4 Static Ancestor Resolution
-
-Single inheritance is declared via `:isa(ParentClass)`. Method dispatch is resolved **statically** AOT. There is no vtable.
-
-```perl
-class SecureRequest :isa(HTTPRequest) {
-    method send_response(i64 $status, String $body) :returns(bool) {
-        say("Encrypting...");
-        return $self->SUPER::send_response($status, $body);
-    }
-}
-```
-
-### 7.5 Destructor (`DESTROY`) Semantics
-
-1. **Automatic Trigger:** When `decref` drops a class instance's refcount to 0, `ClassName::DESTROY($self)` executes immediately.
-2. **Cascading Field Teardown:** After `DESTROY` finishes, the compiler automatically emits hidden teardown code to `decref` all fields containing managed types.
-3. **Destructor Panics:** Throwing an unhandled exception inside `DESTROY` during stack unwinding is illegal and triggers a hard runtime abort.
-
-### 7.6 Physical Instance Memory Layout
-
-A class instance is a contiguous memory region allocated via the Immix bump allocator. Subclass fields append directly after superclass fields. Field index offsets are hardcoded by GEP instructions during compilation.
-
-```text
-Offset  Size  Field
---------------------------------------------------------------------------------
- 0      2     Reference Count (u16, saturated at 65535 = pinned)
- 2      1     GC Flags (Cycle suspect, Buffered, Leaf, BRC color)
- 3      1     Type Tag (Tag 4 = Class)
- 4      4     Auxiliary: class id (u32, 0 for a boxed ptr)
- 8      8     Superclass field: $account_id (u64)
-16      8     Superclass field: $owner_name (Managed string ptr)
-24      8     Superclass field: $balance (i64)
-32      1     Superclass field: $is_frozen (bool)
-33      7     Alignment padding
-40      8     Subclass field:   $credit_limit (i64)
-Total: 48 bytes (Strictly 8-byte natural aligned)
-```
-
----
-
-## 8. Modules
-
-A unit of compilation defines a namespace mapped directly to a file on disk.
-
-```perl
-package Codec::Base64 1.0.0;
-
-sub encode(ptr $src, i64 $len) :export :returns(String) { ... }
-```
-
-### Link-Time Dead Code Elimination (Tree-Shaking)
-
-During the Lindsay SSA compilation pass, unexported subroutines and uninstantiated classes that have no active references are fully pruned from the intermediate representation, generating minimal binaries.
-
----
-
-## 9. Attributes
-
-Attributes provide compile-time directives to the parser, middle-end, and code generator.
-
-### Subroutine Attributes
-- `:returns(Type, ...)`: Defines return types or multi-register tuples.
-- `:inline`: Requests mandatory inlining into caller blocks during IR lowering.
-- `:noinline`: Forbids inlining (useful for diagnostic boundaries).
-- `:pure`: Guarantees absence of memory side effects, eligible for CSE.
-- `:export`: Emits the function symbol into the binary dynamic symbol table (`.dynsym` / `.edata`) for C ABI interoperability.
-
-### Variable Attributes
-- `:aligned(N)`: Enforces N-byte memory alignment (essential for SIMD registers).
-- `:const`: Asserts single assignment; mutation triggers a compile-time diagnostic.
-- `:weak`: Declares a non-owning local, like a `:weak` field (see 7.4).
-
----
-
-## 10. Decorators
-
-Decorators provide syntactic macro wrappers evaluated at compile time.
-
-```perl
-decorator timed(Sub $target) {
-    return sub (*@args) {
-        my i64 $start = Brocken::monotonic_clock();
-        my @res = $target->(@args);
-        my i64 $elapsed = Brocken::monotonic_clock() - $start;
-        say("Execution of " . $target->name . " took ${elapsed}ns");
-        return @res;
-    };
-}
-
-@timed
-sub execute_matrix_multiplication(ptr $a, ptr $b) :returns(ptr) { ... }
-```
-
----
-
-# Advanced
-
-## 11. Concurrency
-
-Brocken implements a dual-layer concurrency architecture modeled after Hoare’s CSP and Plan 9’s Alef: heavy **Isolates** (OS threads with strictly isolated heaps) and lightweight **Fibers** (cooperative green threads multiplexed inside an Isolate).
-
-```text
-┌─────────────────────────────────────────────────────────────┐
-│                         ISOLATE 1                           │
-│  OS Thread (pthread / CreateThread)                         │
-│  Pinned fiber register (r12 / x28 / s11) -> FCB             │
-│  Thread-Local Immix Heap (zero-lock reference counting)     │
-│                                                             │
-│   ┌──────────────┐   ctx_swap    ┌──────────────┐           │
-│   │   Fiber A    │ <===========> │   Fiber B    │           │
-│   │ Stack (64KB) │               │ Stack (64KB) │           │
-│   └──────────────┘               └──────────────┘           │
-└──────────────────────────────┬──────────────────────────────┘
-                               │
-                Bounded CCB Ring Buffer Channel
-             Deep-copy across the isolate boundary
-                               │
-┌──────────────────────────────┴──────────────────────────────┐
-│                         ISOLATE 2                           │
-│  Disjoint Immix Heap and Isolate Control Block              │
-└─────────────────────────────────────────────────────────────┘
-```
-
-### 11.1 Isolates (Share-Nothing OS Threads)
-
-An **Isolate** represents an independent OS thread (`pthread_create` / `CreateThread`).
-- **Zero-Lock Refcounting:** Because heaps are physically disjoint, reference counting operations (`incref`/`decref`) execute as simple load-modify-store sequences without bus locks or atomic intrinsics (`LOCK CMPXCHG`).
-- **Hardware Pinned ICB:** The address of the Isolate Control Block is pinned permanently to a dedicated CPU register: `r14` (x86_64), `x28` (AArch64), `s11` (RISC-V).
-
-```perl
-my ptr $iso = isolate(sub () {
-    say("Executing inside an isolated OS thread");
-});
-isolate_join($iso);
-```
-
-### 11.2 Fibers (Cooperative Coroutines)
-
-A **Fiber** is an M:N user-space coroutine with an independent 64 KiB execution stack. Fibers yield execution cooperatively using the architecture-specific `ctx_swap` sequence.
-
-```perl
-my ptr $fib = fiber(sub ($val) {
-    say("Fiber step 1: $val");
-    yield($val * 2);
-    say("Fiber step 2");
-    return 42;
-});
-
-my i64 $res1 = transfer($fib, 10); # Prints step 1, returns 20
-my i64 $res2 = transfer($fib, 0);  # Prints step 2, returns 42
-```
-
-### 11.3 Context Switch Mechanics (`ctx_swap`)
-
-A Fiber context switch avoids OS kernel traps. It compiles directly to an inline register spill-and-restore sequence targeting the active **Fiber Control Block (FCB)**.
-
-**x86_64 Machine Code Sequence:**
-```nasm
-mov  r11, rsp                  ; Capture current SP
-mov  [r12 + 0],  rbx           ; Spill Callee-saved to current FCB (r12)
-mov  [r12 + 8],  rbp
-mov  [r12 + 24], r13
-mov  [r12 + 32], r14
-mov  [r12 + 40], r15
-mov  [r12 + 48], r11           ; FCB.saved_sp
-lea  r10, [rip + .resume_label]
-mov  [r12 + 64], r10           ; Save target PC
-mov  r12, rdi                  ; SWAP: Load Target FCB pointer into r12
-mov  r10, [r12 + 64]           ; Load Target PC
-mov  rbx, [r12 + 0]            ; Restore Callee-saved from Target FCB
-mov  rbp, [r12 + 8]
-mov  r13, [r12 + 24]
-mov  r14, [r12 + 32]
-mov  r15, [r12 + 40]
-mov  rsp, [r12 + 48]           ; Restore Hardware SP
-jmp  r10                       ; Resume target fiber execution
-.resume_label:
-```
-
-### 11.4 Channels (CSP)
-
-Channels are typed, synchronized, bounded ring buffers (`chan_create`, `chan_send`, `chan_recv`). Every aggregate value crossing an isolate boundary is automatically deep-copied into the receiving Isolate's local Immix heap to preserve thread-local heap invariants. Pointers into another isolate's heap **MUST NOT** be observed.[^csp]
-
----
-
-## 12. Exceptions
-
-Exceptions utilize zero-cost landing dispatchers managed through `setjmp`/`longjmp` (SJLJ) via the Isolate Control Block (`ICB::EXCEPTION_HANDLER_STACK`).[^landing]
-
-```perl
-try {
-    die("Database transaction aborted");
-}
-catch ($err) {
-    warn("Recovered from exception: $err");
-}
-finally {
-    say("Releasing transaction locks");
-}
-```
-
-### The Landing Dispatcher State Machine
-
-To guarantee that `finally` blocks execute exactly once under all possible paths (normal exit, exceptions, early `return`, `last`, or `next`), the compiler lowers the `try` construct into a state machine:
-
-```text
-[try_setup]   ──▶ Registers jmp_buf on ICB exception handler stack
-       │
-[try_body]    ──▶ Normal exit pops handler ──▶ [finally] ──▶ [merge]
-       │
-       └── (Exception thrown via die/throw)
-             │
-             ▼
-[landing_pad] ──▶ Pops handler, loads thrown value
-             │
-             ├──▶ [catch_body] ──▶ [finally] ──▶ [merge]
-             └──▶ (No catch)   ──▶ [finally] ──▶ [re-throw]
-```
-
-Because the `longjmp` path restores only callee-saved registers, the register allocator keeps caller-saved registers out of the pool for any function that calls `setjmp`, so a value live across the `setjmp` cannot be clobbered by the unwind.
-
----
-
-## 13. Resources
-
-Deterministic resource cleanup is managed through reference-counted `DESTROY` phases and `defer` statements.
-
-```perl
-sub process_file(String $path) :returns(void) {
-    my ptr $fh = open_file($path);
-    defer { close_file($fh); }; # Guaranteed to execute upon block exit
-
-    # File operations...
-}
-```
-
-The `defer` body runs when the enclosing block exits, whether by normal completion, `return`, `last`/`next`, or a thrown exception.
-
----
-
-## 14. Iterators
-
-Iterators are zero-allocation cursor objects. The range operator (`..`) inside a `for` header lowers to a zero-allocation register induction loop:
-
-```perl
-# Lowered directly to register limits, no Array heap allocation occurs:
-for my i64 $i (0 .. 1000) {
-    say($i);
-}
-```
-
----
-
-## 15. Execution Policies
-
-Execution boundaries are enforced via capability bitmasks located at `ICB::CAPABILITIES` and instruction budgets at `ICB::FUEL`.
-
-### 15.1 Isolate Control Block (ICB) Layout
-
-The ICB is 160 bytes and is dynamically generated from `Brocken::Layout` during compilation:
-
-```text
-Offset  Field                      Description
--------------------------------------------------------------------------
-0       heap_cursor                Bump pointer for legacy heap allocations
-8       current_fcb                Address of currently running Fiber Control Block
-16      fiber_head                 Head of active fibers linked list
-24      immix_cursor               Bump pointer within current Immix line
-32      immix_limit                Boundary limit of current Immix line
-40      free_blocks                Head of reusable 32 KiB block linked list
-48      free16_head                Hot path: segregated free list for 16-byte objects
-56      suspect_buffer_head        Head of suspect cycle ring buffer
-64      fuel                       Remaining execution instruction budget
-72      err_code                   Abort reason (0=OK, 1=OOM, 2=NO_FUEL, 3=SECURITY)
-80      current_block              Base address of currently active 32 KiB Immix block
-88      memory_limit               Maximum allowed heap bytes (0 = unlimited)
-96      memory_used                Current active heap byte consumption
-104     capabilities               Permission bitmask gating privileged intrinsics
-112     gate_table                 Table of function pointers for bind gates
-120     host_icb                   Pointer to host ICB during gate execution
-128     exception_handler_stack    Head of SJLJ jmp_buf exception handler chain
-136     thrown_value               Payload transferred via die/throw
-144     free_big_head              Head of reusable variable-sized heap array slabs
-152     stack_limit                Stack guard floor threshold (sp - 2MB runway)
-```
-
-### 15.2 Capabilities
-
-Privileged operations check the bitmask at `ICB::CAPABILITIES`:[^caps]
-
-| Capability | Bit | Gate / Intrinsic Guarded |
-|---|---|---|
-| `CAP_FS_READ` | `1 << 0` | Filesystem read access |
-| `CAP_FS_WRITE`| `1 << 1` | Filesystem write access |
-| `CAP_NET` | `1 << 2` | Network socket creation, bind, and connect |
-| `CAP_SYSTEM` | `1 << 3` | System execution and process spawning |
-| `CAP_FFI` | `1 << 4` | Raw `syscall`, `syscall_by_name`, `libc`, and FFI dynamic binding |
-
-### 15.3 Stack Guards & Fuel Metering
-
-- **Fuel:** Every basic block loop back-edge and function prologue is compiled down to an execution meter check. When fuel reaches 0, execution halts immediately with `ERR_NO_FUEL` (Exit Code 2).[^fuel]
-- **Stack Guards:** `ICB::STACK_LIMIT` is seeded to `SP - 2MB`. Prologues check `sp` against the limit. If exceeded, throws `ERR_STACK` (6) to the SJLJ dispatcher or gracefully unwinds recursion.[^stackguard]
-
----
-
-## 16. Security Considerations
-
-### 16.1 Hash Collision Resistance
-
-The v0.0.1 hash table uses linear probing over an identity hash and preserves insertion order. It is **not** collision-hardened: an attacker who controls keys (a web form, untrusted input) can force worst-case linear lookups. The planned replacement is **SipHash-2-4**, keyed per process from the OS CSPRNG, exposed as an intrinsic.[^siphash]
-
-### 16.2 Randomness (CSPRNG)
-
-For secrets (tokens, nonces, hash seeds), v1 draws from the OS directly through `libc`: `getrandom(2)` on Linux, `BCryptGenRandom` on Windows, and `getentropy(2)` on macOS/BSD. The planned v2 is a built-in ChaCha20 keystream in `core.brocken`.[^csprng]
-
----
-
-## 17. Performance
-
-### 17.1 Memory Management Architecture
-
-```text
-Layer 3: Perceus (Compile-Time IR Optimization)
-  ├── Borrow Inference: Eliminate redundant incref/decref at call boundaries
-  ├── RC Elision: Cancel adjacent incref/decref pairs on local bindings
-  └── In-Place Reuse: Mutate unique objects (RC == 1) without reallocation
-
-Layer 2: Bacon & Rajan Trial Deletion (Runtime Cycle Collector)
-  ├── Suspect Buffer: Tracks non-leaf objects whose RC drops but remains > 0
-  └── 3-Phase Color Sweep (See Transition Table Below)
-
-Layer 1: Immediate Reference Counting + Immix Allocator (Hot Path)
-  ├── Hot Path: Reclaims 16-byte fat scalars directly to segregated free16 list
-  └── Immix Bump Allocator: 32 KiB blocks divided into 256-byte lines
-```
-
-### 17.2 The Caller-Borrows Contract
-
-Passing an argument does not touch a reference count. A callee borrows its parameters and must not decrement them on exit; it emits an `incref` only when it stores the value into an array, hash, class field, or global.
-
-### 17.3 Bacon & Rajan Cycle Collection
-
-Brocken utilizes the **Bacon & Rajan Synchronous Cycle Collector** over the Immix heap to collect cyclic garbage.[^trialdeletion] The `GC Flags` field in the Fat Scalar contains the color state, dictating the Mark/Scan/Collect transitions:
-
-| Initial State | Event / Phase | Target State | Internal Reference Adjustment |
-|---|---|---|---|
-| **Black** | `decref` leaving $\text{RC} > 0$ | **Purple** | $\text{RC} \leftarrow \text{RC} - 1$; push to suspect buffer |
-| **Purple** | Phase 1: `MarkGray` | **Gray** | Recursively decrement target $\text{RC}$; paint child Gray |
-| **Gray** | Phase 2: $\text{RC} > 0$ | **Black** | Recursively restore target $\text{RC}$; cancel collection |
-| **Gray** | Phase 2: $\text{RC} == 0$ | **White** | Confirmed isolated cycle; mark for reclamation |
-| **White** | Phase 3: `Collect` | **Recycled** | Run `DESTROY`, link to `free16_head` |
-
-### 17.4 Immix Block Geometry
-
-A block is exactly 32768 bytes ($32\text{ KiB}$). Every block begins on a 32 KiB alignment boundary:
-
-```text
-[block + 0..15]:         128-bit line availability bitmap (Bit N = Line N in use)
-[block + 16..255]:       Line 0  (240 usable bytes; first 16 bytes contain bitmap)
-[block + 256..511]:      Line 1  (256 usable bytes)
-...
-[block + 32512..32751]:  Line 127 (240 usable bytes)
-[block + 32752..32759]:  live_count (i64) - Live object count in this block
-[block + 32760..32767]:  next_free (i64) - Scan cursor for next free line
-```
-
-When an object is freed by `decref`, the owning block is identified by masking the address:
-
-$$\text{block\_base} = \text{arena\_base} + ((\text{obj\_addr} - \text{arena\_base}) \ \& \ \sim 0\text{x7FFF})$$
-
-The owning block's `live_count` is decremented. When `live_count` reaches zero, the block is returned to the ICB's `free_blocks` list.
-
-### 17.5 Variable Borrowing & RC Elision Rule (Perceus)
-
-$$\frac{\Gamma(x) = \text{Any} \quad \text{Liveness}(x, \text{next}(e)) = \emptyset}{\Gamma \vdash x \Rightarrow \text{Move}(x) : \text{Any}}$$
-
-When an `Any` container reaches its terminal lexical use without aliasing, the Lindsay middle-end lowers the access to an affine transfer ($\text{Move}$), eliding the matching $\text{incref}/\text{decref}$ pair at compile time.[^perceus]
-
-### 17.6 Linear Scan Register Allocation
-
-Jenny uses a straightforward live-interval scan with dynamic spill and caller-save handling. Live sets and spill slots must be walked in sorted order for reproducibility.[^linearscan]
-
-### 17.7 Reproducible Builds
-
-Builds are byte-reproducible.[^repro] Perl randomizes hash iteration order once per process (`PERL_HASH_SEED`), and any pass that walks a hash and writes the result into the emitted artifact perturbs the object file from build to build. Every such walk is sorted:
-- **RegAlloc** sorts live sets and spill slots while building intervals and reloads.
-- **Codegen** sorts its scratch/reload sets and the Wasm source/offset maps.
-- **`Linker::ELF64`** sorts the names feeding the SYSV `.hash` chain.
-
-Compiling the identical module under two different `PERL_HASH_SEED` values yields byte-identical objects and linked executables.
-
----
-
-## 18. Language Server & Debugging
-
-The Brocken compiler integrates a language server protocol (LSP) daemon (`bkn lsp`) providing IDE diagnostics, auto-completion, and real-time type inference.
-
-### 18.1 DWARF v5 Debug Generation
-
-The Jenny backend emits DWARF v5 sections during binary generation:[^dwarf]
-- **`.debug_line`**: Machine code byte offset to source file line/column mapping.
-- **`.debug_info`**: Compilation units, subprograms, variable names, and class struct layouts.
-- **`.debug_names`**: DWARF v5 accelerated symbol lookup table.
-- **`.debug_frame`**: Call-frame information for recovering frame pointers and unwinding stacks.
-
-At `debug_level` 5 on PE targets, the `IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE` bit is cleared and a COFF symbol table is emitted, so GDB's `break <funcname>` resolves to a stable address.
-
-### 18.2 Native Backtraces (`.brk_sym`)
-
-In addition to DWARF, the linker emits a compact `.brk_sym` section containing function address ranges and symbol names. This enables backtraces in stripped release binaries without external debug files:[^brksym]
-
-```text
-word    count
-count × { start_rva, end_rva, name_offset }
-byte[]  NUL-terminated symbol name pool
-```
-
----
-
-## 19. FFI
-
-Direct foreign function invocation without `libffi` is handled by the `Brocken::` pseudo-namespace, which lowers directly into MIR instructions without stack frame allocation overhead.
-
-| Intrinsic | MIR output |
-|---|---|
-| `Brocken::ptr_add(p, off)` / `ptr_sub(p, off)` | `add` / `sub` |
-| `Brocken::ptr_cmp_gt(a, b)` / `_lt` / `_ge` / `_le` / `_eq` | `icmp sgt` / `slt` / `sge` / `sle` / `eq` |
-| `Brocken::load_i64(ptr)` / `store_i64(ptr, val)` | `load i64` / `store i64` |
-| `Brocken::load_i32(ptr)` / `load_i8(ptr)` / `load_u16(ptr)` | `load i32` / `i8` / `i16` |
-| `Brocken::load_f64(ptr)` / `store_f64(ptr, val)` | `load f64` / `store f64` |
-| `Brocken::i64_add(a, b)` / `i64_sub(a, b)` | `add` / `sub` |
-| `Brocken::band` / `bor` / `bxor` / `shl` / `shr` | `and` / `or` / `xor` / `shl` / `lshr` |
-| `Brocken::syscall(number, ...)` | `syscall` instruction, guarded by `CAP_FFI` |
-| `Brocken::syscall_by_name(name, ...)` | `syscall` with the number resolved for the target |
-| `Brocken::libc(name, ...)` | `call` to a link-time-resolved symbol |
-| `Brocken::heap_base()` | load of `__heap_base` |
-
-### 19.1 Dynamic Library Loading & Binding
-
-Brocken supports runtime dynamic loading of arbitrary shared libraries (`.so`, `.dll`, `.dylib`), binding to their exported functions and values directly:
-
-```perl
-use feature 'brocken_ffi';
-
-# Dynamically load a shared library
-my ptr $lib = Brocken::FFI::load_library("libsqlite3.so");
-
-# Bind to an exported function and execute it
-my ptr $open_fn = Brocken::FFI::bind_function($lib, "sqlite3_open");
-my i64 $result  = Brocken::FFI::call_i64($open_fn, "database.db", \$handle);
-
-# Bind to an exported global value and read it
-my ptr $version_ptr = Brocken::FFI::bind_value($lib, "sqlite3_version");
-my String $version  = Brocken::load_ptr($version_ptr);
-```
-
-### 19.2 Bind Gates
-
-Bind gates allow guest Brocken code to execute inside a host process without memory corruption:
-1. Arguments are deep-copied into the host's Immix heap.
-2. The pinned ICB hardware register (`r14`/`x28`/`s11`) is swapped to the host's ICB.
-3. The host function executes.
-4. The return value is deep-copied back to the guest heap, and the guest ICB register is restored.
-
----
-
-# Toolkit
-
-The `bkn` executable is the consolidated toolchain driver.
-
-## Commands
-
-```text
-bkn build [options] [file]    Compile target program into native standalone binary
-bkn run [options] [file]      Compile and immediately execute program
-bkn test [options] [path]     Run test harness with native TAP emission
-bkn bench [options] [path]    Execute performance microbenchmarks
-bkn fmt [options] [files...]  Auto-format source files according to style spec
-bkn lint [options] [files...] Perform static analysis and borrow checker checks
-bkn lsp                       Launch Language Server Protocol daemon
-bkn clean                     Clear build caches and temporary artifacts
-bkn new <project>             Scaffold new project directory
-bkn vendor                    Vendor dependencies locally
-bkn target <cmd>              Query and install target architecture triples
-bkn task <cmd>                Execute a custom build task
-bkn upgrade                   Self-update the bkn toolchain
-```
-
-### `bkn build` Options
-
-- `--release`: Compiles with `-O3`, enables LTO, and strips symbol tables.
-- `--target <triple>`: Cross-compiles for the target platform triple.
-- `--fuel <num>`: Sets the initial instruction budget per Isolate.
-- `--mem-limit <bytes>`: Sets the maximum heap memory limit.
-- `--cap <mask|list>`: Sets the capability permissions bitmask.
-- `--debug-level <0-5>`: Sets the DWARF emission detail level.
-- `--reproducible`: Sorts all section names, hashes, and symbol walks based on `SOURCE_DATE_EPOCH`.
-
----
-
-## Runtime
-
-The runtime (`core.brocken`) is self-hosted and prepended to user ASTs during compilation. It manages:
-- Immix bump allocators and line mark-sweeping
-- Bacon & Rajan trial deletion cycle collectors
-- Fiber context switching (`ctx_swap`)
-- Isolate life cycles and CSP channels
-
----
-
-## Testing
-
-Brocken features built-in Test Anything Protocol (TAP) testing:
-
-```perl
-# tests/math.t
-use Test::More;
-
-sub add(i64 $a, i64 $b) :returns(i64) { return $a + $b; }
-
-ok(add(2, 3) == 5, "Addition works correctly");
-is(add(-1, 1), 0, "Negative addition works");
-done_testing();
-```
-
-Run test suites:
-```bash
-bkn test
-```
-
-### Test Harness
-
-`Test2::Tools::Brocken` provides `run_exec($file, %args)` for running a compiled binary and checking its exit code. `gdb => 1` runs it under GDB; `keep => 1` leaves the binary on disk; `platform =>` selects path separators.
-
----
-
-## Fuzzer
-
-`Brocken::Fuzz` generates small random programs, compiles and runs them, and compares against an interpreted answer.[^fuzzing] Every case is identified by a `(seed, case_num, max_ops, max_vars)` tuple, encoded as a reversible hex `case_id`; `run_case_id($id)` replays a failing case exactly.
-
-```bash
-bkn fuzz
--t, --time-limit SECS   run for at most SECS seconds (default 300)
--s, --seed N            use a specific random seed
--o, --max-ops N         maximum operations per program (default 20)
--i, --id HEXID          replay one case by its hex case_id
-```
-
----
-
-## Benchmarking
-
-Microbenchmarking framework with high-precision hardware timestamps:
-
-```perl
-# bench/allocation.b
-use Benchmark;
-
-timethis(1_000_000, sub () {
-    my Point $p = Point->new(x => 10, y => 20);
-});
-```
-
----
-
-## Bundler
-
-Package dependency management uses `Brocken.lock` files pinning cryptographic SHA-256 content hashes of dependencies for air-gapped reproducible builds.
-
-```bash
-bkn vendor
-```
-
----
-
-## Formatter
-
-Opinionated AST-based formatter enforcing canonical Brocken style:
-- 4-space indentation.
-- K&R brace placement.
-- Spaces surrounding binary operators.
-- **Trailing commas are strictly removed** from all array, hash, and parameter lists.
-
-Because formatting operates directly on the AST, it perfectly preserves code semantics.
-
-```bash
-bkn fmt --check src/
-```
-
----
-
-## Linting
-
-Static analyzer checking borrow rules, unreachable code, unhandled tuple returns, and implicit type narrowing.
-
-```bash
-bkn lint src/
-```
-
----
-
-## Tasks
-
-Custom build task automation defined directly in `Brocken.toml`:
-
-```toml
-[tasks.generate_tables]
-command = "bkn run scripts/gen_tables.brocken"
-
-[tasks.pre_release]
-dependencies = ["lint", "test", "generate_tables"]
-```
-
-Execute tasks:
-```bash
-bkn task pre_release
-```
-
----
-
-## Upgrade
-
-Self-updating toolchain:
-
-```bash
-bkn upgrade --channel stable
-```
-
----
-
-# Examples
-
-## Hello, World!
-
-```perl
-use feature 'class';
-
-# Explicit typed main execution
-class Application {
-    field String $message :param;
-
-    method run() :returns(i64) {
-        say($message);
-        return 0;
-    }
-}
-
-my Application $app = Application->new(message => "Hello, World!");
-exit($app->run());
-```
-
----
-
-## Fibonacci
-
-Comparing iterative zero-allocation native loops with recursive execution:
-
-```perl
-# Tail-recursive with zero-allocation tuple optimization
-sub fib_iterative(i64 $n) :returns(i64) {
-    my i64 $a = 0;
-    my i64 $b = 1;
-    for my $i (0 .. $n - 1) {
-        my i64 $temp = $a + $b;
-        $a = $b;
-        $b = $temp;
-    }
-    return $a;
-}
-
-sub fib_recursive(i64 $n) :returns(i64) {
-    if ($n <= 0) { return 0; }
-    if ($n == 1) { return 1; }
-    return fib_recursive($n - 1) + fib_recursive($n - 2);
-}
-
-my i64 $n = 35;
-say("Fibonacci($n) Iterative = " . fib_iterative($n));
-say("Fibonacci($n) Recursive = " . fib_recursive($n));
-```
-
----
-
-## Leibniz
-
-Calculating $\pi$ using the Leibniz infinite series formula:
-
-$$\frac{\pi}{4} = \sum_{k=0}^{\infty} \frac{(-1)^k}{2k + 1} = 1 - \frac{1}{3} + \frac{1}{5} - \frac{1}{7} + \frac{1}{9} - \cdots$$
-
-```perl
-use feature 'brocken_native_types';
-
-sub calculate_pi(i64 $iterations) :returns(f64) {
-    my f64 $sum = 0.0;
-    my f64 $sign = 1.0;
-
-    for my i64 $k (0 .. $iterations) {
-        my f64 $denominator = (2.0 * $k) + 1.0;
-        $sum += $sign / $denominator;
-        $sign = -$sign;
-    }
-
-    return $sum * 4.0;
-}
-
-my i64 $terms = 10_000_000;
-my f64 $pi_approx = calculate_pi($terms);
-say("Leibniz approximation of PI over $terms terms: $pi_approx");
-```
-
----
-
-# Glossary
-
-| Term | Definition |
-|---|---|
-| **Isolate**[^isolate] | An OS thread with its own Immix heap and ICB. No shared mutable state. |
-| **Fiber**[^ctxswitch] | A cooperative green thread within an isolate, scheduled by `ctx_swap`; shares the isolate's heap. |
-| **ICB**[^isolate] | Isolate Control Block, pinned to `r14`/`x28`/`s11`. Holds limit, fuel, capability, and GC state. |
-| **FCB**[^ctxswitch] | Fiber Control Block: spilled callee registers, saved stack pointer, resume PC, parent, and transfer slot. |
-| **CCB**[^csp] | Channel Control Block: a shared bounded ring buffer with a mutex and condition variable. |
-| **Reference counting**[^rcgc] | The primary reclamation strategy; increments and decrements under the Caller-Borrows contract. |
-| **Fat Scalar**[^fatscalar] | The 16-byte `Any` representation: refcount, GC flags, type tag, aux data, payload. |
-| **Immix**[^immix] | Bump allocator over 32 KiB blocks divided into 256-byte lines, with segregated free lists. |
-| **Perceus**[^perceus] | Compile-time RC optimization (borrow inference, RC elision, reuse). Planned. |
-| **Linear scan**[^linearscan] | The register allocator in `Brocken::Jenny::RegAlloc`. |
-| **MIR**[^pipeline] | Machine IR, the post-lowering architecture-specific instruction form. |
-| **Lindsay**[^pipeline] | The architecture-agnostic SSA middle-end IR. |
-| **Jenny**[^pipeline] | The backend: IR-to-MIR lowering, register allocation, encoding, linking. |
-| **Katsuro**[^pipeline] | The front end: platform abstraction, lexer, parser, AST, lowering to Lindsay. |
-| **Trial deletion**[^trialdeletion] | Bacon & Rajan cycle collection run from the ICB suspect buffer. |
-| **Landing dispatcher**[^landing] | The per-`try` state machine that guarantees `finally` runs exactly once. |
-| **Fuel**[^fuel] | An instruction budget in the ICB, decremented at entry, calls, and loop back-edges. |
-| **Capability**[^caps] | A bitmask in the ICB gating FFI; checked before `syscall`/`libc`. |
-| **Stack guard**[^stackguard] | The `sp - 2 MiB` runway in `ICB::STACK_LIMIT` that trips `ERR_STACK`. |
-| **Target triple**[^triple] | The normalized `arch-vendor-os-env` string selecting backend and format. |
-| **`.brk_sym`**[^brksym] | The Native Backtrace Info section: a packed function table for symbolising return addresses. |
-| **DWARF**[^dwarf] | The standard debug-information format emitted for GDB/LLDB. |
-| **SEH**[^seh] | Windows structured exception handling (`.pdata`/`.xdata`). Planned. |
-
----
-
-# Index
-
-### AArch64 (ARM64)
-**Expansion.** The 64-bit Arm instruction set and its ABI, AAPCS64.
-**Divergence.** We follow AAPCS64 (x0–x7 arguments, x8 indirect result, x29 frame pointer) but
-always save the frame pointer even where the ABI allows omission, and we do not emit the
-pointer-authentication (`paciasp`/`autiasp`) or BTI prologues that modern Apple/Android targets use.
-**Implementation.** `lib/Brocken/Jenny/Codegen/ARM64.pm`, `lib/Brocken/Jenny/Lowerer/ARM64.pm`.
-**Maintenance.** Branch reach (`adrp`/`add` pairs), the 4096-entry literal-pool windows, and the
-variadic register save area are the fragile spots; macOS ARM64 uses a different varargs path than
-Linux.
-**References.** [^arm64]
-
-### Backtraces & frame pointers
-**Expansion.** Walking saved frame pointers (or CFI) from a return address to a function name.
-**Divergence.** Brocken always saves a frame pointer rather than relying on DWARF CFI alone, so a
-backtrace is a plain pointer walk even in binaries built without debug info.
-**Implementation.** Frame set-up in `Codegen/{X86_64,ARM64,RISCV64}.pm`; `.debug_frame` in
-`linker/DWARF.pm`; `.brk_sym` emission via `set_func_ranges`.
-**Maintenance.** Every prologue that pushes a frame must update the chain in the same order the
-unwinder expects; a missed or reordered push silently truncates backtraces.
-**References.** [^backtrace]
-
-### `.brk_sym` (Native Backtrace Info)
-**Expansion.** A Brocken-specific packed symbol table: `{count, [start_rva, end_rva, name_off]…,`
-`string pool}`.
-**Divergence.** This section is not part of any standard; ELF, Mach-O, and PE all carry it anyway,
-so return addresses can be symbolized without shipping the much larger `.debug_*` sections.
-**Implementation.** Field layout in `Brocken/Jenny/Linker.pm` (`compare_func_ranges`,
-`build_brk_sym`); consumers in the backtrace tests.
-**Maintenance.** Keep the entry layout and endianness identical across the three emitters; a
-change to one must change `build_brk_sym` and every writer together.
-**References.** [^brksym]
-
-### Capabilities
-**Expansion.** A per-isolate permission bitmask (capability-based security).
-**Divergence.** Only `CAP_FFI` gates anything today. The filesystem, network, and process-spawn
-bits are defined and reserved, not yet enforced. This is coarser than a full object-capability
-system, where capabilities are unforgeable references rather than a global mask.
-**Implementation.** Bits in `lib/Brocken.pm`; field in `lib/Brocken/ICB.pm`; the check is
-`_emit_cap_check` in `lib/Brocken/Katsuro/Lowerer.pm`, wired to `syscall`, `syscall_by_name`, and
-`libc`.
-**Maintenance.** A new privileged intrinsic must call `_emit_cap_check` with the right bit, or it
-becomes an unguarded escape hatch. Update the bit table and this index together.
-**References.** [^caps]
-
-### Channels (CSP)
-**Expansion.** Bounded, mutex-protected ring buffers between isolates, after Hoare's CSP.
-**Divergence.** Brocken channels default to *deep-copying* aggregates rather than transferring
-ownership; affine `move` semantics are planned. Buffering is a fixed ring, not the unbounded
-mailbox an actor language would use.
-**Implementation.** `chan_create`/`chan_send`/`chan_recv`/`chan_try_send`/`chan_close` IR; CCB in
-`lib/Brocken/`; runtime in `core.brocken`.
-**Maintenance.** The mutex and condition variable live in `.data`, shared by all isolates; any
-change to the ring indices must stay under the mutex to avoid torn reads.
-**References.** [^csp]
-
-### CSPRNG
-**Expansion.** A cryptographically secure random source for secrets and hash seeds.
-**Divergence.** v1 draws from the OS through `libc` on every call; the ChaCha20 userspace generate
-to avoid per-call syscalls is planned, and no userspace buffering exists yet.
-**Implementation.** Runtime calls in `core.brocken`; documented in 16.2.
-**Maintenance.** Never fall back to a userspace PRNG when the OS call fails; that is the classic
-failure mode. Add a fixed-seed test mode when the ChaCha20 generator lands.
-**References.** [^csprng]
-
-### DWARF
-**Expansion.** The DWARF v5 debugging-information format.
-**Divergence.** We emit the v5 `.debug_names` index and a case-folding DJB hash rather than the
-older `.debug_pubnames`; Mac-O carries both. `.eh_frame` is built only when an `eh_frame_base` is
-supplied.
-**Implementation.** `lib/Brocken/Jenny/Linker/DWARF.pm`, driven by each backend's
-`build_debug_data`; `debug_level` gate in `lib/Brocken/Jenny/Linker.pm`.
-**Maintenance.** Section sizes and cross-references (`.debug_abbrev` codes, `.debug_str` offsets)
-must stay consistent; a new abbrev code needs a matching DIE emitter.
-**References.** [^dwarf]
-
-### `.eh_frame` / CFI
-**Expansion.** Compact unwind tables (`Call Frame Information`) consumed by libgcc/libunwind.
-**Divergence.** Emission is implemented but opt-in (`eh_frame_base`); full zero-cost exception
-unwinding is still planned for v0.0.2, so `.eh_frame` is not yet the primary unwind path.
-**Implementation.** `build_eh_frame`/`build_eh_frame_hdr` in `linker/DWARF.pm`; `.eh_frame` and
-`.eh_frame_hdr` sections and the `PT_GNU_EH_FRAME` program header in `linker/ELF64.pm`.
-**Maintenance.** FDE encoding is `pcrel` with the `zR` augmentation; relocation of the FDE address
-must track the final text layout.
-**References.** [^ehframe]
-
-### ELF64
-**Expansion.** The System V ELF object/executable format, including the SYSV `.hash` table.
-**Divergence.** We write the classic SYSV hash chain (sorted for reproducibility) rather than
-GNU hash, and we hand-roll the program headers rather than driving a system linker.
-**Implementation.** `lib/Brocken/Jenny/Linker/ELF64.pm`.
-**Maintenance.** Program-header and section-header counts must agree; `sort` the `.hash` chain
-names or reproducible builds break (see 13.2).
-**References.** [^elf]
-
-### Fat Scalar (`Any`)
-**Expansion.** A 16-byte tagged value: 2-byte refcount, 1-byte GC flags, 1-byte type tag, 4 bytes
-aux, 8-byte payload.
-**Divergence.** Similar in spirit to Perl's `SV` and Lua's `TValue`, but fixed at 16 bytes with no
-variant union beyond the payload, and with a refcount that saturates at 65535 (pinned) instead of
-widening.
-**Implementation.** Layout in 3.2; type tags and flags in `core.brocken`.
-**Maintenance.** The offset-3 tag byte and the refcount at offset 0 are read by generated code and
-the runtime; changing the layout means changing both, plus the allocator's 16-byte free list.
-**References.** [^fatscalar]
-
-### Fibers & context switching
-**Expansion.** Cooperative M:N green threads switched by an explicit `ctx_swap` that spills one
-FCB and restores another.
-**Divergence.** We switch through a generated register-save sequence rather than `ucontext` or
-Boost.Context's assembly; the FCB layout is derived once (`FCB.pm`) instead of being copied as
-bare offsets.
-**Implementation.** `ctx_swap` MIR; `lib/Brocken/Jenny/FCB.pm`; fiber lowering in
-`Katsuro/Lowerer.pm`; 64 KiB fiber stacks.
-**Maintenance.** The transfer value rides in the return register on x86-64 but through an FCB slot
-on ARM64/RISC-V (shared argument/return registers); the platform-specific spill order must match
-`FCB.pm`.
-**References.** [^ctxswitch]
-
-### Fuel
-**Expansion.** An instruction budget that bounds execution, after Wasmtime's fuel metering.
-**Divergence.** We decrement a counter in the ICB at function entry, loop back-edges, and calls,
-and abort with `ERR_NO_FUEL`, a whole-program budget rather than per-instruction metering with
-exact cost tables, and with no way for the program to top it up.
-**Implementation.** `ICB::FUEL`; `_emit_fuel_check` in `lib/Brocken/Katsuro/Lowerer.pm`; default
-`$Brocken::default_fuel`.
-**Maintenance.** Any new control-flow edge that can loop must decrement fuel, or a budgeted program
-can hang. Keep the check off the hot path where possible.
-**References.** [^fuel]
-
-### Fuzzing
-**Expansion.** Random program generation with an oracle, in the spirit of QuickCheck and libFuzzer.
-**Divergence.** `Brocken::Fuzz` generates typed Brocken programs and compares a compiled run
-against an interpreter, keyed by a reversible `case_id`; it is not coverage-guided.
-**Implementation.** `lib/Brocken/Fuzz.pm`, `bin/fuzz_runner.pl`, `t/50000_fuzz/`.
-**Maintenance.** A `case_id` must decode to the same `(seed, case_num, max_ops, max_vars)` forever,
-or old regression cases stop replaying; treat the encoding as frozen.
-**References.** [^fuzzing]
-
-### Hash tables
-**Expansion.** Open addressing with linear probing and power-of-two capacity.
-**Divergence.** Insertion order is preserved and keys are stringified; the hash is an identity hash
-with no per-process secret, so it is vulnerable to HashDoS until SipHash lands (16.1).
-**Implementation.** `core.brocken` hash builtins (`keys`, `values`, `exists`, `delete`).
-**Maintenance.** Probe sequences must stay deterministic (no hash-order-dependent output) for the
-reproducible-build guarantee.
-**References.** [^hashing]
-
-### Immix
-**Expansion.** A mark-region collector (Blackburn & McKinley, PLDI 2008): 32 KiB blocks, 256-byte
-lines, line-aware bump allocation.
-**Divergence.** Brocken implements the *allocator* only (bump allocation with per-block bitmaps
-and a 16-byte segregated free list) and collects cycles with trial deletion rather than the
-paper's mark-region tracing/evacuation. There is no opportunistic defragmentation or line
-evacuation, and the heap is single-threaded per isolate.
-**Implementation.** 10.2; allocator and block layout in `core.brocken`.
-**Maintenance.** Block ownership (`live_count` charged to the owning block) and the 256-byte line
-grid must stay in step; a mis-charged free corrupts neighbouring blocks.
-**References.** [^immix]
-
-### Isolates
-**Expansion.** Share-nothing OS threads, one thread-local heap and ICB each.
-**Divergence.** Like Erlang processes in philosophy but implemented as one OS thread per isolate
-(`pthread_create`/`CreateThread`) rather than a scheduler-multiplexed process; because heaps do not
-share, RC needs no atomics.
-**Implementation.** `isolate_create`/`isolate_join` IR; ICB pinned in a register; TLS on
-x86-64/ARM64.
-**Maintenance.** Never pass a heap pointer to another isolate; channels must deep-copy. The isolate
-trampoline and the main-fiber wrapper must build byte-identical ICB layouts.
-**References.** [^isolate]
-
-### Landing dispatcher
-**Expansion.** The per-`try` state machine that guarantees a single `finally`.
-**Divergence.** A Brocken-specific lowering: `try` becomes a dispatcher that pops the ICB exception
-handler and routes normal exit, catch, early `return`, `last`, and `next` to one place. There is no
-Itanium/MSVC-style table-driven unwinder yet.
-**Implementation.** Exception lowering in `lib/Brocken/Katsuro/Lowerer.pm`; handler stack in the
-ICB (`EXCEPTION_HANDLER_STACK`).
-**Maintenance.** Every new control-flow exit from a `try` body must route through the dispatcher;
-a direct jump out leaks the handler-stack entry.
-**References.** [^landing]
-
-### Linear scan
-**Expansion.** Linear-scan register allocation (Poletto & Sarkar, 1999).
-**Divergence.** We use a straightforward live-interval scan with dynamic spill and caller-save
-handling, not the SSA-based variant (Wimmer & Franz); the allocator operates on a simplified
-liveness model and reserves fixed registers.
-**Implementation.** `lib/Brocken/Jenny/RegAlloc.pm`; `BROCKEN_DUMP_INTERVALS` dumps intervals.
-**Maintenance.** Live sets and spill slots must be walked in sorted order for reproducibility; see
-the RISC-V wide-displacement load-scratch reuse for a subtle case where a destination register
-doubles as address scratch.
-**References.** [^linearscan]
-
-### Linkers & loaders
-**Expansion.** Turning relocatable code and data into a loadable image: symbol resolution,
-relocations, GOT/PLT, and the entry stub.
-**Divergence.** Brocken has no object-file layer and no system linker: the backend emits bytes and
-the linker places them directly, resolving labels and computing RVAs in-process.
-**Implementation.** `lib/Brocken/Jenny/Linker.pm` plus the per-format writers; import stubs and
-`.got` handling in `ELF64.pm`.
-**Maintenance.** Relocation offsets and the GOT layout must be finalized before the entry stub is
-emitted; Mach-O anchors the entry stub to the final GOT layout for this reason.
-**References.** [^linker]
-
-### Mach-O
-**Expansion.** Apple's object/executable format.
-**Divergence.** We emit `.debug_pubnames` for Mach-O in addition to the DWARF v5 `.debug_names`;
-the entry stub is anchored to the final GOT layout.
-**Implementation.** `lib/Brocken/Jenny/Linker/MachO.pm`.
-**Maintenance.** Load-command sizes feed the header size; a change to any command shifts every
-offset and must be reflected in the entry stub's GOT anchoring.
-**References.** [^macho]
-
-### MIR & the pipeline
-**Expansion.** The three-namespace compiler: Katsuro (front end), Lindsay (SSA middle end), Jenny
-(backend, MIR, regalloc, encoding, linking).
-**Divergence.** Brocken's IRs are purpose-built rather than LLVM IR or MLIR; the names are local.
-**Implementation.** `lib/Brocken/Katsuro/`, `lib/Brocken/Lindsay/`, `lib/Brocken/Jenny/`.
-**Maintenance.** The pipeline contract is positional: an IR instruction index flows to MIR
-(`ir_inst_idx`) and then to the encoder's `source_map`; breaking that chain silently degrades debug
-line info.
-**References.** [^pipeline]
-
-### PE32+ / COFF
-**Expansion.** The Windows Portable Executable (PE32+) format and its COFF symbol table.
-**Divergence.** At `debug_level` ≥ 5 we *disable ASLR* (clear
-`IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE`) and emit COFF symbols so GDB can set breakpoints by name,
-which is unusual for a modern toolchain.
-**Implementation.** `lib/Brocken/Jenny/Linker/PE.pm`; `.pdata` unless `BROCKEN_SKIP_PDATA`;
-timestamps from `SOURCE_DATE_EPOCH`.
-**Maintenance.** RVA/page rounding and the section table offsets; the `.pdata` exception table must
-be suppressed for targets that cannot use it.
-**References.** [^pe]
-
-### Perceus
-**Expansion.** Compile-time reference-counting optimization: borrow inference, RC elision, and
-reuse (Reinking et al., PLDI 2021).
-**Divergence.** Planned, not implemented. Today the **Caller-Borrows** contract is a manual,
-whole-program discipline (the caller does not increment; the callee may not decrement) rather than
-inferred Perceus annotations with reuse analysis.
-**Implementation.** Contract in 10.1; `incref`/`decref` injection in `Brocken::Katsuro::Lowerer`.
-**Maintenance.** The borrow contract is the correctness boundary: a callee that decrefs a borrowed
-parameter underflows the refcount. Any new escape path (field, global, container) must incref.
-**References.** [^perceus]
-
-### Perl language borrowings
-**Expansion.** The language deliberately reuses Perl's semantics (sigils, truthiness,
-stringification, references, post-deref, `class`/`ADJUST`/`DESTROY`, attributes).
-**Divergence.** Brocken *removes* Perl's parsing ambiguities and several pseudohashes/magic
-behaviours; e.g. `i128`/`u128` are named types and method calls never interpolate.
-**Implementation.** The front end (`Katsuro`) targets Perl 5.42 `feature 'class'` spellings.
-**Maintenance.** When Perl's own docs change, decide per feature whether Brocken follows; record
-the choice here so the divergence is intentional rather than accidental.
-**References.** [^perldocs]
-
-### Reference counting (RC)
-**Expansion.** Immediate reference counting as the primary reclamation strategy, with a
-Caller-Borrows contract to avoid RC churn.
-**Divergence.** We keep RC immediate and thread-local (no atomics) rather than a deferred or
-concurrent scheme; cycles are cleaned separately by trial deletion, mirroring the RC/tracing
-duality.
-**Implementation.** `incref`/`decref` injection in `Katsuro/Lowerer.pm`; refcount in the fat
-scalar.
-**Maintenance.** The refcount saturates at 65535 (object pinned); code must not assume it wraps.
-Every ownership transfer needs a matching release.
-**References.** [^rcgc]
-
-### Reproducible builds
-**Expansion.** Byte-identical output from identical input.
-**Divergence.** Reproducibility required sorting the hash-order-dependent walks inside our own
-passes (RegAlloc, codegen, ELF64 SYSV `.hash`), the canonical SOURCE_DATE_EPOCH guidance only
-covers timestamps. See 13.2–13.3.
-**Implementation.** Sorted walks; `Linker::ELF64`; `set_timestamp`/`effective_timestamp` and
-`SOURCE_DATE_EPOCH` in `linker/PE.pm`.
-**Maintenance.** Any new pass that iterates a hash and writes into the artifact must sort first, or
-`PERL_HASH_SEED` makes builds non-deterministic and reopens the RISC-V i128-style "seed-dependent"
-bugs.
-**References.** [^repro]
-
-### RISC-V
-**Expansion.** The RV64GC instruction set and its ELF psABI.
-**Divergence.** We emit no compressed instructions and no pseudo-instruction macros; with only a
-12-bit signed immediate, wide displacements force a scratch register, which is where our most
-subtle codegen bugs have occurred (RISC-V does not reserve a scratch the way ARM64's x16/x17 are
-dedicated).
-**Implementation.** `lib/Brocken/Jenny/Codegen/RISCV64.pm`,
-`lib/Brocken/Jenny/Lowerer/RISCV64.pm`.
-**Maintenance.** When a load needs an address scratch, it may reuse its own destination (gated to
-non-store, non-float); stores must not, because the destination is not otherwise free.
-**References.** [^riscv]
-
-### SEH
-**Expansion.** Windows structured exception handling: `.pdata`/`.xdata` unwind tables.
-**Divergence.** We emit `.pdata` for ARM64 (suppressible with `BROCKEN_SKIP_PDATA`) but zero-cost
-SEH unwinding is still planned; today exceptions use the landing dispatcher, not the OS unwinder.
-**Implementation.** `lib/Brocken/Jenny/Linker/PE.pm`.
-**Maintenance.** `.pdata` entries must be sorted by code address and stay in sync with function
-ranges.
-**References.** [^seh]
-
-### SipHash
-**Expansion.** A keyed short-input PRF for collision-resistant hashing (Aumasson & Bernstein).
-**Divergence.** Planned for v0.0.2; the v0.0.1 identity hash is not collision-hardened and is
-attacker-influenceable.
-**Implementation.** To be a per-process-seeded intrinsic; today only documented in 16.1.
-**Maintenance.** Seed from the OS CSPRNG per process, never a fixed constant; keep an escape hatch
-for deterministic tests without making it the default.
-**References.** [^siphash]
-
-### SSA
-**Expansion.** Static Single Assignment, the middle-end representation (Cytron et al., 1991).
-**Divergence.** Lindsay is SSA-with-explicit-`incref`; we do not build a full φ-node dominance
-frontier in one pass, and many passes work on a linearized form.
-**Implementation.** `lib/Brocken/Lindsay/`.
-**Maintenance.** Values are immutable once created; a pass that mutates a value in place breaks
-downstream users that still hold the old handle.
-**References.** [^ssa]
-
-### Stack guard
-**Expansion.** A hard limit below the entry stack that turns runaway recursion into a trap.
-**Divergence.** We compute `stack_limit = sp - 2 MiB` at entry and check it, rather than relying on
-OS guard pages; each 64 KiB fiber seeds its own limit. Windows PE stack reserve must exceed the
-budget.
-**Implementation.** `lib/Brocken/Jenny/StackGuard.pm`; `ICB::STACK_LIMIT`; `ERR_STACK`.
-**Maintenance.** Keep the budget below any real stack reserve, and keep the fiber growth path in
-step with the guard seed; the ARM64/RISC-V fiber handoff hides the ICB in an FCB slot.
-**References.** [^stackguard]
-
-### Target triples
-**Expansion.** `arch-vendor-os-env` strings selecting backend, ABI, syscalls, and format.
-**Divergence.** We normalize to exactly four parts and always keep a vendor (defaulting it), where
-LLVM and Zig accept several arities; we also map a few vendorless triples (e.g. MidnightBSD).
-**Implementation.** `lib/Brocken/Katsuro/Platform.pm` (`parse`, `gen_triple`, `normalize_triple`).
-**Maintenance.** A new OS/arch must supply a syscall table, register set, and linker; add a
-round-trip normalize test rather than relying on substring matching.
-**References.** [^triple]
-
-### Trial deletion
-**Expansion.** Bacon & Rajan cycle collection from a suspect buffer (ECOOP 2001).
-**Divergence.** We run the **synchronous** form: `decref` pushes a `RC > 0`, non-Leaf object onto
-an ICB suspect ring, and a full `gc_drain()` traces when the buffer fills; not the concurrent
-algorithm, and without a separate purple/gray/white header word.
-**Implementation.** 10.3; suspected-buffer head in the ICB; colors in the fat-scalar GC flags.
-**Maintenance.** The `Leaf` flag must be set correctly for acyclic types or the suspect buffer
-grows unbounded; the color transition order (Purple → Gray → White) is load-bearing.
-**References.** [^trialdeletion]
-
-### WebAssembly / WASI
-**Expansion.** The Wasm stack-machine target and its WASI syscall surface.
-**Divergence.** Threads and isolates are stubs (Wasm MVP has none), and the memory is reserved up
-front, so `mem_limit` is forced to the 1 MiB `HEAP_SIZE`.
-**Implementation.** `lib/Brocken/Jenny/Codegen/Wasm.pm`, `linker/Wasm.pm`.
-**Maintenance.** Wasm has no registers; the codegen's source/offset maps must be sorted for
-reproducibility like the native backends.
-**References.** [^wasm]
-
-### x86-64
-**Expansion.** The AMD64/Intel 64 instruction set and the System V AMD64 (and Windows x64) ABIs.
-**Divergence.** We hand-encode; complex addressing via SIB, and `div`/`umulh` use the fixed
-`RDX:RAX` pair, which constrains allocation around those instructions.
-**Implementation.** `lib/Brocken/Jenny/Codegen/X86_64.pm`, `Lowerer/X86_64.pm`.
-**Maintenance.** Fixed-register instructions must reserve their implicit operands in RegAlloc; the
-RIP-relative and SIB encodings are the usual source of wrong-bytes bugs.
-**References.** [^x86]
-
-#### Footnote links
-
-[^arm64]: Arm Architecture Reference Manual for A-profile (ARMv8-A) <https://developer.arm.com/documentation/ddi0487/latest> · AAPCS64 <https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst> · Apple arm64 ABI <https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms>.
-[^backtrace]: `backtrace_symbols(3)` <https://man7.org/linux/man-pages/man3/backtrace_symbols.3.html> · libunwind <https://www.nongnu.org/libunwind/> · GCC code-gen options (`-fno-omit-frame-pointer`) <https://gcc.gnu.org/onlinedocs/gcc/Code-Gen-Options.html> · GDB <https://sourceware.org/gdb/current/onlinedocs/gdb.html/>.
-[^brksym]: Brocken-specific; related symbolization: `backtrace_symbols(3)` <https://man7.org/linux/man-pages/man3/backtrace_symbols.3.html> · libunwind <https://www.nongnu.org/libunwind/> · DWARF `.debug_names` <https://dwarfstd.org/doc/DWARF5.pdf>.
-[^caps]: H. M. Levy, "Capability-Based Computer Systems" <https://homes.cs.washington.edu/~levy/capabook/> · Capability-based security <https://en.wikipedia.org/wiki/Capability-based_security> · WASI <https://github.com/WebAssembly/WASI> · Linux seccomp <https://man7.org/linux/man-pages/man2/seccomp.2.html> · OpenBSD `pledge(2)` <https://man.openbsd.org/pledge.2>.
-[^csp]: C. A. R. Hoare, "Communicating Sequential Processes", CACM 1978 <https://doi.org/10.1145/359576.359585> · CSP <https://en.wikipedia.org/wiki/Communicating_sequential_processes> · Go specification (channels) <https://go.dev/ref/spec> · Rust `mpsc` <https://doc.rust-lang.org/std/sync/mpsc/>.
-[^csprng]: `getrandom(2)` <https://man7.org/linux/man-pages/man2/getrandom.2.html> · `BCryptGenRandom` <https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptgenrandom> · `getentropy(2)` <https://man.openbsd.org/getentropy.2> · ChaCha20-Poly1305, RFC 8439 <https://www.rfc-editor.org/rfc/rfc8439> · NIST SP 800-90A <https://csrc.nist.gov/pubs/sp/800/90/a/r1/final>.
-[^ctxswitch]: Boost.Context <https://www.boost.org/doc/libs/release/libs/context/doc/html/index.html> · its `fcontext` layer <https://www.boost.org/doc/libs/release/libs/context/doc/html/context/ff.html> · Windows fibers <https://learn.microsoft.com/en-us/windows/win32/procthread/fibers> · POSIX `getcontext` <https://man7.org/linux/man-pages/man3/getcontext.3.html> · `setjmp`/`longjmp` <https://man7.org/linux/man-pages/man3/setjmp.3.html> · Fibers <https://en.wikipedia.org/wiki/Fiber_(computer_science)>.
-[^dwarf]: DWARF v5 <https://dwarfstd.org/doc/DWARF5.pdf> · dwarfstd.org <https://dwarfstd.org/> · LLVM source-level debugging <https://llvm.org/docs/SourceLevelDebugging.html> · GDB <https://sourceware.org/gdb/current/onlinedocs/gdb.html/> · DWARF overview <https://en.wikipedia.org/wiki/DWARF>.
-[^ehframe]: LSB exception frames <https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/ehframechpt.html> · Itanium C++ ABI exception handling <https://itanium-cxx-abi.github.io/cxx-abi/abi-eh.html> · I. L. Taylor on exception handling <https://www.airs.com/blog/archives/460>.
-[^elf]: System V gABI <https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html> · ELF overview <https://en.wikipedia.org/wiki/Executable_and_Linkable_Format> · GNU hash <https://flapenguin.me/elf-dt-gnu-hash>.
-[^fatscalar]: R. Ierusalimschy, L. H. de Figueiredo, W. Celes, "The Implementation of Lua 5.0" <https://www.lua.org/doc/jucs05.pdf> · R. Nystrom, "Crafting Interpreters" <https://craftinginterpreters.com/> · Perl internals (the `SV`) <https://perldoc.perl.org/perlguts>.
-[^fuel]: Wasmtime fuel (`Config`) <https://docs.wasmtime.dev/api/wasmtime/struct.Config.html> · Wasmtime `Store` fuel <https://docs.wasmtime.dev/api/wasmtime/struct.Store.html> · wasmi metering <https://github.com/wasmi-labs/wasmi> · Ethereum gas (Yellow Paper) <https://ethereum.github.io/yellowpaper/paper.pdf>.
-[^fuzzing]: K. Claessen, J. Hughes, "QuickCheck", ICFP 2000 <https://doi.org/10.1145/1806596.1806604> · libFuzzer <https://llvm.org/docs/LibFuzzer.html> · AFL <https://github.com/google/AFL> · Hypothesis <https://hypothesis.readthedocs.io/> · Test2 <https://metacpan.org/pod/Test2> · Test2::V0 <https://metacpan.org/pod/Test2::V0>.
-[^hashing]: Open addressing <https://en.wikipedia.org/wiki/Open_addressing> · Swiss Tables <https://abseil.io/about/design/swisstables> · HashDoS advisory <http://www.ocert.org/advisories/ocert-2011-003.html> · Perl data structures <https://perldoc.perl.org/perldata>.
-[^immix]: S. M. Blackburn, K. S. McKinley, "Immix: A Mark-Region Garbage Collector with Space Efficiency, Fast Collection, and Mutator Performance", PLDI 2008 <https://doi.org/10.1145/1375581.1375586> · MMTk <https://www.mmtk.io/> · <https://github.com/mmtk/mmtk-core> · The GC Handbook <https://gchandbook.org/>.
-[^isolate]: `pthread_create(3)` <https://man7.org/linux/man-pages/man3/pthread_create.3.html> · Windows `CreateThread` <https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createthread> · ELF TLS (Drepper) <https://www.akkadia.org/drepper/tls.pdf> · Erlang processes <https://www.erlang.org/doc/reference_manual/processes.html>.
-[^landing]: Brocken-specific; related: Itanium C++ ABI EH <https://itanium-cxx-abi.github.io/cxx-abi/abi-eh.html> · Microsoft C++ exceptions and stack unwinding <https://learn.microsoft.com/en-us/cpp/cpp/exceptions-and-stack-unwinding-in-cpp> · `setjmp`/`longjmp` <https://man7.org/linux/man-pages/man3/setjmp.3.html>.
-[^linearscan]: M. Poletto, V. Sarkar, "Linear Scan Register Allocation", TOPLAS 21(5), 1999 <https://www.cs.ucla.edu/~palsberg/course/cs132/linearscan.pdf> · C. Wimmer, M. Franz, "Linear Scan Register Allocation on SSA Form", CGO 2010 <https://doi.org/10.1145/1772954.1772979> · LLVM code generator <https://llvm.org/docs/CodeGenerator.html>.
-[^linker]: J. R. Levine, "Linkers and Loaders" <https://linker.iecc.com/> · I. L. Taylor, "Linkers" series <https://www.airs.com/blog/archives/38> · E. Bendersky, "Position Independent Code" <https://eli.thegreenplace.net/2011/11/03/position-independent-code-pic-in-shared-libraries/> · "Really Teensy ELF Executables" <https://www.muppetlabs.com/~breadbox/software/tiny/teensy.html> · "How programs get run" <https://lwn.net/Articles/631631/>.
-[^macho]: "OS X ABI Mach-O File Format Reference" <https://github.com/aidansteele/osx-abi-macho-file-format-reference> · Mach-O overview <https://en.wikipedia.org/wiki/Mach-O> · XNU `loader.h` <https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h>.
-[^pe]: PE Format <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format> · `.pdata` <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-pdata-section> · x64 software conventions <https://learn.microsoft.com/en-us/cpp/build/x64-software-conventions> · PE overview <https://en.wikipedia.org/wiki/Portable_Executable>.
-[^perceus]: A. Reinking, N. Xie, L. de Moura, D. Leijen, "Perceus: Garbage Free Reference Counting with Reuse", PLDI 2021 <https://doi.org/10.1145/3453483.3454032> · S. Ullrich, L. de Moura, "Counting Immutable Beans" <https://arxiv.org/abs/1908.05647> · Koka <https://koka-lang.github.io/koka/doc/index.html> · Lean 4 <https://lean-lang.org/>.
-[^perldocs]: `perlclass` <https://perldoc.perl.org/perlclass> · `feature` <https://perldoc.perl.org/feature> · `perlref` <https://perldoc.perl.org/perlref> · `perlop` <https://perldoc.perl.org/perlop> · `perlsub` <https://perldoc.perl.org/perlsub> · `perlobj` <https://perldoc.perl.org/perlobj> · `perlvar` <https://perldoc.perl.org/perlvar> · `perlfunc` <https://perldoc.perl.org/perlfunc> · `perlsyn` <https://perldoc.perl.org/perlsyn> · `perlguts` <https://perldoc.perl.org/perlguts>.
-[^pipeline]: LLVM code generator <https://llvm.org/docs/CodeGenerator.html> · MLIR <https://mlir.llvm.org/> · Cranelift <https://github.com/bytecodealliance/wasmtime/tree/main/cranelift>.
-[^rcgc]: G. E. Collins, "A Method for Overlapping and Erasure of Lists", CACM 3(12), 1960 <https://doi.org/10.1145/367390.367400> · D. F. Bacon, P. Cheng, V. T. Rajan, "A Unified Theory of Garbage Collection", OOPSLA 2004 <https://doi.org/10.1145/1028976.1028982> · The GC Handbook <https://gchandbook.org/> · Reference counting <https://en.wikipedia.org/wiki/Reference_counting>.
-[^repro]: SOURCE_DATE_EPOCH specification <https://reproducible-builds.org/specs/source-date-epoch/> · Reproducible Builds <https://reproducible-builds.org/docs/> · Debian <https://wiki.debian.org/ReproducibleBuilds> · Perl `PERL_HASH_SEED` <https://perldoc.perl.org/perlrun>.
-[^riscv]: The RISC-V Instruction Set Manual <https://github.com/riscv/riscv-isa-manual> · specifications <https://riscv.org/technical/specifications/> · RISC-V ELF psABI <https://github.com/riscv-non-isa/riscv-elf-psabi-doc> · RISC-V Assembly Programmer's Manual <https://github.com/riscv-non-isa/riscv-asm-manual> · Linux/RISC-V <https://www.kernel.org/doc/html/latest/arch/riscv/index.html> · toolchain <https://github.com/riscv-collab/riscv-gnu-toolchain>.
-[^seh]: Microsoft x64 exception handling <https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64> · Structured Exception Handling <https://learn.microsoft.com/en-us/windows/win32/debug/structured-exception-handling> · C++ exceptions and stack unwinding <https://learn.microsoft.com/en-us/cpp/cpp/exceptions-and-stack-unwinding-in-cpp> · SEH overview <https://en.wikipedia.org/wiki/Structured_Exception_Handling>.
-[^siphash]: J.-P. Aumasson, D. J. Bernstein, "SipHash: A Fast Short-Input PRF" <https://doi.org/10.1007/978-3-642-34931-7_28> · reference implementation <https://github.com/veorq/SipHash> · SipHash overview <https://en.wikipedia.org/wiki/SipHash> · author page <https://131002.net/siphash/>.
-[^ssa]: R. Cytron, J. Ferrante, B. Rosen, M. Wegman, F. K. Zadeck, "Efficiently Computing Static Single Assignment Form and the Control Dependence Graph", TOPLAS 1991 <https://doi.org/10.1145/115372.115320> · LLVM Language Reference <https://llvm.org/docs/LangRef.html>.
-[^stackguard]: Windows stack usage / stack probes <https://learn.microsoft.com/en-us/cpp/build/stack-usage> · GCC stack-clash protection <https://gcc.gnu.org/onlinedocs/gcc/Instrumentation-Options.html> · Qualys, "Stack Clash" <https://www.qualys.com/2017/06/19/stack-clash/stack-clash.txt>.
-[^triple]: LLVM `Triple` <https://llvm.org/doxygen/Triple_8h_source.html> · Clang cross-compilation <https://clang.llvm.org/docs/CrossCompilation.html> · OSDev target triplet <https://wiki.osdev.org/Target_Triplet> · "The trouble with target triples" <https://mcyoung.xyz/2025/04/14/target-triples/> · Zig targets <https://ziglang.org/documentation/master/>.
-[^trialdeletion]: D. F. Bacon, V. T. Rajan, "Concurrent Cycle Collection in Reference Counted Systems", ECOOP 2001 <https://doi.org/10.1007/3-540-45337-7_12> · "A Unified Theory of Garbage Collection" <https://doi.org/10.1145/1028976.1028982> · Tracing/RC <https://en.wikipedia.org/wiki/Tracing_garbage_collection>.
-[^wasm]: WebAssembly Core Specification <https://webassembly.github.io/spec/core/> · WebAssembly overview <https://en.wikipedia.org/wiki/WebAssembly> · WASI <https://github.com/WebAssembly/WASI>.
-[^x86]: Intel 64 and IA-32 Architectures SDM <https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html> · AMD64 APM <https://www.amd.com/en/support/tech-docs> · System V AMD64 ABI <https://gitlab.com/x86-psABIs/x86-64-ABI> · Linux x86-64 syscall table <https://github.com/torvalds/linux/blob/master/arch/x86/entry/syscalls/syscall_64.tbl> · ASLR <https://en.wikipedia.org/wiki/Address_space_layout_randomization>.
-
-
----
-
-# APPENDIX: Future Material from spec.future3.md
-
-# The Brocken Language Specification
-
-**Document:** `docs/spec.md`
-**Status:** Unified Standard Architecture & Target Specification
-**Author:** Sanko Robinson & Contributors
-**Target Version:** v0.1.0+
-
-> **Implementation Note:** This document is the comprehensive, forward-looking design of record for the Brocken programming language and toolchain. It unifies the operational and static semantics of the v0.0.1 baseline (`spec.md`), the class and object-model roadmap (`class_roadmap.md`), the toolchain architecture (`spec.future.md` and `spec.future2.md`), and early runtime internals (`spec_old.md`). Every invariant, memory layout, machine-code sequence, and operational rule from `spec.md` is strictly retained and expanded herein. See `TODO.md` for the current shipped-versus-outstanding implementation checklist.
-
----
-
-# Notation and Conformance
-
-## Scope
-
-This specification defines the syntax, static typing rules, operational semantics, memory layouts, runtime abstract machine, execution environment, calling conventions, and binary format generation for conforming implementations of the Brocken language.
-
-## Normative Language
-
-The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **SHOULD**, **SHOULD NOT**, **RECOMMENDED**, **MAY**, and **OPTIONAL** in this document are to be interpreted as described in RFC 2119.
-
-- Text explicitly marked *informative*, notes, and rationale commentary are non-normative.
-- All code listings, grammar productions, memory layout diagrams, operational deduction rules, and architectural descriptions are **normative** unless otherwise stated.
-
-## Mathematical & Grammatical Conventions
-
-- Static typing is expressed using deductive inference rules of the form $\frac{\text{Premises}}{\text{Conclusion}}\;[\text{RuleName}]$.
-- Semantic evaluation judgments are specified via big-step operational semantics: $\langle e, \sigma, \mu \rangle \Downarrow \langle v, \sigma', \mu' \rangle$, where $e$ is an expression, $\sigma$ is the local lexical environment, $\mu$ represents the linear Immix heap/isolate store, and $v$ is the yielded value.
-- Surface syntax is described in Extended Backus-Naur Form (EBNF).
-
----
-
-# Development
-
-## Philosophy & Compiler Architecture
-
-### What This Compiler Does
-
-Brocken is a systems programming language combining the ergonomics, expressiveness, and invariant sigil mechanics of modern Perl with zero-cost Ahead-Of-Time (AOT) machine compilation. The Brocken toolchain compiles source text directly to standalone native machine code (Linux ELF64, Windows PE32+, macOS Mach-O, and WebAssembly) targeting `x86_64`, `aarch64`, and `riscv64`.
-
-**Brocken relies on no external C runtime (libc), no GCC, and no LLVM.** Everything from the Pratt front-end parser, intermediate static single assignment (SSA) optimizers, linear-scan register allocators, target-specific instruction encoders, and format-specific binary linkers is implemented self-contained within the toolchain.
-
-### Core Pillars
-
-1. **Zero-Dependency AOT Execution:** Output binaries are 100% standalone executables. Process bootstrap, I/O, context switching, and memory requests interact directly with host kernels via native system calls or linker-resolved dynamic OS imports.
-2. **Self-Hosted Runtime (`core.brocken`):** The garbage collector, memory allocator, cooperative fiber scheduler, and channel IPC runtime are not implemented in C. They are authored in Brocken using the Unsafe Native Subset (`use feature 'brocken_native_types';` and `Brocken::*` intrinsics) and merged at compilation time.
-3. **Share-Nothing Concurrency:** Concurrency is structured into heavy preemptive Isolates (OS threads with strictly disjoint heaps) and lightweight cooperative Fibers (M:N coroutines multiplexed inside an Isolate). Because heaps never overlap across Isolates, **reference counting requires zero atomic instructions (`LOCK CMPXCHG`) and zero bus locks** [^rcgc].
-4. **Deterministic Memory via Layered RC + Immix:** Hot-path object lifetimes are governed by immediate reference counting under the Caller-Borrows contract. Memory is allocated via an Immix line/block bump allocator [^immix] with segregated free lists. Cyclic graphs are collected without global stop-the-world pauses using Bacon & Rajan trial deletion [^trialdeletion].
-5. **Modern Perl Ergonomics without Dynamic Parsing Ambiguities:** Invariant sigils (`$`, `@`, `%`), strict postfix dereferencing (`->$*`, `->@*`, `->%*`), Corinna-style encapsulated classes (`field`, `method`, `ADJUST`, `DESTROY`), compile-time attribute metadata, zero-cost structured exceptions, and deterministic `defer` scope guards [^perldocs].
-
-### The Compiler Pipeline
-
-```text
-       ┌────────────────────────────────────────────────────────┐
-       │               Host Bootstrap / `bkn` Driver            │
-       │     CLI Orchestration, core.brocken Merging, Config    │
-       └──────────────────────────┬─────────────────────────────┘
-                                  │ Source + Runtime AST
-                                  ▼
-       ┌────────────────────────────────────────────────────────┐
-       │               Katsuro (Compiler Frontend)              │
-       │       Regex Lexer ──▶ Pratt Parser ──▶ AST Lowering    │
-       └──────────────────────────┬─────────────────────────────┘
-                                  │ Lowers to Architecture-Agnostic SSA
-                                  ▼
-       ┌────────────────────────────────────────────────────────┐
-       │               Lindsay (Middle-End Optimizer)           │
-       │    SSA Form ──▶ Perceus RC Elision ──▶ Inlining & DCE  │
-       └──────────────────────────┬─────────────────────────────┘
-                                  │ Lowers to Architecture MIR
-                                  ▼
-       ┌────────────────────────────────────────────────────────┐
-       │                 Jenny (Backend & Linker)               │
-       │     Linear-Scan RegAlloc ──▶ Machine-Code Encoders     │
-       │       ELF64 / PE32+ / Mach-O / Wasm Writers            │
-       └──────────────────────────┬─────────────────────────────┘
-                                  │ Emits
-                                  ▼
-                 Standalone Native Executable or Wasm Module
-```
-
-1. **Katsuro (Frontend):** Lexer and Pratt parser generate a strongly-typed Abstract Syntax Tree (AST). Validates lexical scopes and performs type checking.
-2. **Lindsay (Middle-end):** Lowers the AST into Static Single Assignment (SSA) IR [^ssa]. Performs constant folding, dead-code elimination (DCE), tree-shaking, and injects `incref`/`decref` instructions according to borrow analysis.
-3. **Jenny (Backend):** Lowers SSA IR into Machine IR (MIR). Executes linear-scan register allocation with spilling and caller-save management [^linearscan]. Enters machine encoders, computes relocations and relative virtual addresses (RVAs), generates DWARF v5 debug tables [^dwarf], and links binary file formats [^linker].
-
----
-
-## Installation
-
-The Brocken toolchain is distributed both as a zero-dependency standalone native executable (`bkn`) and as a bootstrap Perl 5 distribution for toolchain development.
-
-### Standalone Toolchain Binaries
-
-```bash
-# Unix-like Platforms (Linux, FreeBSD, OpenBSD, NetBSD, macOS, illumos)
-curl -fsSL https://brocken.dev/install.sh | sh
-
-# Windows (PowerShell 7+ / Windows Terminal)
-irm https://brocken.dev/install.ps1 | iex
-```
-
-### Installation from Source (Bootstrapping Environment)
-
-Brocken is bootstrapped using Perl 5.42+ with `use feature 'class';`:
-
-```bash
-git clone https://github.com/sanko/brocken.git
-cd brocken
-
-# Validate host environment and run test suite
-perl Makefile.PL
-make
-make test
-
-# Install bootstrap compiler and bkn driver onto PATH
-make install
-```
-
-### Verification
-
-```bash
-bkn --version
-bkn target list
-```
-
-Expected output:
-```text
-bkn v0.2.0 (x86_64-pc-linux-gnu)
-Host ABI: System V AMD64
-Runtime: Self-Hosted Immix + Fiber Scheduler (core.brocken)
-Toolchain Status: Independent (No GCC / No LLVM / No libc)
-```
-
----
-
-## Quick Start
-
-### 1. Initialize a Project
-
-```bash
-bkn new telemetry_daemon
-cd telemetry_daemon
-```
-
-The scaffolding creates:
-```text
-telemetry_daemon/
-├── Brocken.toml         # Manifest, capabilities, and optimization profiles
-├── src/
-│   └── main.brocken     # Main compilation unit
-└── tests/
-    └── smoke.t          # Native TAP test suite
-```
-
-### 2. Write Application Code
-
-Edit `src/main.brocken`:
-
-```perl
-use feature 'class';
-
-class SensorNode {
-    field u64    $id      :param;
-    field String $name    :param :reader;
-    field f64    $reading :reader = 0.0;
-
-    ADJUST {
-        die("Invalid sensor ID: cannot be zero") if $id == 0;
-    }
-
-    method sample(f64 $value) :returns(void) {
-        $reading = $value;
-    }
-
-    method is_hot() :returns(bool) {
-        return $reading >= 80.0;
-    }
-}
-
-my SensorNode $node = SensorNode->new(id => 7, name => "reactor-core");
-$node->sample(94.5);
-
-if ($node->is_hot()) {
-    say($node->name . " is running hot at " . $node->reading . "C");
-}
-```
-
-### 3. Build and Run
-
-```bash
-# Compile and execute immediately in a temporary Isolate
-bkn run
-
-# Compile to a standalone, stripped native binary
-bkn build --release
-
-# Confirm the binary has no runtime dynamic library dependencies
-ldd bin/telemetry_daemon 2>&1 || true   # 'not a dynamic executable' on Linux
-```
-
----
-
-## Environment
-
-### Target Triples
-
-A target is specified by a normalized four-part triple: $\text{architecture}-\text{vendor}-\text{os}-\text{environment}$ [^triple].
-
-```text
-x86_64-pc-linux-gnu
-x86_64-apple-darwin-macho
-x86_64-pc-windows-msvc
-aarch64-unknown-linux-gnu
-aarch64-apple-darwin-macho
-aarch64-pc-windows-msvc
-riscv64-unknown-linux-gnu
-wasm32-unknown-wasi
-```
-
-| Architecture | Code Generator | Binary Format | Calling Convention | Pointer Width |
-|---|---|---|---|---|
-| **x86_64** [^x86] | `Codegen::X86_64` | ELF64 / PE32+ / Mach-O 64 | System V AMD64 / Microsoft x64 / Apple x86_64 | 64-bit |
-| **AArch64** [^arm64] | `Codegen::ARM64` | ELF64 / PE32+ / Mach-O 64 | AAPCS64 | 64-bit |
-| **RISC-V 64** [^riscv] | `Codegen::RISCV64` | ELF64 | LP64D | 64-bit |
-| **Wasm32** [^wasm] | `Codegen::Wasm` | Wasm Module | WASI Core Snapshot 1 | 32-bit (64-bit emulated) |
-
-### Register Roles and ABI Conventions
-
-The compiler maps function parameters, return values, the Isolate Control Block (ICB), and the active Fiber Control Block (FCB) directly to hardware registers:
-
-| Semantic Role | x86_64 (SysV) | x86_64 (Win64) | AArch64 (AAPCS64) | RISC-V 64 (LP64D) |
-|---|---|---|---|---|
-| **Return 0** | `rax` | `rax` | `x0` | `a0` |
-| **Return 1** | `rdx` | `rdx` | `x1` | `a1` |
-| **FP Return** | `xmm0` | `xmm0` | `v0` | `fa0` |
-| **Int Arguments** | `rdi, rsi, rdx, rcx, r8, r9` | `rcx, rdx, r8, r9` | `x0`–`x7` | `a0`–`a7` |
-| **Float Arguments** | `xmm0`–`xmm7` | `xmm0`–`xmm3` | `v0`–`v7` | `fa0`–`fa7` |
-| **Frame Pointer** | `rbp` | `rbp` | `x29` | `s0` |
-| **Link Register** | (stack) | (stack) | `x30` (`lr`) | `ra` (`x1`) |
-| **Stack Pointer** | `rsp` | `rsp` | `sp` | `sp` |
-| **Pinned ICB** | `r14` | `r14` | `x28` | `s11` |
-| **Fiber Register** | `r12` | `r12` | `x28` | `s11` |
-
-*(Note: On AArch64 and RISC-V 64, the pinned fiber register and ICB register share a physical hardware register. The FCB stores a back-pointer to the owning ICB in its `os_thread` field).*
-
-### Entry Point (`_BROCKEN_ENTRY`)
-
-There is no requirement for an explicit `sub main`. Top-level statements in the entry compilation unit are lowered into an implicit function `_BROCKEN_ENTRY`, which receives the heap base from the OS entry stub and returns the process exit code:
-
-```perl
-# Top-level code:
-my i64 $code = 0;
-return $code;
-
-# Lowers directly to:
-sub _BROCKEN_ENTRY(i64 $__heap_base) :returns(i64) {
-    my i64 $code = 0;
-    return $code;
-}
-```
-
-The linker emits an OS-specific assembly entry stub (`_start` on ELF/Mach-O, `mainCRTStartup` on PE) that initialises the stack, seeds the ICB and initial FCB, executes `_BROCKEN_ENTRY`, and issues the exit system call with the returned status.
-
-### Environment Variables
-
-| Variable | Type | Purpose | Default |
-|---|---|---|---|
-| `BROCKEN_SYSROOT_AARCH64` | Path | Sysroot for executing foreign AArch64 binaries under QEMU | Unset |
-| `BROCKEN_SYSROOT_RISCV64` | Path | Sysroot for executing foreign RISC-V binaries under QEMU | Unset |
-| `BROCKEN_DUMP_INTERVALS` | Boolean | Dumps live intervals and linear-scan spill decisions to `stderr` | `0` |
-| `SOURCE_DATE_EPOCH` | Integer | Epoch timestamp for byte-reproducible binary output [^repro] | Host clock |
-| `BROCKEN_SKIP_PDATA` | Boolean | Suppresses PE `.pdata`/`.xdata` unwind table generation | `0` |
-| `BROCKEN_DEFAULT_FUEL` | Integer | Instruction budget allocated per isolate | `1000000` |
-| `BROCKEN_MEM_LIMIT` | Bytes | Hard heap ceiling per isolate (`0` = unconstrained) | `0` |
-| `BROCKEN_LOG` | String | Toolchain logging level (`error`, `warn`, `info`, `trace`) | `warn` |
-
----
-
-## Configuration
-
-Package metadata, compilation profiles, sandbox permissions, and runtime policies are declared in `Brocken.toml`.
-
-```toml
-[package]
-name = "telemetry_daemon"
-version = "0.2.0"
-authors = ["Sanko Robinson <sanko@cpan.org>"]
-entry = "src/main.brocken"
-edition = "2026"
-
-[profile.release]
-opt_level = 3              # 0 = debug, 1 = size, 2 = speed, 3 = aggressive
-strip = true               # Strip local symbols and non-essential sections
-debug_level = 0            # 0 = none, 1 = line tables .. 5 = full DWARF v5 + COFF
-reproducible = true        # Sort all hash iterations for bitwise-identical output
-lto = true                 # Cross-module SSA inlining and dead-code elimination
-
-[profile.debug]
-opt_level = 0
-strip = false
-debug_level = 4
-asan = false               # Memory-layout bounds checker
-stack_guard = true         # Emit prologue stack-limit checks
-
-[isolate.defaults]
-initial_fuel = 5_000_000   # Fuel decrements at function entry, calls, and loop back-edges
-initial_heap = "2MB"       # First Immix block allocation
-max_heap = "512MB"         # Exceeding this raises ERR_OOM
-stack_budget = "2MB"       # Guard runway below hardware stack pointer
-
-[capabilities]
-fs_read = true             # Permit filesystem reads
-fs_write = false           # Deny filesystem writes
-net = true                 # Permit socket operations
-system = false             # Forbid process spawns
-ffi = false                # Forbid raw syscall / dynamic library loading
-```
-
----
-
-# Fundamentals
-
-## Syntax
-
-### Lexical Conventions & Source Position
-
-- **Encoding:** Source text **MUST** be valid UTF-8. A Byte Order Mark (BOM) is stripped and ignored.
-- **Line Structure:** Statements terminate with a semicolon `;`. Newlines are whitespace and do not terminate statements.
-- **Identifiers:** Match `/[a-zA-Z_][a-zA-Z0-9_]*/` and are case-sensitive. Qualified symbols use `::` (`Net::HTTP::Client`).
-- **Comments:** `#` runs to the end of the line. Pod6 documentation blocks (`=begin ... =end`) are recognized by the parser and retained in AST metadata. Declarator comments `#|` attach documentation to the declaration directly following them.
-- **Source Directives:** A `# line "filename" N [C]` directive overrides the reported file, line, and column for following tokens, enabling preprocessors and macros to report original source coordinates.
-
-### The Keyword Dictionary
-
-Keywords are reserved terminals and **MUST NOT** be used as identifiers.
-
-```text
-ADJUST     DESTROY    adjoin     and        as         async      await
-catch      class      const      decorator  defer      die        else
-elsif      false      field      finally    for        foreach    if
-isolate    last       method     my         next       not        or
-our        package    print      ptr        redo       return     role
-say        state      sub        throw      true       try        undef
-unless     until      use        while      xor        yield
-```
-
-*(Note: Machine types like `i64`, `f64`, `bool`, and managed types like `Int`, `String`, `Any` are reserved identifiers in the type namespace, but not grammatical keywords).*
-
-### Numeric and String Literals
-
-| Form | Example | Semantics |
-|---|---|---|
-| Decimal Integer | `1234`, `1_000_000` | Machine int or boxed `Int`; underscores ignored |
-| Hexadecimal | `0xDEAD_BEEF` | Case-insensitive hex digits |
-| Octal | `0o755` | Base-8 literal (`0755` is not octal) |
-| Binary | `0b1010_0101` | Base-2 literal |
-| Floating Point | `3.14159`, `1.5e-3` | IEEE 754 double precision (`f64`) |
-| Single-quoted String | `'hello\nworld'` | Non-interpolating literal; escapes only `\\` and `\'` |
-| Double-quoted String | `"count: $x\n"` | Strictly interpolating UTF-8 string |
-
-### Grammar (EBNF)
-
-```ebnf
-Program         ::= Declaration* Statement* EOF ;
-
-Declaration     ::= ClassDecl | RoleDecl | SubDecl | PackageDecl | UseDecl | DecoratorDecl ;
-
-ClassDecl       ::= 'class' Ident ( Version )? ( ClassAttr )* '{' ClassBody '}'
-                  | 'class' Ident ( Version )? ( ClassAttr )* ';' ;
-RoleDecl        ::= 'role' Ident '{' RoleBody '}' ;
-ClassBody       ::= ( FieldDecl | MethodDecl | AdjustDecl | DestroyDecl | AdjoinDecl )* ;
-RoleBody        ::= ( FieldDecl | MethodDecl | RequireDecl )* ;
-
-AdjoinDecl      ::= 'adjoin' Ident ';' ;
-RequireDecl     ::= 'requires' Ident ';' ;
-FieldDecl       ::= 'field' Type ( Sigil | '[' Type ';' Const ']' Sigil ) Ident
-                    ( FieldAttr )* ( FieldInit )? ';' ;
-FieldInit       ::= ( '=' | '//=' | '||=' ) Expr ;
-MethodDecl      ::= 'method' Ident Signature ( MethodAttr )* Block ;
-AdjustDecl      ::= 'ADJUST' Block ;
-DestroyDecl     ::= 'DESTROY' Block ;
-
-SubDecl         ::= 'sub' Ident Signature ( SubAttr )* Block ;
-Signature       ::= '(' ( ParamList )? ')' ;
-ParamList       ::= Param ( ',' Param )* ;
-Param           ::= ( ':' )? Type Sigil Ident ( '=' Expr )? ;
-
-Statement       ::= VarDecl | AssignStmt | IfStmt | WhileStmt | ForStmt
-                  | ReturnStmt | ThrowStmt | TryCatchStmt | LoopControlStmt
-                  | DeferStmt | ExprStmt | Block | ';' ;
-
-VarDecl         ::= 'my' ( Type )? Sigil Ident ( ( '=' | '//=' | '||=' ) Expr )? ';'
-                  | 'my' '(' TargetList ')' '=' Expr ';'
-                  | 'our' ( Type )? Sigil Ident ( '=' Expr )? ';'
-                  | 'state' ( Type )? Sigil Ident ( '=' Expr )? ';'
-                  | 'const' ( Type )? Sigil Ident '=' Expr ';' ;
-
-AssignStmt      ::= Target ( '=' | '+=' | '-=' | '*=' | '/=' | '//=' | '||=' ) Expr ';' ;
-Target          ::= Var | FieldAccess | DerefExpr | IndexExpr ;
-
-IfStmt          ::= 'if' '(' Expr ')' Block ( 'elsif' '(' Expr ')' Block )* ( 'else' Block )?
-                  | Statement 'if' Expr ';' ;
-WhileStmt       ::= 'while' '(' Expr ')' Block ;
-ForStmt         ::= ( 'for' | 'foreach' ) 'my' ( '(' ( Type )? Sigil Ident ( ',' ( Type )? Sigil Ident )* ')' | ( Type )? Sigil Ident ) '(' Expr ')' Block ;
-ReturnStmt      ::= 'return' ( ExprList )? ';' ;
-ThrowStmt       ::= ( 'throw' | 'die' ) Expr ';' ;
-TryCatchStmt    ::= 'try' Block ( 'catch' '(' Sigil Ident ')' Block )? ( 'finally' Block )? ;
-LoopControlStmt ::= ( 'last' | 'next' | 'redo' ) ';' ;
-DeferStmt       ::= 'defer' Block ';' ;
-
-Expr            ::= BinaryExpr | UnaryExpr | PrimaryExpr ;
-PrimaryExpr     ::= Const | Var | CallExpr | MethodCall | ConstructExpr | ParenExpr | Lambda ;
-Lambda          ::= 'sub' Signature Block | 'method' Signature Block ;
-```
-
-### Operator Precedence Matrix
-
-Parsed via Pratt top-down operator precedence from highest (Level 1) to lowest (Level 20):
-
-| Level | Operator | Fixity | Associativity | Description |
-|---|---|---|---|---|
-| **1** | `->` `->[]` `->{}` `->$*` `->@*` `->%*` | Postfix | Left | Dereference, invocation, container indexing |
-| **2** | `++` `--` | Postfix | Non-assoc | Post-increment / decrement |
-| **3** | `**` | Binary | Right | Exponentiation |
-| **4** | `!` `~` `\` `+` `-` | Prefix | Right | Unary logical/bitwise NOT, reference take, unary signs |
-| **5** | `=~` `!~` | Binary | Left | Pattern binding |
-| **6** | `*` `/` `%` `x` | Binary | Left | Multiplicative, remainder, string/list repetition |
-| **7** | `+` `-` `.` | Binary | Left | Additive, string concatenation |
-| **8** | `<<` `>>` | Binary | Left | Bitwise shifts (arithmetic vs logical chosen by signedness) |
-| **9** | `<` `>` `<=` `>=` `lt` `gt` `le` `ge` | Binary | Left | Relational comparisons (numeric vs string) |
-| **10** | `==` `!=` `<=>` `eq` `ne` `cmp` | Binary | Left | Equality and three-way comparisons |
-| **11** | `&` | Binary | Left | Bitwise AND |
-| **12** | `\|` `^` | Binary | Left | Bitwise OR / XOR |
-| **13** | `&&` | Binary | Left | Short-circuit logical AND |
-| **14** | `\|\|` `//` | Binary | Left | Short-circuit logical OR, defined-or |
-| **15** | `..` `...` | Binary | Non-assoc | Sequence range, flip-flop |
-| **16** | `? :` | Ternary | Right | Conditional evaluation |
-| **17** | `=` `+=` `-=` `*=` `/=` `//=` `\|\|=` | Binary | Right | Assignment and compound assignments |
-| **18** | `not` | Prefix | Right | Low-precedence logical NOT |
-| **19** | `and` | Binary | Left | Low-precedence logical conjunction |
-| **20** | `or` `xor` | Binary | Left | Low-precedence logical disjunction |
-
----
-
-## Variables
-
-### Invariant Sigils
-
-Sigils are invariant: they designate the container type and do not mutate based on access dimension or evaluation context.
-
-| Sigil | Container | Element Access | Reference | Full Dereference |
-|---|---|---|---|---|
-| `$` | Scalar / Native Primitive / Object Pointer | `$x` | `\$x` | `$ref->$*` |
-| `@` | Sequentially Indexed Array | `@arr[0]` | `\@arr` | `$ref->@*` |
-| `%` | Associative Dictionary (Hash) | `%map{"key"}` | `\%map` | `$ref->%*` |
-
-```perl
-# Arrays retain @ on element access
-my @numbers = (10, 20, 30);
-my i64 $first = @numbers[0];     # Valid
-@numbers[1] = 25;                # Direct mutation
-
-# Hashes retain % on key access
-my %config = (host => "localhost", port => 8080);
-my String $host = %config{"host"};
-%config{"port"} = 9090;
-```
-
-### Postfix Dereferencing (`postderef`)
-
-Circumfix/prefix dereferencing (`$$ref`, `@$ref[0]`) is invalid. Dereferencing is strictly postfix:
-
-```perl
-my $arr_ref    = [ 10, 20, 30 ];
-my $hash_ref   = { name => "Alice", age => 30 };
-my $scalar_ref = \"Hello";
-
-say($arr_ref->[0]);           # Element: 10
-say($hash_ref->{"name"});     # Element: "Alice"
-say($scalar_ref->$*);         # Scalar deref: "Hello"
-
-foreach my $val ($arr_ref->@*) { say($val); }
-my @keys = $hash_ref->%*;
-```
-
-### MUMPS-Style Naked References
-
-When traversing nested associative data structures, postfix navigation reduces repeated root qualifiers to chained `GetElementPtr` lookups:
-
-```perl
-my $user = \%database{"users"}{"104"};
-
-# Naked dereferencing directly into child leaves:
-my String $name  = $user->{"profile"}{"name"};
-my i64    $login = $user->{"security"}{"last_login"};
-```
-
-### Storage Classes
-
-- `my`: Lexical variable allocated to a hardware register or stack frame slot. Dropped at lexical block exit.
-- `our`: Package-scoped variable allocated to the Isolate's local `.data` segment.
-- `state`: Persistent lexical variable. Initialized exactly once and survives scope exit.
-- `const`: Compile-time immutable constant emitted directly into `.rodata`.
-
-### Truthiness
-
-A value is **false** if and only if it is:
-1. Integer `0` or Floating-point `0.0`
-2. String `"0"`
-3. Empty string `""`
-4. Undefined (`undef`, null pointer, or Type Tag 0)
-
-All other values—including `"00"`, `"false"`, `0.5`, negative numbers, array references, and object pointers—are **true**. When a dynamic `Any` scalar is tested in a boolean context, evaluation routes through the runtime helper `is_truthy(ptr)` to guarantee accurate Tag checking without payload truncation.
-
-### Defined-Or and Conditional Assignment (`//`, `//=`, `||=`)
-
-`//` is the defined-or operator. Operands evaluate eagerly:
-```perl
-my $val = $primary // $fallback // "default";
-```
-
-- `//=` assigns only when the destination slot is **undefined** (null pointer or `Any` Tag 0). On native machine primitives (`i64`, `f64`, `bool`), which cannot be undefined, `//=` degrades at compile time to `=`.
-- `||=` assigns when the destination slot evaluates to **false**. On native types, it tests for zero/false; on `Any` pointers, it tests for null or non-truthiness.
-
-$$\frac{\langle e_1, \sigma, \mu \rangle \Downarrow \langle v_1, \sigma_1, \mu_1 \rangle \quad v_1 \neq \mathbf{null} \wedge \text{Tag}(v_1) \neq 0}{\langle e_1 \mathbin{/\!\!/} e_2, \sigma, \mu \rangle \Downarrow \langle v_1, \sigma_1, \mu_1 \rangle}$$
-
-$$\frac{\langle e_1, \sigma, \mu \rangle \Downarrow \langle v_1, \sigma_1, \mu_1 \rangle \quad (v_1 = \mathbf{null} \vee \text{Tag}(v_1) = 0) \quad \langle e_2, \sigma_1, \mu_1 \rangle \Downarrow \langle v_2, \sigma_2, \mu_2 \rangle}{\langle e_1 \mathbin{/\!\!/} e_2, \sigma, \mu \rangle \Downarrow \langle v_2, \sigma_2, \mu_2 \rangle}$$
-
-### Containers: Arrays and Hashes
-
-Arrays and Hashes are native first-class containers.
-- **Arrays (`@`):** Resizable sequential buffers managed by `push`, `pop`, `shift`, and `unshift`.
-- **Hashes (`%`):** Open-addressing tables with linear probing and power-of-two capacity [^hashing]. Managed by `keys`, `values`, `exists`, and `delete`. Keys coerce to strings; values take refcount ownership (`incref`).
-
----
-
-## Functions
-
-Subroutines are declared via `sub` with strictly typed signatures. Return types are annotated with `:returns(...)`.
-
-### Static Typing Judgements
-
-Typing judgments follow formal deduction $\Gamma \vdash e : \tau$:
-
-$$
-\frac{\Gamma(x) = \tau}{\Gamma \vdash x : \tau}\;[\text{Var}]
-\qquad
-\frac{\Gamma \vdash e_1 : \text{i64} \quad \Gamma \vdash e_2 : \text{i64}}{\Gamma \vdash e_1 + e_2 : \text{i64}}\;[\text{IntAdd}]
-$$
-
-$$
-\frac{\Gamma \vdash e_1 : \tau \quad \Gamma[x \mapsto \tau] \vdash e_2 : \tau'}{\Gamma \vdash (\text{my } \tau\ x = e_1;\ e_2) : \tau'}\;[\text{Let}]
-\qquad
-\frac{\Gamma \vdash f : (\tau_1,\dots,\tau_n) \to (\sigma_1,\dots,\sigma_m) \quad \Gamma \vdash a_i : \tau_i}{\Gamma \vdash f(a_1,\dots,a_n) : (\sigma_1,\dots,\sigma_m)}\;[\text{Call}]
-$$
-
-### Zero-Allocation Register Tuples
-
-When a subroutine returns multiple values, they are mapped directly onto the architecture's return registers with zero heap allocation:
-
-$$
-\frac{\Gamma \vdash e_i : \tau_i \quad i \in \{1,\dots,k\} \quad k \le |\text{ArchRegs}_{\text{ret}}|}{\Gamma \vdash (e_1, \dots, e_k) \Rightarrow \text{RegTuple}(\vec{r}_k, \vec{e}_k) : \prod_{i=1}^k \tau_i}
-$$
-
-```perl
-sub divide(i64 $numerator, i64 $denominator) :returns(i64, bool) {
-    if ($denominator == 0) {
-        return (0, false);           # rax = 0, rdx = 0
-    }
-    return ($numerator / $denominator, true); # rax = quot, rdx = 1
-}
-
-my ($quotient, $ok) = divide(42, 6);
-```
-
-### Parameter Defaults
-
-Positional parameters may specify default expressions. Omitted trailing arguments are evaluated at the call site in caller scope; a default expression may reference any preceding parameter:
-
-```perl
-sub connect(String $host, i64 $port = 8080, i64 $timeout = $port > 1024 ? 30 : 60) :returns(ptr) {
-    # ...
-}
-
-my ptr $c1 = connect("127.0.0.1");     # port = 8080, timeout = 30
-my ptr $c2 = connect("127.0.0.1", 80); # port = 80,   timeout = 60
-```
-
-### Named Parameters
-
-Parameters declared with a leading `:` are passed at call sites by name using fat comma `=>`:
-
-```perl
-sub spawn_worker(String $task, :i64 $priority = 0, :bool $detached = false) :returns(void) {
-    # ...
-}
-
-spawn_worker("reindex", priority => 5, detached => true);
-```
-
-### Closures & Environment Records
-
-Subroutines that do not capture outer lexical variables lower to bare function pointers in `.text`. Subroutines capturing lexicals allocate an Immix-managed **Environment Record** holding the captured storage cells, passed as a hidden environment pointer governed by the Caller-Borrows contract.
-
----
-
-## Classes
-
-Brocken implements encapsulation via Corinna-style classes (`use feature 'class'`).
-
-```perl
-class BankAccount {
-    field u64    $account_id :param;
-    field String $owner_name :param :reader;
-    field i64    $balance    :reader = 0;
-    field bool   $is_frozen  = false;
-
-    ADJUST {
-        die("Invalid account ID: cannot be zero") if $account_id == 0;
-    }
-
-    method deposit(i64 $amount) :returns(i64) {
-        die("Account is frozen") if $is_frozen;
-        die("Amount must be positive") if $amount <= 0;
-        $balance += $amount;
-        return $balance;
-    }
-
-    DESTROY {
-        # Executes deterministically when reference count reaches 0
-    }
-}
-```
-
-### Constructors & Accessor Naming
-
-Constructors are synthesized as `Class->new(...)`. Accessor and parameter names strip **exactly one** leading underscore from the field name:
-- `field $_timeout :param;`  $\Rightarrow$ `new(timeout => 30)`
-- `field $_timeout :reader;` $\Rightarrow$ `$obj->timeout()`
-- `field $_timeout :writer;` $\Rightarrow$ `$obj->set_timeout(60)`
-- `field $__private :reader;` $\Rightarrow$ `$obj->_private()` (one underscore remains)
-
-### Array and Hash Fields
-
-Classes support aggregate field definitions:
-- `field [T; N] $inline_arr`: Reserves $N$ elements of type $T$ **inline** inside the instance allocation. Accessed via `@inline_arr[i]`.
-- `field T @dyn_arr`: Stores an 8-byte pointer slot to an external array slab.
-- `field T %dyn_hash`: Stores an 8-byte pointer slot to an external hash table.
-
-### Field Attributes
-
-| Attribute | Parameter | Semantics |
-|---|---|---|
-| `:param` | None or `(name)` | Exposes field as constructor argument. |
-| `:reader` | None or `(name)` | Synthesizes getter method `$obj->name()`. |
-| `:writer` | None or `(name)` | Synthesizes chaining setter returning `$self`. |
-| `:accessor` | None or `(name)` | Combines reader and chaining writer. |
-| `:weak` | None | Stores pointer without taking refcount ownership (cycle breaking). |
-
-### Component Pascal Role Flattening (`role` & `adjoin`)
-
-To avoid dynamic vtable overhead and preserve AOT monomorphic dispatch, Brocken uses **Structural Role Flattening**:
-
-```perl
-role Serializable {
-    requires id;
-
-    method to_json() :returns(String) {
-        return "{\"id\":" . $self->id . "}";
-    }
-}
-
-class DeviceNode {
-    field u64 $id :param :reader;
-    adjoin Serializable; # Inlines Serializable methods at compile time
-}
-```
-
-When a class `adjoin`s a role, Katsuro flattens the role’s fields and method ASTs directly into the consuming class prior to Lindsay SSA lowering. Method requirements (`requires`) are validated statically.
-
-### Inheritance and Static Dispatch
-
-Single inheritance is declared with `:isa(Parent)`:
-
-```perl
-class PremiumAccount :isa(BankAccount) {
-    field i64 $credit_limit :param = 1000;
-
-    method deposit(i64 $amount) :returns(i64) {
-        say("Applying premium credit check");
-        return $self->SUPER::deposit($amount);
-    }
-}
-```
-
-- **Dispatch:** Dispatch is resolved **statically** at compile time based on the receiver's declared type.
-- **Privacy:** Fields are strictly private to the declaring class; subclasses inherit methods, not field visibility.
-- **`SUPER::`:** Resolves statically to the nearest ancestor method.
-- **Layout:** Derived fields append directly after ancestor fields.
-
-### Destructor (`DESTROY`) Semantics
-
-1. When an object's reference count reaches 0, `Class::DESTROY($self)` executes immediately.
-2. Destructors chain in derived $\to$ root order.
-3. Hidden cascading teardowns emit `decref` operations on all managed fields.
-4. An unhandled exception thrown during `DESTROY` triggers an immediate runtime abort.
-
-### Physical Instance Layout
-
-Class instances are contiguous Immix allocations with an 8-byte header followed by naturally aligned fields:
-
-```text
-Offset  Size  Field
---------------------------------------------------------------------------------
- 0      2     Reference Count (u16, saturated at 65535 = pinned)
- 2      1     GC Flags (Cycle suspect, Buffered, Leaf, BRC color)
- 3      1     Type Tag (Tag 4 = Class)
- 4      4     Auxiliary: class id (u32, 0 for a boxed ptr)
- 8      8     Superclass field: $account_id (u64)
-16      8     Superclass field: $owner_name (managed string pointer)
-24      8     Superclass field: $balance (i64)
-32      1     Superclass field: $is_frozen (bool)
-33      7     Alignment padding
-40      8     Subclass field:   $credit_limit (i64)
-Total: 48 bytes (Strictly 8-byte naturally aligned)
-```
-
----
-
-## Modules
-
-Modules map namespaces to compilation units on disk:
-
-```perl
-# lib/Math/Geometry.brocken
-package Math::Geometry 1.0.0;
-
-use feature 'brocken_native_types';
-
-sub distance(f64 $x1, f64 $y1, f64 $x2, f64 $y2) :export :returns(f64) {
-    my f64 $dx = $x2 - $x1;
-    my f64 $dy = $y2 - $y1;
-    return sqrt($dx * $dx + $dy * $dy);
-}
-```
-
-Consumed via `use`:
-```perl
-use Math::Geometry;
-my f64 $d = Math::Geometry::distance(0.0, 0.0, 3.0, 4.0);
-```
-
-During Lindsay optimization, unused unexported subroutines and unreferenced classes are stripped via Link-Time Dead Code Elimination (tree-shaking).
-
----
-
-## Attributes
-
-### Subroutine Attributes
-- `:returns(Type, ...)`: Specifies return types or multi-register tuples.
-- `:inline`: Forces inlining into caller blocks.
-- `:noinline`: Forbids inlining.
-- `:pure`: Asserts absence of side effects, enabling common subexpression elimination (CSE).
-- `:export`: Emits the symbol in the export table (`.dynsym` / `.edata`) for C ABI foreign interop.
-
-### Variable Attributes
-- `:aligned(N)`: Enforces $N$-byte memory alignment.
-- `:const`: Enforces single-assignment compile-time immutability.
-
----
-
-## Decorators
-
-Decorators are syntactic compile-time macro transformations wrapping functions or methods:
-
-```perl
-decorator timed(Sub $target) {
-    return sub (*@args) {
-        my i64 $start = Brocken::monotonic_clock();
-        my @res = $target->(@args);
-        my i64 $elapsed = Brocken::monotonic_clock() - $start;
-        say("" . $target->name . " took ${elapsed}ns");
-        return @res;
-    };
-}
-
-@timed
-sub process_batch(ptr $data, i64 $len) :returns(void) {
-    # ...
-}
-```
-
----
-
-# Advanced
-
-## Concurrency
-
-Brocken implements dual-layer concurrency: preemptive **Isolates** (share-nothing OS threads) and cooperative **Fibers** (M:N user-space coroutines) communicating via synchronized **Channels** [^csp].
-
-```text
-┌─────────────────────────────────────────────────────────────┐
-│                         ISOLATE 1                           │
-│  OS Thread (pthread / CreateThread)                         │
-│  Pinned fiber register (r12 / x28 / s11) -> FCB             │
-│  Thread-Local Immix Heap (zero-lock reference counting)     │
-│                                                             │
-│   ┌──────────────┐   ctx_swap    ┌──────────────┐           │
-│   │   Fiber A    │ <===========> │   Fiber B    │           │
-│   │ Stack (64KB) │               │ Stack (64KB) │           │
-│   └──────────────┘               └──────────────┘           │
-└──────────────────────────────┬──────────────────────────────┘
-                               │
-                Bounded CCB Ring Buffer Channel
-             Deep-copy across the isolate boundary
-                               │
-┌──────────────────────────────┴──────────────────────────────┐
-│                         ISOLATE 2                           │
-│  Disjoint Immix Heap and Isolate Control Block              │
-└─────────────────────────────────────────────────────────────┘
-```
-
-### Isolates (Share-Nothing OS Threads)
-
-An Isolate is an independent OS thread (`pthread_create` / `CreateThread`) owning a dedicated Immix heap and Isolate Control Block (ICB) [^isolate].
-- **Zero-Lock Reference Counting:** Because heaps never overlap, `incref` and `decref` execute as plain load-modify-store sequences without bus locks or atomic instructions.
-- **Hardware Pinned Register:** The ICB address is pinned to `r14` (x86_64), `x28` (AArch64), or `s11` (RISC-V).
-
-```perl
-my ptr $iso = isolate(sub () {
-    say("Executing on an independent OS thread with disjoint heap");
-});
-isolate_join($iso);
-```
-
-### Fibers (Cooperative Coroutines)
-
-A Fiber is an M:N user-space coroutine with an independent 64 KiB stack. Fibers switch cooperatively via `ctx_swap` without entering kernel space [^ctxswitch].
-
-```perl
-my ptr $fib = fiber(sub ($val) {
-    say("Fiber step 1: $val");
-    yield($val * 2);
-    say("Fiber step 2");
-    return 42;
-});
-
-my i64 $r1 = transfer($fib, 10); # Yields 20
-my i64 $r2 = transfer($fib, 0);  # Returns 42
-```
-
-### Fiber Control Block (FCB) Layout
-
-`ctx_swap` spills callee-saved registers into the active FCB, swaps the pinned register, and restores registers from the target FCB.
-
-```text
-Offset (AArch64 / RISC-V / x86_64)  Field          Description
--------------------------------------------------------------------------
- 0..              (13/14/6 slots)   saved_regs     Callee-saved register spill array
- self*8                              self           FCB self-pointer
- 96 / 104 / 48   saved_sp           Hardware stack pointer at last switch
-104 / 112 / 56   parent             FCB address of parent/yielder fiber
-112 / 120 / 64   resume_pc          Code address jumped to upon resumption
-120 / 128 / 72   os_thread          Owning ICB address
-128 / 136 / 80   stack_limit        Stack guard floor (sp - runway)
-136 / 144 / --   transfer_value     Fiber hand-off payload (ARM64/RISC-V)
-144 / 152 / 88   size               FCB structure byte size
-```
-
-**x86_64 `ctx_swap` Assembly Sequence:**
-```nasm
-mov  r11, rsp                  ; Capture current SP
-mov  [r12 + 0],  rbx           ; Spill callee-saved registers to current FCB (r12)
-mov  [r12 + 8],  rbp
-mov  [r12 + 24], r13
-mov  [r12 + 32], r14
-mov  [r12 + 40], r15
-mov  [r12 + 48], r11           ; FCB.saved_sp
-lea  r10, [rip + .resume_label]
-mov  [r12 + 64], r10           ; Save target resume PC
-mov  r12, rdi                  ; SWAP: Load target FCB into fiber register
-mov  r10, [r12 + 64]           ; Load target PC
-mov  rbx, [r12 + 0]            ; Restore callee-saved registers
-mov  rbp, [r12 + 8]
-mov  r13, [r12 + 24]
-mov  r14, [r12 + 32]
-mov  r15, [r12 + 40]
-mov  rsp, [r12 + 48]           ; Restore hardware SP
-jmp  r10                       ; Resume target fiber
-.resume_label:
-```
-
-### Channels (CSP)
-
-Channels are typed, synchronized, bounded ring buffers (`chan_create`, `chan_send`, `chan_recv`, `chan_close`):
-
-```c
-struct Channel {
-    uint32_t capacity;     // Maximum ring buffer elements
-    uint32_t count;        // Currently enqueued elements
-    uint32_t head;         // Dequeue index
-    uint32_t tail;         // Enqueue index
-    uint32_t closed;       // Closed flag (1 = closed)
-    int64_t  buffer[];     // Ring buffer: capacity * 8 bytes
-};
-```
-
-- **Primitives:** Transferred by value through the buffer.
-- **Aggregates:** Deep-copied across the Isolate boundary into the receiver's Immix heap to preserve heap isolation.
-- **Channel Handles:** Encoded as `(index << 32) | generation` to eliminate ABA use-after-free hazards.
-
----
-
-## Exceptions
-
-Exceptions use zero-cost landing dispatchers backed by an SJLJ (`setjmp`/`longjmp`) handler chain stored on the ICB (`ICB::EXCEPTION_HANDLER_STACK`) [^landing].
-
-```perl
-try {
-    die("Database transaction aborted");
-}
-catch ($err) {
-    warn("Recovered from exception: $err");
-}
-finally {
-    say("Releasing locks");
-}
-```
-
-### Landing Dispatcher State Machine
-
-To guarantee that `finally` blocks execute exactly once under every exit path (normal exit, catch, early `return`, `last`, or `next`), the compiler lowers `try` into a state machine:
-
-```text
-[try_setup]   ──▶ Registers jmp_buf on ICB exception handler stack
-       │
-[try_body]    ──▶ Normal exit pops handler ──▶ [finally] ──▶ [merge]
-       │
-       └── (Exception thrown via die/throw)
-             │
-             ▼
-[landing_pad] ──▶ Pops handler, loads thrown value
-             │
-             ├──▶ [catch_body] ──▶ [finally] ──▶ [merge]
-             └──▶ (No catch)   ──▶ [finally] ──▶ [re-throw]
-```
-
-Because `longjmp` restores only callee-saved registers, the register allocator excludes caller-saved registers from the active pool across `setjmp` setup points.
-
----
-
-## Resources
-
-Deterministic resource cleanup is managed via reference-counted finalizers (`DESTROY`) and lexical `defer` statements:
-
-```perl
-sub process_file(String $path) :returns(void) {
-    my ptr $fh = open_file($path);
-    defer { close_file($fh); };
-
-    # File operations...
-}
-```
-
-The `defer` block executes whenever the enclosing lexical block terminates—whether by standard exit, early `return`, loop escape, or an unwinding exception.
-
----
-
-## Iterators
-
-Iterators are zero-allocation cursor objects conforming to the iterator protocol: a `next` method yielding a `(value, bool)` register tuple.
-
-Ranges in `for` loop headers optimize into zero-allocation register induction loops:
-```perl
-for my i64 $i (0 .. 1000) {
-    # $i is held in a hardware register; no array is allocated
-}
-```
-
-Loop control statements:
-- `next`: Jumps to the loop induction step.
-- `last`: Terminates loop execution immediately.
-- `redo`: Re-enters the loop body without re-evaluating the induction variable.
-
----
-
-## Type System
-
-Brocken maintains a strict syntactic and physical separation between **unboxed raw machine types** (lowercase) and **managed fat scalars** (Capitalized).
-
-```text
-                          Type Universe
-                                │
-          ┌─────────────────────┴─────────────────────┐
-          ▼                                           ▼
- Unboxed Machine Types                       Managed Fat Scalars
- (Zero-overhead registers)                (16-byte Immix Fat Scalar)
- - i8 .. i128 (Signed Ints)               - Any
- - u8 .. u128 (Unsigned Ints)             - Int, Float, Bool
- - f32, f64 (IEEE Floats)                 - String
- - bool (i1)                              - Array, Hash
- - ptr (64-bit Address)                   - Class Objects
-```
-
-### Unboxed Machine Types
-
-Enabled via `use feature 'brocken_native_types';`. Unboxed types bypass fat scalar headers, do not participate in reference counting, and map directly to registers and machine instructions:
-- `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `i128`, `u128`
-- `f32`, `f64`
-- `bool`
-- `ptr` (Opaque 64-bit machine address)
-- `int` (Alias for `i64`)
-
-**Nullability:** Unboxed types **cannot be `undef`**; uninitialized, they default to `0`, `0.0`, or `false`.
-
-### Managed Fat Scalars (`Any`)
-
-Variables without an explicit unboxed type default to `Any`, a 16-byte tagged scalar allocated on the Immix heap [^fatscalar]:
-
-```text
- 0                   1                   2                   3
- 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|       Reference Count         |    GC Flags   |   Type Tag    |
-|            (u16)              |     (u8)      |     (u8)      |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                       Auxiliary / Length                      |
-|                             (u32)                             |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |
-|                        Payload Bits                           |
-|                       (u64 / f64 / ptr)                       |
-|                                                               |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-```
-
-#### Field Layout:
-- **Reference Count (`u16`, bits 0..15):** Saturating refcount. Overflow past `65535` pins the object permanently.
-- **GC Flags (`u8`, bits 16..23):**
-  - `0x01` [Bit 0]: **Suspect** (Queued in cycle buffer)
-  - `0x02` [Bit 1]: **Buffered** (Present in ICB suspect ring)
-  - `0x04` [Bit 2]: **Leaf** (Contains no outgoing pointers; exempt from cycle trace)
-  - `0x18` [Bits 3..4]: **Bacon & Rajan Color** (`00b` = White, `01b` = Gray, `10b` = Purple, `11b` = Black)
-- **Type Tag (`u8`, bits 24..31):**
-  - `0x00`: Undef / Null
-  - `0x01`: Boxed Integer (`i64`)
-  - `0x03`: Boxed Float (`f64`)
-  - `0x04`: Raw Address (`ptr`)
-  - `0x05`: Dynamic Variant Container
-  - `0x06`: Boxed 128-bit Integer (`i128`)
-  - `0x07`: List Container (Points to a heap list data block)
-  - `0x08`: Hash Container (Points to an open-addressing table)
-
-### List and Hash Data Block Layouts
-
-When a fat scalar represents a List (`Tag 7`) or Hash (`Tag 8`), the payload word points to an Immix-allocated data block:
-
-```text
-List Data Block Layout:
-[block + 0]:   8 bytes   Header (T_LIST << 24)
-[block + 8]:   8 bytes   Element count N
-[block + 16]:  8 bytes   Element 0 (i64 / ptr)
-[block + 24]:  8 bytes   Element 1
-... Total size: 16 + N * 8 bytes
-
-Hash Data Block Layout:
-[block + 0]:   8 bytes   Header (T_HASH << 24)
-[block + 8]:   8 bytes   Entry count N
-[block + 16]:  8 bytes   Key 0 (String fat scalar ptr)
-[block + 24]:  8 bytes   Value 0 (i64 / ptr)
-[block + 32]:  8 bytes   Key 1 (String fat scalar ptr)
-[block + 40]:  8 bytes   Value 1
-... Total size: 16 + N * 16 bytes
-```
-
-### Coercion and Unboxing Mechanics
-- `unbox_i64(ptr)`: Reads tag; truncates float payloads toward zero, unboxes integer payloads directly.
-- `unbox_f64(ptr)`: Widens integer payloads to double, loads float payloads directly.
-- `box(val)`: Allocates 16 bytes via the Immix bump allocator, writes header/tag, and stores the payload.
-
----
-
-## UTF8
-
-Strings are immutable, length-prefixed, NUL-terminated byte sequences guaranteed to contain valid UTF-8.
-
-```perl
-my String $greeting = "こんにちは世界";
-say(length($greeting));   # Character count
-say(bytes($greeting));    # Raw byte count
-```
-
-### Strict Interpolation Rules
-
-Inside double quotes (`"..."`):
-1. Plain scalars interpolate: `"User: $name"`
-2. Disambiguated scalars interpolate: `"Count: ${items}kg"`
-3. Container elements interpolate: `"First: @arr[0]"`, `"Value: %map{key}"`
-4. **Method calls DO NOT interpolate:** `"($obj->name)"` outputs the stringified object followed by literal `->name`. Explicit string concatenation must be used: `"(" . $obj->name . ")"`.
-
-### ASCII-Magical String Increment
-
-Applying `++` to a string implements Perl's ASCII-carry rules:
-- Applies strictly to strings matching `/^[a-zA-Z]*[0-9]*\z/` (`"az"++` $\to$ `"ba"`, `"99"++` $\to$ `"100"`).
-- Non-matching strings coerce to numeric `0` and increment to `1`.
-- Decrement (`--`) is **never magical**: it coerces to numeric and subtracts `1`.
-
----
-
-## Execution Policies
-
-### Isolate Control Block (ICB) Layout
-
-The ICB is a 160-byte structure pinned to a dedicated hardware register (`r14` on x86_64, `x28` on AArch64, `s11` on RISC-V). Generated from `Brocken::Layout`, it contains all isolate-local runtime state:
-
-```text
-Offset  Field                      Description
---------------------------------------------------------------------------------
-  0     heap_cursor                Bump pointer for legacy heap allocations
-  8     current_fcb                Address of currently running Fiber Control Block
- 16     fiber_head                 Head of active fiber list
- 24     immix_cursor               Bump pointer within current Immix line
- 32     immix_limit                Boundary limit of current Immix line
- 40     free_blocks                Head of reusable 32 KiB block linked list
- 48     free16_head                Segregated free list for 16-byte fat scalars
- 56     suspect_buffer_head        Head of Bacon & Rajan suspect cycle ring buffer
- 64     fuel                       Remaining instruction budget
- 72     err_code                   Abort reason (see Error Codes table)
- 80     current_block              Base address of active 32 KiB Immix block
- 88     memory_limit               Heap ceiling in bytes (0 = unconstrained)
- 96     memory_used                Current active heap byte consumption
-104     capabilities               Permission bitmask gating privileged operations
-112     gate_table                 Function dispatch table for host bind gates
-120     host_icb                   Parent host ICB pointer during gate execution
-128     exception_handler_stack    Head of SJLJ jmp_buf exception handler chain
-136     thrown_value               Payload transferred via die/throw
-144     free_big_head              Head of reusable variable-sized array slabs
-152     stack_limit                Stack guard floor threshold (sp - runway)
-160     SIZE                       Total structure allocation size
-```
-
-### Error Codes (`ICB::ERR_CODE`)
-
-| Code | Value | Meaning |
-|---|---|---|
-| `ERR_OK` | 0 | Normal execution |
-| `ERR_OOM` | 1 | Out of memory against `MEMORY_LIMIT` |
-| `ERR_NO_FUEL` | 2 | Instruction budget exhausted [^fuel] |
-| `ERR_SECURITY` | 3 | Sandboxed capability check violation [^caps] |
-| `ERR_DIV_ZERO` | 4 | Integer division by zero |
-| `ERR_THROW` | 5 | Uncaught exception propagated to top-level |
-| `ERR_STACK` | 6 | Stack guard floor tripped [^stackguard] |
-
-### Capabilities (`ICB::CAPABILITIES`)
-
-Privileged intrinsics check the bitmask at `ICB::CAPABILITIES`:
-
-| Capability | Bit | Guards |
-|---|---|---|
-| `CAP_FS_READ` | `1 << 0` | Filesystem read operations |
-| `CAP_FS_WRITE`| `1 << 1` | Filesystem write operations |
-| `CAP_NET` | `1 << 2` | Socket creation, binding, and connection |
-| `CAP_SYSTEM` | `1 << 3` | Process spawning and execution |
-| `CAP_FFI` | `1 << 4` | Raw `syscall`, `syscall_by_name`, and dynamic library FFI |
-
----
-
-## Performance
-
-### Memory Management Architecture
-
-```text
-Layer 3: Perceus (Compile-Time IR Optimization)
-  ├── Borrow Inference: Drop redundant incref/decref across call boundaries
-  ├── RC Elision: Cancel adjacent incref/decref pairs on local bindings
-  └── In-Place Reuse: Mutate unique objects (RC == 1) without reallocation
-
-Layer 2: Bacon & Rajan Trial Deletion (Runtime Cycle Collector)
-  ├── Suspect Buffer: Tracks non-leaf objects whose RC dropped but stayed > 0
-  └── 3-Phase Color Sweep: Purple -> Gray -> White (Garbage) / Black (Live)
-
-Layer 1: Immediate Reference Counting + Immix Allocator (Hot Path)
-  ├── Segregated Free16 List: Reclaims 16-byte fat scalars directly
-  └── Immix Bump Allocator: 32 KiB blocks divided into 256-byte lines
-```
-
-### The Caller-Borrows Contract
-
-Subroutine arguments are borrowed. Passing an argument does not increment its reference count. The callee borrows the parameter and **MUST NOT** decrement it on exit; an `incref` is emitted only if the value escapes into an array, hash, class field, or global variable.
-
-### Variable Borrowing & RC Elision Rule (Perceus)
-
-$$\frac{\Gamma(x) = \text{Any} \quad \text{Liveness}(x, \text{next}(e)) = \emptyset}{\Gamma \vdash x \Rightarrow \text{Move}(x) : \text{Any}}$$
-
-When an `Any` container reaches its terminal lexical use without aliasing, Lindsay lowers the access to an affine transfer ($\text{Move}$), canceling the matching $\text{incref}/\text{decref}$ pair at compile time [^perceus].
-
-### Bacon & Rajan Synchronous Cycle Collection
-
-Trial deletion runs over the Immix heap to collect cyclic garbage [^trialdeletion]:
-
-| Initial State | Event / Phase | Target State | Internal Reference Adjustment |
-|---|---|---|---|
-| **Black** | `decref` leaving $\text{RC} > 0$ | **Purple** | Push to ICB suspect buffer |
-| **Purple** | Phase 1: `MarkGray` | **Gray** | Recursively decrement child $\text{RC}$; paint child Gray |
-| **Gray** | Phase 2: $\text{RC} > 0$ | **Black** | Recursively restore child $\text{RC}$; cancel collection |
-| **Gray** | Phase 2: $\text{RC} == 0$ | **White** | Confirmed isolated cycle; mark for reclamation |
-| **White** | Phase 3: `Collect` | **Recycled** | Run `DESTROY`, link to `free16_head` |
-
-### Immix Block Geometry
-
-Blocks are exactly 32768 bytes ($32\text{ KiB}$) aligned to 32 KiB boundaries:
-
-```text
-[block + 0..15]:         128-bit line availability bitmap (Bit N = Line N in use)
-[block + 16..255]:       Line 0   (240 usable data bytes; first 16 bytes contain bitmap)
-[block + 256..511]:      Line 1   (256 usable data bytes)
-...
-[block + 32512..32751]:  Line 127 (240 usable data bytes)
-[block + 32752..32759]:  live_count (i64) - Live object count in this block
-[block + 32760..32767]:  next_free  (i64) - Scan cursor for next free line
-```
-
-When an object is freed, its owning block is derived by address masking:
-
-$$\text{block\_base} = \text{arena\_base} + ((\text{obj\_addr} - \text{arena\_base}) \ \& \ \sim 0\text{x7FFF})$$
-
-The owning block's `live_count` is decremented. When `live_count` reaches zero, the entire block is returned to `ICB::FREE_BLOCKS`.
-
-### Linear Scan Register Allocation
-
-Jenny uses a fixed-point live-interval scan with dynamic spill and caller-save management [^linearscan]. Live sets and spill slots are traversed in sorted order to guarantee reproducible output.
-
-### Reproducible Builds
-
-Builds are byte-reproducible [^repro]. When `SOURCE_DATE_EPOCH` is set, all hash iterations (register allocation, section placement, ELF SYSV `.hash` table, DWARF strings) are sorted deterministically, yielding bitwise-identical binaries across platforms.
-
----
-
-## Language Server
-
-The compiler embeds a Language Server Protocol (LSP) daemon (`bkn lsp`) providing IDE diagnostics, auto-completion, symbol navigation, and type inference.
-
-### DWARF v5 Debug Generation
-
-The linker emits standard DWARF v5 debugging sections [^dwarf]:
-- `.debug_line`: Offset-to-source line/column mappings.
-- `.debug_info`: Compilation units, subprograms, variable DIEs (`DW_TAG_variable`), and class struct layouts (`DW_TAG_structure_type`).
-- `.debug_names`: Accelerated symbol lookup using case-folding DJB hashing.
-- `.debug_frame`: Call frame information for unwinding.
-
-Debug emission levels (`debug_level`):
-- `0`: Stripped (no debug tables).
-- `1`: `.debug_line`.
-- `2`: + `.debug_info`, `.debug_abbrev`.
-- `3`: + `.debug_frame`, `.debug_aranges`.
-- `4`: + `.debug_names`, `.debug_str`, struct/class DIEs.
-- `5`: + COFF symbols and ASLR disabled (`IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE` cleared) for PE targets.
-
-### Native Backtraces (`.brk_sym`)
-
-The linker can emit a compact `.brk_sym` section so stripped release binaries can resolve backtraces without external DWARF files [^brksym]:
-
-```text
-word    count
-count × { start_rva, end_rva, name_offset }
-byte[]  NUL-terminated symbol name pool
-```
-
----
-
-## FFI
-
-Direct foreign function invocation without external wrapper libraries is handled by the `Brocken::` pseudo-namespace, lowering directly into MIR instructions without call overhead:
-
-| Intrinsic | MIR Output | Description |
-|---|---|---|
-| `Brocken::ptr_add(p, off)` / `ptr_sub(p, off)` | `add` / `sub` | Pointer arithmetic |
-| `Brocken::ptr_cmp_gt(a, b)` / `_lt` / `_ge` / `_le` / `_eq` | `icmp sgt` / `slt` / `sge` / `sle` / `eq` | Pointer comparison |
-| `Brocken::load_i64(ptr)` / `store_i64(ptr, val)` | `load i64` / `store i64` | 64-bit memory load / store |
-| `Brocken::load_i32(ptr)` / `load_i8(ptr)` / `load_u16(ptr)` | `load i32` / `load i8` / `load i16` | Sized integer load |
-| `Brocken::load_f64(ptr)` / `store_f64(ptr, val)` | `load f64` / `store f64` | 64-bit float load / store |
-| `Brocken::i64_add(a, b)` / `i64_sub(a, b)` | `add` / `sub` | Raw integer arithmetic |
-| `Brocken::band` / `bor` / `bxor` / `shl` / `shr` | `and` / `or` / `xor` / `shl` / `lshr` | Bitwise logical operations |
-| `Brocken::syscall(num, ...)` | `syscall` | Raw system call (guarded by `CAP_FFI`) |
-| `Brocken::syscall_by_name(name, ...)` | `syscall` | Resolved system call (guarded by `CAP_FFI`) |
-| `Brocken::libc(name, ...)` | `call` | Linker-resolved dynamic import |
-| `Brocken::heap_base()` | `load` | Base address of the Isolate's heap |
-
-### Dynamic Library Loading & Binding
-
-```perl
-use feature 'brocken_ffi';
-
-my ptr $lib     = Brocken::FFI::load_library("libsqlite3.so");
-my ptr $open_fn = Brocken::FFI::bind_function($lib, "sqlite3_open");
-my i64 $res     = Brocken::FFI::call_i64($open_fn, "app.db", \$handle);
-```
-
-### Bind Gates
-
-Bind gates enable guest Brocken code to execute inside a host process without heap corruption:
-1. Arguments are deep-copied into the host's Immix heap.
-2. The pinned ICB hardware register is swapped to the host's ICB.
-3. The host function executes.
-4. The return value is deep-copied back to the guest heap, and the guest ICB register is restored.
-
----
-
-# Toolkit
-
-The `bkn` executable is the consolidated toolchain driver.
-
-## Commands
-
-```text
-bkn build [options] [path]    Compile source into a standalone native executable
-bkn run [options] [path]      Compile and immediately execute the program
-bkn test [options] [path]     Run the test harness with native TAP output
-bkn bench [options] [path]    Run performance microbenchmarks
-bkn fmt [options] [files...]  Format sources according to the canonical style
-bkn lint [options] [files...] Run static analysis and borrow checks
-bkn lsp                       Launch the language server daemon
-bkn clean                     Clear build caches and temporary artifacts
-bkn new <project>             Scaffold a new project directory
-bkn target <cmd>              Query and install target triples
-bkn vendor                    Vendor dependencies for reproducible air-gapped builds
-bkn task <name>               Execute a declared build task
-bkn upgrade                   Update the toolchain
-```
-
-### `bkn build` Flags
-
-- `--release`: Compiles with `-O3`, enables LTO, and strips symbol tables.
-- `--target <triple>`: Cross-compiles for the specified target triple.
-- `--fuel <num>`: Overrides the default isolate fuel budget.
-- `--mem-limit <bytes>`: Sets the maximum isolate heap limit.
-- `--cap <mask|list>`: Sets the capability permission bitmask.
-- `--debug-level <0..5>`: Sets DWARF detail level.
-- `--reproducible`: Enforces deterministic sorting of all emitted sections and symbols.
-
----
-
-## Runtime
-
-The runtime (`core.brocken`) is self-hosted and prepended to user ASTs during compilation. It manages:
-- Immix bump allocators and line mark-sweeping
-- Bacon & Rajan trial deletion cycle collectors
-- Fiber context switching (`ctx_swap`)
-- Isolate life cycles and CSP channels
-
----
-
-## Testing
-
-Brocken features built-in Test Anything Protocol (TAP) testing:
-
-```perl
-# tests/math.t
-use Test::More;
-
-sub add(i64 $a, i64 $b) :returns(i64) { return $a + $b; }
-
-ok(add(2, 3) == 5, "2 + 3 == 5");
-is(add(-1, 1), 0,  "-1 + 1 == 0");
-done_testing();
-```
-
-Execute tests:
-```bash
-bkn test
-```
-
-### Test Harness & Fuzzer
-
-- `Test2::Tools::Brocken`: Harness providing `run_exec($file, %args)` for executing compiled binaries, checking exit codes, running under GDB (`gdb => 1`), and driving QEMU emulation.
-- `Brocken::Fuzz`: Random program generator comparing compiled outputs against an oracle interpreter. Failing cases encode to a reversible hex `case_id`:
-  ```bash
-  bkn fuzz --time-limit 300 --seed 42 --id <case_id>
-  ```
-
----
-
-## Benchmarking
-
-Microbenchmarking framework with high-precision hardware timestamps:
-
-```perl
-use Benchmark;
-
-timethis(1_000_000, sub () {
-    my Point $p = Point->new(x => 10, y => 20);
-});
-```
-
----
-
-## Bundler
-
-Package dependencies are tracked in `Brocken.lock`, pinning SHA-256 content hashes:
-
-```toml
-[[package]]
-name = "Crypt::SipHash"
-version = "1.0.2"
-source = "registry+https://pkg.brocken.dev"
-digest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-```
-
-```bash
-bkn vendor   # Copies locked dependencies into ./vendor
-```
-
----
-
-## Formatter
-
-Canonical AST-based formatter (`bkn fmt`):
-- 4-space indentation, no tabs
-- K&R brace placement
-- Single space surrounding binary operators
-- Trailing commas in multi-line lists
-- One blank line between top-level declarations
-
-Because formatting operates directly on the parsed AST, it guarantees semantics-preserving transformation.
-
----
-
-## Linting
-
-Static analyzer (`bkn lint`) reporting:
-- Borrow-checker violations and premature escapes
-- Unreachable dead code blocks
-- Unhandled tuple returns
-- Implicit lossy numeric conversions
-- Unused variables and imports
-
----
-
-## Tasks
-
-Build automation declared in `Brocken.toml`:
-
-```toml
-[tasks.generate_tables]
-command = "bkn run scripts/gen_tables.brocken"
-
-[tasks.pre_release]
-dependencies = ["lint", "test", "generate_tables"]
-```
-
-```bash
-bkn task pre_release
-```
-
----
-
-## Upgrade
-
-Self-updating toolchain:
-
-```bash
-bkn upgrade --channel stable
-```
-
----
-
-# Examples
-
-## Hello, World!
-
-```perl
-use feature 'class';
-
-class Application {
-    field String $message :param;
-
-    method run() :returns(i64) {
-        say($message);
-        return 0;
-    }
-}
-
-my Application $app = Application->new(message => "Hello, World!");
-exit($app->run());
-```
-
----
-
-## Fibonacci
-
-Comparing an iterative zero-allocation loop with recursive execution:
-
-```perl
-sub fib_iterative(i64 $n) :returns(i64) {
-    my i64 $a = 0;
-    my i64 $b = 1;
-    for my i64 $i (0 .. $n - 1) {
-        my i64 $next = $a + $b;
-        $a = $b;
-        $b = $next;
-    }
-    return $a;
-}
-
-sub fib_recursive(i64 $n) :returns(i64) {
-    return 0 if $n <= 0;
-    return 1 if $n == 1;
-    return fib_recursive($n - 1) + fib_recursive($n - 2);
-}
-
-my i64 $n = 30;
-say("fib_iterative($n) = " . fib_iterative($n));
-say("fib_recursive($n) = " . fib_recursive($n));
-```
-
----
-
-## Leibniz
-
-Computing $\pi$ using the Leibniz infinite series formula:
-
-$$\frac{\pi}{4} = \sum_{k=0}^{\infty} \frac{(-1)^k}{2k + 1} = 1 - \frac{1}{3} + \frac{1}{5} - \frac{1}{7} + \frac{1}{9} - \cdots$$
-
-```perl
-use feature 'brocken_native_types';
-
-sub estimate_pi(i64 $terms) :returns(f64) {
-    my f64 $acc  = 0.0;
-    my f64 $sign = 1.0;
-
-    for my i64 $k (0 .. $terms) {
-        my f64 $denominator = 2.0 * $k + 1.0;
-        $acc  += $sign / $denominator;
-        $sign  = -$sign;
-    }
-
-    return $acc * 4.0;
-}
-
-my i64 $iterations = 10_000_000;
-my f64 $pi         = estimate_pi($iterations);
-
-say("Estimated value of PI over $iterations iterations: $pi");
-```
-
----
-
-# Glossary
-
-| Term | Definition |
-|---|---|
-| **Isolate** [^isolate] | An independent OS thread with a disjoint Immix heap and ICB. No shared mutable state. |
-| **Fiber** [^ctxswitch] | A cooperative user-space green thread multiplexed inside an Isolate, scheduled via `ctx_swap`. |
-| **ICB** [^isolate] | Isolate Control Block: 160-byte control structure pinned to `r14`/`x28`/`s11`. |
-| **FCB** [^ctxswitch] | Fiber Control Block: saves callee-saved registers, SP, resume PC, and parent link. |
-| **CCB** [^csp] | Channel Control Block: bounded ring buffer guarded by mutex/condvar for cross-isolate IPC. |
-| **Fat Scalar** [^fatscalar] | 16-byte `Any` container: refcount, GC flags, type tag, auxiliary data, and 64-bit payload. |
-| **Immix** [^immix] | Mark-region allocator managing 32 KiB blocks divided into 256-byte lines. |
-| **Reference Counting** [^rcgc] | Immediate reclamation mechanism governed by the Caller-Borrows contract. |
-| **Perceus** [^perceus] | Compile-time reference-counting optimization (borrow inference, RC elision, in-place reuse). |
-| **Linear Scan** [^linearscan] | Register allocator in `Brocken::Jenny::RegAlloc`. |
-| **MIR** [^pipeline] | Machine Intermediate Representation: architecture-specific low-level IR. |
-| **Lindsay** [^pipeline] | Architecture-agnostic SSA middle-end IR. |
-| **Jenny** [^pipeline] | Backend compiler: MIR lowering, register allocation, machine encoding, binary linking. |
-| **Katsuro** [^pipeline] | Compiler frontend: platform detection, lexer, Pratt parser, AST construction. |
-| **Trial Deletion** [^trialdeletion] | Bacon & Rajan cycle detection algorithm running over the ICB suspect buffer. |
-| **Landing Dispatcher** [^landing] | Per-`try` state machine guaranteeing unified, single-execution `finally` dispatch. |
-| **Fuel** [^fuel] | ICB instruction budget decremented at safepoints to bound runaway execution. |
-| **Capability** [^caps] | Bitmask in the ICB gating privileged intrinsics (`syscall`, `libc`, FFI). |
-| **Stack Guard** [^stackguard] | 2 MiB runway threshold in `ICB::STACK_LIMIT` tripping `ERR_STACK` on overflow. |
-| **Target Triple** [^triple] | Normalized `arch-vendor-os-env` identifying target backend and ABI. |
-| **`.brk_sym`** [^brksym] | Packed symbol table enabling backtraces in stripped release binaries. |
-| **DWARF** [^dwarf] | Industry-standard DWARF v5 debugging format. |
-| **SEH** [^seh] | Windows Structured Exception Handling (`.pdata`/`.xdata`). |
-
----
-
-# Index
-
-### AArch64 (ARM64)
-**Expansion.** 64-bit Arm architecture and AAPCS64 calling convention.
-**Divergence.** Always maintains frame pointer (`x29`); omits pointer-authentication (`paciasp`) and BTI headers.
-**Implementation.** `lib/Brocken/Jenny/Codegen/ARM64.pm`, `lib/Brocken/Jenny/Lowerer/ARM64.pm`.
-**Maintenance.** Literal-pool displacement windows and shared argument/return register (`x0`) hand-offs during fiber switches.
-**References.** [^arm64]
-
-### Backtraces & Frame Pointers
-**Expansion.** Walking saved frame pointer chains (`rbp`, `x29`, `s0`) to reconstruct call stacks.
-**Divergence.** Frame pointers are preserved unconditionally across all optimization levels.
-**Implementation.** `Codegen/{X86_64,ARM64,RISCV64}.pm`, `linker/DWARF.pm`, `.brk_sym` table.
-**Maintenance.** Prologues must strictly link the frame chain in standard order before allocating local stack slots.
-**References.** [^backtrace]
-
-### `.brk_sym` (Native Backtrace Info)
-**Expansion.** Brocken-specific compact symbol section: `{count, [start_rva, end_rva, name_offset]..., string_pool}`.
-**Divergence.** Embedded in release ELF, Mach-O, and PE binaries to resolve symbols without DWARF overhead.
-**Implementation.** `Linker.pm` (`build_brk_sym`).
-**Maintenance.** Structure alignment and integer endianness must remain strictly identical across all linkers.
-**References.** [^brksym]
-
-### Capabilities
-**Expansion.** Per-isolate capability permission bitmask.
-**Divergence.** Sandboxes operations at the Isolate boundary; checked prior to FFI and raw syscall intrinsics.
-**Implementation.** `ICB::CAPABILITIES`, `_emit_cap_check` in `Katsuro/Lowerer.pm`.
-**Maintenance.** Every new privileged intrinsic must invoke `_emit_cap_check` with the appropriate bit.
-**References.** [^caps]
-
-### Channels (CSP)
-**Expansion.** Synchronized, bounded ring buffers for cross-isolate communication.
-**Divergence.** Deep-copies aggregate objects across isolate boundaries; encodes handles with ABA generation counters.
-**Implementation.** `chan_create`/`chan_send`/`chan_recv` in `core.brocken`, CCB in `lib/Brocken/`.
-**Maintenance.** Mutex and condition variables are hosted in shared `.data`; ring index updates must occur under lock.
-**References.** [^csp]
-
-### CSPRNG
-**Expansion.** Cryptographically secure pseudorandom number generation.
-**Divergence.** v1 draws directly from kernel syscalls (`getrandom`, `BCryptGenRandom`, `getentropy`); v2 plans in-tree ChaCha20.
-**Implementation.** Runtime helpers in `core.brocken`.
-**Maintenance.** Must never fall back to insecure PRNG algorithms upon OS call failure.
-**References.** [^csprng]
-
-### DWARF
-**Expansion.** DWARF v5 debugging information format.
-**Divergence.** Emits case-folding DJB hash `.debug_names` accelerated index.
-**Implementation.** `Linker/DWARF.pm`.
-**Maintenance.** Section cross-references and ULEB128 abbreviation codes must track emitted DIE structures.
-**References.** [^dwarf]
-
-### `.eh_frame` / CFI
-**Expansion.** Call Frame Information tables consumed by platform unwinders.
-**Divergence.** Implemented as an opt-in section; Brocken's primary exception unwinding is handled by the landing dispatcher.
-**Implementation.** `build_eh_frame` in `Linker/DWARF.pm`, `PT_GNU_EH_FRAME` in `Linker/ELF64.pm`.
-**Maintenance.** FDE encodings use `pcrel` with `zR` augmentation; relocations must track final text addresses.
-**References.** [^ehframe]
-
-### ELF64
-**Expansion.** System V Executable and Linkable Format (64-bit).
-**Divergence.** Hand-rolls program headers and writes sorted SYSV hash chains for reproducible builds.
-**Implementation.** `Linker/ELF64.pm`.
-**Maintenance.** Section header counts and program header virtual memory layouts must remain aligned to page sizes.
-**References.** [^elf]
-
-### Fat Scalar (`Any`)
-**Expansion.** 16-byte tagged dynamic scalar container.
-**Divergence.** Fixed 16-byte geometry with saturating refcount at 65535 and Bacon & Rajan cycle flags embedded in the header.
-**Implementation.** Type tags and GC flags in `core.brocken`, layout in `Lowerer.pm`.
-**Maintenance.** Header word layout (refcount at offset 0, flags at offset 2, tag at offset 3) is hard-coded in all backends.
-**References.** [^fatscalar]
-
-### Fibers & Context Switching
-**Expansion.** Cooperative M:N green threads switched via user-space register swapping.
-**Divergence.** Swapped via architecture-specific assembly sequences spilling into structured FCBs.
-**Implementation.** `ctx_swap` MIR, `Jenny/FCB.pm`, `Katsuro/Lowerer.pm`.
-**Maintenance.** Register save order in assembly must match physical offsets in `FCB.pm` exactly.
-**References.** [^ctxswitch]
-
-### Fuel
-**Expansion.** Instruction budget bounding isolate execution.
-**Divergence.** Checked at function entries, calls, and loop back-edges; trips `ERR_NO_FUEL` on exhaustion.
-**Implementation.** `ICB::FUEL`, `_emit_fuel_check` in `Katsuro/Lowerer.pm`.
-**Maintenance.** Every loop back-edge must emit a fuel decrement to prevent infinite execution loops.
-**References.** [^fuel]
-
-### Fuzzing
-**Expansion.** Random program generation with an oracle interpreter.
-**Divergence.** `Brocken::Fuzz` generates typed programs encoded to reversible hex `case_id`s for exact regression replay.
-**Implementation.** `lib/Brocken/Fuzz.pm`, `bin/fuzz_runner.pl`.
-**Maintenance.** `case_id` bit-packing algorithm must remain frozen to ensure historic test cases remain reproducible.
-**References.** [^fuzzing]
-
-### Hash Tables
-**Expansion.** Open-addressing hash table with linear probing and power-of-two capacity.
-**Divergence.** Keys are stringified; insertion order is preserved; identity hashing in v1, SipHash-2-4 in v2.
-**Implementation.** Built-in hash operations in `core.brocken`.
-**Maintenance.** Iteration sequences must remain deterministic to satisfy reproducible build requirements.
-**References.** [^hashing]
-
-### Immix
-**Expansion.** Mark-region bump allocator (Blackburn & McKinley, 2008).
-**Divergence.** Allocates in 32 KiB blocks over 256-byte lines with a segregated 16-byte free list; cycles collected via trial deletion.
-**Implementation.** `core.brocken`.
-**Maintenance.** Freeing objects must derive the block base via address masking to update `live_count` accurately.
-**References.** [^immix]
-
-### Isolates
-**Expansion.** Share-nothing OS threads with independent heaps.
-**Divergence.** Zero-lock reference counting; ICB address pinned to a dedicated hardware register.
-**Implementation.** `isolate_create`/`isolate_join` in `Lowerer.pm`, ICB layout in `lib/Brocken/ICB.pm`.
-**Maintenance.** Heap pointers must never cross isolate boundaries; all channel data must be deep-copied.
-**References.** [^isolate]
-
-### Landing Dispatcher
-**Expansion.** Per-`try` state machine ensuring unified `finally` block execution.
-**Divergence.** Lowers `try/catch/finally` into a single landing dispatcher backed by an ICB SJLJ handler chain.
-**Implementation.** Exception lowering in `Katsuro/Lowerer.pm`, `ICB::EXCEPTION_HANDLER_STACK`.
-**Maintenance.** All abnormal control-flow escapes (`last`, `next`, `return`) from a `try` block must route through the dispatcher.
-**References.** [^landing]
-
-### Linear Scan
-**Expansion.** Linear-scan register allocation (Poletto & Sarkar, 1999).
-**Divergence.** Computes fixed-point live intervals directly over MIR; sorts all iteration passes for reproducibility.
-**Implementation.** `lib/Brocken/Jenny/RegAlloc.pm`.
-**Maintenance.** Fixed-register constraints (e.g., `rax:rdx` for x86_64 division) must be reserved before allocating intervals.
-**References.** [^linearscan]
-
-### Linkers & Loaders
-**Expansion.** Generation of standalone native executable binaries from machine bytes.
-**Divergence.** Fully self-contained; no reliance on system linkers (`ld`, `lld`) or external CRT startup objects.
-**Implementation.** `lib/Brocken/Jenny/Linker.pm` and format writers (`ELF64.pm`, `PE.pm`, `MachO.pm`, `Wasm.pm`).
-**Maintenance.** Segment alignments, virtual address base calculations, and entry stubs must adhere to target OS invariants.
-**References.** [^linker]
-
-### Mach-O
-**Expansion.** macOS Mach-O 64-bit binary format.
-**Divergence.** Emits both DWARF v5 `.debug_names` and legacy `.debug_pubnames`; anchors entry stubs to GOT layouts.
-**Implementation.** `Linker/MachO.pm`.
-**Maintenance.** Load command sizing dictates header padding; changes must update the initial text file offset.
-**References.** [^macho]
-
-### MIR & Pipeline
-**Expansion.** Katsuro (frontend) $\to$ Lindsay (SSA middle-end) $\to$ Jenny (MIR backend and linker).
-**Divergence.** Purpose-built intermediate representations carrying source mappings through to binary emission.
-**Implementation.** `lib/Brocken/Katsuro/`, `lib/Brocken/Lindsay/`, `lib/Brocken/Jenny/`.
-**Maintenance.** IR instruction indices (`ir_inst_idx`) must flow uncorrupted to MIR instructions to maintain line tables.
-**References.** [^pipeline]
-
-### PE32+ / COFF
-**Expansion.** Windows Portable Executable format (64-bit).
-**Divergence.** Clears ASLR bit at `debug_level` 5 to enable stable GDB symbol breakpoint resolution.
-**Implementation.** `Linker/PE.pm`.
-**Maintenance.** Section virtual sizing must round to section alignment boundaries; timestamps must read `SOURCE_DATE_EPOCH`.
-**References.** [^pe]
-
-### Perceus
-**Expansion.** Compile-time reference-counting optimization (Reinking et al., 2021).
-**Divergence.** Combines whole-program Caller-Borrows contracts with affine `Move` lowering to elide redundant RC churn.
-**Implementation.** `Katsuro/Lowerer.pm`, Lindsay middle-end passes.
-**Maintenance.** Any construct escaping a borrowed value into a container or field must emit an explicit `incref`.
-**References.** [^perceus]
-
-### Perl Language Borrowings
-**Expansion.** Adoption of modern Perl semantics: invariant sigils, postderef, Corinna classes, and truthiness.
-**Divergence.** Strips dynamic parsing ambiguities; enforces AOT static typing; disallows method interpolation in strings.
-**Implementation.** `Katsuro/Lexer.pm`, `Katsuro/Parser.pm`.
-**Maintenance.** Language extensions must align with modern `perlclass` and `Object::Pad` specifications.
-**References.** [^perldocs]
-
-### Reference Counting (RC)
-**Expansion.** Immediate reference counting as the primary memory reclamation engine.
-**Divergence.** Operates without atomic locks due to isolate-local heaps; saturates at 65535 to pin long-lived objects.
-**Implementation.** `core.brocken`, `Katsuro/Lowerer.pm`.
-**Maintenance.** Saturating increment checks must never allow the 16-bit counter to wrap to 0.
-**References.** [^rcgc]
-
-### Reproducible Builds
-**Expansion.** Generating bitwise-identical binary output from identical source input.
-**Divergence.** Sorts all internal hash iterations (register allocator, linker symbol tables, DWARF string pools).
-**Implementation.** `Linker/ELF64.pm`, `Linker/PE.pm`, `RegAlloc.pm`.
-**Maintenance.** Never iterate an unsorted Perl hash when emitting code, section headers, or debug data.
-**References.** [^repro]
-
-### RISC-V 64
-**Expansion.** RV64GC architecture and LP64D calling convention.
-**Divergence.** Emits pure uncompressed instructions; handles 12-bit immediate limits by dynamic scratch allocation.
-**Implementation.** `Codegen/RISCV64.pm`, `Lowerer/RISCV64.pm`.
-**Maintenance.** Wide displacement memory loads must allocate scratch registers without clobbering active destinations.
-**References.** [^riscv]
-
-### Structured Exception Handling (SEH)
-**Expansion.** Windows x64 exception handling (`.pdata`/`.xdata`).
-**Divergence.** Emits sorted function runtime entries; unwinding routes through Brocken's landing dispatcher.
-**Implementation.** `Linker/PE.pm`.
-**Maintenance.** `.pdata` function range arrays must remain strictly sorted by starting RVA.
-**References.** [^seh]
-
-### SipHash
-**Expansion.** Keyed PRF for hash collision resistance (Aumasson & Bernstein).
-**Divergence.** Seeded per isolate from the host CSPRNG to prevent HashDoS attacks on open-addressing tables.
-**Implementation.** Planned intrinsic in `core.brocken`.
-**Maintenance.** Seeds must never be hard-coded to constants in production configurations.
-**References.** [^siphash]
-
-### Static Single Assignment (SSA)
-**Expansion.** Compiler intermediate representation where every variable is assigned exactly once.
-**Divergence.** Lindsay IR couples SSA representation with explicit linear RC operations.
-**Implementation.** `lib/Brocken/Lindsay/`.
-**Maintenance.** SSA values are immutable; optimization transformations must create fresh value definitions.
-**References.** [^ssa]
-
-### Stack Guard
-**Expansion.** Detection of runaway recursion via stack pointer limit checks.
-**Divergence.** Emits prologue checks comparing `sp` against `ICB::STACK_LIMIT`, tripping `ERR_STACK` on overrun.
-**Implementation.** `StackGuard.pm`, `ICB::STACK_LIMIT`.
-**Maintenance.** The stack budget must remain smaller than the OS committed stack reservation.
-**References.** [^stackguard]
-
-### Target Triples
-**Expansion.** Normalized four-part string defining architecture, vendor, operating system, and environment.
-**Divergence.** Normalized strictly to four components across all toolchain commands.
-**Implementation.** `Platform.pm`.
-**Maintenance.** Adding new target platforms requires defining calling conventions, syscall tables, and binary writers.
-**References.** [^triple]
-
-### Trial Deletion
-**Expansion.** Cycle collection algorithm for reference-counted heaps (Bacon & Rajan, 2001).
-**Divergence.** Synchronous implementation running over the ICB suspect ring buffer using colors stored in GC flags.
-**Implementation.** `core.brocken`.
-**Maintenance.** The color transition cycle (Purple $\to$ Gray $\to$ White $\to$ Black) must be strictly preserved.
-**References.** [^trialdeletion]
-
-### WebAssembly / WASI
-**Expansion.** WebAssembly 32-bit stack architecture running under WASI.
-**Divergence.** Emulates 64-bit integer operations; isolates and threads are currently mapped to single-threaded stubs.
-**Implementation.** `Codegen/Wasm.pm`, `Linker/Wasm.pm`.
-**Maintenance.** Memory allocation must respect the initial 1 MiB WASI heap boundary.
-**References.** [^wasm]
-
-### x86_64
-**Expansion.** 64-bit x86 architecture under System V AMD64 and Microsoft x64 ABIs.
-**Divergence.** Hand-encodes SIB addressing and fixed register pairs (`rdx:rax` for division and wide multiplication).
-**Implementation.** `Codegen/X86_64.pm`, `Lowerer/X86_64.pm`.
-**Maintenance.** Linear-scan register allocation must reserve `rax` and `rdx` across division instructions.
-**References.** [^x86]
-
----
-
-# POD6/RakuDoc (Planned)
-
-Brocken will support a subset of RakuDoc (formerly POD6) for both embedded documentation in `.brocken` source files and standalone documentation in `.rakudoc` and `.pod` files. The goal is strict RakuDoc compatibility for the selected subset.
-
-## File Extensions
-
-- `.rakudoc`: Canonical RakuDoc files (standalone documentation).
-- `.pod`: Legacy-compatible extension (accepted for standalone documentation).
-- `.brocken`: Embedded RakuDoc may be interleaved with code as in Raku.
-
-## Embedded Documentation in Code
-
-Brocken matches Raku's model for embedding documentation:
-
-- `=pod` blocks, `=begin pod ... =end pod`, and abbreviated/directive forms are recognized.
-- `#|` declarator comments attach documentation to the next declaration.
-- `#=` comments (where applicable) may attach to preceding declarations, mirroring Raku semantics.
-
-## Supported Block Types (Early)
-
-The following block types will be supported initially:
-
-- Named blocks (`=begin NAME ... =end NAME`), including semantic blocks (`NAME`, `SYNOPSIS`, `DESCRIPTION`, `METHODS`, `AUTHOR`, etc.)
-- Headings (`=head1` through `=head6`)
-- Paragraphs (implicit and `=para`)
-- Code blocks (`=begin code ... =end code`, and abbreviated forms where appropriate)
-- Lists (`=item`, `=over`, `=back`)
-- Inline formatting (`B<>`, `I<>`, `C<>`, `L<>`, `E<>`, `K<>`, `R<>`, `T<>`, `V<>`, etc. as defined by RakuDoc)
-- Tables (`=begin table ... =end table`)
-
-Config/aliases and custom blocks are reserved for future milestones.
-
-## Runtime Introspection
-
-Embedded documentation will be introspectable at runtime:
-
-- The special variable `$=pod` will provide the Pod::Block tree for the current compilation unit (mirroring Raku's `$=pod`).
-- Cross-package/introspection access: `$=Some::Package::pod` (or equivalent fully-qualified form) will allow accessing Pod from other packages when available; the exact lookup semantics will follow Raku's behavior where applicable.
-
-## Tooling
-
-- `bkn doc` will be available to render/extract documentation and to validate parsing of Pod. Initially this is the primary way to debug Pod parsing before full runtime introspection is exercised.
-- The language server will surface Pod documentation (from `#|`/embedded blocks) in hover/completions.
-
-## Compatibility & Extensibility
-
-- Early support targets strict RakuDoc (POD6) compatibility for the subset above.
-- Brocken-specific extensions may be added later; space is reserved, but they will not be introduced in the initial implementation.
-
-## Footnote References
-
-[^arm64]: Arm Architecture Reference Manual for A-profile (ARMv8-A) <https://developer.arm.com/documentation/ddi0487/latest> · AAPCS64 <https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst> · Apple arm64 ABI <https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms>.
-[^backtrace]: `backtrace_symbols(3)` <https://man7.org/linux/man-pages/man3/backtrace_symbols.3.html> · libunwind <https://www.nongnu.org/libunwind/> · GCC code-gen options (`-fno-omit-frame-pointer`) <https://gcc.gnu.org/onlinedocs/gcc/Code-Gen-Options.html> · GDB <https://sourceware.org/gdb/current/onlinedocs/gdb.html/>.
-[^brksym]: Brocken-specific; related symbolization: `backtrace_symbols(3)` <https://man7.org/linux/man-pages/man3/backtrace_symbols.3.html> · libunwind <https://www.nongnu.org/libunwind/> · DWARF `.debug_names` <https://dwarfstd.org/doc/DWARF5.pdf>.
-[^caps]: H. M. Levy, "Capability-Based Computer Systems" <https://homes.cs.washington.edu/~levy/capabook/> · Capability-based security <https://en.wikipedia.org/wiki/Capability-based_security> · WASI <https://github.com/WebAssembly/WASI> · Linux seccomp <https://man7.org/linux/man-pages/man2/seccomp.2.html> · OpenBSD `pledge(2)` <https://man.openbsd.org/pledge.2>.
-[^csp]: C. A. R. Hoare, "Communicating Sequential Processes", CACM 1978 <https://doi.org/10.1145/359576.359585> · CSP <https://en.wikipedia.org/wiki/Communicating_sequential_processes> · Go specification (channels) <https://go.dev/ref/spec> · Rust `mpsc` <https://doc.rust-lang.org/std/sync/mpsc/>.
-[^csprng]: `getrandom(2)` <https://man7.org/linux/man-pages/man2/getrandom.2.html> · `BCryptGenRandom` <https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptgenrandom> · `getentropy(2)` <https://man.openbsd.org/getentropy.2> · ChaCha20-Poly1305, RFC 8439 <https://www.rfc-editor.org/rfc/rfc8439> · NIST SP 800-90A <https://csrc.nist.gov/pubs/sp/800/90/a/r1/final>.
-[^ctxswitch]: Boost.Context <https://www.boost.org/doc/libs/release/libs/context/doc/html/index.html> · its `fcontext` layer <https://www.boost.org/doc/libs/release/libs/context/doc/html/context/ff.html> · Windows fibers <https://learn.microsoft.com/en-us/windows/win32/procthread/fibers> · POSIX `getcontext` <https://man7.org/linux/man-pages/man3/getcontext.3.html> · `setjmp`/`longjmp` <https://man7.org/linux/man-pages/man3/setjmp.3.html> · Fibers <https://en.wikipedia.org/wiki/Fiber_(computer_science)>.
-[^dwarf]: DWARF v5 <https://dwarfstd.org/doc/DWARF5.pdf> · dwarfstd.org <https://dwarfstd.org/> · LLVM source-level debugging <https://llvm.org/docs/SourceLevelDebugging.html> · GDB <https://sourceware.org/gdb/current/onlinedocs/gdb.html/> · DWARF overview <https://en.wikipedia.org/wiki/DWARF>.
-[^ehframe]: LSB exception frames <https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/ehframechpt.html> · Itanium C++ ABI exception handling <https://itanium-cxx-abi.github.io/cxx-abi/abi-eh.html> · I. L. Taylor on exception handling <https://www.airs.com/blog/archives/460>.
-[^elf]: System V gABI <https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html> · ELF overview <https://en.wikipedia.org/wiki/Executable_and_Linkable_Format> · GNU hash <https://flapenguin.me/elf-dt-gnu-hash>.
-[^fatscalar]: R. Ierusalimschy, L. H. de Figueiredo, W. Celes, "The Implementation of Lua 5.0" <https://www.lua.org/doc/jucs05.pdf> · R. Nystrom, "Crafting Interpreters" <https://craftinginterpreters.com/> · Perl internals (the `SV`) <https://perldoc.perl.org/perlguts>.
-[^fuel]: Wasmtime fuel (`Config`) <https://docs.wasmtime.dev/api/wasmtime/struct.Config.html> · Wasmtime `Store` fuel <https://docs.wasmtime.dev/api/wasmtime/struct.Store.html> · wasmi metering <https://github.com/wasmi-labs/wasmi> · Ethereum gas (Yellow Paper) <https://ethereum.github.io/yellowpaper/paper.pdf>.
-[^fuzzing]: K. Claessen, J. Hughes, "QuickCheck", ICFP 2000 <https://doi.org/10.1145/1806596.1806604> · libFuzzer <https://llvm.org/docs/LibFuzzer.html> · AFL <https://github.com/google/AFL> · Hypothesis <https://hypothesis.readthedocs.io/> · Test2 <https://metacpan.org/pod/Test2> · Test2::V0 <https://metacpan.org/pod/Test2::V0>.
-[^hashing]: Open addressing <https://en.wikipedia.org/wiki/Open_addressing> · Swiss Tables <https://abseil.io/about/design/swisstables> · HashDoS advisory <http://www.ocert.org/advisories/ocert-2011-003.html> · Perl data structures <https://perldoc.perl.org/perldata>.
-[^immix]: S. M. Blackburn, K. S. McKinley, "Immix: A Mark-Region Garbage Collector with Space Efficiency, Fast Collection, and Mutator Performance", PLDI 2008 <https://doi.org/10.1145/1375581.1375586> · MMTk <https://www.mmtk.io/> · <https://github.com/mmtk/mmtk-core> · The GC Handbook <https://gchandbook.org/>.
-[^isolate]: `pthread_create(3)` <https://man7.org/linux/man-pages/man3/pthread_create.3.html> · Windows `CreateThread` <https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createthread> · ELF TLS (Drepper) <https://www.akkadia.org/drepper/tls.pdf> · Erlang processes <https://www.erlang.org/doc/reference_manual/processes.html>.
-[^landing]: Brocken-specific; related: Itanium C++ ABI EH <https://itanium-cxx-abi.github.io/cxx-abi/abi-eh.html> · Microsoft C++ exceptions and stack unwinding <https://learn.microsoft.com/en-us/cpp/cpp/exceptions-and-stack-unwinding-in-cpp> · `setjmp`/`longjmp` <https://man7.org/linux/man-pages/man3/setjmp.3.html>.
-[^linearscan]: M. Poletto, V. Sarkar, "Linear Scan Register Allocation", TOPLAS 21(5), 1999 <https://www.cs.ucla.edu/~palsberg/course/cs132/linearscan.pdf> · C. Wimmer, M. Franz, "Linear Scan Register Allocation on SSA Form", CGO 2010 <https://doi.org/10.1145/1772954.1772979> · LLVM code generator <https://llvm.org/docs/CodeGenerator.html>.
-[^linker]: J. R. Levine, "Linkers and Loaders" <https://linker.iecc.com/> · I. L. Taylor, "Linkers" series <https://www.airs.com/blog/archives/38> · E. Bendersky, "Position Independent Code" <https://eli.thegreenplace.net/2011/11/03/position-independent-code-pic-in-shared-libraries/> · "Really Teensy ELF Executables" <https://www.muppetlabs.com/~breadbox/software/tiny/teensy.html> · "How programs get run" <https://lwn.net/Articles/631631/>.
-[^macho]: "OS X ABI Mach-O File Format Reference" <https://github.com/aidansteele/osx-abi-macho-file-format-reference> · Mach-O overview <https://en.wikipedia.org/wiki/Mach-O> · XNU `loader.h` <https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h>.
-[^pe]: PE Format <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format> · `.pdata` <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-pdata-section> · x64 software conventions <https://learn.microsoft.com/en-us/cpp/build/x64-software-conventions> · PE overview <https://en.wikipedia.org/wiki/Portable_Executable>.
-[^perceus]: A. Reinking, N. Xie, L. de Moura, D. Leijen, "Perceus: Garbage Free Reference Counting with Reuse", PLDI 2021 <https://doi.org/10.1145/3453483.3454032> · S. Ullrich, L. de Moura, "Counting Immutable Beans" <https://arxiv.org/abs/1908.05647> · Koka <https://koka-lang.github.io/koka/doc/index.html> · Lean 4 <https://lean-lang.org/>.
-[^perldocs]: `perlclass` <https://perldoc.perl.org/perlclass> · `feature` <https://perldoc.perl.org/feature> · `perlref` <https://perldoc.perl.org/perlref> · `perlop` <https://perldoc.perl.org/perlop> · `perlsub` <https://perldoc.perl.org/perlsub> · `perlobj` <https://perldoc.perl.org/perlobj> · `perlvar` <https://perldoc.perl.org/perlvar> · `perlfunc` <https://perldoc.perl.org/perlfunc> · `perlsyn` <https://perldoc.perl.org/perlsyn> · `perlguts` <https://perldoc.perl.org/perlguts>.
-[^pipeline]: LLVM code generator <https://llvm.org/docs/CodeGenerator.html> · MLIR <https://mlir.llvm.org/> · Cranelift <https://github.com/bytecodealliance/wasmtime/tree/main/cranelift>.
-[^rcgc]: G. E. Collins, "A Method for Overlapping and Erasure of Lists", CACM 3(12), 1960 <https://doi.org/10.1145/367390.367400> · D. F. Bacon, P. Cheng, V. T. Rajan, "A Unified Theory of Garbage Collection", OOPSLA 2004 <https://doi.org/10.1145/1028976.1028982> · The GC Handbook <https://gchandbook.org/> · Reference counting <https://en.wikipedia.org/wiki/Reference_counting>.
-[^repro]: SOURCE_DATE_EPOCH specification <https://reproducible-builds.org/specs/source-date-epoch/> · Reproducible Builds <https://reproducible-builds.org/docs/> · Debian <https://wiki.debian.org/ReproducibleBuilds> · Perl `PERL_HASH_SEED` <https://perldoc.perl.org/perlrun>.
-[^riscv]: The RISC-V Instruction Set Manual <https://github.com/riscv/riscv-isa-manual> · specifications <https://riscv.org/technical/specifications/> · RISC-V ELF psABI <https://github.com/riscv-non-isa/riscv-elf-psabi-doc> · RISC-V Assembly Programmer's Manual <https://github.com/riscv-non-isa/riscv-asm-manual> · Linux/RISC-V <https://www.kernel.org/doc/html/latest/arch/riscv/index.html> · toolchain <https://github.com/riscv-collab/riscv-gnu-toolchain>.
-[^seh]: Microsoft x64 exception handling <https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64> · Structured Exception Handling <https://learn.microsoft.com/en-us/windows/win32/debug/structured-exception-handling> · C++ exceptions and stack unwinding <https://learn.microsoft.com/en-us/cpp/cpp/exceptions-and-stack-unwinding-in-cpp> · SEH overview <https://en.wikipedia.org/wiki/Structured_Exception_Handling>.
-[^siphash]: J.-P. Aumasson, D. J. Bernstein, "SipHash: A Fast Short-Input PRF" <https://doi.org/10.1007/978-3-642-34931-7_28> · reference implementation <https://github.com/veorq/SipHash> · SipHash overview <https://en.wikipedia.org/wiki/SipHash> · author page <https://131002.net/siphash/>.
-[^ssa]: R. Cytron, J. Ferrante, B. Rosen, M. Wegman, F. K. Zadeck, "Efficiently Computing Static Single Assignment Form and the Control Dependence Graph", TOPLAS 1991 <https://doi.org/10.1145/115372.115320> · LLVM Language Reference <https://llvm.org/docs/LangRef.html>.
-[^stackguard]: Windows stack usage / stack probes <https://learn.microsoft.com/en-us/cpp/build/stack-usage> · GCC stack-clash protection <https://gcc.gnu.org/onlinedocs/gcc/Instrumentation-Options.html> · Qualys, "Stack Clash" <https://www.qualys.com/2017/06/19/stack-clash/stack-clash.txt>.
-[^triple]: LLVM `Triple` <https://llvm.org/doxygen/Triple_8h_source.html> · Clang cross-compilation <https://clang.llvm.org/docs/CrossCompilation.html> · OSDev target triplet <https://wiki.osdev.org/Target_Triplet> · "The trouble with target triples" <https://mcyoung.xyz/2025/04/14/target-triples/> · Zig targets <https://ziglang.org/documentation/master/>.
-[^trialdeletion]: D. F. Bacon, V. T. Rajan, "Concurrent Cycle Collection in Reference Counted Systems", ECOOP 2001 <https://doi.org/10.1007/3-540-45337-7_12> · "A Unified Theory of Garbage Collection" <https://doi.org/10.1145/1028976.1028982> · Tracing/RC <https://en.wikipedia.org/wiki/Tracing_garbage_collection>.
-[^wasm]: WebAssembly Core Specification <https://webassembly.github.io/spec/core/> · WebAssembly overview <https://en.wikipedia.org/wiki/WebAssembly> · WASI <https://github.com/WebAssembly/WASI>.
-[^x86]: Intel 64 and IA-32 Architectures SDM <https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html> · AMD64 APM <https://www.amd.com/en/support/tech-docs> · System V AMD64 ABI <https://gitlab.com/x86-psABIs/x86-64-ABI> · Linux x86-64 syscall table <https://github.com/torvalds/linux/blob/master/arch/x86/entry/syscalls/syscall_64.tbl> · ASLR <https://en.wikipedia.org/wiki/Address_space_layout_randomization>.
-
-
-
----
-
+| **Isolate**[^isolate] | A share-nothing OS thread with independent heap and pinned ICB. |
+| **Fiber**[^ctxswitch] | Cooperative green thread inside an isolate scheduled by `ctx_swap`. |
+| **ICB**[^isolate] | Isolate Control Block (240-byte struct pinned to hardware register). |
+| **FCB**[^ctxswitch] | Fiber Control Block: spilled registers, saved SP, and resume PC. |
+| **Fat Scalar**[^fatscalar] | 16-byte `Any` tagged dynamic value. |
+| **Immix**[^immix] | 32 KiB block, 256-byte line mark-region bump allocator. |
+| **Trial Deletion**[^trialdeletion] | Bacon & Rajan cycle reclamation algorithm. |
+
+---
+
+## 19. Index & Technical Footnotes
+
+[^arm64]: Arm Architecture Reference Manual (ARMv8-A) <https://developer.arm.com/documentation/ddi0487/latest> · AAPCS64 <https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst>.
+[^backtrace]: `backtrace_symbols(3)` <https://man7.org/linux/man-pages/man3/backtrace_symbols.3.html> · libunwind <https://www.nongnu.org/libunwind/>.
+[^brksym]: Brocken-specific packed symbol table: `{count, [start_rva, end_rva, name_offset]..., string_pool}`.
+[^caps]: H. M. Levy, "Capability-Based Computer Systems" <https://homes.cs.washington.edu/~levy/capabook/>.
+[^cancel]: Brocken safe-tier cooperative cancellation contract, §11.4; cancellation is a request observed at safepoints, never a forced thread termination.
+[^csp]: C. A. R. Hoare, "Communicating Sequential Processes", CACM 1978 <https://doi.org/10.1145/359576.359585>.
+[^csprng]: RFC 8439 <https://www.rfc-editor.org/rfc/rfc8439> · NIST SP 800-90A <https://csrc.nist.gov/pubs/sp/800/90/a/r1/final>.
+[^ctxswitch]: Boost.Context <https://www.boost.org/doc/libs/release/libs/context/>.
+[^dwarf]: DWARF v5 Standard <https://dwarfstd.org/doc/DWARF5.pdf>.
+[^ehframe]: LSB exception frames <https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/ehframechpt.html>.
+[^elf]: System V gABI <https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html>.
+[^fatscalar]: R. Ierusalimschy et al., "The Implementation of Lua 5.0" <https://www.lua.org/doc/jucs05.pdf> · Perl SV Internals <https://perldoc.perl.org/perlguts>.
+[^fuel]: Wasmtime fuel metering <https://docs.wasmtime.dev/api/wasmtime/struct.Config.html>.
+[^fuzzing]: K. Claessen, J. Hughes, "QuickCheck", ICFP 2000 <https://doi.org/10.1145/1806596.1806604>.
+[^hashing]: Open addressing with linear probing <https://en.wikipedia.org/wiki/Open_addressing>.
+[^immix]: S. M. Blackburn, K. S. McKinley, "Immix: A Mark-Region Garbage Collector with Space Efficiency, Fast Collection, and Mutator Performance", PLDI 2008 <https://doi.org/10.1145/1375581.1375586>.
+[^isolate]: Erlang process architecture <https://www.erlang.org/doc/reference_manual/processes.html>.
+[^linearscan]: M. Poletto, V. Sarkar, "Linear Scan Register Allocation", TOPLAS 21(5), 1999 <https://www.cs.ucla.edu/~palsberg/course/cs132/linearscan.pdf>.
+[^linker]: J. R. Levine, "Linkers and Loaders" <https://linker.iecc.com/>.
+[^macho]: OS X ABI Mach-O File Format Reference <https://github.com/aidansteele/osx-abi-macho-file-format-reference>.
+[^parataxis]: Acme::Parataxis, "Lightweight Cooperative Fibers" <https://metacpan.org/pod/Acme::Parataxis>.
+[^pe]: Microsoft Portable Executable and COFF Specification <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format>.
+[^perldocs]: `perlclass` <https://perldoc.perl.org/perlclass> · `perlop` <https://perldoc.perl.org/perlop>.
+[^rcgc]: G. E. Collins, "A Method for Overlapping and Erasure of Lists", CACM 3(12), 1960 <https://doi.org/10.1145/367390.367400>.
+[^repro]: SOURCE_DATE_EPOCH specification <https://reproducible-builds.org/specs/source-date-epoch/>.
+[^riscv]: The RISC-V Instruction Set Manual, Volume I <https://github.com/riscv/riscv-isa-manual>.
+[^siphash]: J.-P. Aumasson, D. J. Bernstein, "SipHash: A Fast Short-Input PRF" <https://doi.org/10.1007/978-3-642-34931-7_28>.
+[^ssa]: R. Cytron et al., "Efficiently Computing Static Single Assignment Form and the Control Dependence Graph", TOPLAS 1991 <https://doi.org/10.1145/115372.115320>.
+[^stackguard]: GCC stack-clash protection <https://gcc.gnu.org/onlinedocs/gcc/Instrumentation-Options.html>.
+[^triple]: LLVM Target Triplet documentation <https://llvm.org/doxygen/Triple_8h_source.html>.
+[^trialdeletion]: D. F. Bacon, V. T. Rajan, "Concurrent Cycle Collection in Reference Counted Systems", ECOOP 2001 <https://doi.org/10.1007/3-540-45337-7_12>.
+[^wasm]: WebAssembly Core Specification <https://webassembly.github.io/spec/core/>.
+[^x86]: Intel 64 and IA-32 Architectures Software Developer’s Manual <https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html>.

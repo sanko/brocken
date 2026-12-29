@@ -3,6 +3,7 @@ use feature qw[class];
 no warnings qw[experimental::class portable];
 use Brocken::Jenny::Linker;
 use Brocken::Katsuro::Platform;
+use Brocken::ICB ();
 use Symbol 'gensym';
 class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
     use Fcntl qw[O_WRONLY O_CREAT O_EXCL O_TRUNC O_RDWR];
@@ -14,7 +15,9 @@ class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
         my $page_align = ( $arch =~ /aarch64|arm64/i && $os =~ /darwin|macos/i ) ? 0x4000 : 0x1000;
         $layout->add_section( '.text', $text_size, 5 );                                 # Read + Execute
         my $brk_sym_size = $self->brk_sym_size();
-        $layout->add_section( '.brk_sym', $brk_sym_size, 5 ) if $brk_sym_size > 0;
+        $layout->add_section( '.brk_sym', $brk_sym_size || 4, 5 );
+        my $brk_line_size = $self->brk_line_size();
+        $layout->add_section( '.brk_line', $brk_line_size || 16, 5 );
         my $rodata_size = 0;
         $rodata_size += length($_) for values $self->rodata->%*;
         $layout->add_section( '.__const',  $rodata_size || 1, 4 );                      # Read-Only data
@@ -38,18 +41,45 @@ class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
     method _build_entry_stub( $platform, $func_offsets, $got_exit, $text_rva ) {
         if ( $platform->is_arm64 ) {
             require Brocken::Jenny::Codegen::ARM64::Inst;
-            my $sub  = 0xD1000000 | ( 1 << 22 ) | ( 0x100 << 10 ) | ( 31 << 5 ) | 31;
-            my $add  = Brocken::Jenny::Codegen::ARM64::Inst::add_imm( 0, 31, 0 );
-            my $bl   = Brocken::Jenny::Codegen::ARM64::Inst::bl( 20 + ( $func_offsets->{_BROCKEN_ENTRY} // 0 ) );
-            my $adrp = Brocken::Jenny::Codegen::ARM64::Inst::adrp( 8, $got_exit, $text_rva + 12 );
-            my $ldr  = Brocken::Jenny::Codegen::ARM64::Inst::ldr_64( 8, 8, $got_exit & 0xFFF );
-            my $blr  = Brocken::Jenny::Codegen::ARM64::Inst::blr(8);
-            my $brk  = Brocken::Jenny::Codegen::ARM64::Inst::brk(0);
-            return pack( 'V7', $sub, $add, $bl, $adrp, $ldr, $blr, $brk );
+            my $add_imm = \&Brocken::Jenny::Codegen::ARM64::Inst::add_imm;
+            my $str_64  = \&Brocken::Jenny::Codegen::ARM64::Inst::str_64;
+
+            # LC_MAIN calls the entry point like C `main(argc, argv, envp, apple)`: the arguments arrive in x0/x1/x2/x3,
+            # not on the stack the way a Linux `_start` lays them out. Store argc and argv straight from their registers.
+            my $save_sp = $add_imm->( 19, 31, 0 );                                                                     # mov x19, sp
+            my $sub     = 0xD1000000 | ( 1 << 22 ) | ( 0x100 << 10 ) | ( 31 << 5 ) | 31;
+            my $add     = $add_imm->( 3, 31, 0 );                                                                      # mov x3, sp -- ICB base
+            my $st_argc = $str_64->( 0,  3, Brocken::ICB::PROCESS_ARGC() );
+            my $st_argv = $str_64->( 1,  3, Brocken::ICB::PROCESS_ARGV() );
+            my $st_envc = $str_64->( 31, 3, Brocken::ICB::PROCESS_ENVC() );
+            my $st_envp = $str_64->( 31, 3, Brocken::ICB::PROCESS_ENVP() );
+            my $heap    = $add_imm->( 0, 3, 0 );                                                                       # mov x0, x3
+
+            # Thirteen words leave the call five words ahead of the entry point, so the displacement stays 20 bytes. The
+            # ADRP page is now at byte 36.
+            my $bl      = Brocken::Jenny::Codegen::ARM64::Inst::bl( 20 + ( $func_offsets->{_BROCKEN_ENTRY} // 0 ) );
+            my $adrp    = Brocken::Jenny::Codegen::ARM64::Inst::adrp( 8, $got_exit, $text_rva + 36 );
+            my $ldr     = Brocken::Jenny::Codegen::ARM64::Inst::ldr_64( 8, 8, $got_exit & 0xFFF );
+            my $blr     = Brocken::Jenny::Codegen::ARM64::Inst::blr(8);
+            my $brk     = Brocken::Jenny::Codegen::ARM64::Inst::brk(0);
+            return pack 'V13', $save_sp, $sub, $add, $st_argc, $st_argv, $st_envc, $st_envp, $heap, $bl, $adrp, $ldr, $blr, $brk;
         }
-        my $stub = pack( 'C4', 0x48, 0x83, 0xE4, 0xF0 );
-        $stub .= pack( 'C3 V', 0x48, 0x81, 0xEC, 0x10_00_00 );
-        $stub .= pack( 'C3', 0x48, 0x89, 0xE7 );
+
+        # LC_MAIN hands the x86-64 entry point argc in rdi and argv in rsi. Keep both in scratch registers while the
+        # stack becomes the ICB.
+        my $stub = pack 'C6', 0x4C, 0x8B, 0xC7,    # mov r8, rdi -- argc
+            0x4C, 0x8B, 0xCE;                      # mov r9, rsi -- argv
+        $stub .= pack 'C4 C3 V C3', 0x48, 0x83, 0xE4, 0xF0,    # and rsp, -16
+            0x48, 0x81, 0xEC, 0x10_00_00,                      # sub rsp, HEAP_SIZE
+            0x48, 0x89, 0xE7;                                  # mov rdi, rsp
+        $stub .= pack 'C3',     0x49, 0x8B, 0xC0;                           # mov rax, r8
+        $stub .= pack 'C3',     0x49, 0x8B, 0xD1;                           # mov rdx, r9
+        $stub .= pack 'C3 V',   0x48, 0x89, 0x87, Brocken::ICB::PROCESS_ARGC();    # mov [rdi+argc], rax
+        $stub .= pack 'C3 V',   0x48, 0x89, 0x97, Brocken::ICB::PROCESS_ARGV();    # mov [rdi+argv], rdx
+        $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVC(), 0;
+        $stub .= pack 'C3 V V', 0x48, 0xC7, 0x87, Brocken::ICB::PROCESS_ENVP(), 0;
+
+        # The runtime derives envp from argv's NULL terminator, so no instruction here does 64-bit argc arithmetic.
 
         # Calculate call main target dynamically
         my $final_len      = length($stub) + 5 + 3 + 6 + 2;
@@ -114,11 +144,16 @@ class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
         my $arch         = $platform->arch;
         my $os           = $platform->os;
 
-        # Discover all extern functions from fixups (not just known imports)
+        # Discover all extern functions from fixups (not just known imports). libm is re-exported by libSystem on
+        # macOS, so libc/libm declarations share the one dylib ordinal; anything else needs ordinal-aware bind opcodes
+        # this linker does not emit yet and is rejected rather than mis-bound.
         my %extern_names;
         for my $ff (@func_fixups) {
             next if $ff->{type} eq 'lea_rodata_rel32' || $ff->{type} eq 'lea_rodata_adr';
             next if exists $func_offsets{ $ff->{target} };
+            if ( defined $ff->{library} && $ff->{library} ne 'libc' && $ff->{library} ne 'libm' ) {
+                die "write_executable: unsupported foreign library '$ff->{library}' for MachO target";
+            }
             $extern_names{ $ff->{target} } = 1;
         }
 
@@ -133,7 +168,7 @@ class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
         if ($has_ffi) {
             my %known = map { $_ => 1 } qw[dlopen dlsym pthread_create pthread_join
                 pthread_mutex_lock pthread_mutex_unlock pthread_cond_wait
-                pthread_cond_signal pthread_cond_broadcast];
+                pthread_cond_signal pthread_cond_broadcast mmap munmap];
             for my $k ( keys %known ) { $extern_names{$k} = 1; }
             @extern_names = sort keys %extern_names;
         }
@@ -146,6 +181,22 @@ class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
         $got_offsets = \%got_offsets;
         my $got_size = @extern_names * 8;
         $got_size = 512 if $got_size < 512;
+        my $entry_stub_len = $self->entry_stub_len($platform);
+        if ( ref $code_data eq 'ARRAY' ) {
+            my ( @ranges, @lines );
+            for my $fd ( $code_data->@* ) {
+                my $fstart = $entry_stub_len + $func_offsets{ $fd->{name} };
+                my $flen   = length( $fd->{bytes} );
+                push @ranges, { name => $fd->{name}, start => $fstart, end => $fstart + $flen };
+                for my $loc ( ( $fd->{line_locs} // [] )->@* ) {
+                    push @lines, { offset => $fstart + $loc->{offset}, file => $loc->{file}, line => $loc->{line}, col => $loc->{col} };
+                }
+            }
+            $self->set_func_ranges( \@ranges );
+            $self->set_line_entries( \@lines );
+            $self->set_anchor_offset(
+                exists $func_offsets{'Brocken::Runtime::_bt_anchor'} ? $entry_stub_len + $func_offsets{'Brocken::Runtime::_bt_anchor'} : 0 );
+        }
         if ( !defined $self->layout ) {
             $self->pre_layout( length($text) + ( $self->type eq 'exe' ? $self->entry_stub_len($platform) : 0 ), length($data_bytes), $platform );
             if (@extern_names) {
@@ -163,8 +214,10 @@ class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
             $self->layout->get('.text')->{size} = length($text) + ( $self->type eq 'exe' ? $self->entry_stub_len($platform) : 0 );
             my $const_sec = $self->layout->get('.__const');
             if ($const_sec) {
-                $const_sec->{size} = length( join( '', map { $self->rodata->{$_} } sort keys $self->rodata->%* ) );
+                $const_sec->{size} = length( join( '', map { $self->rodata->{$_} } sort keys $self->rodata->%* ) ) || 1;
             }
+            if ( my $_bs = $self->layout->get('.brk_sym') )  { $_bs->{size} = $self->brk_sym_size()  || 4; }
+            if ( my $_bl = $self->layout->get('.brk_line') ) { $_bl->{size} = $self->brk_line_size() || 16; }
             my $data_sec = $self->layout->get('.data');
             if ($data_sec) {
                 $data_sec->{size} = length($data_bytes);
@@ -222,7 +275,12 @@ class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
             my $section_align = $self->layout->section_align;
             my $rva           = $text_sec->{rva} + ( ( $text_sec->{size} + $section_align - 1 ) & ~( $section_align - 1 ) );
             if ( my $brk_sec = $self->layout->get('.brk_sym') ) {
+                $brk_sec->{rva} = $rva;
                 $rva += ( ( $brk_sec->{size} + $section_align - 1 ) & ~( $section_align - 1 ) );
+            }
+            if ( my $bl_sec = $self->layout->get('.brk_line') ) {
+                $bl_sec->{rva} = $rva;
+                $rva += ( ( $bl_sec->{size} + $section_align - 1 ) & ~( $section_align - 1 ) );
             }
             $const_sec->{rva} = $rva;
         }
@@ -233,35 +291,37 @@ class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
             die "fixup offset $src_pos out of bounds" if $src_pos + 4 > length($text);
 
             # rodata-relocated fixups are resolved first (no function target needed)
-            if ( $ff->{type} eq 'lea_rodata_rel32' ) {
-                my $const_sec  = $self->layout->get('.__const') or die "no .__const section for lea_rodata_rel32";
-                my $rodata_off = 0;
-                for my $key ( sort keys $self->rodata->%* ) {
-                    last if $key eq $ff->{target};
-                    $rodata_off += length( $self->rodata->{$key} );
+            if ( $ff->{type} eq 'lea_rodata_rel32' || $ff->{type} eq 'lea_rodata_adr' ) {
+                my $target_rva;
+                if ( $ff->{target} eq '__brk_sym_table' ) {
+                    $target_rva = $self->layout->get('.brk_sym')->{rva};
                 }
-                my $target_rva = $const_sec->{rva} + $rodata_off;
-                my $src_rva    = $self->layout->get('.text')->{rva} + $src_pos;
-                my $rel        = $target_rva - ( $src_rva + 4 );
-                substr( $text, $src_pos, 4, pack( 'V', $rel & 0xFFFFFFFF ) );
-                next;
-            }
-            if ( $ff->{type} eq 'lea_rodata_adr' ) {
-                my $const_sec  = $self->layout->get('.__const') or die "no .__const section for lea_rodata_adr";
-                my $rodata_off = 0;
-                for my $key ( sort keys $self->rodata->%* ) {
-                    last if $key eq $ff->{target};
-                    $rodata_off += length( $self->rodata->{$key} );
+                elsif ( $ff->{target} eq '__brk_line_table' ) {
+                    $target_rva = $self->layout->get('.brk_line')->{rva};
                 }
-                my $target_rva = $const_sec->{rva} + $rodata_off;
-                my $src_rva    = $self->layout->get('.text')->{rva} + $src_pos;
-                my $rel        = $target_rva - $src_rva;
-                my $word       = unpack( 'V', substr( $text, $src_pos, 4 ) );
-                my $rd         = $word & 0x1F;
-                my $lo         = $rel & 3;
-                my $hi         = ( $rel >> 2 ) & 0x7FFFF;
-                $word = 0x10000000 | ( $lo << 29 ) | ( $hi << 5 ) | $rd;
-                substr( $text, $src_pos, 4, pack( 'V', $word ) );
+                else {
+                    my $const_sec  = $self->layout->get('.__const') or die "no .__const section for $ff->{type}";
+                    my $rodata_off = 0;
+                    for my $key ( sort keys $self->rodata->%* ) {
+                        last if $key eq $ff->{target};
+                        $rodata_off += length( $self->rodata->{$key} );
+                    }
+                    $target_rva = $const_sec->{rva} + $rodata_off;
+                }
+                my $src_rva = $self->layout->get('.text')->{rva} + $src_pos;
+                if ( $ff->{type} eq 'lea_rodata_rel32' ) {
+                    my $rel = $target_rva - ( $src_rva + 4 );
+                    substr( $text, $src_pos, 4, pack( 'V', $rel & 0xFFFFFFFF ) );
+                }
+                else {
+                    my $rel  = $target_rva - $src_rva;
+                    my $word = unpack( 'V', substr( $text, $src_pos, 4 ) );
+                    my $rd   = $word & 0x1F;
+                    my $lo   = $rel & 3;
+                    my $hi   = ( $rel >> 2 ) & 0x7FFFF;
+                    $word = 0x10000000 | ( $lo << 29 ) | ( $hi << 5 ) | $rd;
+                    substr( $text, $src_pos, 4, pack( 'V', $word ) );
+                }
                 next;
             }
             my $target_off = $func_offsets{ $ff->{target} };
@@ -332,6 +392,8 @@ class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
         }
         else {
             $self->layout->get('.text')->{size} = length($text) + ( $self->type eq 'exe' ? $self->entry_stub_len($platform) : 0 );
+            if ( my $_bs = $self->layout->get('.brk_sym') )  { $_bs->{size} = $self->brk_sym_size()  || 4; }
+            if ( my $_bl = $self->layout->get('.brk_line') ) { $_bl->{size} = $self->brk_line_size() || 16; }
             my $const_sec = $self->layout->get('.__const');
             if ($const_sec) {
                 my $_rodata_size = length( join( '', map { $self->rodata->{$_} } sort keys $self->rodata->%* ) );
@@ -558,8 +620,22 @@ class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
                 substr( $text, 0, length($entry_stub), $rebuilt ) if length($rebuilt) == length($entry_stub);
             }
         }
-        my %seg_names = ( '.text' => '__TEXT', '.__const' => '__TEXT',  '.data' => '__DATA', '.got' => '__DATA', '.brk_sym' => '__TEXT' );
-        my %sec_names = ( '.text' => '__text', '.__const' => '__const', '.data' => '__data', '.got' => '__got',  '.brk_sym' => '__brk_sym' );
+        my %seg_names = (
+            '.text'     => '__TEXT',
+            '.__const'  => '__TEXT',
+            '.data'     => '__DATA',
+            '.got'      => '__DATA',
+            '.brk_sym'  => '__TEXT',
+            '.brk_line' => '__TEXT'
+        );
+        my %sec_names = (
+            '.text'     => '__text',
+            '.__const'  => '__const',
+            '.data'     => '__data',
+            '.got'      => '__got',
+            '.brk_sym'  => '__brk_sym',
+            '.brk_line' => '__brk_line'
+        );
         for my $s ( $self->layout->sections ) {
             if ( $s->{name} =~ /^\.debug_/ ) {
                 $seg_names{ $s->{name} } = '__DWARF';
@@ -567,7 +643,8 @@ class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
                 $sec_names{ $s->{name} } = $macho_name;
             }
         }
-        my @text_sections = grep { $_->{name} eq '.text' || $_->{name} eq '.brk_sym' || $_->{name} eq '.__const' } $self->layout->sections;
+        my @text_sections = grep { $_->{name} eq '.text' || $_->{name} eq '.brk_sym' || $_->{name} eq '.brk_line' || $_->{name} eq '.__const' }
+            $self->layout->sections;
         my $t_sec         = $self->layout->get('.text');
         my @data_sections = grep { $_->{name} eq '.data' || $_->{name} eq '.got' } $self->layout->sections;
         my $t_vmsize      = 0;
@@ -701,7 +778,10 @@ class Brocken::Jenny::Linker::MachO v0.0.1 : isa(Brocken::Jenny::Linker) {
                 $payload = $text;
             }
             elsif ( $s->{name} eq '.brk_sym' ) {
-                $payload = $self->build_brk_sym();
+                $payload = $self->build_brk_sym() || ( "\0" x 4 );
+            }
+            elsif ( $s->{name} eq '.brk_line' ) {
+                $payload = $self->build_brk_line() || ( "\0" x 16 );
             }
             elsif ( $s->{name} eq '.__const' ) {
                 $payload = join( '', map { $self->rodata->{$_} } sort keys $self->rodata->%* );

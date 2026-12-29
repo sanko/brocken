@@ -4,6 +4,98 @@ no warnings qw[portable experimental::class experimental::builtin];
 class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
     use Brocken::Katsuro::Platform;
     use Fcntl qw[O_WRONLY O_CREAT O_EXCL O_TRUNC O_RDWR];
+    my %X64_UNWIND_REG = ( rax => 0, rcx => 1, rdx => 2, rbx => 3, rsp => 4, rbp => 5, rsi => 6, rdi => 7, map { ( "r$_" => $_ ) } 8 .. 15 );
+
+    # Build one UNWIND_INFO record from a codegen frame descriptor. Frames with no protected regions keep flags at zero,
+    # which preserves the SJLJ-era shape-only records used by runtime helpers and hand-built blobs. Native EH frames pass
+    # EHANDLER/UHANDLER flags plus the __seh_handler RVA and a BKSH scope table; Windows appends HandlerData directly
+    # after the handler RVA word and exposes it to the language handler as DISPATCHER_CONTEXT.HandlerData.
+    method _build_x64_unwind ( $frame, $prolog_end, $alloc_end, $alloc_ops = undef, $opts = {} ) {
+        my @codes;
+        for my $saved ( ( $frame->{saved_regs} // [] )->@* ) {
+            my $reg = $X64_UNWIND_REG{ $saved->{reg} };
+            next unless defined $reg;
+            if ( $saved->{reg} eq 'rbp' && ( $saved->{at} // 0 ) == 1 ) {
+                push @codes, [ 1, 0, 5 ];    # UWOP_PUSH_NONVOL rbp
+                next;
+            }
+            my $off = $saved->{stack_offset};
+            next unless defined $off && $off >= 0 && $off % 8 == 0;
+            my $scaled = int( $off / 8 );
+            if ( $scaled < 0x10000 ) {
+                push @codes, [ $saved->{at} // 0, 4, $reg, $scaled ];    # UWOP_SAVE_NONVOL
+            }
+            else {
+                push @codes, [ $saved->{at} // 0, 5, $reg, $off & 0xFFFF, ( $off >> 16 ) & 0xFFFF ];
+            }
+        }
+        my @allocs = $alloc_ops ? $alloc_ops->@* : ( [ $alloc_end // $prolog_end, $frame->{frame_size} // 0 ] );
+        for my $alloc (@allocs) {
+            my ( $offset, $size ) = @$alloc;
+            next unless $size > 0;
+            if ( $size <= 128 && $size % 8 == 0 ) {
+                push @codes, [ $offset, 2, ( $size / 8 ) - 1 ];          # UWOP_ALLOC_SMALL
+            }
+            elsif ( $size <= 512 * 1024 - 8 ) {
+                push @codes, [ $offset, 1, 0, int( $size / 8 ) ];        # UWOP_ALLOC_LARGE, scaled
+            }
+            else {
+                push @codes, [ $offset, 1, 1, $size & 0xFFFF, ( $size >> 16 ) & 0xFFFF ];
+            }
+        }
+
+        # rbp is pushed and restored, but it is deliberately not declared as a Windows frame register: the generated
+        # prologue sets it before allocating the fixed frame, so describing the saves as RSP-relative keeps their
+        # offsets aligned with the actual `mov [rsp+off], reg` instructions and avoids the frame-register encoding
+        # limit for large frames.
+        @codes = sort { $b->[0] <=> $a->[0] || $a->[1] <=> $b->[1] } @codes;
+        my @slots;
+        for my $c (@codes) {
+            push @slots, pack( 'CC', $c->[0], $c->[1] | ( $c->[2] << 4 ) );
+            if ( $c->[1] == 4 || $c->[1] == 1 && $c->[2] == 0 ) {
+                push @slots, pack( 'v', $c->[3] );
+            }
+            elsif ( $c->[1] == 5 || $c->[1] == 1 && $c->[2] == 1 ) {
+                push @slots, pack( 'v', $c->[3] ), pack( 'v', $c->[4] );
+            }
+        }
+        my $code_slot_count = scalar @slots;
+        push @slots, pack( 'v', 0 ) if @slots % 2;
+        my $flags  = $opts->{flags} // 0;
+        my $record = pack( 'CCCC', 1 | ( $flags << 3 ), $prolog_end, $code_slot_count, 0 ) . join( '', @slots );
+        $record .= "\0" x ( ( 4 - length($record) % 4 ) % 4 );
+        if ( $flags & 0x03 ) {
+            $opts->{handler_patch_offset} = length($record);
+            $record .= pack( 'V', $opts->{handler_rva} // 0 );
+            $record .= $opts->{handler_data} // '';
+        }
+        $record .= "\0" x ( ( 4 - length($record) % 4 ) % 4 );
+        return $record;
+    }
+
+    # Private language-handler data consumed by Brocken::Runtime::__seh_handler. Fields are image RVAs, not absolute
+    # addresses, so ASLR does not need base relocations for the table. The 32-byte stride and inner-first region order
+    # match the ELF personality's site search.
+    method _build_x64_handler_data ( $regions, $fn_rva, $handler_label = undef ) {
+        my $sites = '';
+        for my $region ( $regions->@* ) {
+            my $action = $region->{has_catch} ? 1 : ( $region->{has_finally} ? 2 : 0 );
+            next unless $action;
+            for my $range ( $region->{ranges}->@* ) {
+                $sites .= pack( 'V8',
+                    $fn_rva + $range->{start},
+                    $fn_rva + $range->{end},
+                    $fn_rva + ( $region->{landing} // 0 ),
+                    $action,
+                    $region->{frame_size} // 0,
+                    $region->{cs_base}    // 0,
+                    $region->{cs_shift}   // 0,
+                    $region->{cs_mask}    // 0 );
+            }
+        }
+        return '' unless length $sites;
+        return pack( 'V2', 0x424B5348, length($sites) / 32 ) . $sites;
+    }
 
     method write_executable ( $output_file, $code_data, $platform, $passed_argument = undef, $debug_bytes = undef ) {
 
@@ -34,12 +126,14 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
         else {
             $code_bytes = $code_data;
         }
-        my $full_code    = ref $code_bytes eq 'HASH' ? $code_bytes->{binary}                        : $code_bytes;
-        my $writable_off = ref $code_bytes eq 'HASH' ? ( $code_bytes->{writable_data_offset} // 0 ) : 0;
-        my $text_raw     = $writable_off             ? substr( $full_code, 0, $writable_off )       : $full_code;
-        my $data_bytes   = $writable_off             ? substr( $full_code, $writable_off )          : '';
-        my $text         = $text_raw;
-        my $entry_stub   = '';
+        my $full_code                = ref $code_bytes eq 'HASH' ? $code_bytes->{binary}                        : $code_bytes;
+        my $writable_off             = ref $code_bytes eq 'HASH' ? ( $code_bytes->{writable_data_offset} // 0 ) : 0;
+        my $text_raw                 = $writable_off             ? substr( $full_code, 0, $writable_off )       : $full_code;
+        my $data_bytes               = $writable_off             ? substr( $full_code, $writable_off )          : '';
+        my $text                     = $text_raw;
+        my $entry_stub               = '';
+        my $entry_last_resort_offset = 0;
+
         if ( $self->type eq 'exe' ) {
             if ( $platform->is_arm64 ) {
                 builtin::load_module 'Brocken::Jenny::Codegen::ARM64::Inst';
@@ -67,31 +161,52 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             }
             else {
                 # Windows x86_64 Entry Stub with heap:
-                # Layout (34 bytes total):
+                # Layout (35 bytes total, functions start at offset 35):
                 #   0:  sub rsp, HEAP_SIZE    (1 MB heap allocation)
                 #   7:  mov rcx, rsp           (heap base in rcx, harmless if main takes no args)
                 #  10:  sub rsp, 40            (shadow space for main)
-                #  14:  call main
+                #  14:  call main             (disp32 = 16, i.e. RIP+19+16 = offset 35)
                 #  19:  add rsp, 40            (remove shadow space)
                 #  23:  add rsp, HEAP_SIZE
                 #  30:  movzx eax, al
                 #  33:  ret
+                #  34:  ret                    (SEH last-resort landing, EAX already set by the handler)
                 my $HEAP_SIZE = 1048576;
                 $entry_stub = pack( 'C3 V', 0x48, 0x81, 0xEC, $HEAP_SIZE );                          # sub rsp, HEAP_SIZE
                 $entry_stub .= pack( 'C3',   0x48, 0x89, 0xE1 );                                     # mov rcx, rsp
                 $entry_stub .= pack( 'C4',   0x48, 0x83, 0xEC, 0x28 );                               # sub rsp, 40
-                $entry_stub .= pack( 'C V',  0xE8, 15 + ( $func_offsets{_BROCKEN_ENTRY} // 0 ) );    # call main
+                $entry_stub .= pack( 'C V',  0xE8, 16 + ( $func_offsets{_BROCKEN_ENTRY} // 0 ) );    # call main
                 $entry_stub .= pack( 'C4',   0x48, 0x83, 0xC4, 0x28 );                               # add rsp, 40
                 $entry_stub .= pack( 'C3 V', 0x48, 0x81, 0xC4, $HEAP_SIZE );                         # add rsp, HEAP_SIZE
                 $entry_stub .= pack( 'C3',   0x0F, 0xB6, 0xC0 );                                     # movzx eax, al
                 $entry_stub .= pack( 'C',    0xC3 );                                                 # ret
+
+                # SEH's last-resort landing: the BKTR handler sets EAX=255 and resumes here with the entry frame unwound.
+                $entry_last_resort_offset = length($entry_stub);
+                $entry_stub .= pack( 'C', 0xC3 );                                                    # ret
             }
             $text = $entry_stub . $text_raw;
         }
 
         # Snapshot text before stubs for exports (edata RVA), then compute exports
-        my $text_bytes     = $text;
-        my $text_size      = length($text);
+        my $text_bytes = $text;
+        my $text_size  = length($text);
+        my $entry_size = $self->type eq 'exe' ? length($entry_stub) : 0;
+        if ( ref $code_data eq 'ARRAY' ) {
+            my ( @ranges, @lines );
+            for my $fd ( $code_data->@* ) {
+                my $fstart = $entry_size + $func_offsets{ $fd->{name} };
+                my $flen   = length( $fd->{bytes} );
+                push @ranges, { name => $fd->{name}, start => $fstart, end => $fstart + $flen };
+                for my $loc ( ( $fd->{line_locs} // [] )->@* ) {
+                    push @lines, { offset => $fstart + $loc->{offset}, file => $loc->{file}, line => $loc->{line}, col => $loc->{col} };
+                }
+            }
+            $self->set_func_ranges( \@ranges );
+            $self->set_line_entries( \@lines );
+            $self->set_anchor_offset(
+                exists $func_offsets{'Brocken::Runtime::_bt_anchor'} ? $entry_size + $func_offsets{'Brocken::Runtime::_bt_anchor'} : 0 );
+        }
         my $has_data       = length($data_bytes) > 0;
         my $has_rodata     = scalar( keys $self->rodata->%* ) > 0;
         my $rodata_bytes   = $has_rodata ? join( '', map { $self->rodata->{$_} } sort keys $self->rodata->%* ) : '';
@@ -102,11 +217,15 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
         my $edata_bytes = '';
         my $edata_rva   = 0;
         my @sorted_exports = ();
+        my $brk_sym_size   = $self->brk_sym_size()  || 4;
+        my $brk_line_size  = $self->brk_line_size() || 16;
 
         if ($has_exports) {
             my $text_rva = 0x1000;
             my $data_rva = 0x1000 + ( ( length($text_bytes) + 4095 ) & ~4095 );
-            $data_rva += ( $self->brk_sym_size() + 4095 ) & ~4095 if $self->brk_sym_size() > 0;
+            $data_rva += ( length($rodata_bytes) + 4095 ) & ~4095 if $has_rodata;
+            $data_rva += ( $brk_sym_size + 4095 ) & ~4095;
+            $data_rva += ( $brk_line_size + 4095 ) & ~4095;
             $edata_rva = $data_rva;
             $edata_rva += ( ( length($data_bytes) + 4095 ) & ~4095 ) if $has_data;
             $edata_bytes = "\x00" x 40;
@@ -148,16 +267,23 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             substr( $edata_bytes, 0, 40, $export_dir_table );
         }
 
-        # Pre-scan fixups to discover extern functions not defined in compiled code
+        # Pre-scan fixups to discover extern functions not defined in compiled code. An Affix library routes a symbol
+        # to its DLL; untagged runtime symbols keep the historical name-based routing below.
         my @extern_funcs;
+        my %extern_library;
         for my $ff (@func_fixups) {
             next if $ff->{type} eq 'lea_rodata_rel32' || $ff->{type} eq 'lea_rodata_adr';
             next if exists $func_offsets{ $ff->{target} };
-            push @extern_funcs, $ff->{target} unless grep { $_ eq $ff->{target} } @extern_funcs;
+            my $name    = $ff->{target};
+            my $library = $ff->{library};
+            if ( defined $library && exists $extern_library{$name} && $extern_library{$name} ne $library ) {
+                die "write_executable: conflicting foreign libraries for '$name'";
+            }
+            $extern_library{$name} = $library if defined $library;
+            push @extern_funcs, $name unless grep { $_ eq $name } @extern_funcs;
         }
 
         # Generate inline setjmp/longjmp stubs (skip libc import)
-        my $entry_size = $self->type eq 'exe' ? length($entry_stub) : 0;
         my %sjlj_stubs;
         if ( $platform->is_x64 && grep { $_ eq 'setjmp' || $_ eq 'longjmp' } @extern_funcs ) {
             my $stub_base = length($text);
@@ -279,32 +405,50 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
 
         # Generate import stubs for undefined external functions
         my @kernel32_imports = qw(CreateThread WaitForSingleObject CloseHandle SetThreadAffinityMask GetExitCodeThread
-            AcquireSRWLockExclusive ReleaseSRWLockExclusive InitializeConditionVariable
-            SleepConditionVariableSRW WakeConditionVariable WakeAllConditionVariable);
+            GetCurrentThreadId GetCurrentProcessId Sleep VirtualAlloc VirtualFree RaiseException RtlUnwindEx
+            AcquireSRWLockExclusive ReleaseSRWLockExclusive AcquireSRWLockShared ReleaseSRWLockShared
+            InitializeConditionVariable SleepConditionVariableSRW WakeConditionVariable WakeAllConditionVariable
+            InitializeSynchronizationBarrier EnterSynchronizationBarrier);
         my %kernel32_imports = map { $_ => 1 } @kernel32_imports;
 
         # The IR names a CRT call the way a POSIX linker sees it, and this table spells the few that msvcrt exposes
-        # under a leading underscore. The standard C names Brocken also emits -- puts, strlen, sprintf, strcmp,
-        # strtod, fflush, exit -- are exported unprefixed and so are absent here. The English name stays the fixup
-        # target; only the hint/name entry the loader resolves is rewritten.
-        my %msvcrt_import_alias = ( write => '_write', read => '_read' );
+        # under a leading underscore. The stdio `fopen` family is deliberately absent: msvcrt's unprefixed `fopen`
+        # cannot be relied on in every Windows image, so Brocken file handles use the `_open`/`_write`/`_close` fd
+        # family instead. The standard C names Brocken also emits -- puts, strlen, sprintf, strcmp, strtod,
+        # fflush, exit -- are exported unprefixed and so are absent here. The English name stays the fixup target;
+        # only the hint/name entry the loader resolves is rewritten.
+        my %msvcrt_import_alias = ( write => '_write', read => '_read', open => '_open', close => '_close' );
         my %import_names;
-        my ( %kernel32_names, %msvcrt_names );
+        my ( %dll_lists, %dll_names );
+        my $route_tag = sub ( $name, $library ) {
+            if ( defined $library ) {
+                return 'kernel32' if $library eq 'kernel32' || $library eq 'kernel32.dll';
+                return $library   if $library =~ /\A[A-Za-z0-9_.-]+\.dll\z/i;
+                die "write_executable: unsupported foreign library '$library' for PE target" unless $library eq 'libc' || $library eq 'libm';
+            }
+            return $kernel32_imports{$name} ? 'kernel32' : 'msvcrt';
+        };
+        my $add_import = sub ( $tag, $dll_name, $fn ) {
+            die "write_executable: import symbol '$fn' contains a NUL byte" if $fn =~ /\0/;
+            $dll_names{$tag} = $dll_name;
+            $dll_lists{$tag} //= {};
+            $dll_lists{$tag}{$fn} = 1;
+            $import_names{$fn} = 1;
+        };
         for my $name (@extern_funcs) {
-            if ( $kernel32_imports{$name} ) {
-                $kernel32_names{$name} = 1;
-            }
-            else {
-                $msvcrt_names{$name} = 1;
-            }
-            $import_names{$name} = 1;
+            my $tag      = $route_tag->( $name, $extern_library{$name} );
+            my $dll_name = $tag eq 'kernel32' ? 'kernel32.dll' : $tag eq 'msvcrt' ? 'msvcrt.dll' : $tag;
+            $add_import->( $tag, $dll_name, $name );
         }
         my @import_list = sort keys %import_names;
-        my @k32_list    = sort keys %kernel32_names;
-        my @mscrt_list  = sort keys %msvcrt_names;
-        my $has_idata   = scalar @import_list > 0;
-        my $idata_bytes = '';
-        my $idata_rva   = 0;
+        my @dll_tags    = grep { $dll_lists{$_} && keys %{ $dll_lists{$_} } }
+            ( 'kernel32', 'msvcrt', grep { $_ ne 'kernel32' && $_ ne 'msvcrt' } sort keys %dll_lists );
+        my @k32_list        = sort keys %{ $dll_lists{kernel32} // {} };
+        my @mscrt_list      = sort keys %{ $dll_lists{msvcrt}   // {} };
+        my @dll_descriptors = map { [ $_, [ sort keys %{ $dll_lists{$_} } ], $dll_names{$_} . "\0\0" ] } @dll_tags;
+        my $has_idata       = scalar @import_list > 0;
+        my $idata_bytes     = '';
+        my $idata_rva       = 0;
 
         # Pre-compute idata RVA (text + preceding sections, page-aligned) Account for import stubs that will be appended
         # to .text during fixup resolution
@@ -315,31 +459,39 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
         elsif ( $platform->is_x64 ) {
             $import_stub_overhead = scalar(@import_list) * 6;     # JMP [rip+disp32]
         }
-        my $final_text_size = length($text) + $import_stub_overhead;
-        my $rdata_rva_fixed = 0x1000 + ( ( $final_text_size + 4095 ) & ~4095 );
-        $idata_rva = $rdata_rva_fixed;
-        $idata_rva += ( length($rodata_bytes) + 4095 ) & ~4095 if $has_rodata;
-        $idata_rva += ( $self->brk_sym_size() + 4095 ) & ~4095 if $self->brk_sym_size() > 0;
-        $idata_rva += ( length($data_bytes) + 4095 ) & ~4095   if length($data_bytes) > 0;
-        $idata_rva += ( length($edata_bytes) + 4095 ) & ~4095  if $has_exports;
-        my %iat_base;    # name => IAT RVA entry (populated below if has_idata)
+        my $final_text_size    = length($text) + $import_stub_overhead;
+        my $rdata_rva_fixed    = 0x1000 + ( ( $final_text_size + 4095 ) & ~4095 );
+        my $brk_sym_rva_fixed  = $rdata_rva_fixed + ( $has_rodata ? ( ( length($rodata_bytes) + 4095 ) & ~4095 ) : 0 );
+        my $brk_line_rva_fixed = $brk_sym_rva_fixed + ( ( $brk_sym_size + 4095 ) & ~4095 );
+        $idata_rva = $brk_line_rva_fixed + ( ( $brk_line_size + 4095 ) & ~4095 );
+        $idata_rva += ( length($data_bytes) + 4095 ) & ~4095  if length($data_bytes) > 0;
+        $idata_rva += ( length($edata_bytes) + 4095 ) & ~4095 if $has_exports;
+        my %iat_base_by_tag;    # dll tag => name => IAT RVA entry, so two DLLs may export the same symbol
 
         if ($has_idata) {
             my $desc_size = 20;
-            my $num_idlls = ( @k32_list ? 1 : 0 ) + ( @mscrt_list ? 1 : 0 );
-            my $idir_size = $num_idlls * $desc_size + $desc_size;              # descriptors + null terminator
+            my $num_idlls = scalar @dll_descriptors;
+            my $idir_size = $num_idlls * $desc_size + $desc_size;    # descriptors + null terminator
+            my $payload_off = ( $idir_size + 7 ) & ~7;               # 8-align every ILT
+            my $payload_base = $idata_rva + $payload_off;
             my $idir      = '';
             my $dll_data  = '';
             my @iat_blobs;
+            my @dll_payloads;
 
-            # Pass 1: build DLL payload (ILT + names + hint/name entries) and IAT blobs
-            for my $dll ( [ kernel32 => \@k32_list, "kernel32.dll\0\0" ], [ msvcrt => \@mscrt_list, "msvcrt.dll\0\0" ] ) {
+            # Pass 1: build DLL payload (ILT + names + hint/name entries) and IAT blobs. The descriptors cannot be built
+            # yet: FirstThunk points into the IAT, which sits after every DLL's payload, so its RVA is only known once all
+            # payloads have been laid out. Computing it here made a second DLL's IAT overlap the first DLL's hint/name
+            # table, which the Windows loader then corrupted while binding imports. Both the ILTs and the IAT must be
+            # 8-byte aligned: the ARM64 import stub loads an IAT slot with `ldr x16, [x16, #imm12]`, whose immediate is
+            # scaled by 8, so an unaligned table silently reads the wrong address.
+            for my $dll (@dll_descriptors) {
                 my ( $tag, $list, $dll_name ) = @$dll;
                 next unless @$list;
+                $dll_data .= "\0" x ( ( 8 - length($dll_data) % 8 ) % 8 );
                 my $ilt_off         = length($dll_data);
                 my $dll_name_off    = $ilt_off + ( 8 * ( scalar( $list->@* ) + 1 ) );
                 my $hnt_off         = $dll_name_off + length($dll_name);
-                my $payload_base    = $idata_rva + $idir_size;
                 my $current_hnt_rva = $payload_base + $hnt_off;
                 my ( $ilt_bytes, $hnt_bytes, $iat_bytes ) = ( '', '', '' );
 
@@ -354,27 +506,41 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
                 }
                 $ilt_bytes .= pack( 'Q<', 0 );
                 $iat_bytes .= pack( 'Q<', 0 );
+                my $payload = $ilt_bytes . $dll_name . $hnt_bytes;
+                push @dll_payloads,
+                    {
+                    tag         => $tag,
+                    list        => $list,
+                    ilt_off     => $ilt_off,
+                    name_off    => $dll_name_off,
+                    payload     => $payload,
+                    iat_bytes   => $iat_bytes,
+                    payload_rva => $payload_base
+                    };
+                $dll_data .= $payload;
+            }
 
-                # Descriptor for this DLL (appended to idir)
-                my $iat_off = 0;
-                $iat_off += length($_) for @iat_blobs;
-                my $iat_rva = $payload_base + length($dll_data) + $iat_off;
-                my $desc    = pack( 'V', $payload_base + $ilt_off ) .         # OriginalFirstThunk (ILT)
-                    pack( 'V', 0 ) .                                          # TimeDateStamp
-                    pack( 'V', 0 ) .                                          # ForwarderChain
-                    pack( 'V', $payload_base + $dll_name_off ) .              # Name
-                    pack( 'V', $iat_rva );                                    # FirstThunk (IAT)
-                $idir     .= $desc;
-                $dll_data .= $ilt_bytes . $dll_name . $hnt_bytes;
-                push @iat_blobs, $iat_bytes;
-
-                # Record IAT base RVA for each function
-                for my $i ( 0 .. $#{$list} ) {
-                    $iat_base{ $list->[$i] } = $iat_rva + $i * 8;
+            # Pass 2: the IAT starts after all DLL payloads; each DLL gets its own contiguous slice of it.
+            my $iat_off = ( $payload_off + length($dll_data) + 7 ) & ~7;
+            my $iat_rva = $idata_rva + $iat_off;
+            for my $payload (@dll_payloads) {
+                my $desc = pack( 'V', $payload->{payload_rva} + $payload->{ilt_off} ) .    # OriginalFirstThunk (ILT)
+                    pack( 'V', 0 ) .                                                       # TimeDateStamp
+                    pack( 'V', 0 ) .                                                       # ForwarderChain
+                    pack( 'V', $payload->{payload_rva} + $payload->{name_off} ) .          # Name
+                    pack( 'V', $iat_rva );                                                 # FirstThunk (IAT)
+                $idir .= $desc;
+                push @iat_blobs, $payload->{iat_bytes};
+                for my $i ( 0 .. $#{ $payload->{list} } ) {
+                    my $fn  = $payload->{list}[$i];
+                    my $rva = $iat_rva + $i * 8;
+                    $iat_base_by_tag{ $payload->{tag} }{$fn} = $rva;
                 }
+                $iat_rva += length( $payload->{iat_bytes} );
             }
             $idir .= "\x00" x $desc_size;    # null terminator
-            $idata_bytes = $idir . $dll_data . join( '', @iat_blobs );
+            $idata_bytes = $idir . ( "\x00" x ( $payload_off - $idir_size ) ) . $dll_data
+                . ( "\x00" x ( $iat_off - $payload_off - length($dll_data) ) ) . join( '', @iat_blobs );
         }
 
         # Resolve cross-function call fixups at link time, with import stubs
@@ -384,40 +550,44 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             die "fixup offset $src_pos out of bounds" if $src_pos + 4 > length($text);
 
             # rodata-relocated fixups are resolved first (no function target needed)
-            if ( $ff->{type} eq 'lea_rodata_rel32' ) {
-                my $label_off = 0;
-                for my $key ( sort keys $self->rodata->%* ) {
-                    last if $key eq $ff->{target};
-                    $label_off += length( $self->rodata->{$key} );
+            if ( $ff->{type} eq 'lea_rodata_rel32' || $ff->{type} eq 'lea_rodata_adr' ) {
+                my $target_rva;
+                if ( $ff->{target} eq '__brk_sym_table' ) {
+                    $target_rva = $brk_sym_rva_fixed;
                 }
-                my $target_rva = $rdata_rva_fixed + $label_off;
-                my $src_rva    = 0x1000 + $src_pos;
-                my $rel        = $target_rva - ( $src_rva + 4 );
-                substr( $text, $src_pos, 4, pack( 'V', $rel & 0xFFFFFFFF ) );
-                next;
-            }
-            if ( $ff->{type} eq 'lea_rodata_adr' ) {
-                my $label_off = 0;
-                for my $key ( sort keys $self->rodata->%* ) {
-                    last if $key eq $ff->{target};
-                    $label_off += length( $self->rodata->{$key} );
+                elsif ( $ff->{target} eq '__brk_line_table' ) {
+                    $target_rva = $brk_line_rva_fixed;
                 }
-                my $target_rva = $rdata_rva_fixed + $label_off;
-                my $src_rva    = 0x1000 + $src_pos;
-                my $rel        = $target_rva - $src_rva;
-                my $word       = unpack( 'V', substr( $text, $src_pos, 4 ) );
-                my $rd         = $word & 0x1F;
-                my $lo         = $rel & 3;
-                my $hi         = ( $rel >> 2 ) & 0x7FFFF;
-                $word = 0x10000000 | ( $lo << 29 ) | ( $hi << 5 ) | $rd;
-                substr( $text, $src_pos, 4, pack( 'V', $word ) );
+                else {
+                    my $label_off = 0;
+                    for my $key ( sort keys $self->rodata->%* ) {
+                        last if $key eq $ff->{target};
+                        $label_off += length( $self->rodata->{$key} );
+                    }
+                    $target_rva = $rdata_rva_fixed + $label_off;
+                }
+                my $src_rva = 0x1000 + $src_pos;
+                if ( $ff->{type} eq 'lea_rodata_rel32' ) {
+                    my $rel = $target_rva - ( $src_rva + 4 );
+                    substr( $text, $src_pos, 4, pack( 'V', $rel & 0xFFFFFFFF ) );
+                }
+                else {
+                    my $rel  = $target_rva - $src_rva;
+                    my $word = unpack( 'V', substr( $text, $src_pos, 4 ) );
+                    my $rd   = $word & 0x1F;
+                    my $lo   = $rel & 3;
+                    my $hi   = ( $rel >> 2 ) & 0x7FFFF;
+                    $word = 0x10000000 | ( $lo << 29 ) | ( $hi << 5 ) | $rd;
+                    substr( $text, $src_pos, 4, pack( 'V', $word ) );
+                }
                 next;
             }
             my $target_off = $func_offsets{ $ff->{target} };
-            if ( !defined $target_off && exists $iat_base{ $ff->{target} } ) {
+            my $imp_tag    = $route_tag->( $ff->{target}, $ff->{library} );
+            if ( !defined $target_off && exists $iat_base_by_tag{$imp_tag}{ $ff->{target} } ) {
                 my $stub_ofs      = length($text);
                 my $text_rva      = 0x1000;
-                my $iat_entry_rva = $iat_base{ $ff->{target} };
+                my $iat_entry_rva = $iat_base_by_tag{$imp_tag}{ $ff->{target} };
                 $stubs_rva_start //= $text_rva + $stub_ofs;
                 if ( $platform->is_x64 ) {
                     my $disp32 = $iat_entry_rva - ( $text_rva + $stub_ofs + 6 );
@@ -554,9 +724,61 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             $has_pdata = length($pdata_bytes) > 0;
         }
 
+        # x64 uses 12-byte RUNTIME_FUNCTION entries that point at separate UNWIND_INFO records. The records are built
+        # from the same frame descriptors that feed .eh_frame, so the two unwind formats cannot drift apart silently.
+        my @x64_unwind_records;
+        my @x64_pdata_entries;
+        my @x64_record_offsets;
+        my $xdata_bytes    = '';
+        my $xdata_rva_base = 0;
+        my $has_xdata      = 0;
+        if ( $platform->is_x64 && !$ENV{BROCKEN_SKIP_PDATA} ) {
+            my $native_seh      = $platform->format eq 'pe';
+            my $handler_offset  = $func_offsets{'Brocken::Runtime::__seh_handler'};
+            my $seh_handler_rva = defined($handler_offset) ? 0x1000 + $entry_size + $handler_offset : 0;
+            if ( $self->type eq 'exe' && $entry_size > 0 ) {
+                push @x64_pdata_entries, { rva => 0x1000, end => 0x1000 + $entry_size, record => scalar @x64_unwind_records };
+                my $entry_opts = {};
+                if ( $native_seh && $seh_handler_rva && $entry_last_resort_offset ) {
+                    $entry_opts = {
+                        flags        => 0x03,
+                        handler_rva  => $seh_handler_rva,
+                        handler_data => pack( 'V3', 0x424B5452, 0x1000 + $entry_last_resort_offset, 1048576 + 40 )
+                    };
+                }
+                push @x64_unwind_records, $self->_build_x64_unwind( {}, 14, undef, [ [ 7, 1048576 ], [ 14, 40 ] ], $entry_opts );
+            }
+            if ( ref $code_data eq 'ARRAY' ) {
+                for my $fd ( $code_data->@* ) {
+                    next unless length( $fd->{bytes} ) > 0;
+                    my $unwind = $fd->{unwind}    // {};
+                    my $frame  = $unwind->{frame} // {};
+                    my $fn_rva = 0x1000 + $entry_size + ( $func_offsets{ $fd->{name} } // 0 );
+                    push @x64_pdata_entries, { rva => $fn_rva, end => $fn_rva + length( $fd->{bytes} ), record => scalar @x64_unwind_records };
+                    my $opts    = {};
+                    my $regions = $unwind->{regions} // [];
+                    if ( $native_seh && @$regions ) {
+                        die "PE/x64 native EH needs Brocken::Runtime::__seh_handler" unless $seh_handler_rva;
+                        $opts
+                            = { flags => 0x03, handler_rva => $seh_handler_rva, handler_data => $self->_build_x64_handler_data( $regions, $fn_rva ) };
+                    }
+                    push @x64_unwind_records, $self->_build_x64_unwind( $frame, $frame->{prolog_end} // 0, $frame->{alloc_end}, undef, $opts );
+                }
+            }
+            @x64_pdata_entries = sort { $a->{rva} <=> $b->{rva} } @x64_pdata_entries;
+            my $cursor = 0;
+            for my $record (@x64_unwind_records) {
+                push @x64_record_offsets, $cursor;
+                $cursor += length($record);
+            }
+            $xdata_bytes = join( '', @x64_unwind_records );
+            $has_pdata   = length($xdata_bytes) > 0 && @x64_pdata_entries > 0;
+            $has_xdata   = $has_pdata;
+        }
+
         # Layout sections
-        my $brk_sym_size       = $self->brk_sym_size();
-        my $has_brk_sym        = $brk_sym_size > 0;
+        my $has_brk_sym        = 1;
+        my $has_brk_line       = 1;
         my $num_debug_sections = 0;
         my @debug_sec_names;
         my %debug_sec_data;
@@ -576,12 +798,14 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
         }
         my $num_sections
             = 1 + ( $has_brk_sym ? 1 : 0 )
-            + ( $has_rodata  ? 1 : 0 )
-            + ( $has_data    ? 1 : 0 )
-            + ( $has_exports ? 1 : 0 )
-            + ( $has_idata   ? 1 : 0 )
+            + ( $has_brk_line ? 1 : 0 )
+            + ( $has_rodata   ? 1 : 0 )
+            + ( $has_data     ? 1 : 0 )
+            + ( $has_exports  ? 1 : 0 )
+            + ( $has_idata    ? 1 : 0 )
             + $has_reloc
             + $has_pdata
+            + $has_xdata
             + $num_debug_sections;
         sysopen my $fh, $output_file, O_WRONLY | O_CREAT | O_TRUNC or die "Cannot open $output_file for writing: $!";
         binmode $fh;
@@ -635,6 +859,16 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             $sec_raw_ptr += $sec_raw_brk_sym_size;
         }
 
+        # .brkline section (Native Backtrace Line Table)
+        my $sec_raw_brk_line_size = 0;
+        if ($has_brk_line) {
+            $sec_raw_brk_line_size = ( $brk_line_size + 511 ) & ~511;
+            $section_table
+                .= pack( 'a8 V2 V2 V2 v2 V', ".brkline", $brk_line_size, $sec_rva, $sec_raw_brk_line_size, $sec_raw_ptr, 0, 0, 0, 0, 0x40000040 );
+            $sec_rva     += ( $brk_line_size + 4095 ) & ~4095;
+            $sec_raw_ptr += $sec_raw_brk_line_size;
+        }
+
         # .data section (Initialized Data)
         my $sec_raw_data_size = 0;
         if ($has_data) {
@@ -676,7 +910,14 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
         $sec_raw_ptr += $sec_raw_reloc_size;
         my $pdata_vaddr        = 0;
         my $sec_raw_pdata_size = 0;
+        my $xdata_vaddr        = 0;
+        my $sec_raw_xdata_size = 0;
 
+        if ( $platform->is_x64 && $has_pdata ) {
+            $xdata_rva_base = $sec_rva + ( ( 12 * @x64_pdata_entries + 4095 ) & ~4095 );
+            $pdata_bytes    = join '',
+                map { pack( 'V V V', $_->{rva}, $_->{end}, $xdata_rva_base + ( $x64_record_offsets[ $_->{record} ] // 0 ) ) } @x64_pdata_entries;
+        }
         if ($has_pdata) {
             $pdata_vaddr        = $sec_rva;
             $sec_raw_pdata_size = ( length($pdata_bytes) + 511 ) & ~511;
@@ -684,6 +925,14 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
                 ".pdata\x00\x00", length($pdata_bytes), $sec_rva, $sec_raw_pdata_size, $sec_raw_ptr, 0, 0, 0, 0, 0x40000040 );
             $sec_rva     += ( length($pdata_bytes) + 4095 ) & ~4095;
             $sec_raw_ptr += $sec_raw_pdata_size;
+        }
+        if ($has_xdata) {
+            $xdata_vaddr        = $sec_rva;
+            $sec_raw_xdata_size = ( length($xdata_bytes) + 511 ) & ~511;
+            $section_table .= pack( 'a8 V2 V2 V2 v2 V',
+                ".xdata\x00\x00", length($xdata_bytes), $sec_rva, $sec_raw_xdata_size, $sec_raw_ptr, 0, 0, 0, 0, 0x40000040 );
+            $sec_rva     += ( length($xdata_bytes) + 4095 ) & ~4095;
+            $sec_raw_ptr += $sec_raw_xdata_size;
         }
 
         # Collect function names from code_data for COFF symbols
@@ -769,13 +1018,20 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             + $sec_raw_reloc_size
             + $init_debug_size
             + $sec_raw_brk_sym_size
+            + $sec_raw_brk_line_size
             + $sec_raw_rodata_size
             + $sec_raw_idata_size
-            + $sec_raw_pdata_size;
-        my $os_ver     = 6;
-        my $dll_chars  = $self->debug_level >= 5 ? 0x8140 : 0x8160;          # Clear DYNAMIC_BASE at debug >= 5
+            + $sec_raw_pdata_size
+            + $sec_raw_xdata_size;
+        my $os_ver = 6;
+
+        # A DLL may have no entry point. Leaving the first exported function as DllMain would call it with the loader's
+        # (module, reason, reserved) arguments and treat its return value as initialization success, which is wrong for
+        # ordinary exported helpers. Executables still start at .text.
+        my $entry_rva  = $self->type eq 'shared' ? 0      : 0x1000;
+        my $dll_chars  = $self->debug_level >= 5 ? 0x8140 : 0x8160;    # Clear DYNAMIC_BASE at debug >= 5
         my $opt_header = pack( 'v C2 V3 V2 Q< V2 v4 v2 V V V V v2 Q<4 V2',
-            0x020b,         14, 10, $size_of_code, $init_data_size, 0, 0x1000, 0x1000, 0x140000000, 4096, 512, $os_ver, 0, 0, 0, $os_ver, 0, 0,
+            0x020b,         14, 10, $size_of_code, $init_data_size, 0, $entry_rva, 0x1000, 0x140000000, 4096, 512, $os_ver, 0, 0, 0, $os_ver, 0, 0,
             $size_of_image, $size_of_headers, 0, 3, $dll_chars, $self->stack_reserve, $self->stack_commit, 0x100000, 0x1000, 0, 16 );
 
         # Data directories (128 bytes = 16 entries x 8 bytes each):
@@ -817,9 +1073,14 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
             print $fh ( "\x00" x ( $sec_raw_rodata_size - length($rodata_bytes) ) );
         }
         if ($has_brk_sym) {
-            my $brk_sym_bytes = $self->build_brk_sym();
+            my $brk_sym_bytes = $self->build_brk_sym() || ( "\0" x 4 );
             print $fh $brk_sym_bytes;
             print $fh ( "\x00" x ( $sec_raw_brk_sym_size - length($brk_sym_bytes) ) );
+        }
+        if ($has_brk_line) {
+            my $brk_line_bytes = $self->build_brk_line() || ( "\0" x 16 );
+            print $fh $brk_line_bytes;
+            print $fh ( "\x00" x ( $sec_raw_brk_line_size - length($brk_line_bytes) ) );
         }
         if ($has_data) {
             print $fh $data_bytes;
@@ -840,6 +1101,10 @@ class Brocken::Jenny::Linker::PE v0.0.1 : isa(Brocken::Jenny::Linker) {
         if ($has_pdata) {
             print $fh $pdata_bytes;
             print $fh ( "\x00" x ( $sec_raw_pdata_size - length($pdata_bytes) ) );
+        }
+        if ($has_xdata) {
+            print $fh $xdata_bytes;
+            print $fh ( "\x00" x ( $sec_raw_xdata_size - length($xdata_bytes) ) );
         }
         if ($has_debug) {
             for my $name (@debug_sec_names) {

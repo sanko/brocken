@@ -284,7 +284,7 @@ When porting new features or fixing compiler bugs across platforms, always check
 | **Windows** | `win64` | 16-byte RSP | PE32+ | `ExitProcess` | Dummy `.reloc` table for ARM64 |
 | **FreeBSD** | `freebsd` | 16-byte RSP | ELF64 | `_exit` (via GOT) | `__progname`/`environ` symbol mapping |
 | **NetBSD** | `netbsd` | 16-byte RSP | ELF64 | `_exit` (via GOT) | `NT_NETBSD_IDENT` + PaX note generation |
-| **OpenBSD**| `openbsd` | 16-byte RSP | ELF64 | `_exit` (via GOT) | `PT_OPENBSD_PINTABLE` syscall mapping |
+| **OpenBSD**| `openbsd` | 16-byte RSP | ELF64 | `_exit` (via GOT) | Separate read-only segment for W^X |
 | **DragonFly**| `dragonfly` | 16-byte RSP | ELF64 | `_exit` (via GOT) | Shrunk `PT_GNU_RELRO` to prevent GOT crash |
 | **Haiku** | `haiku` | 16-byte RSP | ELF64 | `exit` (via GOT) | `_gSharedObjectHaikuABI` variables |
 

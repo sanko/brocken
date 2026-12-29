@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Katsuro::AST;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
@@ -81,12 +82,12 @@ class Point {
     field i64 $y;
 }
 my ptr $p = Point->new(x => 3, y => 4);
-return $p->x + $p->y;
+exit $p->x + $p->y;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/hash_named_ctor' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 7);
         is( $? >> 8, 7, 'Point->new(x=>3, y=>4) -> x+y=7' );
         unlink $file;
     }
@@ -102,12 +103,12 @@ class Point {
     field i64 $y :param;
 }
 my ptr $p = Point->new(x => 5, y => 6);
-return $p->x + $p->y;
+exit $p->x + $p->y;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/hash_named_param_ctor' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 11);
         is( $? >> 8, 11, 'Point->new(x=>5, y=>6) with :param -> x+y=11' );
         unlink $file;
     }
@@ -123,12 +124,12 @@ class Point {
     field i64 $y :param;
 }
 my ptr $p = Point->new(4, 9);
-return $p->x + $p->y;
+exit $p->x + $p->y;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/pos_param_ctor' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 13);
         is( $? >> 8, 13, 'Point->new(4, 9) with :param -> 4+9=13' );
         unlink $file;
     }
@@ -144,12 +145,12 @@ class Point {
     field i64 $y :param;
 }
 my ptr $p = Point->new(4, y => 9);
-return $p->x + $p->y;
+exit $p->x + $p->y;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/mixed_param_ctor' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 13);
         is( $? >> 8, 13, 'Point->new(4, y=>9) -> 4+9=13' );
         unlink $file;
     }
@@ -172,6 +173,37 @@ subtest 'hash element access parses as Expr::HashIndex' => sub {
     my $ret = $body->[2];
     isa_ok( $ret,       ['Brocken::Katsuro::AST::Stmt::Return'] );
     isa_ok( $ret->expr, ['Brocken::Katsuro::AST::Expr::HashIndex'] );
+};
+subtest 'the $ sigil parses a hash element over the %-sigilled hash' => sub {
+    my $c     = Brocken->new;
+    my $prog  = $c->parse('sub foo() :returns(i64) { my %h; $h{"a"} = 1; return $h{"a"}; }');
+    my $body  = $prog->statements->[0]->body->statements;
+    my $store = $body->[1];
+    isa_ok( $store,               ['Brocken::Katsuro::AST::Stmt::Assign'] );
+    isa_ok( $store->target,       ['Brocken::Katsuro::AST::Expr::HashIndex'] );
+    isa_ok( $store->target->hash, ['Brocken::Katsuro::AST::Expr::Var'] );
+    is( $store->target->hash->sigil, '%', 'the element is looked up on the %h slot' );
+    is( $store->target->hash->name,  'h', 'the hash keeps the variable name' );
+    is( $store->target->key->value,  'a', 'key is the string "a"' );
+};
+subtest '$h{key}++ parses as an Expr::IncDec over the hash element' => sub {
+    my $c    = Brocken->new;
+    my $prog = $c->parse('sub foo() :returns(i64) { my %h; $h{"a"}++; ++$h{"a"}; }');
+    my $body = $prog->statements->[0]->body->statements;
+
+    # `$h{"a"}++;` is a postfix IncDec whose operand is the hash element.
+    my $post = $body->[1];
+    isa_ok( $post, ['Brocken::Katsuro::AST::Expr::IncDec'] );
+    is( $post->op,     '++', 'postfix operator' );
+    is( $post->prefix, 0,    'postfix form' );
+    isa_ok( $post->operand, ['Brocken::Katsuro::AST::Expr::HashIndex'] );
+    is( $post->operand->hash->sigil, '%', 'the element is looked up on the %h slot' );
+
+    # `++$h{"a"};` is the prefix form over the same element.
+    my $pre = $body->[2];
+    isa_ok( $pre, ['Brocken::Katsuro::AST::Expr::IncDec'] );
+    is( $pre->prefix, 1, 'prefix form' );
+    isa_ok( $pre->operand, ['Brocken::Katsuro::AST::Expr::HashIndex'] );
 };
 subtest 'exists %h{key} parses as Expr::Exists over an Expr::HashIndex' => sub {
     my $c    = Brocken->new;

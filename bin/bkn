@@ -1,3 +1,4 @@
+#!/usr/bin/env perl
 use v5.42;
 use warnings;
 use Getopt::Long qw[GetOptions];
@@ -11,6 +12,8 @@ my $help = 0;
 my $version = 0;
 my $verbose = 0;
 my $quiet = 0;
+# Global options must precede the command; leave subcommand options such as --pod6 and --format intact.
+Getopt::Long::Configure(qw[pass_through no_permute]);
 GetOptions('help|h' => \$help, 'version|V' => \$version, 'verbose' => \$verbose, 'quiet|q' => \$quiet) or exit(1);
 
 if ($version) {
@@ -27,15 +30,19 @@ Usage: bkn [options] <command> [args...]
 
 Commands:
   build [options] [file]  Compile source to a standalone native executable
+  build-runtime [options] Build the shared runtime library for ABI-DCE
   run [options] [file]    Compile and execute the program
   check [options] [file]  Type-check without emitting executable
   test [options] [path]   Run tests (TAP via prove if available)
   fmt [options] [files]   Format source files (AST-based, preserves semantics)
   lint [options] [files]  Static analysis / style checks
   doc [options] [path]    Generate documentation from source
+  lsp                     Start a stdio JSON-RPC language server
   clean                   Remove build artifacts and caches
   repl                    Start an interactive REPL
   init|new <name>         Scaffold a new project
+
+Source files use .bkn; .brocken is accepted for compatibility. Commands without a file discover both suffixes.
 
 Options:
   -h, --help              Show this help
@@ -61,22 +68,79 @@ if ($cmd eq 'init' || $cmd eq 'new') {
     write_file("$project/main.bkn/Build.PL", "# Build.PL for Brocken project (Module::Build::Tiny compatible)\n");
     write_file("$project/Brocken.lock", "# Brocken.lock - Pinned versions\n");
     write_file("$project/Brocken.toml", "[package]\nname = \"$project\"\nversion = \"0.1.0\"\nentry = \"main.bkn/Build.PL\"\n");
-    write_file("$project/src/main.brocken", "say('Hello, Brocken!');\n");
+    write_file("$project/src/main.bkn", "say('Hello, Brocken!');\n");
     write_file("$project/eg/README", "# Examples\n");
     write_file("$project/t/smoke.t", "use Test2::V0;\nok 1, 'smoke';\ndone_testing;\n");
     print "Created project: $project\n";
+    exit(0);
+}
+elsif ($cmd eq 'build-runtime') {
+    my $target;
+    my $output;
+    my $runtime_library;
+    my $help_cmd = 0;
+    local @ARGV = @args;
+    GetOptions(
+        'target=s' => \$target,
+        'o|output=s' => \$output,
+        'runtime-library=s' => \$runtime_library,
+        'h|help' => \$help_cmd,
+    ) or die "Invalid options for build-runtime\n";
+    if ($help_cmd) {
+        print <<~END;
+            Usage: bkn build-runtime [options]
+
+            Options:
+                --target <triple>       Cross-compile target (ELF or PE only)
+                -o, --output <file>     Shared library path
+                --runtime-library <name>
+                                        Library name clients import (default: output basename)
+                -h, --help              Show help
+            END
+        exit 0;
+    }
+    require Brocken;
+    my %opts;
+    if ($target) {
+        require Brocken::Katsuro::Platform;
+        my $plat = Brocken::Katsuro::Platform::parse($target);
+        die "Failed to parse target '$target'\n" unless $plat;
+        $opts{platform} = $plat;
+    }
+    my $platform = $opts{platform} // Brocken->new->platform;
+    my $default_name = Brocken::Jenny::Codegen::default_runtime_library($platform);
+    die "No shared runtime name for " . $platform->friendly . "\n" unless defined $default_name;
+    my $out  = $output // $default_name;
+    my $name = $runtime_library // basename($out);
+    my $brocken = Brocken->new( %opts, output => { runtime_library => $name } );
+    my $exports = $brocken->build_runtime_library( $out, filename => '(runtime library)' );
+    print "Wrote $out (" . join( ', ', @$exports ) . ")\n" unless $quiet;
     exit(0);
 }
 elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
     my $target;
     my $release = 0;
     my $output;
+    my $pod6 = 0;
+    my $pod6_meta = 0;
+    my $tooling_build = 0;
+    my $strip_runtime_lines = 1;
+    my $dce = 0;
+    my $abi_dce = 0;
+    my $runtime_library;
     my $help_cmd = 0;
     local @ARGV = @args;
     GetOptions(
         'target=s' => \$target,
         'release' => \$release,
         'o|output=s' => \$output,
+        'pod6' => \$pod6,
+        'pod6-meta' => \$pod6_meta,
+        'tooling-build' => \$tooling_build,
+        'strip-runtime-lines!' => \$strip_runtime_lines,
+        'dce!' => \$dce,
+        'abi-dce!' => \$abi_dce,
+        'runtime-library=s' => \$runtime_library,
         'h|help' => \$help_cmd,
     ) or die "Invalid options for $cmd\n";
     if ($help_cmd) {
@@ -86,6 +150,18 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
             Options:
                 --target <triple>       Cross-compile target
                 --release               Release build
+                --pod6                  Parse opt-in Pod6 documentation/metadata
+                --pod6-meta             Validate whitelisted Pod6 meta annotations
+                --tooling-build         Enable opt-in tooling diagnostics such as lock-order checks
+                --strip-runtime-lines   Omit runtime source locations from .brk_line (default)
+                --no-strip-runtime-lines
+                                        Keep runtime source locations for backtraces
+                --dce                   Drop unreferenced runtime helpers from the executable
+                --no-dce                Keep the full runtime (default)
+                --abi-dce               Import safe runtime helpers from a shared runtime library
+                --no-abi-dce            Keep those helpers in the executable (default)
+                --runtime-library <name>
+                                        Shared runtime file name (default: platform-specific)
                 -o, --output <file>     Output file
                 -h, --help              Show help
             END
@@ -95,13 +171,25 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
     my $file = shift @rest;
     @args = @rest;
     unless ($file) {
-        foreach my $cand ('main.brocken', 'src/main.brocken', 'main.bkn/Build.PL', 'main.bkn/main.brocken') {
+        foreach my $cand (
+            'main.bkn', 'main.brocken', 'src/main.bkn', 'src/main.brocken',
+            'main.bkn/Build.PL', 'main.bkn/main.bkn', 'main.bkn/main.brocken'
+        ) {
             if (-f $cand) { $file = $cand; last; }
         }
-        unless ($file) { die "No file specified and main.brocken not found\n"; }
+        unless ($file) { die "No file specified and no main.bkn/main.brocken source found\n"; }
     }
     require Brocken;
     my %opts;
+    $opts{pod6} = 1 if $pod6;
+    $opts{pod6_meta} = 1 if $pod6_meta;
+    $opts{tooling_build} = 1 if $tooling_build;
+    $opts{output} = {
+        strip_runtime_lines => $strip_runtime_lines,
+        dce                 => $dce,
+        abi_dce             => $abi_dce,
+        runtime_library     => $runtime_library,
+    };
     if ($target) {
         eval {
             require Brocken::Katsuro::Platform;
@@ -121,7 +209,7 @@ elsif ($cmd eq 'build' || $cmd eq 'run' || $cmd eq 'check') {
         my $funcs = $brocken->codegen->emit_functions($module->functions);
         my $out = $output;
         unless ($out) {
-            my $base = basename($file, '.brocken', '.pl', '.bkn');
+            my $base = basename($file, '.bkn', '.brocken', '.pl');
             $out = $brocken->platform ? ($base . $brocken->platform->bin_ext) : $base;
         }
         $brocken->linker->write_executable($out, $funcs, $brocken->platform);
@@ -160,26 +248,32 @@ elsif ($cmd eq 'test') {
     if (system('prove', '-l', @files) == 0) { exit(0); } else { exit($? >> 8); }
 }
 elsif ($cmd eq 'fmt') {
+    require Brocken::Katsuro::Formatter;
     local @ARGV = @args;
     my $check = 0;
     my $diff = 0;
     GetOptions('check' => \$check, 'diff' => \$diff, 'h|help' => \$help) or die "Invalid options for fmt\n";
-    if ($help) {
-        print "Usage: bkn fmt [options] [files...]\n\nOptions:\n  --check            Check without modifying\n  --diff             Show diff\n  -h, --help         Show help\n";
-        exit(0);
-    }
+    if ($help) {print <<~'HELP'; exit 0}
+        Usage: bkn fmt [options] [files...]
+
+        Options:
+        --check            Check without modifying
+        --diff             Show diff
+        -h, --help         Show help
+        HELP
+
     my @files = @ARGV;
     @files = find_brocken_files('.') unless @files;
-    if (!@files) { print "No .brocken files found\n" unless $quiet; exit(0); }
+    if (!@files) { print "No .bkn/.brocken files found\n" unless $quiet; exit(0); }
     my $changed = 0;
     foreach my $f (@files) {
         my $content = read_file($f);
-        my $orig = $content;
-        $content =~ s/[ \t\r]+\n/\n/g;
-        $content =~ s/\n*$/\n/;
-        if ($content ne $orig) {
+        my $formatted = eval { Brocken::Katsuro::Formatter->new( source => $content, filename => $f )->format() };
+        die "Cannot format $f: $@" if $@;
+        if ($formatted ne $content) {
+            print simple_diff( $f, $content, $formatted ) if $diff;
             if ($check) { print "$f would be formatted\n"; $changed = 1; }
-            else { write_file($f, $content); print "Formatted $f\n" unless $quiet; $changed = 1; }
+            else { write_file($f, $formatted); print "Formatted $f\n" unless $quiet; $changed = 1; }
         }
     }
     exit($check && $changed ? 1 : 0);
@@ -193,7 +287,7 @@ elsif ($cmd eq 'lint') {
     }
     my @files = @ARGV;
     @files = find_brocken_files('.') unless @files;
-    if (!@files) { print "No .brocken files found\n" unless $quiet; exit(0); }
+    if (!@files) { print "No .bkn/.brocken files found\n" unless $quiet; exit(0); }
     my $issues = 0;
     foreach my $f (@files) {
         my @lines = split /\n/, read_file($f);
@@ -208,13 +302,56 @@ elsif ($cmd eq 'lint') {
 }
 elsif ($cmd eq 'doc') {
     local @ARGV = @args;
-    GetOptions('h|help' => \$help) or die "Invalid options for doc\n";
+    my $format = 'markdown';
+    GetOptions('h|help' => \$help, 'f|format=s' => \$format) or die "Invalid options for doc\n";
     if ($help) {
-        print "Usage: bkn doc [options] [path]\n\nOptions:\n  -h, --help         Show help\n";
+        print "Usage: bkn doc [options] [path]\n\nOptions:\n"
+            . "  -f, --format <markdown|html|text>  Output format (default: markdown)\n"
+            . "  -h, --help                        Show help\n";
         exit(0);
     }
+    my %extensions = ( markdown => 'md', md => 'md', html => 'html', text => 'txt', txt => 'txt' );
+    my $fmt = lc $format;
+    $fmt = 'markdown' if $fmt eq 'md';
+    $fmt = 'text'     if $fmt eq 'txt';
+    die "Unknown doc format '$format' (expected markdown, html, or text)\n" unless $extensions{$fmt};
+    my $renderer = $fmt eq 'html' ? 'render_html' : $fmt eq 'text' ? 'render_text' : 'render_markdown';
+
+    require Brocken;
+    my @files;
+    for my $path (@ARGV) {
+        if (-f $path) { push @files, $path; }
+        elsif (-d $path) { push @files, find_brocken_files($path); }
+    }
+    @files = find_brocken_files('.') unless @files;
     make_path('docs/api');
-    print "Generating docs in docs/api (stub)\n" unless $quiet;
+    my $count = 0;
+    for my $file (@files) {
+        my $brocken = Brocken->new(pod6 => 1);
+        my $program = eval { $brocken->parse(read_file($file), $file) };
+        if ($@) { warn "Skipping $file: $@"; next; }
+        my $title = basename($file);
+        $title =~ s/\.[^.]+\z//;
+        my $doc = $program->pod;
+        my $rendered;
+        if ($doc) {
+            $rendered = $doc->$renderer($title);
+        }
+        elsif ($fmt eq 'html') {
+            $rendered = "<!DOCTYPE html>\n<html><head><title>" . $title . "</title></head>"
+                . "<body><h1>$title</h1></body></html>\n";
+        }
+        elsif ($fmt eq 'text') {
+            $rendered = "$title\n" . ( '=' x length($title) ) . "\n";
+        }
+        else {
+            $rendered = "# $title\n";
+        }
+        my $out = File::Spec->catfile( 'docs', 'api', "$title.$extensions{$fmt}" );
+        write_file($out, $rendered);
+        ++$count;
+    }
+    print "Generated $count document(s) in docs/api\n" unless $quiet;
     exit(0);
 }
 elsif ($cmd eq 'clean') {
@@ -227,6 +364,12 @@ elsif ($cmd eq 'clean') {
         }
     }
     print "Cleaned build artifacts\n" unless $quiet;
+    exit(0);
+}
+elsif ($cmd eq 'lsp') {
+    require Brocken::LSP;
+    my $lsp = Brocken::LSP->new();
+    $lsp->run();
     exit(0);
 }
 elsif ($cmd eq 'repl') {
@@ -250,6 +393,21 @@ elsif ($cmd eq 'repl') {
 }
 else { die "Unknown command: $cmd\n"; }
 
+sub simple_diff {
+    my ($path, $before, $after) = @_;
+    my @before = split /(?<=\n)/, $before;
+    my @after  = split /(?<=\n)/, $after;
+    my $out = "--- $path\n+++ $path (formatted)\n";
+    my $prefix = 0;
+    $prefix++ while $prefix < @before && $prefix < @after && $before[$prefix] eq $after[$prefix];
+    my $suffix = 0;
+    $suffix++ while $suffix < @before - $prefix && $suffix < @after - $prefix
+        && $before[-$suffix - 1] eq $after[-$suffix - 1];
+    for my $line ( @before[ $prefix .. $#before - $suffix ] ) { $out .= "-$line"; }
+    for my $line ( @after[ $prefix .. $#after - $suffix ] )   { $out .= "+$line"; }
+    return $out;
+}
+
 sub read_file {
     my ($path) = @_;
     open my $fh, '<', $path or die "Cannot read $path: $!\n";
@@ -264,6 +422,8 @@ sub write_file {
 sub find_brocken_files {
     my ($dir) = @_;
     my @files;
-    find(sub { push @files, $File::Find::name if /\.brocken$/ && -f $_ }, $dir);
+
+    # `.bkn` is the preferred source suffix; `.brocken` stays loadable so existing projects and examples keep working.
+    find(sub { push @files, $File::Find::name if /\.(?:bkn|brocken)\z/ && -f $_ }, $dir);
     return @files;
 }

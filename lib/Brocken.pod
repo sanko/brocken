@@ -14,14 +14,14 @@ Compiling a program is four calls. This is the whole path, start to finish:
 
     my $brocken = Brocken->new;
 
-    my $module = $brocken->compile(<<'BROCKEN');
-    sub fib( i64 $n ) :returns(i64) {
-        if ( $n < 2 ) { return $n; }
-        return fib( $n - 1 ) + fib( $n - 2 );
-    }
+    my $module = $brocken->compile(<<~'BROCKEN');
+        sub fib( i64 $n ) :returns(i64) {
+            return $n if $n < 2;
+            return fib( $n - 1 ) + fib( $n - 2 );
+        }
 
-    return fib( 10 );
-    BROCKEN
+        say( fib( 10 ) );
+        BROCKEN
 
     my $funcs = $brocken->codegen->emit_functions( $module->functions );
     my $file  = $brocken->tmpdir . '/fib' . $brocken->ext;
@@ -34,7 +34,15 @@ which is its exit status.
 
 C<Brocken-E<gt>new> takes no arguments to get the host platform, and the other three calls never change. A caller that
 wants an executable in a temporary directory rather than a named one uses the C<tmpdir> method, which is where C<$file>
-above comes from.
+above comes from. C<tooling_build =E<gt> 1> enables opt-in compile-time diagnostics such as deterministic lock-order
+checks; it defaults off and never changes emitted code when compilation succeeds. Shared-memory workers stamp their
+runtime and compiler-emitted diagnostics with C<[thread ID]>; the main thread, isolates, and single-thread programs
+keep byte-identical message text.
+
+The runtime source is lowered once per process for each lowering configuration and its front-end state is snapshotted.
+Every later C<compile> lowers only the caller's statements into a fresh lowerer seeded with that snapshot, so the
+runtime functions still travel with each module without repeating the expensive AST walk. The C<core_lowerings> reader
+reports how many runtime lowerings this process has performed.
 
 =head1 DESCRIPTION
 
@@ -62,9 +70,9 @@ cross compile is asked for.
 
 =head2 The runtime is compiled in
 
-F<src/runtime/core.brocken> is not an optional library. C<compile> reads it, parses it, and merges its statements ahead
-of the caller's before anything is lowered, so every program carries the allocator, the collector, the fiber machinery,
-and the exception support with it.
+F<lib/Brocken/Runtime/core.brocken> is not an optional library. C<compile> reads it, parses it, and merges its
+statements ahead of the caller's before anything is lowered, so every program carries the allocator, the collector, the
+fiber machinery, and the exception support with it.
 
 That is why a program does not have to ask for memory. C<new> on a class, C<alloca>, an array, and a list all allocate
 out of the same Immix heap, and the collector is what reclaims them. The heap base is the first argument to the entry
@@ -90,7 +98,9 @@ C<set_default_policy> method on L<Brocken> for everything compiled afterwards.
 All of this is subject to change. I am building from the back end first, so...
 
 Types are named and explicit. Integers are signed or unsigned, at the widths C<i8>, C<i16>, C<i32>, C<i64>, C<u8>,
-C<u16>, C<u32>, and C<u64>, and floats are C<f32> or C<f64>. There is also C<Bool> and C<ptr>:
+C<u16>, C<u32>, and C<u64>, and floats are C<f32> or C<f64>. There is also C<Bool>, C<ptr>, and C<chan> (a typed
+channel handle that lowers to the same 64-bit pointer representation). C<thread> and C<shared> are pointer-shaped
+handles for the gated shared-memory thread model and require C<use feature 'brocken_shared_threads';>:
 
     my i64 $count = 7;
     my f64 $ratio = 1.5;
@@ -148,9 +158,12 @@ Errors are C<throw> and a C<try> block that catches them, with an optional C<fin
         }
     }
 
-The C<catch> block receives the thrown value, and a C<try> with no C<catch> is a C<try>-C<finally> that only cleans up.
-The C<setjmp> and C<longjmp> behind this live in the runtime, not in generated code, which is what lets a C<return> out
-of a C<try> still run the C<finally>.
+The C<catch> block receives the thrown value. The value is carried as a boxed C<Any>, so C<catch ($err)> binds a
+dynamic value: an integer C<throw> unboxes back to its number, and the message from C<die> (or a C<throw> of a string)
+reads back as that string -- C<say $err>, C<"prefix: " . $err>, and string comparison all see the characters. A C<try>
+with no C<catch> is a C<try>-C<finally> that only cleans up. The handler chain and the C<longjmp> unwind live in the
+runtime (C<rt_push_handler>, C<rt_pop_handler>, and C<rt_throw> in C<core.brocken>); only the C<setjmp> call stays at
+the C<try> site, because a C<longjmp> can only return to the frame that called C<setjmp>.
 
 Classes hold typed fields and methods. A field marked C<:reader> gets a reader, C<:writer> gets a C<set_> writer that
 returns C<$self> (so writer calls chain), and C<:accessor> gets both. A C<:param> field becomes a constructor argument,
@@ -209,9 +222,18 @@ The bits in that mask are:
 
 =item * C<$Brocken::CAP_SYSTEM> - C<system()> and process spawn
 
-=item * C<$Brocken::CAP_FFI> - syscall, libc, and raw FFI
+=item * C<$Brocken::CAP_FFI> - syscall and Affix-declared foreign calls
+
+=item * C<$Brocken::CAP_SHARED_THREADS> - legacy shared-domain enable bit (bit 32)
+
+=item * C<$Brocken::CAP_THREAD_CREATE> - create and observe OS threads
+
+=item * C<$Brocken::CAP_SHARED_MEMORY> - shared handles, atomics, and cancellation
 
 =back
+
+The legacy C<$Brocken::CAP_SHARED_THREADS> bit is the shared-domain enable bit. Granting it alone expands to all three
+shared bits; omitting it denies all three. Supplying it together with just one fine-grained bit selects only that gate.
 
 =head1 METHODS
 
@@ -253,6 +275,46 @@ The initial thread's stack reservation and commit, in bytes, written into a PE e
 today; the other linkers accept and ignore the values, since an ELF or Mach-O image carries no thread-stack size of its
 own. Keep the reserve above the 2 MiB runway the stack guard sets aside below the entry stack pointer.
 
+=head2 C<output( ... )>
+
+    my $brocken = Brocken->new( output => {
+        strip_runtime_lines => 0,
+        dce                 => 1,
+        abi_dce             => 1,
+        runtime_library     => 'libbrocken_runtime.so',
+    } );
+    my $strip = $brocken->output->{strip_runtime_lines};
+
+Output-shaping flags. C<strip_runtime_lines> is enabled by default and omits runtime source locations from the native
+C<.brk_line> table; function names remain in C<.brk_sym>, so backtraces still resolve frame names without the full
+runtime line map. Set it to false when those line numbers are needed.
+
+C<dce> is disabled by default. When enabled, codegen drops runtime helpers that no emitted function reaches. The pass
+runs on the final blob list and follows symbolic call/address fixups, so special intrinsics that lower directly to
+runtime calls are handled. User functions, exported user names, synthesized trampolines, GC dispatch, backtrace anchors
+and native exception handlers are always retained; only unreferenced C<Brocken::Runtime::*> blobs are removed.
+
+C<abi_dce> is also disabled by default. It narrows blob DCE further by moving a state-explicit allowlist of
+pointer/integer helpers into a shared runtime library and rewriting call fixups to import them. The published v1
+allowlist covers the array accessors C<array_get_i64>, C<array_len>, C<array_pop_i64>, C<array_set_i64> and
+C<array_shift_i64>; the hash accessors C<hash_bucket>, C<hash_capacity>, C<hash_find>, C<hash_get>, C<hash_has> and
+C<hash_len>; the box/context readers C<box_tag>, C<is_truthy>, C<unbox_f64>, C<unbox_i128_hi>, C<unbox_i64>,
+C<unbox_ptr> and the three C<want_is_*> helpers; the string scanners C<str_cmp>, C<str_eq>, C<str_hash>, C<str_index>,
+C<str_is_incrementable>, C<str_is_numeric>, C<str_is_space>, C<str_len>, C<str_rindex>, C<str_rindex_end> and
+C<str_to_i64>; plus C<load_unaligned_i64> and C<shift_i128_words>. C<runtime_library> names that library; the default
+is C<libbrocken_runtime.so> on ELF and C<brocken_runtime.dll> on PE. C<runtime_exports> may only narrow the built-in
+allowlist, never widen it: heap/ICB ownership, exception handling, GC dispatch, backtraces, fibers, channels, isolates,
+image-relative rodata, and closure-taking helpers must stay in the client image. Mach-O and Wasm reject C<abi_dce>
+because this ABI has no import path for them yet. Build the matching library with C<build_runtime_library> or C<bkn
+build-runtime>. The C<bkn> command exposes these flags as C<--strip-runtime-lines>/C<--no-strip-runtime-lines>,
+C<--dce>/C<--no-dce>, C<--abi-dce>/C<--no-abi-dce>, and C<--runtime-library>.
+
+Every shared runtime exports a versioned marker named by C<Brocken::Jenny::Codegen::runtime_abi_marker> (currently
+C<Brocken::Runtime::abi_v1>), and every C<abi_dce> client imports it through an unreachable call stub. A stale library
+without that symbol therefore fails at load time instead of silently exporting a different helper ABI. The project is
+unpublished, so the full state-explicit helper set is the one published v1 ABI; bump the marker only for a future real
+ABI change.
+
 =head2 C<platform( ... )>
 
     $brocken->platform
@@ -275,6 +337,14 @@ functions from a compiled module and returns the machine code for them.
 Returns the linker chosen for the platform, one of L<Brocken::Jenny::Linker::ELF64>, L<Brocken::Jenny::Linker::MachO>,
 or L<Brocken::Jenny::Linker::PE>. Its C<write_executable> method takes a path, the emitted code, and the platform, and
 writes the file.
+
+=head2 C<build_runtime_library( ... )>
+
+    my $exports = $brocken->build_runtime_library('libbrocken_runtime.so');
+
+Writes the shared half of an C<abi_dce> build. It compiles the runtime, emits only the exported helper blobs and what
+they reach, links them as a shared ELF or PE image, and returns the exported names. The compiler instance must have the
+same C<runtime_library> name its clients will import; C<bkn build-runtime> is the command-line equivalent.
 
 =head2 C<ext( ... )>
 
@@ -355,7 +425,8 @@ platform for its back end rather than carrying a table of its own, so the WebAss
 L<Brocken::Jenny::Codegen::Wasm>, L<Brocken::Jenny::Linker::Wasm>, and L<Brocken::Jenny::Lowerer::Wasm> -- are now
 reachable: a wasm32 triple parses into a L<Brocken::Katsuro::Platform::Wasm> and returns a compiler. The generated
 module is valid bytecode, and C<wasmtime> validates it and runs it as a WASI command. An architecture with no code
-generator is still refused with C<Unsupported platform>. The isolated-thread and fiber runtimes are ahead of this.
+generator is still refused with C<Unsupported platform>. The isolate and fiber source APIs are native-only; Wasm
+rejects them explicitly.
 
 The default fuel budget is what keeps a runaway loop from hanging a test run, and it is a wall, not a debugging tool: a
 program that legitimately needs more has to be compiled with a larger C<fuel>.

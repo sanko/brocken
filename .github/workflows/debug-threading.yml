@@ -3,56 +3,6 @@ concurrency:
   cancel-in-progress: true
   group: '${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}'
 jobs:
-  haiku:
-    name: Haiku
-    uses: sanko/workflow-testing/.github/workflows/run-vm.yml@main
-    with:
-      checkout_submodules: recursive
-      matrix: |-
-        [
-          {"name":"Intel","platform_name":"haiku","os":"haiku","arch":"x86_64","toolchain":"gcc","prepare":"pkgman install -y cmd:gcc cmd:make cmd:curl cmd:wget cmd:perl"}
-        ]
-      os_version: r1beta6
-      task: |
-        export AUTOMATED_TESTING=1 AUTHOR_TESTING=0
-        if command -v curl >/dev/null 2>&1; then curl -fsSL https://cpanmin.us -o /tmp/cpanmin.pl
-        elif command -v wget >/dev/null 2>&1; then wget -qO /tmp/cpanmin.pl https://cpanmin.us
-        else echo 'no http downloader available' >&2; exit 1; fi
-        perl /tmp/cpanmin.pl --notest App::cpanminus Module::Build::Tiny
-        rm -f /tmp/cpanmin.pl
-        export PATH="$(dirname "$(perl -e 'print $^X')"):$(perl -MConfig -e 'print "$Config{sitebin}:$Config{scriptdir}:"' 2>/dev/null):$PATH"
-        cpanm --installdeps --notest -v .
-        perl Build.PL
-        ./Build
-        #~ Haiku ships neither strace nor truss; run the probe untraced.
-        perl -Ilib t/30000_jenny/35000_isolate/35010_isolate_runtime.t || true
-        prove -Ilib -lv $TEST_FILES
-      test_files: t/30000_jenny/35000_isolate/35010_isolate_runtime.t t/30000_jenny/35000_isolate/35080_mn_threading.t t/30000_jenny/34000_fiber/34020_fiber_runtime.t
-  omnios:
-    name: OmniOS
-    uses: sanko/workflow-testing/.github/workflows/run-vm.yml@main
-    with:
-      checkout_submodules: recursive
-      matrix: |-
-        [
-          {"name":"Intel","platform_name":"omnios","os":"omnios","arch":"x86_64","toolchain":"gcc","perl_version":"5.42.0","configure":"-A'ccflags=-D__EXTENSIONS__ -fno-lto'","prepare":"pkg install -v --accept developer/gcc13 system/header developer/build/make web/curl"}
-        ]
-      os_version: r151058
-      task: |
-        export AUTOMATED_TESTING=1 AUTHOR_TESTING=0
-        if command -v curl >/dev/null 2>&1; then curl -fsSL https://cpanmin.us -o /tmp/cpanmin.pl
-        elif command -v wget >/dev/null 2>&1; then wget -qO /tmp/cpanmin.pl https://cpanmin.us
-        else echo 'no http downloader available' >&2; exit 1; fi
-        perl /tmp/cpanmin.pl --notest App::cpanminus Module::Build::Tiny
-        rm -f /tmp/cpanmin.pl
-        export PATH="$(dirname "$(perl -e 'print $^X')"):$(perl -MConfig -e 'print "$Config{sitebin}:$Config{scriptdir}:"' 2>/dev/null):$PATH"
-        cpanm --installdeps --notest -v .
-        perl Build.PL
-        ./Build
-        #~ truss ships with OmniOS; strace does not exist there.
-        truss -o trace.log perl -Ilib t/30000_jenny/35000_isolate/35010_isolate_runtime.t || true
-        prove -Ilib -lv $TEST_FILES
-      test_files: t/30000_jenny/35000_isolate/35010_isolate_runtime.t t/30000_jenny/35000_isolate/35080_mn_threading.t t/30000_jenny/34000_fiber/34020_fiber_runtime.t
   openbsd:
     name: OpenBSD
     uses: sanko/workflow-testing/.github/workflows/run-vm.yml@main
@@ -60,25 +10,149 @@ jobs:
       checkout_submodules: recursive
       matrix: |-
         [
-          {"name":"Intel","platform_name":"openbsd","os":"openbsd","arch":"x86_64","toolchain":"gcc","perl_version":"5.42.0","prepare":"pkg_add gmake curl truss"},
-          {"name":"ARM","platform_name":"openbsd","os":"openbsd","arch":"aarch64","toolchain":"gcc","perl_version":"5.42.0","prepare":"pkg_add gmake curl truss"}
+          {"name":"Intel","platform_name":"openbsd","os":"openbsd","arch":"x86_64","toolchain":"gcc","perl_version":"5.42.0","prepare":"pkg_add gmake curl"}
         ]
       os_version: 7.8
       task: |
-        export AUTOMATED_TESTING=1 AUTHOR_TESTING=0
-        if command -v curl >/dev/null 2>&1; then curl -fsSL https://cpanmin.us -o /tmp/cpanmin.pl
-        elif command -v wget >/dev/null 2>&1; then wget -qO /tmp/cpanmin.pl https://cpanmin.us
-        else echo 'no http downloader available' >&2; exit 1; fi
-        perl /tmp/cpanmin.pl --notest App::cpanminus Module::Build::Tiny
-        rm -f /tmp/cpanmin.pl
-        export PATH="$(dirname "$(perl -e 'print $^X')"):$(perl -MConfig -e 'print "$Config{sitebin}:$Config{scriptdir}:"' 2>/dev/null):$PATH"
-        cpanm --installdeps --notest -v .
-        perl Build.PL
-        ./Build
-        #~ OpenBSD has no strace; truss is the native system call tracer.
-        truss -o trace.log perl -Ilib t/30000_jenny/35000_isolate/35010_isolate_runtime.t || true
-        prove -Ilib -lv $TEST_FILES
-      test_files: t/30000_jenny/35000_isolate/35010_isolate_runtime.t t/30000_jenny/35000_isolate/35080_mn_threading.t t/30000_jenny/34000_fiber/34020_fiber_runtime.t
+        echo "===== baseline"
+        uname -a
+        ulimit -a
+        cat > /tmp/segv.c <<'CEOF'
+        #include <signal.h>
+        #include <stdarg.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include <unistd.h>
+
+        static void put(const char *b, int n) { write(2, b, n); }
+        static void line(const char *fmt, ...) {
+            char b[512];
+            va_list ap;
+            va_start(ap, fmt);
+            int n = vsnprintf(b, sizeof b, fmt, ap);
+            va_end(ap);
+            if (n > 0) put(b, n > (int)sizeof b ? (int)sizeof b : n);
+        }
+
+        static void segv(int sig, siginfo_t *si, void *vctx) {
+            struct sigcontext *sc = (struct sigcontext *)vctx;
+            line("SEGV sig=%d addr=%p rip=%p rsp=%p rbp=%p r12=%p r13=%p r14=%p r15=%p rbx=%p rdi=%p rsi=%p rdx=%p rax=%p\n",
+                sig, si->si_addr, (void *)sc->sc_rip, (void *)sc->sc_rsp, (void *)sc->sc_rbp,
+                (void *)sc->sc_r12, (void *)sc->sc_r13, (void *)sc->sc_r14, (void *)sc->sc_r15,
+                (void *)sc->sc_rbx, (void *)sc->sc_rdi, (void *)sc->sc_rsi, (void *)sc->sc_rdx, (void *)sc->sc_rax);
+            unsigned long *fcb = (unsigned long *)sc->sc_r12;
+            for (int i = 0; i < 14; i++) {
+                line("  fcb[%02d] %016lx\n", i, fcb[i]);
+            }
+            unsigned long sp = fcb[6];
+            unsigned long base = sp - 65528;
+            line("  saved_sp=%016lx stack_base=%016lx rsp-8=%016lx\n", sp, base, (unsigned long)sc->sc_rsp - 8);
+            unsigned long *ss = (unsigned long *)(base);
+            for (int i = 0; i < 4; i++) {
+                line("  base[%02d] %016lx\n", i, ss[i]);
+            }
+            ss = (unsigned long *)(sp - 16);
+            for (int i = 0; i < 6; i++) {
+                line("  top[%02d] %016lx\n", i, ss[i]);
+            }
+            ss = (unsigned long *)((unsigned long)sc->sc_rsp - 32);
+            for (int i = 0; i < 8; i++) {
+                line("  rsp[%02d] %016lx\n", i, ss[i]);
+            }
+            _exit(99);
+        }
+
+        static char altstk[65536];
+
+        __attribute__((constructor)) static void setup(void) {
+            void *p = malloc(65536 + 112);
+            line("ctor malloc(65648) = %p\n", p);
+            if (p) { memset(p, 0xA5, 65536 + 112); line("ctor memset ok\n"); }
+            stack_t ss;
+            ss.ss_sp = altstk; ss.ss_size = sizeof altstk; ss.ss_flags = 0;
+            sigaltstack(&ss, 0);
+            struct sigaction sa;
+            memset(&sa, 0, sizeof sa);
+            sa.sa_sigaction = segv;
+            sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+            sigemptyset(&sa.sa_mask);
+            sigaction(SIGSEGV, &sa, 0);
+            sigaction(SIGBUS, &sa, 0);
+        }
+        CEOF
+        cc -shared -fPIC -o /tmp/segv.so /tmp/segv.c && echo "built segv.so" || echo "BUILD FAILED"
+        cat > /tmp/fibgen.pl <<'PERL'
+        use v5.42;
+        use lib 'lib';
+        use Brocken;
+        use Brocken::Lindsay;
+        no warnings qw[experimental::class experimental::builtin portable];
+        use feature 'class';
+
+        my $mode    = shift // 'single';
+        my $brocken = Brocken->new();
+        my $plat    = $brocken->platform;
+
+        my $i32 = Brocken::Lindsay::IR::Type::i32();
+        my $i64 = Brocken::Lindsay::IR::Type::i64();
+
+        my $worker = Brocken::Lindsay::IR::Function->new( name => 'worker_fn', return_type => $i32 );
+        my $wb = Brocken::Lindsay::IR::Builder->new();
+        $wb->position_at_end( $worker->append_block('entry') );
+        if ( $mode eq 'single' ) {
+            $wb->build_fiber_yield( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 99 ), '%yv' );
+        }
+        elsif ( $mode eq 'multi' ) {
+            $wb->build_fiber_yield( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 100 ), '%y1' );
+            $wb->build_fiber_yield( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 200 ), '%y2' );
+            $wb->build_fiber_yield( Brocken::Lindsay::IR::Constant->new( type => $i64, value => 77 ),  '%y3' );
+        }
+        $wb->build_ret( Brocken::Lindsay::IR::Constant->new( type => $i32, value => 0 ) );
+
+        my $main = Brocken::Lindsay::IR::Function->new( name => '_BROCKEN_ENTRY', return_type => $i32 );
+        my $mb = Brocken::Lindsay::IR::Builder->new();
+        $mb->position_at_end( $main->append_block('entry') );
+        my $fcb = $mb->build_fiber_create( $worker, [], '%fcb' );
+        my $r1  = $mb->build_fiber_transfer( $fcb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 42 ), '%r1' );
+        if ( $mode eq 'multi' ) {
+            $mb->build_fiber_transfer( $fcb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 1 ), '%r2' );
+            $mb->build_fiber_transfer( $fcb, Brocken::Lindsay::IR::Constant->new( type => $i64, value => 2 ), '%r3' );
+        }
+        $mb->build_ret($r1);
+
+        my $funcs = $brocken->codegen->emit_functions( [ $main, $worker ] );
+        my $out = "/tmp/fib_$mode";
+        $brocken->linker->write_executable( $out, $funcs, $plat );
+        say "wrote $out";
+        PERL
+        for m in empty single multi; do
+          echo "===== generate $m"
+          perl -Ilib /tmp/fibgen.pl "$m" || exit 1
+        done
+        for m in empty single multi; do
+          echo "===== run $m with segv handler"
+          set +e
+          ( cd /tmp && LD_PRELOAD=/tmp/segv.so "./fib_$m" 2>&1 )
+          echo "exit=$?"
+          set -e
+        done
+        cat > /tmp/gdb.cmd <<'GEOF'
+        set pagination off
+        p/x $rsp
+        p/x $rbp
+        p/x $r12
+        info registers
+        x/16gx $r12
+        x/16gx $rsp-32
+        bt
+        GEOF
+        for m in empty single multi; do
+          echo "===== gdb core details $m"
+          ( cd /tmp && "./fib_$m" ) || true
+          gdb -batch -x /tmp/gdb.cmd "/tmp/fib_$m" "/tmp/fib_$m.core" 2>&1 | tail -80 || true
+        done
+      test_files: t/30000_jenny/34000_fiber/34020_fiber_runtime.t
 name: Debug Threading Issues
 on:
   workflow_dispatch: ~

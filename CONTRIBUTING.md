@@ -13,6 +13,7 @@ Most of the suite needs nothing but a Perl 5.40+. Some parts are optional and sk
 - Wasm bugs are invisible to the MIR-level tests because those assert on IR shape and pass while the emitted module is wrong or unloadable. Anything only a Wasm runtime can catch needs a unit test that actually compiles and runs a module. One of our CI jobs installs `wasmtime` to verify but I need a way to apply MIR-level assertions as well.
 - [`wabt`](https://github.com/webassembly/wabt) provides `wasm2wat`, `wasm-objdump` and `wasm-validate`. When a Wasm lowering produces the wrong answer, disassembling the module (`wasm-objdump -d`, or `wasm2wat` into a `.wat` file) and reading the instructions is the practical way to see what was actually generated. Diffing two near-identical modules and reading the instruction that differs is often enough. Hand-decoding the bytes is not.
 - `BROCKEN_SYSROOT_AARCH64` / `BROCKEN_SYSROOT_RISCV64` point at cross sysroots and enable executing foreign-target output under `qemu`. Tests that need them skip when unset.
+- `BROCKEN_TEST_TARGETS` narrows the native execution matrix for fast local iteration. It accepts exact target tags (`host`, `aarch64-unknown-linux-gnu`, `riscv64-unknown-linux-gnu`, `wasm32-unknown-wasi`) or the aliases `native`, `cross`, `wasm`, and `all`, separated by commas or whitespace. The default is the full matrix, so CI and nightly runs are unchanged; for example, `BROCKEN_TEST_TARGETS=host prove -Ilib -r t` skips Wasm and cross execution.
 
 ## How to Contribute
 

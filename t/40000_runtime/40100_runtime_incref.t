@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 
@@ -15,12 +16,12 @@ SKIP: {
         skip 'Not native', 2 unless $host->is_native;
         my $module = Brocken->new->compile(<<'BROCKEN');
 my $x = 99;
-return $x;
+exit $x;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_inc_init' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 99);
         is( $? >> 8, 99, 'incref on init does not corrupt value' );
         unlink $file;
     }
@@ -34,12 +35,12 @@ SKIP: {
 my $x = 42;
 my $y = 0;
 $y = $x;
-return $y;
+exit $y;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_inc_decref' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'incref/decref lifecycle produces correct result' );
         unlink $file;
     }
@@ -54,12 +55,12 @@ sub double(i64 $n) :returns(i64) {
     return $n * 2;
 }
 my $x = 21;
-return double($x);
+exit double($x);
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_inc_call' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'Any var passed to typed helper function' );
         unlink $file;
     }
@@ -74,12 +75,12 @@ sub make_val(i64 $n) :returns(i64) {
     return $n;
 }
 my $x = make_val(42);
-return $x;
+exit $x;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_inc_ret' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'Any var assigned from helper return' );
         unlink $file;
     }
@@ -99,12 +100,12 @@ sub wrap(i64 $n) :returns(i64) {
     return $inner;
 }
 my $x = wrap(77);
-return $x;
+exit $x;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_inc_retbox' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 77);
         is( $? >> 8, 77, 'returned boxed Any value survives decref of locals' );
         unlink $file;
     }
@@ -118,12 +119,12 @@ SKIP: {
 my $a = 10;
 my $b = 20;
 $a = $b;
-return $a;
+exit $a;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_inc_reassign' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 20);
         is( $? >> 8, 20, 'reassign: incref new value, decref old value' );
         unlink $file;
     }
@@ -138,12 +139,12 @@ my $a = 1;
 my $b = 2;
 my $c = 3;
 my $d = 4;
-return $a + $b + $c + $d;
+exit $a + $b + $c + $d;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_inc_multi' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 10);
         is( $? >> 8, 10, 'multiple RC vars — all decrefed without corruption' );
         unlink $file;
     }
@@ -162,12 +163,12 @@ sub chain(i64 $n) :returns(i64) {
     return make($tmp);
 }
 my $x = chain(21);
-return $x;
+exit $x;
 BROCKEN
         my $funcs = $brocken->codegen->emit_functions( $module->functions );
         my $file  = $brocken->tmpdir . '/r_inc_cross' . $brocken->ext;
         $brocken->linker->write_executable( $file, $funcs, $host );
-        system $file;
+        run_status($file, expected_exit => 42);
         is( $? >> 8, 42, 'cross-function RC — boxed Any passed and returned' );
         unlink $file;
     }

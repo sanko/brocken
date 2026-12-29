@@ -28,8 +28,8 @@ control-flow graph of basic blocks.
 
 This is the largest module in the compiler, and the only one that makes the language's runtime promises concrete. A
 stack variable becomes a slot in the isolate's stack frame. A class becomes a struct with a computed size. A string
-literal becomes a label in a read-only data section. A function call becomes a fuel decrement, a capability check, and
-a call.
+literal becomes a label in a read-only data section. A function call becomes a cooperative cancellation check, a fuel
+decrement, a capability check, and a call.
 
 =head1 THE CONTRACT
 
@@ -52,6 +52,15 @@ A reader, a hashref from label to the bytes of a string constant. Pass it to C<s
 
 The compiler front end does exactly this, so a caller that is not L<Brocken> has to remember both attachments. A module
 with the classes left off it will compile a class program to a back end that asks for C<total_size> and gets nothing.
+
+=head1 RUNTIME SNAPSHOTS
+
+C<core_snapshot($module)> captures the front-end state after lowering the runtime alone: the symbol tables, class
+metadata, rodata, naming counters and the shared IR functions. C<restore_core_snapshot($snapshot)> seeds a fresh
+lowerer -- constructed with a fresh module -- with that state, so a later C<lower_program> only has to walk the user's
+AST. The class-dispatch thunks are excluded because their bodies depend on the user's classes; every C<lower_program>
+regenerates them. C<set_uses_process_state($bool)> records a process-backed use discovered after a snapshot was
+restored.
 
 =head1 FIELDS
 
@@ -81,11 +90,54 @@ the machine's name:
     Float   => f64
     Bool    => i1
     String  => ptr      a string is a pointer to bytes
+    chan    => ptr      a typed channel handle, stored as a machine pointer
+    thread  => ptr      a gated shared-thread handle (Wasm rejects it)
+    shared  => ptr      a gated pointer into the process shared heap
+    mutex   => ptr      a gated process-owned synchronization handle (Wasm rejects it)
+    condvar => ptr      a gated process-owned condition-variable handle (Wasm rejects it)
+    rwlock  => ptr      a gated process-owned reader-writer lock handle (Wasm rejects it)
+    barrier => ptr      a gated process-owned barrier handle (Wasm rejects it; macOS uses a mutex/condvar fallback)
+    once    => ptr      a gated process-owned one-time-init handle (Wasm rejects it)
+    semaphore => ptr    a gated process-owned semaphore handle (Wasm rejects it)
     Any     => dynamic
 
 C<Any> becoming C<dynamic> rather than a pointer is what makes an untyped variable need reference counting: the lowerer
 tracks such variables in a C<needs_rc> set and decrements them on scope exit, because it cannot know from the type
 whether the value owns anything.
+
+=head1 RETURNS
+
+A sub or method body that falls off its end returns the value of its final expression, Perl's implicit last-expression
+return. The lowerer pops that trailing expression and lowers a synthesised C<return> for it, so the value gets the same
+conversion, reference-count, and handler-pop bookkeeping a written C<return> would; it is not also lowered as a
+discarded statement, which would run its side effects twice. A trailing expression that produces no value -- a store
+intrinsic, a C<say>/C<print>, or a call to a C<void> function -- is discarded and the body keeps its default return,
+which is what keeps a C<void> sub C<void>. The entry point C<_BROCKEN_ENTRY> never takes an implicit return, because
+its value is the process exit code and a top-level statement must not set it by accident.
+
+The same trailing expression participates in return-type inference, so an unannotated C<sub seven() { 7; }> is inferred
+to return C<i64> and can be called as a value. Inference runs while declarations are registered, before every callee
+may be known, so a body whose last expression calls a function declared later is provisionally treated as
+value-producing; a fixpoint pass re-infers every unannotated sub once the whole function table exists, which settles a
+chain of C<void> wrappers to C<void>. The inferred type only ever moves toward C<void>, so the pass terminates.
+
+A C<return> at the top level has no subroutine to return from. Its value still becomes the process exit code, but the
+compiler emits a runtime warning, C<Brocken: return outside of a subroutine>, the first time such a return executes.
+The warning goes through the same C<write(2, ...)> path C<warn>/C<die> use and is therefore native-only; the Wasm
+target stays silent.
+
+=head1 CONTEXT
+
+The hidden C<%__want> parameter carries the caller's context into a call. C<want('scalar')>, C<want('list')>, and
+C<want('void')> read it as a bitmask (C<want_is_scalar>/C<want_is_list>/C<want_is_void> in C<core.brocken>), and a
+C<want(TypeName)> query is folded against the current function's return type. At the top level the context is scalar.
+
+A position that consumes a list tells the call sitting directly in it C<want=list>, so the callee can return a list
+rather than boxing a single scalar. Two positions do this: the iterable of a C<for>/C<foreach> loop, and every element
+of an argument list -- Perl evaluates arguments in list context, so a call in argument position sees C<want('list')>.
+The override is scoped to that call: an operator between the list and a nested call imposes its own scalar context (the
+override is dropped as the lowerer descends into any node that is not itself a call), and it never leaks past the call
+into the surrounding expression.
 
 =head1 RUNTIME POLICY
 
@@ -96,7 +148,9 @@ C<Brocken::ICB::MEM_LIMIT>, and C<Brocken::ICB::CAPABILITIES> relative to the he
 This is worth stating plainly because the runtime alone does not do it. The runtime's C<init_isolate> zeroes those
 three words, and if a program were built without going through this lowerer it would run with no fuel and no
 capabilities. The lowerer overwrites all three at the top of C<main>, so the C<$Brocken::default_*> values are what a
-compiled program actually gets.
+compiled program actually gets. Policy masks are normalized before lowering: the legacy C<CAP_SHARED_THREADS> bit
+enables the shared domain. On its own it expands to C<CAP_THREAD_CREATE> and C<CAP_SHARED_MEMORY>, while omitting it
+clears both gates; supplying it with one fine-grained bit selects only that gate.
 
 Fuel is a counter, not a flag. Every function that has a heap base decrements C<[hb+FUEL]> at its entry and at every
 call site, and branches to a shared exhaustion block when the result would go at or below zero. That block stores
@@ -112,7 +166,95 @@ that threw first keeps C<ERR_THROW>.
 
 A denied capability takes the same exit path as exhausted fuel. The capability check reads C<[hb+CAPABILITIES]>, tests
 the bit the operation requires, and branches to the same exit block on failure, so a capability denial and running out
-of fuel are indistinguishable in the control flow and differ only in the error code left behind.
+of fuel are indistinguishable in the control flow and differ only in the error code left behind. Thread creation tests
+C<CAP_THREAD_CREATE>; shared handles, synchronization objects, atomics, and cancellation test C<CAP_SHARED_MEMORY>.
+Isolate workers clear all three shared bits before entering their bodies.
+
+Structured cancellation adds a third cooperative branch to that exit. An active token is a shared C<Atomic<i64>> cell
+published through the same state block as the typed atomics. Loop checks, call sites, channel operations, and thread
+creation acquire every active token; a request writes C<ERR_CANCELLED> (7) into C<[hb+ERR_CODE]> and branches to the
+ordinary function exit, which preserves the code because it only fills in C<ERR_NO_FUEL> when the code is still zero.
+Cancellation never forces a worker to stop: each worker reaches a safepoint and leaves on its own. The compile-time
+token stack is reset per function and follows the generated enter/leave markers, so nested scopes observe every active
+token and a worker's token does not leak back to its parent.
+
+Tooling builds (C<tooling_build>) also collect a per-function lock-order graph while lowering scoped C<lock>,
+C<read_lock>, C<write_lock>, and generated guard acquisitions. Each nested acquisition adds an edge from every active
+lock to the new lock; cycle detection walks those edges in sorted key order, so the first reported cycle is stable for
+a given source. The diagnostic closes with C<line N, col N> at the acquisition that closed the cycle and never changes
+the emitted IR, runtime exports, or ABI. Release builds keep the graph disabled.
+
+=head1 ISOLATE INTRINSICS
+
+C<Brocken::isolate_create(worker, ...)> and C<Brocken::isolate_join($handle)> are the native source-level surface of
+the share-nothing isolate machinery. The worker is a statically named sub, spelled as a bare name or a string literal,
+or an inline C<sub { ... }> body with explicit scalar captures. It takes at most five 64-bit-or-narrow integer or typed
+C<chan> arguments and returns an i64-compatible integer. The lowerer emits a small wrapper that accepts the isolate ICB
+in the hidden C<%__heap_base> slot, passes scalar context as C<%__want>, seeds the private ICB's fuel, memory limit,
+and capability words, then forwards the wrapper's own arguments. Forwarding the wrapper parameters rather than the
+parent block's lowered values is what lets a variable-backed channel handle arrive intact. C<isolate_join> waits for
+the thread, reclaims the arena, and yields the worker's single raw result word; on Windows that word is a 32-bit thread
+exit code. Wasm rejects both intrinsics with an explicit diagnostic.
+
+An inline worker body has no parameter list and no closure environment. Every scalar lexical it reads must also appear
+as a trailing argument, in the same order; each argument must name a free lexical and carry a narrow integer or typed
+C<chan> source type. The hoist pass turns those names into typed parameters of a hidden static function, so no parent
+heap environment is created. A missing, non-variable, unused, repeated, or non-boundary-safe capture is rejected at
+compile time. Typed channels retain the existing shared-CCB or deep-copy receive path; no aggregate or boxed value is
+implicitly captured.
+
+C<Brocken::chan_create_shared($capacity)> lowers to a runtime helper that marks the CCB as cross-isolate safe. Shared
+channels accept only immediate scalar payloads: C<chan_send> drops pointer-shaped values and C<chan_try_send> refuses
+them, because the channel cannot keep a worker heap alive after C<isolate_join>. Ordinary C<chan_create> channels still
+deep-copy aggregates into the receiving heap.
+
+=head1 THREAD INTRINSICS
+
+C<Brocken::thread_create(worker, ...)>, C<thread_join($handle)>, C<thread_join_result($handle)>,
+C<thread_detach($handle)>, C<thread_id()>, C<thread_yield()>, C<thread_sleep($duration_ms)>, and
+C<thread_is_alive($handle)> are the native source-level surface of the explicitly gated shared-memory thread domain.
+Every one of them requires C<use feature 'brocken_shared_threads';>, a native target, and C<CAP_THREAD_CREATE>; Wasm
+rejects the source call and hand-built thread IR with the same C<Shared-memory threads are not supported on Wasm
+targets at> diagnostic. The operations themselves do not require C<CAP_SHARED_MEMORY>; a policy may allow thread
+creation while withholding shared-memory access. The join, checked join, detach, and liveness intrinsics accept only a
+value whose source type is C<thread>. Sleep accepts any 64-bit-or-narrow integer duration.
+
+Shared cycles are forbidden in v1. A C<shared> local, parameter, thread argument, or atomic cell holds a raw
+process-owned handle or an immediate scalar cell; a managed C<Any> box, class instance, array, hash, reference, or
+closure is rejected with C<Brocken::shared storage cannot hold a managed box, object, or aggregate at ...>. The check
+is source-level because those values already lower to ordinary pointer bits.
+
+C<thread_yield> takes no operands and lowers to a direct client-owned call: C<nanosleep> with a zeroed two-word
+C<timespec> on POSIX, or C<Sleep(0)> on PE. C<thread_sleep> clamps a negative duration to zero in ordinary IR, then
+splits the clamped millisecond value into seconds, remainder, and nanoseconds before emitting C<thread_sleep>. The
+backends therefore only emit calls and never reinterpret a negative duration as a large unsigned wait; no runtime
+helper is exported for either operation.
+
+C<thread_join> returns the worker's raw result word. C<thread_join_result> instead consumes the handle into a checked
+join: the synthesized worker wrapper publishes the raw result at record offset 56 and, on unwind, captures the thrown
+box at offset 64 after running the native cleanup helper and popping the handler. The caller must destructure the
+intrinsic in list context, for example C<my ($value, $exception) = Brocken::thread_join_result($t)>; scalar use is a
+compile error. The join boxes the raw result on the joining ICB, so the worker never allocates after its body returns;
+the exception slot is null on a clean exit and its box is transferred to the caller. A checked join never sets C<$@> or
+rethrows across the thread boundary. Backend joins copy the result word and exception reference into caller slots and
+use the consumed-join release op so the record is freed without decrefing the transferred exception; ordinary join and
+detach paths still decref any unconsumed exception box.
+
+C<thread_is_alive> loads the record's release word at offset 48. Join-owned (0) and detach-requested (1) states are
+alive; worker-finished (2) and released (3) states are not. This is an unsynchronized read of one aligned word, and the
+typed-handle contract still applies: C<join>, C<join_result>, and C<detach> consume the handle, so querying it
+afterward is invalid. All eight intrinsics emit the same capability check before their side effect.
+
+C<Atomic<T>> is a feature-gated source type for C<i64>, C<u64>, C<bool>, and C<ptr> cells. It lowers to pointer bits
+like C<shared>, but the lowerer keeps the element spelling as source-type metadata. The generic
+C<atomic_load>/C<atomic_store>/C<atomic_exchange>/C<atomic_cmpxchg>/C<atomic_fetch_add> intrinsics accept only those
+typed cells and emit atomic IR carrying the element type; C<fetch_add> is limited to C<Atomic<i64>> and C<Atomic<u64>>.
+The legacy C<atomic_*_i64> cell intrinsics still accept plain C<shared> cells or C<Atomic<i64>> cells. Every atomic
+emits the C<CAP_SHARED_MEMORY> check and publishes the shared state block before the operation, and every accepted
+order is serialized by the process mutex on native targets. Wasm rejects both the source calls and hand-built atomic
+IR. No atomic helper is exported from the runtime, so C<Brocken::Runtime::abi_v1> is unchanged. The safe-tier
+cancellation markers reuse this publication path and the same release/acquire orders for C<Atomic<i64>> tokens; they
+add no new IR opcode or exported helper.
 
 =head1 CLASSES
 
@@ -138,10 +280,12 @@ without naming its class.
 
 =head1 STRINGS
 
-A string literal does not become instructions. It is appended to a C<rodata> hashref under a generated label C<__str_N>
-with its bytes, and the program refers to the label. The caller passes that hashref to the module with C<set_rodata>,
-and the back end lays it out in the executable's read-only data. Two occurrences of the same string are two labels,
-since there is no interning pass.
+A string literal does not become instructions. It is interned into a C<rodata> hashref under a content-derived label,
+C<__str_E<lt>md5-of-bytesE<gt>>, together with its bytes, and the program refers to the label. Because the label is a
+pure function of the bytes, the same literal always interns to the same label regardless of the order in which
+functions are lowered. That stability is what lets the back ends cache emitted core-runtime blobs -- whose
+C<lea_rodata> fixups name these labels -- across compilations. The caller passes the hashref to the module with
+C<set_rodata>, and the back end lays it out in the executable's read-only data.
 
 =head1 FUEL AND BLOCKS
 

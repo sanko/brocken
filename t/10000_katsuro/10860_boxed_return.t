@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
 
@@ -20,7 +21,7 @@ SKIP: {
         my $module = Brocken->new->compile($src);
         my $file   = $brocken->tmpdir . '/boxed_return_' . ( $name =~ s/\W+/_/gr ) . $brocken->ext;
         $brocken->linker->write_executable( $file, $brocken->codegen->emit_functions( $module->functions ), $host );
-        system $file;
+        run_status($file, expected_exit => $want);
         is( $? >> 8, $want, $name );
         unlink $file;
     }
@@ -29,24 +30,24 @@ subtest 'a returned box survives the callee exit decref' => sub {
     run_case( <<'BROCKEN', 8, 'return a local, add in the caller' );
 sub mk() :returns(Any) { my $u = 7; return $u; }
 my $a = mk();
-return $a + 1;
+exit $a + 1;
 BROCKEN
     run_case( <<'BROCKEN', 10, 'the returned box holds a computed value' );
 sub mk() :returns(Any) { my $u = 7; my $v = 9; return $u + $v; }
 my $a = mk();
-return $a - 6;
+exit $a - 6;
 BROCKEN
 };
 subtest 'a box passed through a parameter comes back alive' => sub {
     run_case( <<'BROCKEN', 5, 'identity through an Any parameter' );
 sub id(Any $v) :returns(Any) { return $v; }
 my $x = 5;
-return id($x);
+exit id($x);
 BROCKEN
     run_case( <<'BROCKEN', 11, 'a returned box passed through identity' );
 sub id(Any $v) :returns(Any) { return $v; }
 sub mk() :returns(Any) { my $u = 11; return $u; }
-return id(mk());
+exit id(mk());
 BROCKEN
 };
 subtest 'two calls do not free each others boxes' => sub {
@@ -54,7 +55,7 @@ subtest 'two calls do not free each others boxes' => sub {
 sub mk() :returns(Any) { my $u = 3; return $u; }
 my $a = mk();
 my $b = mk();
-return $a + $b;
+exit $a + $b;
 BROCKEN
 };
 done_testing;

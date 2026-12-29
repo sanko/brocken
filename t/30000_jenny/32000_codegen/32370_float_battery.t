@@ -3,6 +3,7 @@ use Test2::V0 '!subtest';
 use Test2::Util::Importer 'Test2::Tools::Subtest' => ( subtest_streamed => { -as => 'subtest' } );
 use blib;
 use Brocken;
+use Test2::Tools::Brocken qw[run_status];
 use Brocken::Lindsay;
 no warnings qw[experimental::class experimental::builtin portable];
 use feature qw[class];
@@ -37,7 +38,7 @@ SKIP: {
     my $output_file = $brocken->tmpdir . '/fbat_test' . $brocken->ext;
     $linker->write_executable( $output_file, $bytes, $platform );
     ok( -e $output_file, 'Float battery binary exists' );
-    my $ret = system $output_file;
+    my $ret = run_status($output_file);
 SKIP: {
         skip "system() failed to spawn ($!)", 1 if $ret == -1;
         my $exit_code = $? >> 8;
